@@ -239,8 +239,10 @@ pub fn verify_mtp_t_gt_0_exact(
                         *dst *= inv_z;
                     }
                     sample_categorical_f64(&res_buf, xorshift64_unit_f64(rng_state))
-                } else {
+                } else if d_idx < vocab {
                     *token_id
+                } else {
+                    0
                 }
             }
             MtpDraftDist::SparseShortlist {
@@ -312,7 +314,8 @@ impl CompactGpuSamplerProvider for BuiltinDeviceGpuSamplerStats16Provider {
         };
         gpu.enqueue_final_lm_head_logits_on_device(cortex)
             .map_err(|e| format!("enqueue_final_lm_head_logits_on_device failed: {e}"))?;
-        let _ = gpu.mask_invalid_device_logits(cortex);
+        gpu.mask_invalid_device_logits(cortex)
+            .map_err(|e| format!("mask_invalid_device_logits failed: {e}"))?;
         let (l_buf, l_off) = gpu.device_logits_buffer();
         let st = sampler
             .sample_with_stats_from_device_logits(cortex, l_buf, l_off, params, 0)

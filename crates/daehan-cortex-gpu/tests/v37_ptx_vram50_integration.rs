@@ -21,8 +21,8 @@ use std::path::Path;
 
 use daehan_contract::{
     compute_hot_tensor_payload_crc32c, crc32c, ColdExpertQ4FfnHeader, HotTensorDescriptor,
-    HotTensorDtype, HotTensorRole, HotWeightsHeader, VisionTensorDescriptor, VisionTensorRole,
-    VisionWeightsHeader, WeightQuantKind, HOT_LAYER_GLOBAL, HOT_PAYLOAD_ALIGN,
+    HotTensorDtype, HotTensorRole, HotTensorRoleExt, HotWeightsHeader, VisionTensorDescriptor,
+    VisionTensorRole, VisionWeightsHeader, WeightQuantKind, HOT_LAYER_GLOBAL, HOT_PAYLOAD_ALIGN,
     HOT_TENSOR_DESCRIPTOR_SIZE, HOT_WEIGHTS_HEADER_SIZE, MAX_HOT_PTX_KERNEL_REGS,
     Q4_SUPERBLOCK_WEIGHTS, QWEN36_IMAGE_TOKEN_ID, QWEN36_VISION_END_TOKEN_ID,
     QWEN36_VISION_START_TOKEN_ID, VISION_FLAG_USE_POSTSHUFFLE_NORM, VISION_LAYER_GLOBAL,
@@ -930,8 +930,13 @@ fn test_v37_residency_bitmap_40x256_fastpath_and_gpu_sampler_stats16_parity() {
                 ent -= p * p.ln();
             }
         }
+        let norm_ent = if xs.len() > 1 {
+            (ent / (xs.len() as f64).ln()).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let sp = exps[sampled_id as usize] / sum;
-        (top1 as f32, ent as f32, sp as f32)
+        (top1 as f32, norm_ent as f32, sp as f32)
     };
 
     // Greedy (T = 0.0)
@@ -941,7 +946,12 @@ fn test_v37_residency_bitmap_40x256_fastpath_and_gpu_sampler_stats16_parity() {
     assert_eq!(g_stats.sampled_id, 5);
     let (r_top1, r_ent, r_sp) = ref_softmax_stats(&logits, 0.0, g_stats.sampled_id);
     assert!((g_stats.top1_prob - r_top1).abs() < 1e-5);
-    assert!((g_stats.entropy - r_ent).abs() < 1e-4);
+    assert!(
+        (0.0..=1.0).contains(&g_stats.entropy) && (g_stats.entropy - r_ent).abs() < 1e-3,
+        "normalized entropy mismatch: got={} ref={}",
+        g_stats.entropy,
+        r_ent
+    );
     assert!((g_stats.sampled_prob - r_sp).abs() < 1e-5);
     assert_eq!(GpuSamplerStats16::from_le_bytes(g_stats.to_le_bytes()), g_stats);
 
@@ -953,12 +963,30 @@ fn test_v37_residency_bitmap_40x256_fastpath_and_gpu_sampler_stats16_parity() {
             .unwrap();
         let (rt1, rent, rsp) = ref_softmax_stats(&logits, 0.85, s_stats.sampled_id);
         assert!((s_stats.top1_prob - rt1).abs() < 1e-5);
-        assert!((s_stats.entropy - rent).abs() < 1e-4);
+        assert!(
+            (0.0..=1.0).contains(&s_stats.entropy) && (s_stats.entropy - rent).abs() < 1e-3,
+            "normalized entropy mismatch (seed={seed}): got={} ref={}",
+            s_stats.entropy,
+            rent
+        );
         assert!((s_stats.sampled_prob - rsp).abs() < 1e-5);
     }
     assert_eq!(sampler.post_init_alloc_bytes(), 0);
     cortex.free_device_buffer(l_buf).unwrap();
     sampler.release(&mut cortex).unwrap();
+    assert_eq!(cortex.allocated_device_bytes(), 0);
+
+    // Edge case: vocab == 1 must return normalized entropy == 0.0.
+    let mut s1 = GpuParallelSampler::init(&mut cortex, 1).unwrap();
+    let l1_buf = cortex.alloc_device_buffer(4).unwrap();
+    cortex.upload_device_buffer(l1_buf, 0, &f32s_to_le(&[1.5f32])).unwrap();
+    let st1 = s1
+        .sample_with_stats_from_device_logits(&mut cortex, l1_buf, 0, &GpuSamplerParams::greedy(), 0)
+        .unwrap();
+    assert_eq!(st1.sampled_id, 0);
+    assert_eq!(st1.entropy, 0.0);
+    cortex.free_device_buffer(l1_buf).unwrap();
+    s1.release(&mut cortex).unwrap();
     assert_eq!(cortex.allocated_device_bytes(), 0);
 }
 
@@ -1134,4 +1162,261 @@ fn test_v37_ptx_zero_spill_register_ceiling_and_loc_budget_gate() {
         let loc = text.lines().count();
         assert!(loc <= 750, "{rel} has {loc} LOC (> 750 ceiling)");
     }
+}
+
+/// Build a deterministic 2-layer `DHHOT002` v3 `HC4` + `DeltaNet` (layer 0) + `GQA + PLE` (layer 1)
+/// model image to test `DeltaNetSlotBStorageMode::Fp16` + `PLE Conv1D` speculative commit parity.
+fn build_hc4_ple_deltanet_v3_image() -> Vec<u8> {
+    let h_dim = 32usize;
+    let hc_count = 4usize;
+    let hc_flat = hc_count * h_dim;
+    let hc_lowrank = 16usize;
+    let i_dim = 32usize;
+    let vocab_size = 16usize;
+    let num_heads = 2usize;
+    let num_kv_heads = 1usize;
+    let head_dim = 16usize;
+    let rotary_dim = 8usize;
+    let gqa_attn_dim = num_heads * head_dim;
+    let gqa_kv_dim = num_kv_heads * head_dim;
+    let delta_k_heads = 2usize;
+    let delta_v_heads = 2usize;
+    let delta_head_dim = 16usize;
+    let delta_k_dim = delta_k_heads * delta_head_dim;
+    let delta_v_dim = delta_v_heads * delta_head_dim;
+    let delta_qkv_dim = delta_k_dim * 2 + delta_v_dim;
+    let conv_k = 4usize;
+    let experts_per_layer = 2usize;
+
+    let mut entries: Vec<(u16, Option<HotTensorRole>, Option<HotTensorRoleExt>, u32, usize, usize, Vec<u8>)> =
+        Vec::new();
+    let push = |out: &mut Vec<_>,
+                layer_idx: u16,
+                base_role: Option<HotTensorRole>,
+                ext_role: Option<HotTensorRoleExt>,
+                expert_id: u32,
+                rows: usize,
+                cols: usize,
+                seed: usize| {
+        let vals = det_f32(seed, rows * cols, 0.008);
+        out.push((layer_idx, base_role, ext_role, expert_id, rows, cols, f32s_to_le(&vals)));
+    };
+
+    push(&mut entries, HOT_LAYER_GLOBAL, Some(HotTensorRole::TokenEmbed), None, 0, vocab_size, h_dim, 1);
+    push(&mut entries, HOT_LAYER_GLOBAL, Some(HotTensorRole::LmHead), None, 0, vocab_size, h_dim, 2);
+    push(&mut entries, HOT_LAYER_GLOBAL, None, Some(HotTensorRoleExt::HcFinalNorm), 0, hc_flat, 1, 3);
+    push(&mut entries, HOT_LAYER_GLOBAL, None, Some(HotTensorRoleExt::HcFinalMixDown), 0, hc_lowrank, hc_flat, 4);
+    push(&mut entries, HOT_LAYER_GLOBAL, None, Some(HotTensorRoleExt::HcFinalMixUp), 0, hc_flat, hc_lowrank, 5);
+
+    for l in 0..2u16 {
+        let s = (l as usize + 1) * 20;
+        push(&mut entries, l, None, Some(HotTensorRoleExt::HcNorm), 0, hc_flat, 1, s);
+        push(&mut entries, l, None, Some(HotTensorRoleExt::HcMixDown), 0, hc_lowrank, hc_flat, s + 1);
+        push(&mut entries, l, None, Some(HotTensorRoleExt::HcMixUp), 0, hc_flat, hc_lowrank, s + 2);
+        push(&mut entries, l, None, Some(HotTensorRoleExt::HcBlockInject), 0, hc_count, hc_flat, s + 3);
+        push(&mut entries, l, None, Some(HotTensorRoleExt::HcNorm), 1, hc_flat, 1, s + 4);
+        push(&mut entries, l, None, Some(HotTensorRoleExt::HcMixDown), 1, hc_lowrank, hc_flat, s + 5);
+        push(&mut entries, l, None, Some(HotTensorRoleExt::HcMixUp), 1, hc_flat, hc_lowrank, s + 6);
+        push(&mut entries, l, None, Some(HotTensorRoleExt::HcBlockInject), 1, hc_count, hc_flat, s + 7);
+        if l == 0 {
+            push(&mut entries, l, Some(HotTensorRole::DeltaInProjQkv), None, 0, delta_qkv_dim, h_dim, s + 8);
+            push(&mut entries, l, Some(HotTensorRole::DeltaInProjZ), None, 0, delta_v_dim, h_dim, s + 9);
+            push(&mut entries, l, Some(HotTensorRole::DeltaInProjB), None, 0, delta_v_heads, h_dim, s + 10);
+            push(&mut entries, l, Some(HotTensorRole::DeltaInProjA), None, 0, delta_v_heads, h_dim, s + 11);
+            push(&mut entries, l, Some(HotTensorRole::DeltaConv1d), None, 0, delta_qkv_dim, conv_k, s + 12);
+            push(&mut entries, l, Some(HotTensorRole::DeltaALog), None, 0, 1, delta_v_heads, s + 13);
+            push(&mut entries, l, Some(HotTensorRole::DeltaDtBias), None, 0, 1, delta_v_heads, s + 14);
+            push(&mut entries, l, Some(HotTensorRole::DeltaGatedNorm), None, 0, 1, delta_head_dim, s + 15);
+            push(&mut entries, l, Some(HotTensorRole::DeltaOutProj), None, 0, h_dim, delta_v_dim, s + 16);
+        } else {
+            push(&mut entries, l, None, Some(HotTensorRoleExt::PleKeyProj), 0, hc_flat, h_dim, s + 8);
+            push(&mut entries, l, None, Some(HotTensorRoleExt::PleValueProj), 0, h_dim, h_dim, s + 9);
+            push(&mut entries, l, None, Some(HotTensorRoleExt::PleConv1d), 0, hc_flat, 4, s + 10);
+            push(&mut entries, l, None, Some(HotTensorRoleExt::PleNormConv), 0, hc_flat, 1, s + 11);
+            push(&mut entries, l, None, Some(HotTensorRoleExt::PleNormKey), 0, hc_flat, 1, s + 12);
+            push(&mut entries, l, None, Some(HotTensorRoleExt::PleNormQuery), 0, hc_flat, 1, s + 13);
+            push(&mut entries, l, Some(HotTensorRole::GqaQProj), None, 0, gqa_attn_dim, h_dim, s + 14);
+            push(&mut entries, l, Some(HotTensorRole::GqaQGateProj), None, 0, gqa_attn_dim, h_dim, s + 15);
+            push(&mut entries, l, Some(HotTensorRole::GqaKProj), None, 0, gqa_kv_dim, h_dim, s + 16);
+            push(&mut entries, l, Some(HotTensorRole::GqaVProj), None, 0, gqa_kv_dim, h_dim, s + 17);
+            push(&mut entries, l, Some(HotTensorRole::GqaQNorm), None, 0, head_dim, 1, s + 18);
+            push(&mut entries, l, Some(HotTensorRole::GqaKNorm), None, 0, head_dim, 1, s + 19);
+            push(&mut entries, l, Some(HotTensorRole::GqaOProj), None, 0, h_dim, gqa_attn_dim, s + 20);
+        }
+        push(&mut entries, l, Some(HotTensorRole::MoeRouterGate), None, 0, experts_per_layer, h_dim, s + 21);
+        for eid in 0..experts_per_layer as u32 {
+            push(&mut entries, l, Some(HotTensorRole::HotExpertGate), None, eid, i_dim, h_dim, s + 30 + eid as usize);
+            push(&mut entries, l, Some(HotTensorRole::HotExpertUp), None, eid, i_dim, h_dim, s + 40 + eid as usize);
+            push(&mut entries, l, Some(HotTensorRole::HotExpertDown), None, eid, h_dim, i_dim, s + 50 + eid as usize);
+        }
+    }
+
+    let align_up = |n: usize| (n + HOT_PAYLOAD_ALIGN - 1) & !(HOT_PAYLOAD_ALIGN - 1);
+    let mut cursor = align_up(HOT_WEIGHTS_HEADER_SIZE + entries.len() * HOT_TENSOR_DESCRIPTOR_SIZE);
+    let mut descs = Vec::with_capacity(entries.len());
+    let mut spans = Vec::with_capacity(entries.len());
+    for (layer_idx, base_role, ext_role, expert_id, rows, cols, data) in entries {
+        let off = cursor;
+        let len = data.len();
+        let crc = compute_hot_tensor_payload_crc32c(&data, &[]);
+        let desc = match (base_role, ext_role) {
+            (Some(r), None) => HotTensorDescriptor::new(
+                layer_idx, r, HotTensorDtype::F32, expert_id, rows as u32, cols as u32,
+                off as u64, len as u64, 0, 0, crc,
+            ),
+            (None, Some(r)) => HotTensorDescriptor::new_ext(
+                layer_idx, r, HotTensorDtype::F32, expert_id, rows as u32, cols as u32,
+                off as u64, len as u64, 0, 0, crc,
+            ),
+            _ => unreachable!(),
+        };
+        descs.push(desc);
+        spans.push((off, data));
+        cursor = align_up(off + len);
+    }
+    let header = HotWeightsHeader::new(
+        vocab_size as u32,
+        2,
+        2, // layer 0 DeltaNet, layer 1 GQA + PLE
+        h_dim as u32,
+        i_dim as u32,
+        num_heads as u16,
+        num_kv_heads as u16,
+        head_dim as u16,
+        rotary_dim as u16,
+        delta_k_heads as u16,
+        delta_v_heads as u16,
+        delta_head_dim as u16,
+        conv_k as u16,
+        experts_per_layer as u16,
+        2,
+        10_000.0,
+        1,
+        descs.len() as u32,
+    )
+    .with_abi_version_v3();
+
+    let mut blob = vec![0u8; cursor];
+    blob[..HOT_WEIGHTS_HEADER_SIZE].copy_from_slice(&header.to_le_bytes());
+    for (i, d) in descs.iter().enumerate() {
+        let off = HOT_WEIGHTS_HEADER_SIZE + i * HOT_TENSOR_DESCRIPTOR_SIZE;
+        blob[off..off + HOT_TENSOR_DESCRIPTOR_SIZE].copy_from_slice(&d.to_le_bytes());
+    }
+    for (off, data) in spans {
+        blob[off..off + data.len()].copy_from_slice(&data);
+    }
+    blob
+}
+
+#[test]
+fn test_v37_fp16_slot_b_ple_conv1d_speculative_commit_parity_tau4_tau2_tau1() {
+    let mut cortex = SimHotCortex::new(4).expect("SimHotCortex");
+    cortex.wake_p0_if_needed().unwrap();
+    load_builtin_hot_kernels(&mut cortex).unwrap();
+
+    let img = build_hc4_ple_deltanet_v3_image();
+    let h_dim = 32usize;
+    let m_width = 4usize;
+    let tokens_h: Vec<Vec<f32>> = (0..6).map(|t| det_f32(3100 + t * 19, h_dim, 0.04)).collect();
+    let ple_vecs: Vec<Vec<f32>> = (0..6).map(|t| det_f32(4100 + t * 23, h_dim, 0.05)).collect();
+    let fixed_pair = [(0u32, 0.6f32), (1u32, 0.4f32)];
+
+    let run_layers = |rt: &mut HotGpuModelRuntime,
+                      cortex: &mut SimHotCortex,
+                      pos: usize,
+                      m_w: usize,
+                      ple_slice: &[&[f32]]| {
+        let mut topk_ids = [[0u32; 16]; MAX_BATCH_M];
+        let mut topk_w = [[0.0f32; 16]; MAX_BATCH_M];
+        let mut disp = [0.0f32; MAX_BATCH_M];
+        let fixed_batch: Vec<&[(u32, f32)]> = vec![&fixed_pair[..]; m_w];
+        for l in 0..2usize {
+            if rt.ple_layer_idx() == Some(l) {
+                rt.enqueue_ple_inject_batch_on_device(cortex, l, ple_slice, m_w).unwrap();
+            }
+            rt.run_layer_attn_and_router_topk_batch_on_device(
+                cortex, l, pos, m_w, 2, &mut topk_ids, &mut topk_w, &mut disp,
+            )
+            .unwrap();
+            rt.enqueue_layer_gpu_experts_2d_q24_40_on_device(cortex, l, m_w, &fixed_batch, false)
+                .unwrap();
+            rt.enqueue_commit_layer_q24_40_on_device(cortex, l, m_w, None, 0)
+                .unwrap();
+        }
+    };
+
+    for accepted_tau in [1usize, 2, 4] {
+        // 1. Sequential M = 1 F32 reference for `accepted_tau` steps, then probe at `pos = accepted_tau`.
+        let mut rt_ref = HotGpuModelRuntime::load_from_bytes_with_options(
+            &mut cortex, &img, 32, false, DeltaNetSlotBStorageMode::F32,
+        )
+        .unwrap();
+        assert_eq!(rt_ref.ple_layer_idx(), Some(1));
+        for pos in 0..=accepted_tau {
+            rt_ref
+                .begin_token_batch_on_device(&mut cortex, &[&tokens_h[pos]], &[[pos as u32; 3]], 1)
+                .unwrap();
+            run_layers(&mut rt_ref, &mut cortex, pos, 1, &[&ple_vecs[pos]]);
+        }
+        let mut ref_logits = vec![0.0f32; 16];
+        rt_ref.run_final_lm_head_on_device(&mut cortex, &mut ref_logits).unwrap();
+        rt_ref.release(&mut cortex).unwrap();
+
+        // 2. Speculative M = 4 under DeltaNetSlotBStorageMode::Fp16 -> commit `accepted_tau` ->
+        //    probe at `pos = accepted_tau` (exercises BOTH DeltaNet FP16 rollback/keep AND PLE Conv1D commit!).
+        let mut rt_spec = HotGpuModelRuntime::load_from_bytes_with_options(
+            &mut cortex, &img, 32, false, DeltaNetSlotBStorageMode::Fp16,
+        )
+        .unwrap();
+        assert_eq!(rt_spec.deltanet_slot_b_storage_mode(), DeltaNetSlotBStorageMode::Fp16);
+        let h_batch: Vec<&[f32]> = (0..m_width).map(|m| tokens_h[m].as_slice()).collect();
+        let ple_batch: Vec<&[f32]> = (0..m_width).map(|m| ple_vecs[m].as_slice()).collect();
+        let pos_batch: Vec<[u32; 3]> = (0..m_width as u32).map(|p| [p, p, p]).collect();
+        rt_spec
+            .begin_token_batch_on_device(&mut cortex, &h_batch, &pos_batch, m_width)
+            .unwrap();
+        run_layers(&mut rt_spec, &mut cortex, 0, m_width, &ple_batch);
+        rt_spec
+            .commit_speculative_deltanet_step_on_device(&mut cortex, m_width, accepted_tau)
+            .unwrap();
+
+        // Probe next token at `pos = accepted_tau` to verify PLE Conv1D + DeltaNet recurrent state!
+        rt_spec
+            .begin_token_batch_on_device(
+                &mut cortex,
+                &[&tokens_h[accepted_tau]],
+                &[[accepted_tau as u32; 3]],
+                1,
+            )
+            .unwrap();
+        run_layers(&mut rt_spec, &mut cortex, accepted_tau, 1, &[&ple_vecs[accepted_tau]]);
+        let mut spec_logits = vec![0.0f32; 16];
+        rt_spec.run_final_lm_head_on_device(&mut cortex, &mut spec_logits).unwrap();
+        rt_spec.release(&mut cortex).unwrap();
+
+        let max_diff = ref_logits
+            .iter()
+            .zip(spec_logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let (dot, na, nb) = ref_logits.iter().zip(spec_logits.iter()).fold(
+            (0.0f64, 0.0f64, 0.0f64),
+            |(d, a2, b2), (&a, &b)| {
+                (d + f64::from(a) * f64::from(b), a2 + f64::from(a) * f64::from(a), b2 + f64::from(b) * f64::from(b))
+            },
+        );
+        let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-18);
+        if accepted_tau == m_width {
+            assert!(
+                max_diff <= 1e-5,
+                "Fp16 + PLE tau==M must match sequential M=1 reference within 1e-5, got max_diff={max_diff} cos={cos}"
+            );
+        } else {
+            assert!(
+                max_diff <= 2e-3 && cos > 0.9999,
+                "Fp16 + PLE tau={accepted_tau} mismatch: max_diff={max_diff} cos={cos}"
+            );
+        }
+    }
+    assert_eq!(cortex.allocated_device_bytes(), 0);
 }

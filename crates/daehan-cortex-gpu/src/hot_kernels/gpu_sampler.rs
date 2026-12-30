@@ -250,7 +250,11 @@ pub fn gpu_sample_token_with_stats_reference_f32(
             entropy -= pv * pv.ln();
         }
     }
-    let entropy = if entropy.is_finite() { entropy.max(0.0) } else { 0.0 };
+    let entropy = if vocab > 1 && entropy.is_finite() {
+        (entropy / (vocab as f32).ln()).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let max_prob = inv_sum;
 
     if is_greedy {
@@ -634,7 +638,11 @@ L_hb1:\n    bar.sync 0; setp.eq.u32 %p0, %r2, 0; @!%p0 bra L_hb2;\n\
     mov.f32 %f22, 0f00000000; mov.u32 %r6, 0;\n\
 L_hbr:\n    setp.ge.u32 %p0, %r6, 8; @%p0 bra L_hbc;\n\
     mul.wide.u32 %rd6, %r6, 4; add.u64 %rd7, %rd5, %rd6; ld.shared.f32 %f10, [%rd7]; add.rn.f32 %f22, %f22, %f10; add.u32 %r6, %r6, 1; bra L_hbr;\n\
-L_hbc:\n    max.f32 %f22, %f22, %f7; st.shared.f32 [%rd5+80], %f22;\n\
+L_hbc:\n    setp.le.u32 %p0, %r1, 1; @%p0 bra L_hbz;\n\
+    cvt.rn.f32.u32 %f10, %r1; lg2.approx.f32 %f10, %f10; mul.rn.f32 %f10, %f10, %f23;\n\
+    div.rn.f32 %f22, %f22, %f10; max.f32 %f22, %f22, %f7; min.f32 %f22, %f22, %f8; bra L_hbs;\n\
+L_hbz:\n    mov.f32 %f22, %f7;\n\
+L_hbs:\n    st.shared.f32 [%rd5+80], %f22;\n\
 L_hb2:\n    bar.sync 0; ld.shared.f32 %f22, [%rd5+80];\n\
     @%p10 bra L_gout;\n\
     max.f32 %f2, %f2, %f7; min.f32 %f2, %f2, %f8; mul.rn.f32 %f19, %f2, %f18; mov.f32 %f20, %f18;\n\

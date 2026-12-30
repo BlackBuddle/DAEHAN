@@ -2476,23 +2476,58 @@ impl CompactComposableBackend {
         let mut image_pad_id = daehan_contract::QWEN36_IMAGE_TOKEN_ID;
         if !images.is_empty() {
             self.ensure_vision_loaded()?;
-            let vis = self.vision_runtime.as_ref().expect("vision loaded");
-            let hdr = *vis.header();
+            let hdr = *self.vision_runtime.as_ref().expect("vision loaded").header();
             vis_start_id = hdr.vision_start_token_id;
             vis_end_id = hdr.vision_end_token_id;
             image_pad_id = hdr.image_token_id;
-            for img in images {
-                let enc = vis
-                    .encode_image(&mut *self.cortex, img)
-                    .map_err(|e| format!("ComposableV3Engine vision encode failed: {e}"))?;
-                if enc.out_hidden_size != h_dim {
-                    return Err(format!(
-                        "vision out_hidden_size {} != model hidden_dim {h_dim}",
-                        enc.out_hidden_size
-                    ));
+            let encode_res: Result<(), String> = if images.len() == 1 {
+                let vis = self.vision_runtime.as_mut().expect("vision loaded");
+                vis.encode_image_and_unload(&mut *self.cortex, &images[0])
+                    .map_err(|e| {
+                        format!("ComposableV3Engine vision encode_image_and_unload failed: {e}")
+                    })
+                    .and_then(|enc| {
+                        if enc.out_hidden_size != h_dim {
+                            Err(format!(
+                                "vision out_hidden_size {} != model hidden_dim {h_dim}",
+                                enc.out_hidden_size
+                            ))
+                        } else {
+                            encoded_visions.push(enc);
+                            Ok(())
+                        }
+                    })
+            } else {
+                let vis = self.vision_runtime.as_ref().expect("vision loaded");
+                let mut res = Ok(());
+                for img in images {
+                    match vis.encode_image(&mut *self.cortex, img) {
+                        Ok(enc) => {
+                            if enc.out_hidden_size != h_dim {
+                                res = Err(format!(
+                                    "vision out_hidden_size {} != model hidden_dim {h_dim}",
+                                    enc.out_hidden_size
+                                ));
+                                break;
+                            }
+                            encoded_visions.push(enc);
+                        }
+                        Err(e) => {
+                            res = Err(format!("ComposableV3Engine vision encode failed: {e}"));
+                            break;
+                        }
+                    }
                 }
-                encoded_visions.push(enc);
-            }
+                res
+            };
+            let release_res = if let Some(mut vis) = self.vision_runtime.take() {
+                vis.release(&mut *self.cortex)
+                    .map_err(|e| format!("ComposableV3Engine vision release failed: {e}"))
+            } else {
+                Ok(())
+            };
+            encode_res?;
+            release_res?;
         }
 
         let mut prompt_ids: Vec<u32> = Vec::new();

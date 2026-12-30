@@ -1151,6 +1151,7 @@ fn parse_hot_descriptors_layout(
     descriptors: &[HotTensorDescriptor],
     max_seq_len: usize,
     is_mtp_standalone: bool,
+    slot_b_mode: DeltaNetSlotBStorageMode,
 ) -> Result<ParsedHotModelLayout, CortexError> {
     let h_dim = header.hidden_dim as usize;
     let i_dim = header.intermediate_dim as usize;
@@ -1484,6 +1485,15 @@ fn parse_hot_descriptors_layout(
         .and_then(|n| n.checked_mul(delta_head_dim))
         .and_then(|n| n.checked_mul(4))
         .ok_or_else(|| hot_err("DeltaNet state size overflow"))?;
+    let slot_b_elem_bytes = match slot_b_mode {
+        DeltaNetSlotBStorageMode::F32 => 4usize,
+        DeltaNetSlotBStorageMode::Fp16 => 2usize,
+    };
+    let deltanet_slot_b_state_bytes = delta_v_heads
+        .checked_mul(delta_head_dim)
+        .and_then(|n| n.checked_mul(delta_head_dim))
+        .and_then(|n| n.checked_mul(slot_b_elem_bytes))
+        .ok_or_else(|| hot_err("DeltaNet slot_b state size overflow"))?;
     let default_kv_quant_mode = if is_supported_rht_head_dim(head_dim) {
         KvQuantMode::RhtInt8
     } else {
@@ -1617,9 +1627,10 @@ fn parse_hot_descriptors_layout(
             deltanet_b_cursor = deltanet_b_cursor
                 .checked_add(conv_span)
                 .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+            let slot_b_state_span = align_up_64(deltanet_slot_b_state_bytes.max(64))?;
             let slot_b_state_offset = deltanet_b_cursor;
             deltanet_b_cursor = deltanet_b_cursor
-                .checked_add(state_span)
+                .checked_add(slot_b_state_span)
                 .ok_or(CortexError::InvalidKernelLaunchConfig)?;
             let deltanet_layer_idx = deltanet_layer_count;
             deltanet_layer_count += 1;
@@ -1802,6 +1813,7 @@ impl HotGpuModelRuntime {
         weights_buf: DeviceBufferId,
         token_embed: Option<HostTokenEmbed>,
         max_seq_len: usize,
+        slot_b_mode: DeltaNetSlotBStorageMode,
     ) -> Result<Self, CortexError> {
         let is_hc4 = layout.hc_count > 1 && layout.hc_final.is_some();
         let has_ple = layout.ple_layer_idx.is_some();
@@ -1955,7 +1967,7 @@ impl HotGpuModelRuntime {
             num_gqa_layers: layout.num_gqa_layers,
             deltanet_slot_b_buf,
             deltanet_slot_b_bytes: layout.deltanet_slot_b_bytes,
-            deltanet_slot_b_mode: DeltaNetSlotBStorageMode::F32,
+            deltanet_slot_b_mode: slot_b_mode,
             active_deltanet_slot: 0,
             num_deltanet_layers: layout.num_deltanet_layers,
             scratch_buf,
@@ -2166,104 +2178,34 @@ impl HotGpuModelRuntime {
         hot_path: &Path,
         max_seq_len: usize,
     ) -> Result<Self, CortexError> {
-        if max_seq_len == 0 || u32::try_from(max_seq_len).is_err() {
-            return Err(CortexError::InvalidKernelLaunchConfig);
-        }
+        Self::load_from_file_with_options(
+            cortex,
+            hot_path,
+            max_seq_len,
+            false,
+            DeltaNetSlotBStorageMode::F32,
+        )
+    }
 
-        let mut file =
-            File::open(hot_path).map_err(|_| hot_err("failed to open DHHOT002 file"))?;
-        let file_len = file
-            .metadata()
-            .map_err(|_| hot_err("failed to stat DHHOT002 file"))?
-            .len();
-        if file_len < HOT_WEIGHTS_HEADER_SIZE as u64 {
-            return Err(hot_err("DHHOT002 file shorter than 64B header"));
-        }
-
-        let mut hdr_buf = [0u8; HOT_WEIGHTS_HEADER_SIZE];
-        file.read_exact(&mut hdr_buf)
-            .map_err(|_| hot_err("failed to read DHHOT002 header"))?;
-        let preview = HotWeightsHeader::from_le_bytes(&hdr_buf);
-        let desc_bytes_u64 = u64::from(preview.tensor_count)
-            .checked_mul(HOT_TENSOR_DESCRIPTOR_SIZE as u64)
-            .ok_or_else(|| hot_err("DHHOT002 descriptor table size overflow"))?;
-        let desc_bytes_usize = usize::try_from(desc_bytes_u64)
-            .map_err(|_| hot_err("DHHOT002 descriptor table overflows usize"))?;
-        if desc_bytes_u64 > file_len.saturating_sub(HOT_WEIGHTS_HEADER_SIZE as u64) {
-            return Err(hot_err("DHHOT002 descriptor table exceeds file length"));
-        }
-        let mut desc_table_bytes = vec![0u8; desc_bytes_usize];
-        file.read_exact(&mut desc_table_bytes)
-            .map_err(|_| hot_err("failed to read DHHOT002 descriptor table"))?;
-
-        let (header, descriptors) =
-            validate_hot_weights_metadata(file_len, &hdr_buf, &desc_table_bytes)
-                .map_err(|_| hot_err("DHHOT002 metadata validation failed"))?;
-
-        let chunk_cap = (file_len as usize).clamp(4096, HOT_STREAM_CHUNK_BYTES);
-        let mut chunk_buf = vec![0u8; chunk_cap];
-
-        // Fail-closed streaming CRC32C verification over EVERY descriptor before GPU upload.
-        for desc in &descriptors {
-            let mut crc = stream_file_crc32c_chunked(
-                &mut file,
-                desc.data_offset,
-                desc.data_len,
-                0,
-                &mut chunk_buf,
-            )?;
-            if desc.scale_len > 0 {
-                crc = stream_file_crc32c_chunked(
-                    &mut file,
-                    desc.scale_offset,
-                    desc.scale_len,
-                    crc,
-                    &mut chunk_buf,
-                )?;
-            }
-            if crc != desc.payload_crc32c {
-                return Err(hot_err("DHHOT002 payload CRC32C mismatch"));
-            }
-        }
-
-        let layout = parse_hot_descriptors_layout(&header, &descriptors, max_seq_len, false)?;
-        let te_desc = layout
-            .token_embed_desc
-            .ok_or_else(|| hot_err("missing TokenEmbed"))?;
-        let te_dtype = te_desc
-            .dtype_v3_enum()
-            .ok_or_else(|| hot_err("unknown TokenEmbed dtype"))?;
-        let gpu_upload_end = layout.gpu_upload_end;
-
-        // Allocate GPU weights buffer ONLY up to `gpu_upload_end` (excluding Host-Tail TokenEmbed!).
-        let weights_buf = cortex.alloc_device_buffer(gpu_upload_end)?;
-        file.seek(SeekFrom::Start(0)).map_err(|_| {
-            let _ = cortex.free_device_buffer(weights_buf);
-            hot_err("failed to rewind DHHOT002 file for GPU streaming upload")
-        })?;
-        let mut off = 0usize;
-        while off < gpu_upload_end {
-            let take = (gpu_upload_end - off).min(chunk_buf.len());
-            if file.read_exact(&mut chunk_buf[..take]).is_err() {
-                let _ = cortex.free_device_buffer(weights_buf);
-                return Err(hot_err("failed to read DHHOT002 chunk during GPU upload"));
-            }
-            if let Err(e) = cortex.upload_device_buffer(weights_buf, off, &chunk_buf[..take]) {
-                let _ = cortex.free_device_buffer(weights_buf);
-                return Err(e);
-            }
-            off += take;
-        }
-        drop(chunk_buf);
-
-        let token_embed = Some(HostTokenEmbed::FileBacked {
-            file,
-            dtype: te_dtype,
-            data_offset: te_desc.data_offset,
-            scale_offset: te_desc.scale_offset,
-        });
-
-        Self::finish_runtime_init(cortex, header, layout, weights_buf, token_embed, max_seq_len)
+    /// Stream-validate and load a `.daehan-hot` (`DHHOT002`) file with explicit v3.7 load-time
+    /// VRAM diet options (`static_hot_zero` and `slot_b_mode`), allocating `deltanet_slot_b_buf`
+    /// directly in the requested storage mode at init time (eliminating alloc-F32-then-realloc
+    /// peak VRAM).
+    pub fn load_from_file_with_options(
+        cortex: &mut dyn HotCortexPort,
+        hot_path: &Path,
+        max_seq_len: usize,
+        static_hot_zero: bool,
+        slot_b_mode: DeltaNetSlotBStorageMode,
+    ) -> Result<Self, CortexError> {
+        Self::load_from_file_internal(
+            cortex,
+            hot_path,
+            max_seq_len,
+            false,
+            static_hot_zero,
+            slot_b_mode,
+        )
     }
 
     /// Stream-validate and load a standalone `1L MTP` `.daehan-mtp-hot` (`DHHOT002` v3,
@@ -2327,7 +2269,13 @@ impl HotGpuModelRuntime {
                 return Err(hot_err("DHHOT002 MTP payload CRC32C mismatch"));
             }
         }
-        let layout = parse_hot_descriptors_layout(&header, &descriptors, max_seq_len, true)?;
+        let layout = parse_hot_descriptors_layout(
+            &header,
+            &descriptors,
+            max_seq_len,
+            true,
+            DeltaNetSlotBStorageMode::F32,
+        )?;
         let gpu_upload_end = layout.gpu_upload_end;
         let weights_buf = cortex.alloc_device_buffer(gpu_upload_end)?;
         file.seek(SeekFrom::Start(0)).map_err(|_| {
@@ -2348,7 +2296,15 @@ impl HotGpuModelRuntime {
             off += take;
         }
         drop(chunk_buf);
-        Self::finish_runtime_init(cortex, header, layout, weights_buf, None, max_seq_len)
+        Self::finish_runtime_init(
+            cortex,
+            header,
+            layout,
+            weights_buf,
+            None,
+            max_seq_len,
+            DeltaNetSlotBStorageMode::F32,
+        )
     }
 
     /// Stream-validate an immutable `.daehan-hot` (`DHHOT002`) file (including full CRC32C over
@@ -2361,6 +2317,43 @@ impl HotGpuModelRuntime {
         cortex: &mut dyn HotCortexPort,
         hot_path: &Path,
         max_seq_len: usize,
+    ) -> Result<Self, CortexError> {
+        Self::load_from_file_elastic_spine_with_options(
+            cortex,
+            hot_path,
+            max_seq_len,
+            false,
+            DeltaNetSlotBStorageMode::F32,
+        )
+    }
+
+    /// Stream-validate and compact-upload the elastic spine of a `.daehan-hot` (`DHHOT002`) file
+    /// with explicit v3.7 load-time VRAM diet options (`static_hot_zero` and `slot_b_mode`),
+    /// allocating `deltanet_slot_b_buf` directly in `slot_b_mode` at init time.
+    pub fn load_from_file_elastic_spine_with_options(
+        cortex: &mut dyn HotCortexPort,
+        hot_path: &Path,
+        max_seq_len: usize,
+        static_hot_zero: bool,
+        slot_b_mode: DeltaNetSlotBStorageMode,
+    ) -> Result<Self, CortexError> {
+        Self::load_from_file_internal(
+            cortex,
+            hot_path,
+            max_seq_len,
+            true,
+            static_hot_zero,
+            slot_b_mode,
+        )
+    }
+
+    fn load_from_file_internal(
+        cortex: &mut dyn HotCortexPort,
+        hot_path: &Path,
+        max_seq_len: usize,
+        elastic_i8_offload: bool,
+        static_hot_zero: bool,
+        slot_b_mode: DeltaNetSlotBStorageMode,
     ) -> Result<Self, CortexError> {
         if max_seq_len == 0 || u32::try_from(max_seq_len).is_err() {
             return Err(CortexError::InvalidKernelLaunchConfig);
@@ -2422,83 +2415,130 @@ impl HotGpuModelRuntime {
             }
         }
 
-        // Partition descriptors: retain TokenEmbed (host-backed) + all non-I8-static-hot spine
-        // tensors; compact spine tensors contiguously at 64B alignment into `weights_buf`.
-        let mut spine_descs: Vec<HotTensorDescriptor> = Vec::with_capacity(descriptors.len());
-        let mut copy_spans: Vec<(u64, usize, usize)> = Vec::with_capacity(descriptors.len() * 2);
+        if !elastic_i8_offload && !static_hot_zero {
+            let layout = parse_hot_descriptors_layout(
+                &header,
+                &descriptors,
+                max_seq_len,
+                false,
+                slot_b_mode,
+            )?;
+            let te_desc = layout
+                .token_embed_desc
+                .ok_or_else(|| hot_err("missing TokenEmbed"))?;
+            let te_dtype = te_desc
+                .dtype_v3_enum()
+                .ok_or_else(|| hot_err("unknown TokenEmbed dtype"))?;
+            let gpu_upload_end = layout.gpu_upload_end;
 
-        // Validate every offloaded I8RowScale HotExpertGate/Up/Down descriptor before filtering
-        // them out of the GPU spine (`ColdI8ExpertMmapStore` requires exact shape & byte lengths).
-        for desc in &descriptors {
-            if desc.dtype_v3_enum() != Some(HotTensorDtypeV3::I8RowScale) {
-                continue;
-            }
-            let Some(role) = desc.role_enum() else {
-                continue;
-            };
-            let (exp_rows, exp_cols) = match role {
-                HotTensorRole::HotExpertGate | HotTensorRole::HotExpertUp => {
-                    (header.intermediate_dim, header.hidden_dim)
+            // Allocate GPU weights buffer ONLY up to `gpu_upload_end` (excluding Host-Tail TokenEmbed!).
+            let weights_buf = cortex.alloc_device_buffer(gpu_upload_end)?;
+            file.seek(SeekFrom::Start(0)).map_err(|_| {
+                let _ = cortex.free_device_buffer(weights_buf);
+                hot_err("failed to rewind DHHOT002 file for GPU streaming upload")
+            })?;
+            let mut off = 0usize;
+            while off < gpu_upload_end {
+                let take = (gpu_upload_end - off).min(chunk_buf.len());
+                if file.read_exact(&mut chunk_buf[..take]).is_err() {
+                    let _ = cortex.free_device_buffer(weights_buf);
+                    return Err(hot_err("failed to read DHHOT002 chunk during GPU upload"));
                 }
-                HotTensorRole::HotExpertDown => (header.hidden_dim, header.intermediate_dim),
-                _ => continue,
-            };
-            if desc.layer_idx >= header.num_layers {
-                return Err(hot_err("offloaded I8 expert layer_idx out of bounds"));
+                if let Err(e) = cortex.upload_device_buffer(weights_buf, off, &chunk_buf[..take]) {
+                    let _ = cortex.free_device_buffer(weights_buf);
+                    return Err(e);
+                }
+                off += take;
             }
-            if desc.expert_id >= u32::from(header.experts_per_layer) {
-                return Err(hot_err("offloaded I8 expert expert_id out of bounds"));
-            }
-            if desc.rows != exp_rows || desc.cols != exp_cols {
-                return Err(hot_err("offloaded I8 expert descriptor shape mismatch"));
-            }
-            let exp_data_len = u64::from(exp_rows)
-                .checked_mul(u64::from(exp_cols))
-                .ok_or_else(|| hot_err("offloaded I8 expert data_len overflow"))?;
-            let exp_scale_len = u64::from(exp_rows)
-                .checked_mul(4)
-                .ok_or_else(|| hot_err("offloaded I8 expert scale_len overflow"))?;
-            if desc.data_len != exp_data_len || desc.scale_len != exp_scale_len {
-                return Err(hot_err(
-                    "offloaded I8 expert descriptor byte length mismatch",
-                ));
+            drop(chunk_buf);
+
+            let token_embed = Some(HostTokenEmbed::FileBacked {
+                file,
+                dtype: te_dtype,
+                data_offset: te_desc.data_offset,
+                scale_offset: te_desc.scale_offset,
+            });
+
+            return Self::finish_runtime_init(
+                cortex,
+                header,
+                layout,
+                weights_buf,
+                token_embed,
+                max_seq_len,
+                slot_b_mode,
+            );
+        }
+
+        // Validate every offloaded I8RowScale HotExpertGate/Up/Down descriptor when elastic I8
+        // offload is active (`ColdI8ExpertMmapStore` requires exact shape & byte lengths).
+        if elastic_i8_offload {
+            for desc in &descriptors {
+                if desc.dtype_v3_enum() != Some(HotTensorDtypeV3::I8RowScale) {
+                    continue;
+                }
+                let Some(role) = desc.role_enum() else {
+                    continue;
+                };
+                let (exp_rows, exp_cols) = match role {
+                    HotTensorRole::HotExpertGate | HotTensorRole::HotExpertUp => {
+                        (header.intermediate_dim, header.hidden_dim)
+                    }
+                    HotTensorRole::HotExpertDown => (header.hidden_dim, header.intermediate_dim),
+                    _ => continue,
+                };
+                if desc.layer_idx >= header.num_layers {
+                    return Err(hot_err("offloaded I8 expert layer_idx out of bounds"));
+                }
+                if desc.expert_id >= u32::from(header.experts_per_layer) {
+                    return Err(hot_err("offloaded I8 expert expert_id out of bounds"));
+                }
+                if desc.rows != exp_rows || desc.cols != exp_cols {
+                    return Err(hot_err("offloaded I8 expert descriptor shape mismatch"));
+                }
+                let exp_data_len = u64::from(exp_rows)
+                    .checked_mul(u64::from(exp_cols))
+                    .ok_or_else(|| hot_err("offloaded I8 expert data_len overflow"))?;
+                let exp_scale_len = u64::from(exp_rows)
+                    .checked_mul(4)
+                    .ok_or_else(|| hot_err("offloaded I8 expert scale_len overflow"))?;
+                if desc.data_len != exp_data_len || desc.scale_len != exp_scale_len {
+                    return Err(hot_err(
+                        "offloaded I8 expert descriptor byte length mismatch",
+                    ));
+                }
             }
         }
 
-        let retained_count = descriptors
-            .iter()
-            .filter(|d| {
-                let is_offloaded_i8 = d.dtype_v3_enum() == Some(HotTensorDtypeV3::I8RowScale)
-                    && matches!(
-                        d.role_enum(),
-                        Some(
-                            HotTensorRole::HotExpertGate
-                                | HotTensorRole::HotExpertUp
-                                | HotTensorRole::HotExpertDown
-                        )
-                    );
-                !is_offloaded_i8
-            })
-            .count();
+        let is_skipped_expert = |d: &HotTensorDescriptor| -> bool {
+            let is_hot_exp = matches!(
+                d.role_enum(),
+                Some(
+                    HotTensorRole::HotExpertGate
+                        | HotTensorRole::HotExpertUp
+                        | HotTensorRole::HotExpertDown
+                )
+            );
+            if !is_hot_exp {
+                return false;
+            }
+            static_hot_zero
+                || (elastic_i8_offload && d.dtype_v3_enum() == Some(HotTensorDtypeV3::I8RowScale))
+        };
+
+        let retained_count = descriptors.iter().filter(|d| !is_skipped_expert(d)).count();
         let meta_end = align_up_64_usize(
             HOT_WEIGHTS_HEADER_SIZE + retained_count.saturating_mul(HOT_TENSOR_DESCRIPTOR_SIZE),
         );
+        let mut spine_descs: Vec<HotTensorDescriptor> = Vec::with_capacity(retained_count);
+        let mut copy_spans: Vec<(u64, usize, usize)> = Vec::with_capacity(retained_count * 2);
         let mut cursor = meta_end;
 
         for desc in &descriptors {
             let role_v3 = desc
                 .role_v3_enum()
                 .ok_or_else(|| hot_err("unknown HotTensorRoleV3"))?;
-            let is_offloaded_i8 = desc.dtype_v3_enum() == Some(HotTensorDtypeV3::I8RowScale)
-                && matches!(
-                    role_v3,
-                    HotTensorRoleV3::Base(
-                        HotTensorRole::HotExpertGate
-                            | HotTensorRole::HotExpertUp
-                            | HotTensorRole::HotExpertDown
-                    )
-                );
-            if is_offloaded_i8 {
+            if is_skipped_expert(desc) {
                 continue;
             }
             if role_v3 == HotTensorRoleV3::Base(HotTensorRole::TokenEmbed) {
@@ -2529,7 +2569,13 @@ impl HotGpuModelRuntime {
             spine_descs.push(remapped);
         }
 
-        let layout = parse_hot_descriptors_layout(&header, &spine_descs, max_seq_len, false)?;
+        let layout = parse_hot_descriptors_layout(
+            &header,
+            &spine_descs,
+            max_seq_len,
+            false,
+            slot_b_mode,
+        )?;
         let te_desc = layout
             .token_embed_desc
             .ok_or_else(|| hot_err("missing TokenEmbed"))?;
@@ -2569,7 +2615,15 @@ impl HotGpuModelRuntime {
             scale_offset: te_desc.scale_offset,
         });
 
-        Self::finish_runtime_init(cortex, header, layout, weights_buf, token_embed, max_seq_len)
+        Self::finish_runtime_init(
+            cortex,
+            header,
+            layout,
+            weights_buf,
+            token_embed,
+            max_seq_len,
+            slot_b_mode,
+        )
     }
 
     /// Validate an in-memory `.daehan-hot` (`DHHOT002`) image with explicit v3.7 VRAM diet options:
@@ -2584,72 +2638,82 @@ impl HotGpuModelRuntime {
         static_hot_zero: bool,
         slot_b_mode: DeltaNetSlotBStorageMode,
     ) -> Result<Self, CortexError> {
-        if !static_hot_zero {
-            let mut rt = Self::load_from_bytes(cortex, hot_bytes, max_seq_len)?;
-            if slot_b_mode != rt.deltanet_slot_b_mode {
-                if let Err(e) = rt.set_deltanet_slot_b_storage_mode(cortex, slot_b_mode) {
-                    let _ = rt.release(cortex);
-                    return Err(e);
-                }
-            }
-            return Ok(rt);
-        }
         if max_seq_len == 0 || u32::try_from(max_seq_len).is_err() {
             return Err(CortexError::InvalidKernelLaunchConfig);
         }
         let (header, descriptors) = validate_hot_weights_image(hot_bytes)
             .map_err(|_| hot_err("DHHOT002 validation failed"))?;
-        let is_static_hot = |d: &HotTensorDescriptor| -> bool {
-            matches!(
-                d.role_enum(),
-                Some(
-                    HotTensorRole::HotExpertGate
-                        | HotTensorRole::HotExpertUp
-                        | HotTensorRole::HotExpertDown
+        let (layout, copy_spans, cursor_end) = if !static_hot_zero {
+            let layout = parse_hot_descriptors_layout(
+                &header,
+                &descriptors,
+                max_seq_len,
+                false,
+                slot_b_mode,
+            )?;
+            let end = layout.gpu_upload_end;
+            (layout, vec![(0usize, 0usize, end)], end)
+        } else {
+            let is_static_hot = |d: &HotTensorDescriptor| -> bool {
+                matches!(
+                    d.role_enum(),
+                    Some(
+                        HotTensorRole::HotExpertGate
+                            | HotTensorRole::HotExpertUp
+                            | HotTensorRole::HotExpertDown
+                    )
                 )
-            )
-        };
-        let retained_count = descriptors.iter().filter(|d| !is_static_hot(d)).count();
-        let meta_end = align_up_64_usize(
-            HOT_WEIGHTS_HEADER_SIZE + retained_count.saturating_mul(HOT_TENSOR_DESCRIPTOR_SIZE),
-        );
-        let mut spine_descs: Vec<HotTensorDescriptor> = Vec::with_capacity(retained_count);
-        let mut copy_spans: Vec<(usize, usize, usize)> = Vec::with_capacity(retained_count * 2);
-        let mut cursor = meta_end;
-        for desc in &descriptors {
-            if is_static_hot(desc) {
-                continue;
-            }
-            let role_v3 = desc
-                .role_v3_enum()
-                .ok_or_else(|| hot_err("unknown HotTensorRoleV3"))?;
-            if role_v3 == HotTensorRoleV3::Base(HotTensorRole::TokenEmbed) {
-                spine_descs.push(*desc);
-                continue;
-            }
-            let mut remapped = *desc;
-            let d_len = usize::try_from(desc.data_len)
-                .map_err(|_| hot_err("spine descriptor data_len overflows usize"))?;
-            cursor = align_up_64_usize(cursor);
-            remapped.data_offset = cursor as u64;
-            copy_spans.push((desc.data_offset as usize, cursor, d_len));
-            cursor = cursor
-                .checked_add(d_len)
-                .ok_or_else(|| hot_err("compacted spine cursor overflow"))?;
-            if desc.scale_len > 0 {
-                let s_len = usize::try_from(desc.scale_len)
-                    .map_err(|_| hot_err("spine descriptor scale_len overflows usize"))?;
+            };
+            let retained_count = descriptors.iter().filter(|d| !is_static_hot(d)).count();
+            let meta_end = align_up_64_usize(
+                HOT_WEIGHTS_HEADER_SIZE + retained_count.saturating_mul(HOT_TENSOR_DESCRIPTOR_SIZE),
+            );
+            let mut spine_descs: Vec<HotTensorDescriptor> = Vec::with_capacity(retained_count);
+            let mut copy_spans: Vec<(usize, usize, usize)> = Vec::with_capacity(retained_count * 2);
+            let mut cursor = meta_end;
+            for desc in &descriptors {
+                if is_static_hot(desc) {
+                    continue;
+                }
+                let role_v3 = desc
+                    .role_v3_enum()
+                    .ok_or_else(|| hot_err("unknown HotTensorRoleV3"))?;
+                if role_v3 == HotTensorRoleV3::Base(HotTensorRole::TokenEmbed) {
+                    spine_descs.push(*desc);
+                    continue;
+                }
+                let mut remapped = *desc;
+                let d_len = usize::try_from(desc.data_len)
+                    .map_err(|_| hot_err("spine descriptor data_len overflows usize"))?;
                 cursor = align_up_64_usize(cursor);
-                remapped.scale_offset = cursor as u64;
-                copy_spans.push((desc.scale_offset as usize, cursor, s_len));
+                remapped.data_offset = cursor as u64;
+                copy_spans.push((desc.data_offset as usize, cursor, d_len));
                 cursor = cursor
-                    .checked_add(s_len)
-                    .ok_or_else(|| hot_err("compacted spine scale cursor overflow"))?;
+                    .checked_add(d_len)
+                    .ok_or_else(|| hot_err("compacted spine cursor overflow"))?;
+                if desc.scale_len > 0 {
+                    let s_len = usize::try_from(desc.scale_len)
+                        .map_err(|_| hot_err("spine descriptor scale_len overflows usize"))?;
+                    cursor = align_up_64_usize(cursor);
+                    remapped.scale_offset = cursor as u64;
+                    copy_spans.push((desc.scale_offset as usize, cursor, s_len));
+                    cursor = cursor
+                        .checked_add(s_len)
+                        .ok_or_else(|| hot_err("compacted spine scale cursor overflow"))?;
+                }
+                spine_descs.push(remapped);
             }
-            spine_descs.push(remapped);
-        }
+            let layout = parse_hot_descriptors_layout(
+                &header,
+                &spine_descs,
+                max_seq_len,
+                false,
+                slot_b_mode,
+            )?;
+            let end = layout.gpu_upload_end.max(cursor);
+            (layout, copy_spans, end)
+        };
 
-        let layout = parse_hot_descriptors_layout(&header, &spine_descs, max_seq_len, false)?;
         let vocab_size = header.vocab_size as usize;
         let h_dim = header.hidden_dim as usize;
         let te = layout
@@ -2683,8 +2747,7 @@ impl HotGpuModelRuntime {
             }
         });
 
-        let gpu_upload_end = layout.gpu_upload_end.max(cursor);
-        let weights_buf = cortex.alloc_device_buffer(gpu_upload_end)?;
+        let weights_buf = cortex.alloc_device_buffer(cursor_end)?;
         for &(src_off, dst_off, len) in &copy_spans {
             if let Err(e) =
                 cortex.upload_device_buffer(weights_buf, dst_off, &hot_bytes[src_off..src_off + len])
@@ -2693,21 +2756,15 @@ impl HotGpuModelRuntime {
                 return Err(e);
             }
         }
-        let mut rt = Self::finish_runtime_init(
+        Self::finish_runtime_init(
             cortex,
             header,
             layout,
             weights_buf,
             token_embed,
             max_seq_len,
-        )?;
-        if slot_b_mode != rt.deltanet_slot_b_mode {
-            if let Err(e) = rt.set_deltanet_slot_b_storage_mode(cortex, slot_b_mode) {
-                let _ = rt.release(cortex);
-                return Err(e);
-            }
-        }
-        Ok(rt)
+            slot_b_mode,
+        )
     }
 
     /// Validate an in-memory `.daehan-hot` (`DHHOT002`) image (used by unit tests), upload only
@@ -2718,55 +2775,13 @@ impl HotGpuModelRuntime {
         hot_bytes: &[u8],
         max_seq_len: usize,
     ) -> Result<Self, CortexError> {
-        if max_seq_len == 0 || u32::try_from(max_seq_len).is_err() {
-            return Err(CortexError::InvalidKernelLaunchConfig);
-        }
-
-        let (header, descriptors) = validate_hot_weights_image(hot_bytes)
-            .map_err(|_| hot_err("DHHOT002 validation failed"))?;
-        let layout = parse_hot_descriptors_layout(&header, &descriptors, max_seq_len, false)?;
-
-        let vocab_size = header.vocab_size as usize;
-        let h_dim = header.hidden_dim as usize;
-        let te = layout
-            .token_embed_desc
-            .ok_or_else(|| hot_err("missing TokenEmbed"))?;
-        let te_off = te.data_offset as usize;
-        let te_len = te.data_len as usize;
-        let token_embed = Some(match te
-            .dtype_v3_enum()
-            .ok_or_else(|| hot_err("unknown TokenEmbed dtype"))?
-        {
-            HotTensorDtypeV3::BF16 => {
-                HostTokenEmbed::InMemoryBf16(hot_bytes[te_off..te_off + te_len].to_vec())
-            }
-            HotTensorDtypeV3::F32 => {
-                let mut vals = vec![0.0f32; vocab_size * h_dim];
-                read_f32_slice_le(&hot_bytes[te_off..te_off + te_len], &mut vals);
-                HostTokenEmbed::InMemoryF32(vals)
-            }
-            HotTensorDtypeV3::I8RowScale => {
-                let raw = &hot_bytes[te_off..te_off + te_len];
-                let data: Vec<i8> = raw.iter().map(|&b| b as i8).collect();
-                let mut scales = vec![0.0f32; vocab_size];
-                let s_off = te.scale_offset as usize;
-                let s_len = te.scale_len as usize;
-                read_f32_slice_le(&hot_bytes[s_off..s_off + s_len], &mut scales);
-                HostTokenEmbed::InMemoryI8RowScale { data, scales }
-            }
-            HotTensorDtypeV3::F16 | HotTensorDtypeV3::Iq4Xs | HotTensorDtypeV3::Q4K => {
-                return Err(hot_err("unsupported TokenEmbed dtype"));
-            }
-        });
-
-        let gpu_upload_end = layout.gpu_upload_end;
-        let weights_buf = cortex.alloc_device_buffer(gpu_upload_end)?;
-        if let Err(e) = cortex.upload_device_buffer(weights_buf, 0, &hot_bytes[..gpu_upload_end]) {
-            let _ = cortex.free_device_buffer(weights_buf);
-            return Err(e);
-        }
-
-        Self::finish_runtime_init(cortex, header, layout, weights_buf, token_embed, max_seq_len)
+        Self::load_from_bytes_with_options(
+            cortex,
+            hot_bytes,
+            max_seq_len,
+            false,
+            DeltaNetSlotBStorageMode::F32,
+        )
     }
 
     #[must_use]
@@ -7800,10 +7815,26 @@ impl HotGpuModelRuntime {
         }
         if self.deltanet_slot_b_mode == DeltaNetSlotBStorageMode::Fp16 {
             // In FP16 checkpoint mode:
-            // - `accepted_tau == m_width`: O(1) NO-OP (`state_buf` already has exact F32 `S_{t+M-1}`)!
+            // - `accepted_tau == m_width`: DeltaNet `state_buf` already has exact F32 `S_{t+M-1}`;
+            //   commit staged PLE Conv1D state from `deltanet_slot_b_buf` -> `state_buf` if present.
             // - `accepted_tau < m_width`: unpack FP16 anchor `S_t` -> `state_buf` (`F32`), restore
-            //   `conv_state` from `slot_b`, and replay `m = 1..accepted_tau` in `F32` if `tau > 1`.
+            //   `conv_state` from `slot_b`, replay `m = 1..accepted_tau` in `F32` if `tau > 1`,
+            //   and replay PLE Conv1D `m = 1..accepted_tau` onto `state_buf` when `tau > 1`
+            //   (`tau == 1` already has exact `m = 0` PLE Conv1D state in `state_buf`).
             if accepted_tau == m_width {
+                if let Some(ple_l) = self.ple_layer_idx {
+                    let ple_elems = 9 * self.hc_count * (self.header.hidden_dim as usize);
+                    let target_layer = self.clamped_target_layer(cortex, ple_l);
+                    self.launch_copy_f32(
+                        cortex,
+                        self.state_buf,
+                        self.ple_conv_state_a_offset,
+                        self.deltanet_slot_b_buf,
+                        self.ple_conv_state_b_offset,
+                        ple_elems as u32,
+                        target_layer,
+                    )?;
+                }
                 return Ok(());
             }
             let delta_k_heads = self.header.delta_num_k_heads as usize;
@@ -7887,6 +7918,49 @@ impl HotGpuModelRuntime {
                         rms_eps,
                         target_layer,
                     )?;
+                }
+            }
+            if accepted_tau > 1 {
+                if let Some(ple_l) = self.ple_layer_idx {
+                    if let Some(ple) = self.layers[ple_l].ple {
+                        let hc_flat = self.hc_count * (self.header.hidden_dim as usize);
+                        let target_layer = self.clamped_target_layer(cortex, ple_l);
+                        let threads = 256u32;
+                        let blocks = (hc_flat as u32).max(1).div_ceil(threads);
+                        let conv_spec = KernelLaunchSpec::single_layer_1d(
+                            BUILTIN_PLE_DILATED_CONV_ADD_F32_MODULE_ID,
+                            blocks,
+                            threads,
+                            target_layer,
+                        );
+                        for m in 1..accepted_tau {
+                            let vtilde_off = self.scratch.ple_draft_vtilde + (m - 1) * hc_flat * 4;
+                            let conv_args = [
+                                KernelArg::DeviceBuffer {
+                                    buffer_id: self.scratch_buf,
+                                    byte_offset: self.scratch.ple_vflat,
+                                },
+                                KernelArg::DeviceBuffer {
+                                    buffer_id: self.scratch_buf,
+                                    byte_offset: self.scratch.ple_vflat,
+                                },
+                                KernelArg::DeviceBuffer {
+                                    buffer_id: self.scratch_buf,
+                                    byte_offset: vtilde_off,
+                                },
+                                KernelArg::DeviceBuffer {
+                                    buffer_id: self.weights_buf,
+                                    byte_offset: ple.conv1d.data_offset,
+                                },
+                                KernelArg::DeviceBuffer {
+                                    buffer_id: self.state_buf,
+                                    byte_offset: self.ple_conv_state_a_offset,
+                                },
+                                KernelArg::U32(hc_flat as u32),
+                            ];
+                            cortex.launch_kernel_with_args(&conv_spec, &conv_args)?;
+                        }
+                    }
                 }
             }
             return Ok(());

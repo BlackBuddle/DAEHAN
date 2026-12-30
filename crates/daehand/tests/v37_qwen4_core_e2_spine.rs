@@ -37,9 +37,13 @@ use daehan_core::{
     OnlineCostRatioSpecGate, RgbImage, ThinkCloseReason, ThinkingBudgetAction,
     ThinkingBudgetConfig, ThinkingBudgetScheduler, TopKFallbackReason, UncertaintyTopKConfig,
     UncertaintyTopKController, DEFAULT_STATIC_HOT_EXPERTS_PER_LAYER, DEFAULT_VRAM_HEADROOM_PCT,
-    EXPLORE_INTERVAL_ROUNDS, PRESSURE_RETREAT_ACTIVE_VRAM_FLOOR_PCT, VQFF_CANONICAL_2048_512_BYTES,
+    EXPLORE_INTERVAL_ROUNDS, PRESSURE_RETREAT_ACTIVE_VRAM_FLOOR_PCT, THINK_CLOSE,
+    VQFF_CANONICAL_2048_512_BYTES,
 };
-use daehan_cortex_gpu::{GpuParallelSampler, GpuSamplerParams, HotCortexPort, HotGpuModelRuntime};
+use daehan_cortex_gpu::{
+    DeltaNetSlotBStorageMode, GpuParallelSampler, GpuSamplerParams, HotCortexPort,
+    HotGpuModelRuntime, SimHotCortex, MAX_BATCH_M,
+};
 use daehan_slab::{
     convert_safetensors_to_daehan, convert_safetensors_vision_to_daehan,
     default_cold_pool_workers_for_logical_cpus, emit_deterministic_4l_fixture,
@@ -51,9 +55,9 @@ use daehan_slab::{
     TARGET_NVME_MISS_RATE_CEILING,
 };
 use daehand::{
-    verify_mtp_t_gt_0_exact, CompactGpuSamplerProvider, CompactGpuSamplerStats16,
-    HeterogeneousInferenceEngine, MtpDraftDist, PromptTurnOptions, PsiScheduler,
-    ResidentDaemonConfig, COMPACT_GPU_SAMPLER_STATS_BYTES,
+    verify_mtp_t_gt_0_exact, BuiltinDeviceGpuSamplerStats16Provider, CompactGpuSamplerProvider,
+    CompactGpuSamplerStats16, HeterogeneousInferenceEngine, MtpDraftDist, PromptTurnOptions,
+    PsiScheduler, ResidentDaemonConfig, COMPACT_GPU_SAMPLER_STATS_BYTES,
 };
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -549,7 +553,7 @@ fn e2_elastic_50pct_vram_15pct_retreat_lazy_vit_release_q1_and_q2() {
     let mut eng = HeterogeneousInferenceEngine::load(&model_dir, true, 128).expect("load vis");
     assert_eq!(eng.vision_gpu_upload_bytes(), 0);
     let img = RgbImage::deterministic_test_pattern(16, 16, 7);
-    let _ = eng
+    let vis_report = eng
         .run_prompt_turn_multimodal(
             None,
             "describe image",
@@ -561,7 +565,12 @@ fn e2_elastic_50pct_vram_15pct_retreat_lazy_vit_release_q1_and_q2() {
             None,
         )
         .expect("multimodal turn");
-    assert!(eng.vision_gpu_upload_bytes() > 0, "vision should be loaded on image turn");
+    assert!(vis_report.vision_tokens_injected > 0, "vision must have encoded & injected image tokens");
+    assert_eq!(
+        eng.vision_gpu_upload_bytes(),
+        0,
+        "27L ViT must be unloaded immediately after visual encoding (0 B retained during LLM decode)"
+    );
 
     // Subsequent text-only turn MUST lazily release 27L ViT (`0 B` vision VRAM retained).
     let _ = eng
@@ -704,4 +713,173 @@ fn e2_elastic_50pct_vram_15pct_retreat_lazy_vit_release_q1_and_q2() {
     let d_nan = topk.observe_step(f32::NAN, 0.05, 0.95, 10.0, 256);
     assert_eq!(d_nan.active_top_k, 8);
     assert_eq!(d_nan.fallback_reason, TopKFallbackReason::NonFiniteTelemetry);
+}
+
+#[test]
+fn e2_builtin_default_compact_sampler_t07_think_close_injection_and_residency_fastpath_parity() {
+    let tmp = ProjectTmpDir::new("w2_audit_e2_spine");
+    let raw_dir = tmp.0.join("hf_4l");
+    let model_dir = tmp.0.join("daehan_4l");
+    emit_deterministic_4l_fixture(&raw_dir).expect("emit 4l");
+    convert_safetensors_to_daehan(&raw_dir, &model_dir, 0.25).expect("convert 4l");
+
+    // 1. Unmocked REAL default BuiltinDeviceGpuSamplerStats16Provider at T = 0.7 (NO mock override!).
+    let mut engine = HeterogeneousInferenceEngine::load(&model_dir, true, 128).expect("load");
+    engine.set_speculative_decoding_enabled(false);
+    let report_t07 = engine
+        .run_prompt_turn_with_options(
+            None,
+            "explain heterogeneous routing",
+            None,
+            5,
+            0.7,
+            false,
+            &PromptTurnOptions {
+                top_p: 0.9,
+                stop_sequences: &[],
+                seed: Some(2026),
+                enable_thinking: true,
+            },
+            None,
+        )
+        .expect("default builtin compact sampler T=0.7 turn");
+    assert!(report_t07.generated_tokens >= 2);
+    assert_eq!(
+        engine.turn_compact_sampler_hits(),
+        (report_t07.generated_tokens - 1) as u64,
+        "REAL default BuiltinDeviceGpuSamplerStats16Provider must handle every T=0.7 decode step"
+    );
+    assert_eq!(
+        engine.turn_full_logits_dtoh_copies(),
+        1,
+        "decode loop must execute 0 FullLogits DtoH copies (1 is strictly the prefill token)"
+    );
+    let ema_ent = engine.thinking_budget().entropy_ema();
+    assert!(
+        ema_ent.is_finite() && (0.0..=1.0).contains(&ema_ent),
+        "normalized entropy fed from BuiltinDeviceGpuSamplerStats16Provider must be in [0, 1], got {ema_ent}"
+    );
+
+    // Also invoke BuiltinDeviceGpuSamplerStats16Provider directly on HotGpuModelRuntime to assert
+    // exact normalized [0.0, 1.0] entropy & valid probabilities at T = 0.7.
+    let mut cortex = SimHotCortex::new(4).expect("sim cortex");
+    cortex.wake_p0_if_needed().expect("wake");
+    let mut rt = HotGpuModelRuntime::load_from_file_with_options(
+        &mut cortex,
+        &model_dir.join("model.daehan-hot"),
+        64,
+        false,
+        DeltaNetSlotBStorageMode::Fp16,
+    )
+    .expect("load_from_file_with_options");
+    let vocab = rt.header().vocab_size as usize;
+    let h_dim = rt.header().hidden_dim as usize;
+    let mut sampler = GpuParallelSampler::init(&mut cortex, vocab).expect("sampler init");
+    let mut h_in = vec![0.0f32; h_dim];
+    rt.begin_token_hidden(1, &mut h_in).expect("begin_token_hidden");
+    rt.begin_token_batch_on_device(&mut cortex, &[&h_in[..]], &[[0, 0, 0]], 1)
+        .expect("begin_token_batch_on_device");
+    let mut provider = BuiltinDeviceGpuSamplerStats16Provider;
+    let gparams = GpuSamplerParams::stochastic(0.7, 0.9, 0.0, 0xA1B2_C3D4);
+    let st = provider
+        .sample_compact_stats16(&mut rt, &mut cortex, Some(&mut sampler), &gparams, vocab)
+        .expect("sample_compact_stats16")
+        .expect("Some stats");
+    assert!((st.sampled_id as usize) < vocab);
+    assert!(st.top1_prob.is_finite() && st.top1_prob > 0.0 && st.top1_prob <= 1.0);
+    assert!(st.sampled_prob.is_finite() && st.sampled_prob > 0.0 && st.sampled_prob <= 1.0);
+    assert!(
+        st.entropy.is_finite() && (0.0..=1.0).contains(&st.entropy),
+        "BuiltinDeviceGpuSamplerStats16Provider entropy must be normalized in [0, 1], got {}",
+        st.entropy
+    );
+
+    // 2. check_layer_all_gpu_fastpath_on_device vs all_routed_experts_resident parity on HotGpuModelRuntime.
+    let top_k = rt.header().active_top_k as usize;
+    let mut topk_ids = [[0u32; 16]; MAX_BATCH_M];
+    let mut topk_w = [[0.0f32; 16]; MAX_BATCH_M];
+    let mut disp = [0.0f32; MAX_BATCH_M];
+    rt.run_layer_attn_and_router_topk_batch_on_device(
+        &mut cortex,
+        0,
+        0,
+        1,
+        top_k,
+        &mut topk_ids,
+        &mut topk_w,
+        &mut disp,
+    )
+    .expect("attn + router");
+    let host_before = rt.all_routed_experts_resident(0, &topk_ids[0][..top_k]);
+    let dev_before = rt
+        .check_layer_all_gpu_fastpath_on_device(&mut cortex, 0, 1, top_k)
+        .expect("device fastpath before")
+        .is_all_gpu();
+    assert_eq!(dev_before, host_before, "device PTX fastpath must match host residency bitmap");
+    for &eid in &topk_ids[0][..top_k] {
+        rt.update_residency_bitmap_bit(&mut cortex, 0, eid, true)
+            .expect("set resident bit");
+    }
+    assert!(rt.all_routed_experts_resident(0, &topk_ids[0][..top_k]));
+    assert!(
+        rt.check_layer_all_gpu_fastpath_on_device(&mut cortex, 0, 1, top_k)
+            .expect("device fastpath all resident")
+            .is_all_gpu()
+    );
+    rt.update_residency_bitmap_bit(&mut cortex, 0, topk_ids[0][0], false)
+        .expect("clear resident bit");
+    assert!(!rt.all_routed_experts_resident(0, &topk_ids[0][..top_k]));
+    assert!(
+        !rt.check_layer_all_gpu_fastpath_on_device(&mut cortex, 0, 1, top_k)
+            .expect("device fastpath after clear")
+            .is_all_gpu()
+    );
+    sampler.release(&mut cortex).expect("release sampler");
+    rt.release(&mut cortex).expect("release rt");
+    assert_eq!(cortex.allocated_device_bytes(), 0);
+
+    // 3. ThinkingBudgetAction::InjectThinkClose MUST actually emit `</think>` token ID into generated_ids
+    //    on BOTH greedy (T = 0.0) and stochastic (T = 0.7) decode paths!
+    let think_close_id = engine
+        .tokenizer()
+        .token_to_id(THINK_CLOSE)
+        .expect("4L fixture tokenizer includes </think>");
+    engine.set_thinking_budget_config(ThinkingBudgetConfig {
+        min_think_tokens: 1,
+        max_think_tokens: 2,
+        initial_budget_tokens: 2,
+        extend_step_tokens: 1,
+        soft_close_entropy_threshold: 0.2,
+        low_entropy_streak_to_close: 1,
+        high_entropy_extend_threshold: 0.99,
+        entropy_ema_alpha: 0.5,
+    });
+    for &temp in &[0.0f32, 0.7f32] {
+        let rep = engine
+            .run_prompt_turn_with_options(
+                None,
+                "reason step by step",
+                None,
+                6,
+                temp,
+                false,
+                &PromptTurnOptions {
+                    top_p: 0.9,
+                    stop_sequences: &[],
+                    seed: Some(99),
+                    enable_thinking: true,
+                },
+                None,
+            )
+            .expect("thinking budget turn");
+        assert!(
+            rep.generated_ids.contains(&think_close_id),
+            "T={temp}: InjectThinkClose must emit </think> (id={think_close_id}) into generated_ids={:?}",
+            rep.generated_ids
+        );
+        assert!(
+            !engine.thinking_budget().is_inside_think(),
+            "T={temp}: scheduler must exit_think() after injecting </think>"
+        );
+    }
 }

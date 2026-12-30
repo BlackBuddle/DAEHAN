@@ -51,16 +51,17 @@ use daehan_core::{
     ExtendedSamplingParams, GlobalWTinyLfuTracker, HybridSamMtpGate, LyapunovDeficitQueues,
     OnlineCostRatioSpecGate, PleRamCachePolicy, PromptLookupRing, ReclaimDecision, ReclaimSignals,
     RgbImage, SessionShortlistRing, ShortlistCap, StopMatchOutcome, ThinkingBudgetAction,
-    ThinkingBudgetScheduler, TokenizerCodec, UncertaintyTopKController, CHATML_IM_END,
-    CHATML_IM_START, CHUNK_BYTES, DEFAULT_VRAM_HEADROOM_PCT, MAX_VRAM_HEADROOM_PCT,
-    MIN_VRAM_HEADROOM_PCT, MTP_1L_SHORTLIST_16K_DRAFT_MS, THINK_CLOSE, THINK_OPEN,
+    ThinkingBudgetConfig, ThinkingBudgetScheduler, TokenizerCodec, UncertaintyTopKController,
+    CHATML_IM_END, CHATML_IM_START, CHUNK_BYTES, DEFAULT_VRAM_HEADROOM_PCT,
+    MAX_VRAM_HEADROOM_PCT, MIN_VRAM_HEADROOM_PCT, MTP_1L_SHORTLIST_16K_DRAFT_MS, THINK_CLOSE,
+    THINK_OPEN,
 };
 use daehan_cortex_gpu::{
     open_hot_cortex_with_config, xorshift64star_step, CortexBackendKind, CortexPipelineConfig,
-    GpuParallelSampler, GpuSamplerParams, HotCortexPort, HotGpuModelRuntime, MtpPrefixCompanion,
-    PowerTransitionReport, PrefixStateSnapshot, VisionGpuModelRuntime, DEFAULT_HC4_COUNT,
-    DEFAULT_VQ_CACHE_CHUNK_BYTES, MAX_BATCH_M, MAX_LAYER_ACTIVATION_DMA_BYTES, MAX_ROUTER_TOP_K,
-    MIN_LAYER_ACTIVATION_DMA_BYTES,
+    DeltaNetSlotBStorageMode, GpuParallelSampler, GpuSamplerParams, HotCortexPort,
+    HotGpuModelRuntime, MtpPrefixCompanion, PowerTransitionReport, PrefixStateSnapshot,
+    VisionGpuModelRuntime, DEFAULT_HC4_COUNT, DEFAULT_VQ_CACHE_CHUNK_BYTES, MAX_BATCH_M,
+    MAX_LAYER_ACTIVATION_DMA_BYTES, MAX_ROUTER_TOP_K, MIN_LAYER_ACTIVATION_DMA_BYTES,
 };
 use daehan_gate::{parse_safe_exec_request, ActionPacket, ActionTier, TaintTag};
 use daehan_slab::{
@@ -1250,12 +1251,77 @@ impl HeterogeneousInferenceEngine {
                 None
             };
 
-        let mut gpu = if i8_hot_store.is_some() {
-            HotGpuModelRuntime::load_from_file_elastic_spine(&mut *cortex, &hot_path, max_seq_len)
-                .map_err(|e| format!("HotGpuModelRuntime::load_from_file_elastic_spine failed: {e}"))?
+        // Clause 13 single-path kernel-reclaimable file-backed `DHSLAB02` (`MAP_SHARED` +
+        // `MADV_HUGEPAGE`, `0` anonymous full-file RAM copy; keeps up to `MemAvailable - 6 GiB`
+        // hot in page cache when `!prefer_sim`). Opened BEFORE `HotGpuModelRuntime` so we can
+        // verify slab coverage and apply v3.7 load-time VRAM diet (`Fp16 slot_b` +
+        // `static_hot_zero`) BEFORE elastic VQ cache sizing (`plan_elastic_chunks_dynamic`).
+        let slab_path = model_dir.join("model.daehan-slab");
+        let warm_slab_budget_bytes: usize = if prefer_sim {
+            0
         } else {
-            HotGpuModelRuntime::load_from_file(&mut *cortex, &hot_path, max_seq_len)
-                .map_err(|e| format!("HotGpuModelRuntime::load_from_file failed: {e}"))?
+            let (_tot_mib, avail_mib) = read_host_meminfo_mib();
+            let keep_mib = (avail_mib - 6144.0).max(0.0) as u64;
+            usize::try_from(keep_mib.saturating_mul(1024 * 1024)).unwrap_or(0)
+        };
+        let slab_gen = LoadedSuperSlabGeneration::from_file_with_warm_budget(
+            &slab_path,
+            warm_slab_budget_bytes,
+        )
+        .map_err(|e| format!("invalid DHSLAB02 image '{}': {e}", slab_path.display()))?;
+        let slab_hdr = slab_gen.header();
+        let slab_topo = slab_gen.topology();
+        if slab_gen.layers().len() != num_layers
+            || slab_hdr.layer_count != u32::from(hdr.num_layers)
+            || slab_hdr.experts_per_layer != u32::from(hdr.experts_per_layer)
+            || slab_topo.hidden_dim != hdr.hidden_dim
+            || slab_topo.intermediate_dim != hdr.intermediate_dim
+        {
+            return Err(format!(
+                "topology mismatch between model.daehan-hot (layers={}, experts={}, H={}, I={}) and model.daehan-slab (layers={}, desc_layers={}, experts={}, H={}, I={})",
+                hdr.num_layers,
+                hdr.experts_per_layer,
+                hdr.hidden_dim,
+                hdr.intermediate_dim,
+                slab_hdr.layer_count,
+                slab_gen.layers().len(),
+                slab_hdr.experts_per_layer,
+                slab_topo.hidden_dim,
+                slab_topo.intermediate_dim,
+            ));
+        }
+
+        let slot_b_mode = if vram_headroom_pct >= 50.0 {
+            DeltaNetSlotBStorageMode::Fp16
+        } else {
+            DeltaNetSlotBStorageMode::F32
+        };
+        let slab_covers_l0_e0 = slab_gen.layer_expert_slice(0, 0).is_some();
+        let static_hot_zero =
+            vram_headroom_pct >= 50.0 && i8_hot_store.is_none() && slab_covers_l0_e0;
+
+        let mut gpu = if i8_hot_store.is_some() {
+            HotGpuModelRuntime::load_from_file_elastic_spine_with_options(
+                &mut *cortex,
+                &hot_path,
+                max_seq_len,
+                false,
+                slot_b_mode,
+            )
+            .map_err(|e| {
+                format!(
+                    "HotGpuModelRuntime::load_from_file_elastic_spine_with_options failed: {e}"
+                )
+            })?
+        } else {
+            HotGpuModelRuntime::load_from_file_with_options(
+                &mut *cortex,
+                &hot_path,
+                max_seq_len,
+                static_hot_zero,
+                slot_b_mode,
+            )
+            .map_err(|e| format!("HotGpuModelRuntime::load_from_file_with_options failed: {e}"))?
         };
 
         // Validate optional `model.daehan-vis` (`DHVIS001`) 64 B header at boot but defer
@@ -1291,44 +1357,6 @@ impl HeterogeneousInferenceEngine {
             (None, 0)
         };
         let vision: Option<VisionGpuModelRuntime> = None;
-
-        // Clause 13 single-path kernel-reclaimable file-backed `DHSLAB02` (`MAP_SHARED` +
-        // `MADV_HUGEPAGE`, `0` anonymous full-file RAM copy; keeps up to `MemAvailable - 6 GiB`
-        // hot in page cache when `!prefer_sim`).
-        let slab_path = model_dir.join("model.daehan-slab");
-        let warm_slab_budget_bytes: usize = if prefer_sim {
-            0
-        } else {
-            let (_tot_mib, avail_mib) = read_host_meminfo_mib();
-            let keep_mib = (avail_mib - 6144.0).max(0.0) as u64;
-            usize::try_from(keep_mib.saturating_mul(1024 * 1024)).unwrap_or(0)
-        };
-        let slab_gen = LoadedSuperSlabGeneration::from_file_with_warm_budget(
-            &slab_path,
-            warm_slab_budget_bytes,
-        )
-        .map_err(|e| format!("invalid DHSLAB02 image '{}': {e}", slab_path.display()))?;
-        let slab_hdr = slab_gen.header();
-        let slab_topo = slab_gen.topology();
-        if slab_gen.layers().len() != num_layers
-            || slab_hdr.layer_count != u32::from(hdr.num_layers)
-            || slab_hdr.experts_per_layer != u32::from(hdr.experts_per_layer)
-            || slab_topo.hidden_dim != hdr.hidden_dim
-            || slab_topo.intermediate_dim != hdr.intermediate_dim
-        {
-            return Err(format!(
-                "topology mismatch between model.daehan-hot (layers={}, experts={}, H={}, I={}) and model.daehan-slab (layers={}, desc_layers={}, experts={}, H={}, I={})",
-                hdr.num_layers,
-                hdr.experts_per_layer,
-                hdr.hidden_dim,
-                hdr.intermediate_dim,
-                slab_hdr.layer_count,
-                slab_gen.layers().len(),
-                slab_hdr.experts_per_layer,
-                slab_topo.hidden_dim,
-                slab_topo.intermediate_dim,
-            ));
-        }
 
         let slab_q4_quant = slab_gen.detected_q4_quant_kind();
         let slab_store = Arc::new(EpochSlabStore::new(slab_gen, 16));
@@ -1628,14 +1656,6 @@ impl HeterogeneousInferenceEngine {
         let compact_sampler_provider: Option<Box<dyn CompactGpuSamplerProvider>> = gpu_sampler
             .as_ref()
             .map(|_| Box::new(BuiltinDeviceGpuSamplerStats16Provider) as Box<dyn CompactGpuSamplerProvider>);
-        // In v3.7 `<= 50%` VRAM default mode, compress `DeltaNet` `slot_b` S-state to `FP16`
-        // (`-50%` `slot_b` VRAM, `cos > 0.99999`, `0 B` leak on mode switch).
-        if vram_headroom_pct >= 50.0 {
-            let _ = gpu.set_deltanet_slot_b_storage_mode(
-                &mut *cortex,
-                daehan_cortex_gpu::DeltaNetSlotBStorageMode::Fp16,
-            );
-        }
 
         Ok(Self {
             tokenizer,
@@ -2789,6 +2809,11 @@ impl HeterogeneousInferenceEngine {
         &self.thinking_budget
     }
 
+    /// Replace the Q2 [`ThinkingBudgetScheduler`] configuration (sanitized fail-closed).
+    pub fn set_thinking_budget_config(&mut self, cfg: ThinkingBudgetConfig) {
+        self.thinking_budget = ThinkingBudgetScheduler::new(cfg);
+    }
+
     /// Inspect active Q2 [`UncertaintyTopKController`] state.
     #[must_use]
     pub const fn uncertainty_top_k(&self) -> &UncertaintyTopKController {
@@ -3520,11 +3545,38 @@ impl HeterogeneousInferenceEngine {
 
             // 2. Partition GPU-resident (Hot + Elastic VQ cache) vs CPU Cold misses and update
             //    global `W-TinyLFU` (`W = max(512, 8 * cap_global)`).
+            //    Check the `40x256` residency bitmap first so all-resident token steps take the
+            //    fast all-GPU path (`cold_mask` stays `0`) while preserving exact `W-TinyLFU` /
+            //    hot-eval accounting.
             let mut cold_mask = 0u16;
             for m in 0..m_width {
                 dispersion_sum[m] += self.dispersions_batch[m];
                 self.gpu_experts_batch[m].clear();
                 self.cold_experts_batch[m].clear();
+                if self
+                    .gpu
+                    .all_routed_experts_resident(l, &self.topk_ids_batch[m][..active_top_k])
+                {
+                    for k_idx in 0..active_top_k {
+                        let eid = self.topk_ids_batch[m][k_idx];
+                        let weight = self.topk_weights_batch[m][k_idx];
+                        if !self.gpu.has_hot_expert(l, eid) {
+                            let (eff_freq, did_decay) =
+                                self.wtinylfu.record_route(l, eid as usize, cap_global);
+                            if did_decay {
+                                let tracker = &self.wtinylfu;
+                                self.gpu.sync_all_vq_cache_slot_freqs(|la, e| {
+                                    tracker.effective_freq(la, e as usize)
+                                });
+                            }
+                            self.gpu.sync_vq_cache_slot_freq(l, eid, eff_freq);
+                        }
+                        self.gpu_experts_batch[m].push((eid, weight));
+                        self.turn_hot_expert_evals += 1;
+                        self.total_hot_expert_evals += 1;
+                    }
+                    continue;
+                }
                 for k_idx in 0..active_top_k {
                     let eid = self.topk_ids_batch[m][k_idx];
                     let weight = self.topk_weights_batch[m][k_idx];
@@ -4493,32 +4545,53 @@ impl HeterogeneousInferenceEngine {
         let base_top_k = self.gpu.header().active_top_k as usize;
         let max_experts = self.gpu.header().experts_per_layer as usize;
 
-        // Encode optional images via GPU-resident `VisionGpuModelRuntime` (`model.daehan-vis`,
-        // lazily uploaded on first multimodal image so text-only inference keeps +436 MiB VQ cache).
+        // Encode optional images via GPU-resident `VisionGpuModelRuntime` (`model.daehan-vis`),
+        // then immediately unload `27L ViT` VRAM before LLM prefill/decode (`0 B` ViT VRAM
+        // retained during text generation, even if encoding fails).
         let mut encoded_visions: Vec<daehan_core::VisionEncodedOutput> =
             Vec::with_capacity(images.len());
         let mut vis_image_pad_id: u32 = daehan_contract::QWEN36_IMAGE_TOKEN_ID;
+        let mut vis_hdr_opt: Option<VisionWeightsHeader> = None;
         if !images.is_empty() {
             self.ensure_vision_loaded()?;
-            let _ = self
-                .cortex
-                .wake_p0_if_needed()
-                .map_err(|e| format!("vision P0 wake failed: {e}"))?;
-            let vis = self.vision.as_ref().expect("vision loaded");
-            vis_image_pad_id = vis.header().image_token_id;
-            for img in images {
-                let enc = vis
-                    .encode_image(&mut *self.cortex, img)
-                    .map_err(|e| format!("VisionGpuModelRuntime::encode_image failed: {e}"))?;
-                encoded_visions.push(enc);
+            if let Err(e) = self.cortex.wake_p0_if_needed() {
+                let _ = self.release_vision_if_loaded();
+                return Err(format!("vision P0 wake failed: {e}"));
             }
+            let vis_hdr = *self.vision.as_ref().expect("vision loaded").header();
+            vis_image_pad_id = vis_hdr.image_token_id;
+            vis_hdr_opt = Some(vis_hdr);
+            let encode_res: Result<(), String> = if images.len() == 1 {
+                let vis = self.vision.as_mut().expect("vision loaded");
+                vis.encode_image_and_unload(&mut *self.cortex, &images[0])
+                    .map(|enc| encoded_visions.push(enc))
+                    .map_err(|e| {
+                        format!("VisionGpuModelRuntime::encode_image_and_unload failed: {e}")
+                    })
+            } else {
+                let vis = self.vision.as_ref().expect("vision loaded");
+                let mut res = Ok(());
+                for img in images {
+                    match vis.encode_image(&mut *self.cortex, img) {
+                        Ok(enc) => encoded_visions.push(enc),
+                        Err(e) => {
+                            res = Err(format!("VisionGpuModelRuntime::encode_image failed: {e}"));
+                            break;
+                        }
+                    }
+                }
+                res
+            };
+            let release_res = self.release_vision_if_loaded();
+            encode_res?;
+            let _ = release_res?;
         }
 
         let mut sys_boundary_len: Option<usize> = None;
         let mut user_boundary_len: Option<usize> = None;
 
         let text_segments: Vec<Vec<u32>> = if !encoded_visions.is_empty() {
-            let vis_hdr = *self.vision.as_ref().expect("vision loaded").header();
+            let vis_hdr = vis_hdr_opt.expect("vision header captured");
             let segs = plan_multimodal_chatml_segments(
                 &self.tokenizer,
                 system,
@@ -4792,6 +4865,18 @@ impl HeterogeneousInferenceEngine {
         // `stop_sequences`, and true per-token streaming + instant cancellation.
         let im_end_id = self.tokenizer.im_end_id();
         let eot_id = self.tokenizer.endoftext_id();
+        let think_close_token_id: Option<u32> = self
+            .tokenizer
+            .token_to_id(THINK_CLOSE)
+            .or_else(|| {
+                let ids = self.tokenizer.encode(THINK_CLOSE);
+                if ids.len() == 1 && self.tokenizer.id_to_token(ids[0]) == Some(THINK_CLOSE) {
+                    Some(ids[0])
+                } else {
+                    None
+                }
+            })
+            .filter(|&id| (id as usize) < vocab_size);
         let is_stop = |tok: u32| Some(tok) == im_end_id || Some(tok) == eot_id;
         let gen_limit = max_new_tokens.min(max_seq.saturating_sub(self.pos));
         let mut generated_ids: Vec<u32> = Vec::with_capacity(gen_limit);
@@ -5085,7 +5170,7 @@ impl HeterogeneousInferenceEngine {
                             let mut final_next_top_k: Option<usize> = None;
 
                             for j in 0..m_width {
-                                let y_j = out.argmax_ids[j];
+                                let mut y_j = out.argmax_ids[j];
                                 let top1_j = out.top1_probs[j];
                                 let ent_j = out.entropies[j];
                                 let disp_j = out.mean_dispersions[j];
@@ -5111,11 +5196,18 @@ impl HeterogeneousInferenceEngine {
                                     Some(THINK_CLOSE) => self.thinking_budget.exit_think(),
                                     _ => {}
                                 }
+                                let mut injected_think_close = false;
                                 if matches!(
                                     self.thinking_budget.observe_token(ent_j),
                                     ThinkingBudgetAction::InjectThinkClose { .. }
                                 ) {
                                     self.thinking_budget.exit_think();
+                                    if let Some(close_id) = think_close_token_id {
+                                        if y_j != close_id && !is_stop(y_j) {
+                                            y_j = close_id;
+                                            injected_think_close = true;
+                                        }
+                                    }
                                 }
 
                                 cur_top1_prob = top1_j;
@@ -5161,6 +5253,7 @@ impl HeterogeneousInferenceEngine {
                                 if generated_ids.len() >= gen_limit
                                     || j + 1 >= m_width
                                     || triggers_reflection
+                                    || injected_think_close
                                     || draft_buf[j] != y_j
                                 {
                                     break;
@@ -5418,7 +5511,7 @@ impl HeterogeneousInferenceEngine {
                                     )
                                 };
 
-                                let (next_tok, top1, norm_ent) = if use_compact_stats {
+                                let (mut next_tok, top1, norm_ent) = if use_compact_stats {
                                     let _ = self.forward_token_with_head_mode(
                                         cur_tok,
                                         [p, p, p],
@@ -5583,6 +5676,11 @@ impl HeterogeneousInferenceEngine {
                                     ThinkingBudgetAction::InjectThinkClose { .. }
                                 ) {
                                     self.thinking_budget.exit_think();
+                                    if let Some(close_id) = think_close_token_id {
+                                        if next_tok != close_id && !is_stop(next_tok) {
+                                            next_tok = close_id;
+                                        }
+                                    }
                                 }
 
                                 self.online_spec_gate.observe(
@@ -5694,7 +5792,8 @@ impl HeterogeneousInferenceEngine {
                                 let mut accepted_tau: usize = 0;
                                 let mut hit_stop = false;
                                 let mut final_next_top_k: Option<usize> = None;
-                                for (j, &y_j) in spec_out.emitted_tokens.iter().enumerate() {
+                                for (j, &raw_y_j) in spec_out.emitted_tokens.iter().enumerate() {
+                                    let mut y_j = raw_y_j;
                                     let top1_j = top1_per_pos[j];
                                     let ent_j = ent_per_pos[j];
                                     let disp_j = out.mean_dispersions[j];
@@ -5721,11 +5820,18 @@ impl HeterogeneousInferenceEngine {
                                         Some(THINK_CLOSE) => self.thinking_budget.exit_think(),
                                         _ => {}
                                     }
+                                    let mut injected_think_close = false;
                                     if matches!(
                                         self.thinking_budget.observe_token(ent_j),
                                         ThinkingBudgetAction::InjectThinkClose { .. }
                                     ) {
                                         self.thinking_budget.exit_think();
+                                        if let Some(close_id) = think_close_token_id {
+                                            if y_j != close_id && !is_stop(y_j) {
+                                                y_j = close_id;
+                                                injected_think_close = true;
+                                            }
+                                        }
                                     }
 
                                     accepted_tau = j + 1;
@@ -5761,7 +5867,10 @@ impl HeterogeneousInferenceEngine {
                                     } else {
                                         let _ = stream_decoder.push_token(&self.tokenizer, y_j);
                                     }
-                                    if generated_ids.len() >= gen_limit || triggers_reflection {
+                                    if generated_ids.len() >= gen_limit
+                                        || triggers_reflection
+                                        || injected_think_close
+                                    {
                                         break;
                                     }
                                 }
