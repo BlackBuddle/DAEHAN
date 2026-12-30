@@ -961,6 +961,13 @@ pub enum TrunkQuantPolicy {
     ///   `out_proj`), and bulk dense FFN (`gate`/`up`/`down`) projections (`rows * cols >= 256*256`,
     ///   `cols % 256 == 0`) to `Q4_K` (`4.50 bpw`) in `DHHOT002` v3.
     MixedQ4K,
+    /// v3.7 Q1 mixed-precision trunk protection (`--trunk-quant mixed_q1`):
+    /// - Strictly preserves `MoeRouterGate` (`router_gate`) in native `FP16` (`WeightQuantKind::F16`).
+    /// - Preserves `LmHead`, `HC4`, attention (`GQA`/`DeltaNet`/`QSA`), `MTP`, `PLE`, Layer `0`,
+    ///   and Layer `num_layers - 1` at `Q8_0` (`I8RowScale`, `>= Q6_K` precision, never 4-bit).
+    /// - Quantizes middle-layer bulk `SharedExpert` and `DenseFfn` to `Q4_K` while keeping MoE
+    ///   cold experts unified `4-bit` (`IQ4_XS` / `Q4_K`, never lower-bit; `Q24.40` `0-ULP`).
+    MixedQ1Protected,
 }
 
 impl TrunkQuantPolicy {
@@ -1012,6 +1019,42 @@ impl TrunkQuantPolicy {
                     )
                 );
                 if eligible_role {
+                    Some(WeightQuantKind::Q4K)
+                } else {
+                    Some(WeightQuantKind::I8RowScale)
+                }
+            }
+            Self::MixedQ1Protected => {
+                if matches!(role, HotTensorRoleV3::Base(HotTensorRole::MoeRouterGate)) {
+                    return Some(WeightQuantKind::F16);
+                }
+                if layer_idx == HOT_LAYER_GLOBAL
+                    || layer_idx == 0
+                    || (layer_idx as usize) + 1 >= (num_layers as usize)
+                {
+                    return Some(WeightQuantKind::I8RowScale);
+                }
+                let elems = (rows as u64).saturating_mul(cols as u64);
+                let cols_usize = cols as usize;
+                if elems < MIXED_Q4K_MIN_ELEMS
+                    || cols_usize < Q4_SUPERBLOCK_WEIGHTS
+                    || cols_usize % Q4_SUPERBLOCK_WEIGHTS != 0
+                {
+                    return Some(WeightQuantKind::I8RowScale);
+                }
+                let bulk_ffn_role = matches!(
+                    role,
+                    HotTensorRoleV3::Base(
+                        HotTensorRole::SharedExpertGate
+                            | HotTensorRole::SharedExpertUp
+                            | HotTensorRole::SharedExpertDown
+                    ) | HotTensorRoleV3::Ext(
+                        HotTensorRoleExt::DenseGateProj
+                            | HotTensorRoleExt::DenseUpProj
+                            | HotTensorRoleExt::DenseDownProj
+                    )
+                );
+                if bulk_ffn_role {
                     Some(WeightQuantKind::Q4K)
                 } else {
                     Some(WeightQuantKind::I8RowScale)

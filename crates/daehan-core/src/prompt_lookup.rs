@@ -9,8 +9,8 @@ pub const PROMPT_LOOKUP_WINDOW: usize = 16_384;
 pub const PROMPT_LOOKUP_MIN_NGRAM: usize = 2;
 /// Maximum indexed N-gram length.
 pub const PROMPT_LOOKUP_MAX_NGRAM: usize = 6;
-/// Maximum speculative draft tokens proposed per lookup (`M = 4` => `K <= 3`).
-pub const PROMPT_LOOKUP_MAX_DRAFT: usize = 3;
+/// Maximum speculative draft tokens proposed per lookup (`M = 12` => `K <= 11`).
+pub const PROMPT_LOOKUP_MAX_DRAFT: usize = 11;
 
 const RING_MASK: usize = PROMPT_LOOKUP_WINDOW - 1;
 const NUM_ORDERS: usize = PROMPT_LOOKUP_MAX_NGRAM - PROMPT_LOOKUP_MIN_NGRAM + 1;

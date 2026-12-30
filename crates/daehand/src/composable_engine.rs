@@ -26,7 +26,7 @@ use daehan_contract::{
     PLE_TOTAL_HEADS,
 };
 use daehan_core::{
-    bf16_le_to_f32, build_universal_shortlist_for_tokenizer, check_stop_sequences,
+    build_universal_shortlist_for_tokenizer, check_stop_sequences,
     compute_free_vram_floor_mib_pct, compute_mrope_cos_sin_f32, deltanet_conv1d_silu_step_f32,
     f32_to_q24_40, format_chatml_prompt_with_thinking, gated_deltanet_step_f32,
     gated_deltanet_step_sigmoid_f32_with_scratch, moe_top_k_weights_f32,
@@ -35,8 +35,8 @@ use daehan_core::{
     swiglu_f32, BackendCapabilities, BackendKind, CausalSuffixAutomatonDrafter,
     ExtendedSamplingParams, HybridSamMtpGate, ModelDescriptor, OnlineCostRatioSpecGate,
     PleRamCachePolicy, PromptLookupRing, ReclaimDecision, RgbImage, ShortlistCap, SpecDraftMode,
-    StopMatchOutcome, TokenizerCodec, MIN_VRAM_HEADROOM_PCT, MTP_1L_SHORTLIST_16K_DRAFT_MS,
-    QWEN4_STEP_WCET_MS,
+    StopMatchOutcome, TokenizerCodec, DEFAULT_VRAM_HEADROOM_PCT, MIN_VRAM_HEADROOM_PCT,
+    MTP_1L_SHORTLIST_16K_DRAFT_MS, QWEN4_STEP_WCET_MS,
 };
 use daehan_cortex_gpu::{
     dense_ffn_elastic_headroom_bytes, launch_dense_ffn_i8_step,
@@ -51,7 +51,7 @@ use daehan_cortex_gpu::{
 use daehan_slab::{
     eval_cold_expert_vq_ffn_slice, eval_dense_ffn_i8_into, DenseFfnScratch, DenseI8MatrixView,
     EpochSlabStore, LoadedSleepGeneration, LoadedSuperSlabGeneration, ModelArchSidecar,
-    PleDirectStore, PleLookupStats, Vq165LutDispatcher, DEFAULT_PLE_FILENAME,
+    PleDirectStore, PleLookupStats, TokenEmbedCache, Vq165LutDispatcher, DEFAULT_PLE_FILENAME,
     MODEL_ARCH_SIDECAR_FILENAME,
 };
 
@@ -60,6 +60,7 @@ use crate::inference::{
     IncrementalUtf8StreamDecoder, InferenceTurnReport, PromptTurnOptions,
 };
 use crate::lm_head_lora::LmHeadLoraAdapter;
+use crate::spec_t_gt_0::CompactGpuSamplerProvider;
 
 /// Detailed runtime telemetry from [`ComposableV3Engine`] turns for verification and diagnostics.
 #[derive(Debug, Clone, Default)]
@@ -81,6 +82,8 @@ pub struct ComposableV3Telemetry {
     pub prefix_cache_hits: u64,
     pub prefix_cache_reused_tokens: u64,
     pub prefix_cache_taint_blocks: u64,
+    pub embed_cache_hit_rate: f64,
+    pub embed_cache_miss_rate: f64,
 }
 
 /// Result of one [`ComposableV3Engine::generate_turn`] execution.
@@ -271,7 +274,7 @@ struct CompactComposableBackend {
     tokenizer: TokenizerCodec,
     valid_vocab_mask: Vec<bool>,
     cortex: Box<dyn HotCortexPort + Send>,
-    token_embed_bf16: Vec<u8>,
+    token_embed_cache: TokenEmbedCache,
     final_norm: Vec<f32>,
     lm_head: HostI8Matrix,
     lm_head_lora: Option<LmHeadLoraAdapter>,
@@ -512,7 +515,7 @@ impl CompactComposableBackend {
             .map_err(|e| format!("load_builtin_hot_kernels failed: {e}"))?;
 
         let mut allocated_gpu_bufs: Vec<DeviceBufferId> = Vec::new();
-        let mut token_embed_bf16: Option<Vec<u8>> = None;
+        let mut token_embed_range: Option<(usize, usize)> = None;
         let mut final_norm: Option<Vec<f32>> = None;
         let mut lm_head: Option<HostI8Matrix> = None;
 
@@ -603,18 +606,25 @@ impl CompactComposableBackend {
             let role = d
                 .role_v3_enum()
                 .ok_or_else(|| format!("unknown DHHOT002 v3 role {}", d.role))?;
+            if d.layer_idx == HOT_LAYER_GLOBAL
+                && matches!(role, HotTensorRoleV3::Base(HotTensorRole::TokenEmbed))
+            {
+                if d.dtype_enum() != Some(HotTensorDtype::BF16) {
+                    return Err("TokenEmbed expected BF16".to_owned());
+                }
+                let off = usize::try_from(d.data_offset)
+                    .map_err(|_| "TokenEmbed data_offset overflow".to_owned())?;
+                let len = usize::try_from(d.data_len)
+                    .map_err(|_| "TokenEmbed data_len overflow".to_owned())?;
+                token_embed_range = Some((off, len));
+                continue;
+            }
             let (data, scales) = read_desc_payload(&mut hot_file, d)?;
             let rows = d.rows as usize;
             let cols = d.cols as usize;
 
             if d.layer_idx == HOT_LAYER_GLOBAL {
                 match role {
-                    HotTensorRoleV3::Base(HotTensorRole::TokenEmbed) => {
-                        if d.dtype_enum() != Some(HotTensorDtype::BF16) {
-                            return Err("TokenEmbed expected BF16".to_owned());
-                        }
-                        token_embed_bf16 = Some(data);
-                    }
                     HotTensorRoleV3::Base(HotTensorRole::FinalNorm) => {
                         final_norm = Some(bytes_to_f32_vec(&data));
                     }
@@ -747,7 +757,16 @@ impl CompactComposableBackend {
             }
         }
 
-        let token_embed_bf16 = token_embed_bf16.ok_or("DHHOT002 v3 missing TokenEmbed")?;
+        let (embed_off, embed_len) =
+            token_embed_range.ok_or("DHHOT002 v3 missing TokenEmbed")?;
+        let token_embed_cache = TokenEmbedCache::from_mmap_range(
+            &hot_path,
+            embed_off,
+            embed_len,
+            header.vocab_size as usize,
+            header.hidden_dim as usize,
+        )
+        .map_err(|e| format!("TokenEmbedCache::from_mmap_range failed: {e}"))?;
         let final_norm = final_norm.ok_or("DHHOT002 v3 missing FinalNorm")?;
         let lm_head = lm_head.ok_or("DHHOT002 v3 missing LmHead")?;
 
@@ -1011,7 +1030,7 @@ impl CompactComposableBackend {
             tokenizer,
             valid_vocab_mask,
             cortex,
-            token_embed_bf16,
+            token_embed_cache,
             final_norm,
             lm_head,
             lm_head_lora: None,
@@ -1287,16 +1306,25 @@ impl CompactComposableBackend {
         }
     }
 
-    fn embed_token(&self, token_id: u32, out: &mut [f32]) {
-        let h = self.header.hidden_dim as usize;
+    /// Return `(hit_rate, miss_rate)` of the bounded `<= 64 MiB` `TokenEmbed` hot cache.
+    #[must_use]
+    pub fn embed_cache_rates(&self) -> (f64, f64) {
+        let st = self.token_embed_cache.stats();
+        (st.hit_rate(), st.miss_rate())
+    }
+
+    fn embed_token(&mut self, token_id: u32, out: &mut [f32]) {
         let clamped = (token_id as usize).min((self.header.vocab_size as usize).saturating_sub(1));
-        let base = clamped * h * 2;
-        for i in 0..h {
-            out[i] = bf16_le_to_f32([
-                self.token_embed_bf16[base + i * 2],
-                self.token_embed_bf16[base + i * 2 + 1],
-            ]);
+        if self
+            .token_embed_cache
+            .lookup_row_f32_into(clamped as u32, out)
+            .is_err()
+        {
+            out[..self.header.hidden_dim as usize].fill(0.0);
         }
+        let (hr, mr) = self.embed_cache_rates();
+        self.telemetry.embed_cache_hit_rate = hr;
+        self.telemetry.embed_cache_miss_rate = mr;
     }
 
     fn eval_layer_attention(
@@ -2203,9 +2231,9 @@ impl CompactComposableBackend {
     /// Execute GPU `1L MTP` (`launch_mtp_combine_hidden_embed_f32`) + `16K` Shortlist `dp4a` argmax
     /// (`launch_dp4a_lm_head_shortlist_argmax_f32`) to draft a speculative token.
     fn draft_mtp_shortlist_token(&mut self, committed_tok: u32) -> Result<Option<(u32, f32)>, String> {
-        let Some(ref mtp) = self.gpu_mtp else {
+        if self.gpu_mtp.is_none() {
             return Ok(None);
-        };
+        }
         let h_dim = self.header.hidden_dim as usize;
         let hc_count = usize::from(self.sidecar.spec.hc_count.max(1));
         let eps = self.header.rms_eps_f32();
@@ -2213,6 +2241,9 @@ impl CompactComposableBackend {
 
         let mut emb = vec![0.0f32; h_dim];
         self.embed_token(committed_tok, &mut emb);
+        let Some(ref mtp) = self.gpu_mtp else {
+            return Ok(None);
+        };
 
         self.cortex
             .upload_device_buffer(self.gpu_scratch.mtp_embed, 0, &f32_slice_to_le_bytes(&emb))
@@ -2401,6 +2432,11 @@ impl CompactComposableBackend {
         tainted: bool,
         mut on_token: Option<&mut dyn FnMut(u32, &str, usize, usize) -> bool>,
     ) -> Result<ComposableTurnResult, String> {
+        if images.is_empty() {
+            if let Some(mut vis) = self.vision_runtime.take() {
+                let _ = vis.release(&mut *self.cortex);
+            }
+        }
         let t0 = Instant::now();
         if self.ple_needs_wake_expand {
             if let Some(ple) = self.ple_store.as_mut() {
@@ -3475,9 +3511,10 @@ impl UnifiedComposableEngine {
         }
     }
 
-    /// Auto-detect `DHHOT002` v2 / v3 (Dense or MoE) and load with default `>= 12%` headroom.
+    /// Auto-detect `DHHOT002` v2 / v3 (Dense or MoE) and load with default `50%` headroom
+    /// (`<= 50%` active VRAM).
     pub fn load(model_dir: &Path, prefer_sim: bool, max_seq_len: usize) -> Result<Self, String> {
-        Self::load_with_headroom(model_dir, prefer_sim, max_seq_len, MIN_VRAM_HEADROOM_PCT)
+        Self::load_with_headroom(model_dir, prefer_sim, max_seq_len, DEFAULT_VRAM_HEADROOM_PCT)
     }
 
     /// Load with explicit proportional `--vram-headroom-pct` floor (`>= 12.0`).
@@ -3760,6 +3797,16 @@ impl UnifiedComposableEngine {
         match &self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.vram_headroom_pct(),
             _ => self.vram_headroom_pct,
+        }
+    }
+
+    /// Install an optional compact `16 B` GPU sampler provider on the active heterogeneous engine.
+    pub fn set_compact_sampler_provider(
+        &mut self,
+        provider: Option<Box<dyn CompactGpuSamplerProvider>>,
+    ) {
+        if let UnifiedEngineCore::HeterogeneousGpu(eng) = &mut self.core {
+            eng.set_compact_sampler_provider(provider);
         }
     }
 

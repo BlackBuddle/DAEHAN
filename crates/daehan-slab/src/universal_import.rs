@@ -17,7 +17,7 @@ use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use daehan_contract::{
-    compute_hot_gpu_upload_end, compute_hot_tensor_payload_crc32c, crc32c_update,
+    compute_hot_gpu_upload_end, compute_hot_tensor_payload_crc32c, crc32c, crc32c_update,
     encode_ple_shard_table, finalize_ple_sector, validate_hot_weights_metadata, AttentionKind,
     ChatTemplateKind, FfnKind, HotTensorDescriptor, HotTensorDtype, HotTensorDtypeV3,
     HotTensorRole, HotTensorRoleExt, HotTensorRoleV3, HotWeightsHeader, ModelArchSpec,
@@ -29,8 +29,8 @@ use daehan_contract::{
     QUANT_FORMAT_Q4_K_4_50B, QUANT_FORMAT_VQ_1_65B, Q4_SUPERBLOCK_WEIGHTS,
 };
 use daehan_core::{
-    f32_to_bf16_le, json_escape_str, parse_json, quantize_row_symmetric_i8, JsonValue,
-    Nf4G32Quantizer,
+    f32_to_bf16_le, f64_to_f16_clamped_bits, json_escape_str, parse_json,
+    quantize_row_symmetric_i8, JsonValue, Nf4G32Quantizer,
 };
 
 use crate::checkpoint_stream::{
@@ -732,6 +732,54 @@ impl HotV3FileWriter {
         Ok(())
     }
 
+    fn write_f16_from_f32(
+        &mut self,
+        layer_idx: u16,
+        role: HotTensorRoleV3,
+        expert_id: u32,
+        rows: u32,
+        cols: u32,
+        values: &[f32],
+    ) -> Result<(), String> {
+        let expected = (rows as usize)
+            .checked_mul(cols as usize)
+            .ok_or_else(|| "F16 tensor size overflow".to_owned())?;
+        if values.len() != expected {
+            return Err(format!(
+                "F16 tensor len {} != {}x{}",
+                values.len(),
+                rows,
+                cols
+            ));
+        }
+        let data_offset = self.pad_to_align()?;
+        let mut raw = Vec::with_capacity(expected * 2);
+        for &v in values {
+            let bits = f64_to_f16_clamped_bits(f64::from(v));
+            raw.extend_from_slice(&bits.to_le_bytes());
+        }
+        let crc = crc32c(&raw);
+        let data_len = raw.len() as u64;
+        self.file
+            .write_all(&raw)
+            .map_err(|e| format!("failed to write F16 weights: {e}"))?;
+        self.cursor += data_len;
+        self.descriptors.push(HotTensorDescriptor::new_v3_w4(
+            layer_idx,
+            role.as_u16(),
+            HotTensorDtypeV3::F16,
+            expert_id,
+            rows,
+            cols,
+            data_offset,
+            data_len,
+            0,
+            0,
+            crc,
+        ));
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn write_matrix_from_f32(
         &mut self,
@@ -747,6 +795,9 @@ impl HotV3FileWriter {
             p.resolve_v3_role(layer_idx, self.num_layers, role, rows, cols)
         });
         if let Some(q) = resolved {
+            if q == WeightQuantKind::F16 {
+                return self.write_f16_from_f32(layer_idx, role, expert_id, rows, cols, values);
+            }
             if q.is_unified_4bit()
                 && (cols as usize) >= Q4_SUPERBLOCK_WEIGHTS
                 && (cols as usize) % Q4_SUPERBLOCK_WEIGHTS == 0
@@ -847,6 +898,14 @@ impl HotV3FileWriter {
             p.resolve_v3_role(layer_idx, self.num_layers, role, rows, cols)
         });
         if let Some(q) = resolved {
+            if q == WeightQuantKind::F16 {
+                let elems = (rows as usize)
+                    .checked_mul(cols as usize)
+                    .ok_or_else(|| "F16 tensor size overflow".to_owned())?;
+                let mut f32_buf = vec![0.0f32; elems];
+                streamer.read_tensor_f32(tensor_name, &mut f32_buf)?;
+                return self.write_f16_from_f32(layer_idx, role, expert_id, rows, cols, &f32_buf);
+            }
             if q.is_unified_4bit()
                 && (cols as usize) >= Q4_SUPERBLOCK_WEIGHTS
                 && (cols as usize) % Q4_SUPERBLOCK_WEIGHTS == 0
@@ -2174,15 +2233,28 @@ pub fn import_huggingface_model(
                     ],
                 )
                 .ok_or_else(|| format!("Mixtral layer {l} missing router gate weight"))?;
-                writer.stream_i8_rowscale_from_safetensors(
-                    &streamer,
-                    &router_name,
-                    l,
-                    HotTensorRoleV3::Base(HotTensorRole::MoeRouterGate),
-                    0,
-                    u32::from(experts_per_layer),
-                    hidden_dim,
-                )?;
+                if matches!(effective_trunk_quant, Some(TrunkQuantPolicy::MixedQ1Protected)) {
+                    writer.stream_matrix_from_safetensors(
+                        &streamer,
+                        &router_name,
+                        l,
+                        HotTensorRoleV3::Base(HotTensorRole::MoeRouterGate),
+                        0,
+                        u32::from(experts_per_layer),
+                        hidden_dim,
+                        effective_trunk_quant,
+                    )?;
+                } else {
+                    writer.stream_i8_rowscale_from_safetensors(
+                        &streamer,
+                        &router_name,
+                        l,
+                        HotTensorRoleV3::Base(HotTensorRole::MoeRouterGate),
+                        0,
+                        u32::from(experts_per_layer),
+                        hidden_dim,
+                    )?;
+                }
 
                 let mut layer_exps = Vec::with_capacity(experts_per_layer as usize);
                 for e in 0..experts_per_layer {
@@ -3181,7 +3253,18 @@ pub fn import_huggingface_model(
 
                 // MoE router + optional shared expert (+ scalar sigmoid gate) + streaming DHSLAB02 experts.
                 let router_name = format!("{lp}.mlp.gate.weight");
-                if use_fast_gpu_quant {
+                if matches!(effective_trunk_quant, Some(TrunkQuantPolicy::MixedQ1Protected)) {
+                    writer.stream_matrix_from_safetensors(
+                        &streamer,
+                        &router_name,
+                        l,
+                        HotTensorRoleV3::Base(HotTensorRole::MoeRouterGate),
+                        0,
+                        u32::from(experts_per_layer),
+                        hidden_dim,
+                        effective_trunk_quant,
+                    )?;
+                } else if use_fast_gpu_quant {
                     let mut r_f32 = vec![0.0f32; usize::from(experts_per_layer) * h_usize];
                     streamer.read_tensor_f32(&router_name, &mut r_f32)?;
                     writer.write_f32_tensor(

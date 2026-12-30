@@ -26,8 +26,11 @@ use crate::checkpoint_stream::{
     eval_cold_expert_vq_ffn_slice_multi_token, eval_cold_vq165_rows_range,
     eval_cold_vq165_rows_range_multi_token,
 };
-use crate::simd_avx2::{SimdLutBackend, Vq165LutDispatcher};
-use crate::simd_avx512::gemm_i8_multi_token_f32_fast;
+use crate::simd_avx2::{prefetch_slice_l3 as prefetch_slice_l3_avx2, SimdLutBackend, Vq165LutDispatcher};
+use crate::simd_avx512::{
+    gemm_i8_multi_token_f32_fast, host_supports_avx512_vbmi_vnni,
+    prefetch_slice_l3 as prefetch_slice_l3_avx512,
+};
 use crate::simd_q4::{
     decode_cold_expert_q4_header, eval_cold_expert_q4_ffn_slice,
     eval_cold_expert_q4_ffn_slice_multi_token, eval_cold_expert_q4_ffn_slice_q8_sb_multi_token,
@@ -592,14 +595,41 @@ impl ColdI8ExpertMmapStore {
 
 /// Maximum number of cold experts dispatched in a single parallel worker-pool batch.
 pub const MAX_COLD_POOL_BATCH: usize = 24;
-/// Maximum speculative verification batch width (`M in 1..=4`) supported by union-expert cold sweeps.
+/// Maximum speculative verification batch width (`M in 1..=4`) per inner SIMD tile.
 pub const MAX_SPEC_BATCH_TOKENS: usize = 4;
+/// Extended speculative verification batch width (`M in 1..=12`, tiled in `<= 4`-token passes).
+pub const MAX_SPEC_BATCH_TOKENS_EXTENDED: usize = 12;
+/// CPU PSI `some` percentage threshold (`>= 20%`) triggering spin-wait yield backoff.
+pub const CPU_PSI_SPIN_YIELD_THRESHOLD_PCT: f64 = 20.0;
 /// Maximum unique cold experts deduplicated across a single `M=1..4` speculative layer (`4 * Top-8 = 32`).
 const MAX_UNION_EXPERTS: usize = 32;
 
 const EPOCH_MASK_48: u64 = 0x0000_FFFF_FFFF_FFFF;
 const WORKER_SPIN_BUDGET: u32 = 32_768;
 const CALLER_SPIN_BUDGET: u32 = 16_384;
+const WORKER_PSI_YIELD_SPIN_BUDGET: u32 = 64;
+const CALLER_PSI_YIELD_SPIN_BUDGET: u32 = 64;
+
+/// Compute default `ColdExpertWorkerPool` thread count capped to `max(1, physical_cores - 2)`
+/// so OS / desktop foreground apps retain at least 2 physical cores.
+#[must_use]
+pub const fn default_cold_pool_workers_for_logical_cpus(logical_cpus: usize) -> usize {
+    let physical_cores = if logical_cpus >= 4 {
+        logical_cpus / 2
+    } else if logical_cpus == 0 {
+        1
+    } else {
+        logical_cpus
+    };
+    let reserved = physical_cores.saturating_sub(2);
+    if reserved < 1 {
+        1
+    } else if reserved > 8 {
+        8
+    } else {
+        reserved
+    }
+}
 
 #[inline]
 const fn weakest_simd_backend(a: SimdLutBackend, b: SimdLutBackend) -> SimdLutBackend {
@@ -785,6 +815,11 @@ struct ColdPoolShared {
     sleeping_workers: AtomicUsize,
     /// Whether the caller thread is parked (or about to park) on `done_cv`.
     caller_parked: AtomicBool,
+    /// When `true` (`CPU PSI >= 20%` or non-finite), spin loops call `thread::yield_now()`
+    /// and shorten spin budgets so foreground tasks are never starved.
+    psi_yield_spin: AtomicBool,
+    /// Monotonic counter of spin-yield invocations executed under `CPU PSI >= 20%`.
+    psi_spin_yield_events: AtomicU64,
     /// Disjoint per-slot scratch storage (`len == MAX_COLD_POOL_BATCH`).
     slots: Vec<Mutex<ColdSlotScratch>>,
     wake_mu: Mutex<WakeState>,
@@ -1675,7 +1710,13 @@ fn worker_loop(shared: Arc<ColdPoolShared>, worker_idx: usize, expected_workers:
         let mut spun_epoch: Option<u64> = None;
 
         if signaled_ready && shared.active_turns.load(Ordering::Acquire) > 0 {
-            for _ in 0..WORKER_SPIN_BUDGET {
+            let yield_mode = shared.psi_yield_spin.load(Ordering::Acquire);
+            let spin_limit = if yield_mode {
+                WORKER_PSI_YIELD_SPIN_BUDGET
+            } else {
+                WORKER_SPIN_BUDGET
+            };
+            for _ in 0..spin_limit {
                 if shared.atomic_shutdown.load(Ordering::Acquire) {
                     return;
                 }
@@ -1688,7 +1729,12 @@ fn worker_loop(shared: Arc<ColdPoolShared>, worker_idx: usize, expected_workers:
                 if shared.active_turns.load(Ordering::Acquire) == 0 {
                     break;
                 }
-                core::hint::spin_loop();
+                if yield_mode || shared.psi_yield_spin.load(Ordering::Relaxed) {
+                    shared.psi_spin_yield_events.fetch_add(1, Ordering::Relaxed);
+                    thread::yield_now();
+                } else {
+                    core::hint::spin_loop();
+                }
             }
         }
 
@@ -1785,7 +1831,7 @@ impl ColdExpertWorkerPool {
 
         let raw_workers = if requested_workers == 0 {
             thread::available_parallelism()
-                .map(|n| (n.get() / 2).clamp(1, 8))
+                .map(|n| default_cold_pool_workers_for_logical_cpus(n.get()))
                 .unwrap_or(1)
         } else {
             requested_workers
@@ -1844,6 +1890,8 @@ impl ColdExpertWorkerPool {
             atomic_shutdown: AtomicBool::new(false),
             sleeping_workers: AtomicUsize::new(0),
             caller_parked: AtomicBool::new(false),
+            psi_yield_spin: AtomicBool::new(false),
+            psi_spin_yield_events: AtomicU64::new(0),
             slots,
             wake_mu: Mutex::new(WakeState {
                 job_epoch: 0,
@@ -1927,6 +1975,68 @@ impl ColdExpertWorkerPool {
         self.num_workers
     }
 
+    /// Update the live CPU PSI `some` percentage (`>= 20.0%` or non-finite enables spin-wait
+    /// yielding via `std::thread::yield_now()` fail-closed).
+    pub fn set_cpu_psi_pct(&self, cpu_some_pct: f64) {
+        let should_yield =
+            !cpu_some_pct.is_finite() || cpu_some_pct >= CPU_PSI_SPIN_YIELD_THRESHOLD_PCT;
+        self.set_psi_yield_spin(should_yield);
+    }
+
+    /// Explicitly toggle PSI spin-wait yield mode.
+    pub fn set_psi_yield_spin(&self, yield_spin: bool) {
+        self.shared
+            .psi_yield_spin
+            .store(yield_spin, Ordering::Release);
+    }
+
+    /// True iff `CPU PSI >= 20%` spin-wait yield guard is currently active.
+    #[must_use]
+    pub fn is_psi_yield_spin(&self) -> bool {
+        self.shared.psi_yield_spin.load(Ordering::Acquire)
+    }
+
+    /// Cumulative spin-yield invocations executed while `CPU PSI >= 20%`.
+    #[must_use]
+    pub fn psi_spin_yield_events(&self) -> u64 {
+        self.shared.psi_spin_yield_events.load(Ordering::Relaxed)
+    }
+
+    /// Prefetch next-layer (`next_layer_idx`) cold expert weight prefixes into CPU L3 cache
+    /// (`_MM_HINT_T2`) using quarantined safe wrappers (`0 B` heap alloc).
+    ///
+    /// Returns the number of expert slices prefetched.
+    pub fn prefetch_next_layer_cold_experts_l3(
+        &self,
+        next_layer_idx: usize,
+        expert_ids: &[u32],
+        max_bytes_per_expert: usize,
+    ) -> usize {
+        if expert_ids.is_empty() || max_bytes_per_expert == 0 {
+            return 0;
+        }
+        let Ok(reader) = self.shared.slab_store.acquire_reader() else {
+            return 0;
+        };
+        let Some(slab_gen) = reader.generation() else {
+            return 0;
+        };
+        let use_avx512 = host_supports_avx512_vbmi_vnni();
+        let mut prefetched = 0usize;
+        for &eid in expert_ids {
+            if let Some((_sub, cold_slice)) = slab_gen.layer_expert_slice(next_layer_idx, eid) {
+                let prefix_len = cold_slice.len().min(max_bytes_per_expert);
+                if use_avx512 {
+                    prefetch_slice_l3_avx512(&cold_slice[..prefix_len]);
+                } else {
+                    prefetch_slice_l3_avx2(&cold_slice[..prefix_len]);
+                }
+                prefetched += 1;
+            }
+        }
+        prefetched
+    }
+
     /// Enter active-turn zero-futex atomic spin mode for background workers.
     ///
     /// While any returned [`ColdTurnSpinGuard`] is live, workers spin on `atomic_job_epoch`
@@ -1960,11 +2070,24 @@ impl ColdExpertWorkerPool {
         execute_claimed_slots(&self.shared, next_epoch);
 
         if self.shared.remaining_slots.load(Ordering::Acquire) != 0 {
-            for _ in 0..CALLER_SPIN_BUDGET {
+            let yield_mode = self.is_psi_yield_spin();
+            let spin_limit = if yield_mode {
+                CALLER_PSI_YIELD_SPIN_BUDGET
+            } else {
+                CALLER_SPIN_BUDGET
+            };
+            for _ in 0..spin_limit {
                 if self.shared.remaining_slots.load(Ordering::Acquire) == 0 {
                     break;
                 }
-                core::hint::spin_loop();
+                if yield_mode || self.shared.psi_yield_spin.load(Ordering::Relaxed) {
+                    self.shared
+                        .psi_spin_yield_events
+                        .fetch_add(1, Ordering::Relaxed);
+                    thread::yield_now();
+                } else {
+                    core::hint::spin_loop();
+                }
             }
         }
 
@@ -2665,6 +2788,11 @@ impl ColdExpertWorkerPool {
         per_token_act_scale: &[f32],
         out_q24_40_per_token: &mut [&mut [i64]],
     ) -> Result<(Option<SimdLutBackend>, usize, usize), String> {
+        if m_width == 0 || m_width > MAX_SPEC_BATCH_TOKENS_EXTENDED {
+            return Err(format!(
+                "invalid m_width={m_width} (expected 1..={MAX_SPEC_BATCH_TOKENS_EXTENDED})"
+            ));
+        }
         let mut dispatch = self
             .dispatch_state
             .lock()
@@ -2675,18 +2803,50 @@ impl ColdExpertWorkerPool {
             ref mut stripe_up,
             ..
         } = *dispatch;
-        self.eval_layer_cold_experts_union_batch_q24_40_inner(
-            epoch,
-            stripe_gate,
-            stripe_up,
-            layer_idx,
-            m_width,
-            per_token_cold,
-            per_token_act_i8,
-            per_token_act_scale,
-            None,
-            out_q24_40_per_token,
-        )
+        if m_width <= MAX_SPEC_BATCH_TOKENS {
+            return self.eval_layer_cold_experts_union_batch_q24_40_inner(
+                epoch,
+                stripe_gate,
+                stripe_up,
+                layer_idx,
+                m_width,
+                per_token_cold,
+                per_token_act_i8,
+                per_token_act_scale,
+                None,
+                out_q24_40_per_token,
+            );
+        }
+        let mut merged_simd: Option<SimdLutBackend> = None;
+        let mut total_unique = 0usize;
+        let mut total_clamps = 0usize;
+        let mut start = 0usize;
+        while start < m_width {
+            let tile = (m_width - start).min(MAX_SPEC_BATCH_TOKENS);
+            let end = start + tile;
+            let (simd, uniq, clamps) = self.eval_layer_cold_experts_union_batch_q24_40_inner(
+                epoch,
+                stripe_gate,
+                stripe_up,
+                layer_idx,
+                tile,
+                &per_token_cold[start..end],
+                &per_token_act_i8[start..end],
+                &per_token_act_scale[start..end],
+                None,
+                &mut out_q24_40_per_token[start..end],
+            )?;
+            if let Some(s) = simd {
+                merged_simd = Some(match merged_simd {
+                    Some(prev) => weakest_simd_backend(prev, s),
+                    None => s,
+                });
+            }
+            total_unique = total_unique.saturating_add(uniq);
+            total_clamps = total_clamps.saturating_add(clamps);
+            start = end;
+        }
+        Ok((merged_simd, total_unique, total_clamps))
     }
 
     /// Zero-allocation union-batch `Q24.40` cold expert evaluator accepting raw `f32` `post_norm`
@@ -2702,9 +2862,9 @@ impl ColdExpertWorkerPool {
         per_token_post_norm_f32: &[&[f32]],
         out_q24_40_per_token: &mut [&mut [i64]],
     ) -> Result<(Option<SimdLutBackend>, usize, usize), String> {
-        if m_width == 0 || m_width > MAX_SPEC_BATCH_TOKENS {
+        if m_width == 0 || m_width > MAX_SPEC_BATCH_TOKENS_EXTENDED {
             return Err(format!(
-                "invalid m_width={m_width} (expected 1..={MAX_SPEC_BATCH_TOKENS})"
+                "invalid m_width={m_width} (expected 1..={MAX_SPEC_BATCH_TOKENS_EXTENDED})"
             ));
         }
         if per_token_post_norm_f32.len() < m_width {
@@ -2737,38 +2897,49 @@ impl ColdExpertWorkerPool {
             && self.shared.intermediate_dim % Q4_SUPERBLOCK_WEIGHTS == 0
             && !caller_act_q8[0].is_empty();
         let h_blocks = hidden_dim / Q4_SUPERBLOCK_WEIGHTS;
-        for m in 0..m_width {
-            caller_act_scale[m] = quantize_row_symmetric_i8(
-                &per_token_post_norm_f32[m][..hidden_dim],
-                &mut caller_act_i8[m][..hidden_dim],
-            );
-            if use_q8 {
-                quantize_f32_slice_to_q8_sb_into(
-                    &per_token_post_norm_f32[m][..hidden_dim],
-                    &mut caller_act_q8[m][..h_blocks],
-                )?;
+
+        let mut merged_simd: Option<SimdLutBackend> = None;
+        let mut total_unique = 0usize;
+        let mut total_clamps = 0usize;
+        let mut start = 0usize;
+        while start < m_width {
+            let tile = (m_width - start).min(MAX_SPEC_BATCH_TOKENS);
+            let end = start + tile;
+            for local_m in 0..tile {
+                let src = &per_token_post_norm_f32[start + local_m][..hidden_dim];
+                caller_act_scale[local_m] =
+                    quantize_row_symmetric_i8(src, &mut caller_act_i8[local_m][..hidden_dim]);
+                if use_q8 {
+                    quantize_f32_slice_to_q8_sb_into(src, &mut caller_act_q8[local_m][..h_blocks])?;
+                }
             }
+            let act_i8_refs: [&[i8]; MAX_SPEC_BATCH_TOKENS] =
+                core::array::from_fn(|m| &caller_act_i8[m][..hidden_dim]);
+            let act_q8_refs: [&[Q8SuperBlock256]; MAX_SPEC_BATCH_TOKENS] =
+                core::array::from_fn(|m| caller_act_q8[m].as_slice());
+            let (simd, uniq, clamps) = self.eval_layer_cold_experts_union_batch_q24_40_inner(
+                epoch,
+                stripe_gate,
+                stripe_up,
+                layer_idx,
+                tile,
+                &per_token_cold[start..end],
+                &act_i8_refs[..tile],
+                &caller_act_scale[..tile],
+                if use_q8 { Some(&act_q8_refs[..tile]) } else { None },
+                &mut out_q24_40_per_token[start..end],
+            )?;
+            if let Some(s) = simd {
+                merged_simd = Some(match merged_simd {
+                    Some(prev) => weakest_simd_backend(prev, s),
+                    None => s,
+                });
+            }
+            total_unique = total_unique.saturating_add(uniq);
+            total_clamps = total_clamps.saturating_add(clamps);
+            start = end;
         }
-        let act_i8_refs: [&[i8]; MAX_SPEC_BATCH_TOKENS] =
-            core::array::from_fn(|m| &caller_act_i8[m][..hidden_dim]);
-        let act_q8_refs: [&[Q8SuperBlock256]; MAX_SPEC_BATCH_TOKENS] =
-            core::array::from_fn(|m| caller_act_q8[m].as_slice());
-        self.eval_layer_cold_experts_union_batch_q24_40_inner(
-            epoch,
-            stripe_gate,
-            stripe_up,
-            layer_idx,
-            m_width,
-            per_token_cold,
-            &act_i8_refs[..m_width],
-            &caller_act_scale[..m_width],
-            if use_q8 {
-                Some(&act_q8_refs[..m_width])
-            } else {
-                None
-            },
-            out_q24_40_per_token,
-        )
+        Ok((merged_simd, total_unique, total_clamps))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3201,7 +3372,7 @@ mod tests {
         assert!(ColdExpertWorkerPool::new(Arc::clone(&store), TEST_HIDDEN, 0, 2).is_err());
 
         let expected_default = thread::available_parallelism()
-            .map(|n| (n.get() / 2).clamp(1, 8))
+            .map(|n| default_cold_pool_workers_for_logical_cpus(n.get()))
             .unwrap_or(1);
         let pool_default =
             ColdExpertWorkerPool::new(Arc::clone(&store), TEST_HIDDEN, TEST_INTERMEDIATE, 0)

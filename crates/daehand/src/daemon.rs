@@ -35,7 +35,8 @@ use daehan_core::{
     endocrine_controller_step, evaluate_motor_reflex_step, json_escape_str, parse_json,
     parse_structured_tool_calls_with_policy, split_thinking_and_content, BackendFinishReason,
     BackendToolCall, BackendToolDef, BackgroundReclaimPolicy, JsonValue, LyapunovDeficitQueues,
-    ReclaimSignals, RgbImage, ToolChoicePolicy, MAX_VRAM_HEADROOM_PCT, MIN_VRAM_HEADROOM_PCT,
+    ReclaimSignals, RgbImage, ToolChoicePolicy, DEFAULT_VRAM_HEADROOM_PCT, MAX_VRAM_HEADROOM_PCT,
+    MIN_VRAM_HEADROOM_PCT,
 };
 use daehan_gate::{
     parse_safe_exec_request, sd_notify_state, to_hex, ActionPacket, ActionTier, FileMutationOp,
@@ -103,7 +104,7 @@ impl Default for ResidentDaemonConfig {
             scanout_active: true,
             num_slots: DEFAULT_SHARED_RING_SLOTS,
             max_requests: None,
-            vram_headroom_pct: MIN_VRAM_HEADROOM_PCT,
+            vram_headroom_pct: DEFAULT_VRAM_HEADROOM_PCT,
             idle_reclaim_secs: 180,
             lm_head_lora_path: None,
             kv_quant_mode: KvQuantMode::RhtInt8,

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // Required Notice: Copyright (c) 2026 BlackBuddle (https://github.com/BlackBuddle/DAEHAN)
-//! Pure zero-I/O `T >= 0` exact Leviathan-Chen speculative sampling, v3.5 online cost-ratio
-//! EMA speculation width gate (`M in {1, 2, 4}`, zero hardcoded ms constants), and
+//! Pure zero-I/O `T >= 0` exact Leviathan-Chen speculative sampling, v3.7 online cost-ratio
+//! EMA speculation width gate (`M in {1, 2, 4, 8, 12}`, zero hardcoded ms constants), and
 //! `PromptLookup` -> `1L MTP` -> peak-prob `SAM` draft cascade (`#![forbid(unsafe_code)]`).
 
 use daehan_contract::SpecWidthBucket;
@@ -19,8 +19,8 @@ pub use crate::speculation_sampling::{
 pub const DEFAULT_MTP_DEPTH_DECAY_GAMMA: f32 = 0.78;
 /// Default deterministic `SAM` depth-decay factor (`0.82^j`).
 pub const DEFAULT_SAM_DEPTH_DECAY_GAMMA: f32 = 0.82;
-/// Maximum supported batched verification width (`M in 1..=4`).
-pub const MAX_SPECULATIVE_VERIFY_WIDTH: usize = 4;
+/// Maximum supported batched verification width (`M in 1..=12`).
+pub const MAX_SPECULATIVE_VERIFY_WIDTH: usize = 12;
 /// Minimum target peak probability required to enable `0-MiB` `SAM` point-mass drafting at `T > 0`.
 pub const DEFAULT_SAM_T_GT_0_MIN_PEAK_PROB: f32 = 0.45;
 /// Online cost-ratio EMA prior retention weight (`0.8 * old + 0.2 * new`).
@@ -34,9 +34,7 @@ pub const SPEC_MIN_ROUND_MS: f64 = 1e-3;
 /// Consecutive zero-accept rounds triggering immediate fail-closed clamp to `M1`.
 pub const SPEC_ZERO_ACCEPT_STREAK_LIMIT: u32 = 2;
 
-/// Legacy v3.4 sequential `Gated DeltaNet` `S`-state cost constant retained only for
-/// backward-compatible legacy module imports. v3.5 runtime gating uses [`OnlineCostRatioSpecGate`]
-/// with zero hardcoded latency constants.
+/// Legacy v3.4 sequential `Gated DeltaNet` `S`-state cost constant (unused by v3.5+ runtime).
 #[deprecated(note = "v3.5 uses OnlineCostRatioSpecGate with zero hardcoded ms constants")]
 pub const DELTANET_SEQUENTIAL_S_STATE_COST_MS: f64 = 0.32;
 
@@ -94,16 +92,12 @@ impl SpeculationConfig {
     }
 }
 
-/// v3.5 online cost-ratio EMA speculation width controller (`M in {1, 2, 4}`, `0` hardcoded ms).
-///
-/// Tracks per-bucket measured throughput `accepted_tokens / round_ms` via
-/// `ema[b] = 0.8 * old + 0.2 * rate`, picks `argmax` across `{M1, M2, M4}`, probes one unselected
-/// bucket every `32` rounds (`EXPLORE_INTERVAL_ROUNDS`), and clamps fail-closed to `M1` on
-/// non-finite/non-positive `round_ms` or consecutive zero-accept streaks.
+/// v3.7 online cost-ratio EMA speculation width controller (`M in {1, 2, 4, 8, 12}`, `0` hardcoded ms).
 #[derive(Debug, Clone, PartialEq)]
 pub struct OnlineCostRatioSpecGate {
-    ema_tok_per_ms: [f64; 3],
-    counts: [u64; 3],
+    ema_tok_per_ms: [f64; SpecWidthBucket::NUM_BUCKETS],
+    counts: [u64; SpecWidthBucket::NUM_BUCKETS],
+    max_batch_m: usize,
     rounds_since_explore: u32,
     explore_cursor: usize,
     consec_zero_accept: u32,
@@ -117,12 +111,26 @@ impl Default for OnlineCostRatioSpecGate {
 }
 
 impl OnlineCostRatioSpecGate {
-    /// Create a fresh zero-prior online EMA speculation gate.
+    /// Create a fresh zero-prior online EMA speculation gate covering all buckets `{M1, M2, M4, M8, M12}`.
     #[must_use]
     pub const fn new() -> Self {
+        Self::with_max_batch_m(MAX_SPECULATIVE_VERIFY_WIDTH)
+    }
+
+    /// Create a fresh online EMA speculation gate capped to runtime `max_batch_m` (`1..=12`).
+    #[must_use]
+    pub const fn with_max_batch_m(max_batch_m: usize) -> Self {
+        let clamped = if max_batch_m == 0 {
+            1
+        } else if max_batch_m > MAX_SPECULATIVE_VERIFY_WIDTH {
+            MAX_SPECULATIVE_VERIFY_WIDTH
+        } else {
+            max_batch_m
+        };
         Self {
-            ema_tok_per_ms: [0.0; 3],
-            counts: [0; 3],
+            ema_tok_per_ms: [0.0; SpecWidthBucket::NUM_BUCKETS],
+            counts: [0; SpecWidthBucket::NUM_BUCKETS],
+            max_batch_m: clamped,
             rounds_since_explore: 0,
             explore_cursor: 0,
             consec_zero_accept: 0,
@@ -130,23 +138,43 @@ impl OnlineCostRatioSpecGate {
         }
     }
 
-    /// Reset all bucket statistics and fail-closed latches.
-    #[inline]
-    pub fn reset(&mut self) {
-        *self = Self::new();
-    }
-
-    /// Current per-bucket throughput EMA (`tokens / ms`) indexed by `SpecWidthBucket::as_index`.
+    /// Configured runtime `max_batch_m` ceiling (`1..=12`).
     #[inline]
     #[must_use]
-    pub const fn ema_tok_per_ms(&self) -> [f64; 3] {
+    pub const fn max_batch_m(&self) -> usize {
+        self.max_batch_m
+    }
+
+    /// Update the runtime `max_batch_m` ceiling (clamped to `1..=12`).
+    #[inline]
+    pub fn set_max_batch_m(&mut self, max_batch_m: usize) {
+        self.max_batch_m = max_batch_m.clamp(1, MAX_SPECULATIVE_VERIFY_WIDTH);
+    }
+
+    /// Number of active buckets under the current `max_batch_m` ceiling (`1..=5`).
+    #[inline]
+    #[must_use]
+    pub const fn active_bucket_count(&self) -> usize {
+        SpecWidthBucket::active_count_for_max_width(self.max_batch_m)
+    }
+
+    /// Reset all bucket statistics and fail-closed latches while preserving `max_batch_m`.
+    #[inline]
+    pub fn reset(&mut self) {
+        *self = Self::with_max_batch_m(self.max_batch_m);
+    }
+
+    /// Current per-bucket throughput EMA (`tokens / ms`) indexed by `[M1, M2, M4, M8, M12]`.
+    #[inline]
+    #[must_use]
+    pub const fn ema_tok_per_ms(&self) -> [f64; SpecWidthBucket::NUM_BUCKETS] {
         self.ema_tok_per_ms
     }
 
-    /// Observation counts per bucket (`[M1, M2, M4]`).
+    /// Observation counts per bucket (`[M1, M2, M4, M8, M12]`).
     #[inline]
     #[must_use]
-    pub const fn bucket_counts(&self) -> [u64; 3] {
+    pub const fn bucket_counts(&self) -> [u64; SpecWidthBucket::NUM_BUCKETS] {
         self.counts
     }
 
@@ -164,13 +192,14 @@ impl OnlineCostRatioSpecGate {
         self.consec_zero_accept
     }
 
-    /// Pure `argmax` bucket across `{M1, M2, M4}` (ties break toward smaller `M`).
+    /// Pure `argmax` bucket across active buckets `<= eff_max_m` (ties break toward smaller `M`).
     #[inline]
     #[must_use]
-    pub fn best_bucket(&self) -> SpecWidthBucket {
+    pub fn best_bucket_capped(&self, max_batch_m: usize) -> SpecWidthBucket {
+        let active = SpecWidthBucket::active_count_for_max_width(self.max_batch_m.min(max_batch_m));
         let mut best_idx = 0usize;
         let mut best_val = self.ema_tok_per_ms[0];
-        for i in 1..3 {
+        for i in 1..active {
             let v = self.ema_tok_per_ms[i];
             if v.is_finite() && (!best_val.is_finite() || v > best_val) {
                 best_val = v;
@@ -180,29 +209,40 @@ impl OnlineCostRatioSpecGate {
         SpecWidthBucket::from_index(best_idx)
     }
 
-    /// Select the next verification width bucket (`M1`, `M2`, or `M4`).
+    /// Pure `argmax` bucket across all configured active buckets (ties break toward smaller `M`).
+    #[inline]
     #[must_use]
-    pub fn select_bucket(&mut self) -> SpecWidthBucket {
+    pub fn best_bucket(&self) -> SpecWidthBucket {
+        self.best_bucket_capped(self.max_batch_m)
+    }
+
+    /// Select the next verification width bucket capped to runtime `max_batch_m` (`1..=12`).
+    #[must_use]
+    pub fn select_bucket_capped(&mut self, max_batch_m: usize) -> SpecWidthBucket {
         if self.is_fail_closed() {
             return SpecWidthBucket::M1;
         }
-        for idx in 0..3 {
+        let active = SpecWidthBucket::active_count_for_max_width(self.max_batch_m.min(max_batch_m));
+        if active <= 1 {
+            return SpecWidthBucket::M1;
+        }
+        for idx in 0..active {
             if self.counts[idx] == 0 {
                 return SpecWidthBucket::from_index(idx);
             }
         }
-        let best_idx = self.best_bucket().as_index();
+        let best_idx = self.best_bucket_capped(max_batch_m).as_index();
         if self.rounds_since_explore >= EXPLORE_INTERVAL_ROUNDS {
             self.rounds_since_explore = 0;
-            let mut neighbors = [0usize; 2];
+            let mut neighbors = [0usize; SpecWidthBucket::NUM_BUCKETS - 1];
             let mut n_idx = 0usize;
-            for idx in 0..3 {
+            for idx in 0..active {
                 if idx != best_idx {
                     neighbors[n_idx] = idx;
                     n_idx += 1;
                 }
             }
-            let probe_idx = neighbors[self.explore_cursor & 1];
+            let probe_idx = neighbors[self.explore_cursor % n_idx];
             self.explore_cursor = self.explore_cursor.wrapping_add(1);
             return SpecWidthBucket::from_index(probe_idx);
         }
@@ -210,9 +250,13 @@ impl OnlineCostRatioSpecGate {
         SpecWidthBucket::from_index(best_idx)
     }
 
-    /// Record a completed verification round's accepted tokens and wall-clock `round_ms`.
-    ///
-    /// Non-finite or non-positive `round_ms` clamps fail-closed to `M1` without poisoning EMAs.
+    /// Select the next verification width bucket across all configured active buckets.
+    #[must_use]
+    pub fn select_bucket(&mut self) -> SpecWidthBucket {
+        self.select_bucket_capped(self.max_batch_m)
+    }
+
+/// Record a completed verification round's accepted tokens and `round_ms` (fail-closed to `M1`).
     pub fn observe(
         &mut self,
         bucket: SpecWidthBucket,
@@ -257,7 +301,7 @@ pub struct DraftProposal {
 }
 
 impl DraftProposal {
-    /// Active proposed draft token slice (`len in 0..=3`).
+    /// Active proposed draft token slice (`len in 0..=11`).
     #[inline]
     #[must_use]
     pub fn as_slice(&self) -> &[u32] {
@@ -265,10 +309,7 @@ impl DraftProposal {
     }
 }
 
-/// Combine v3.5 draft sources in priority order (`0 B` heap allocation):
-/// 1. `PromptLookupRing` `O(1)` suffix match (`n >= 3` first)
-/// 2. Native `1L MTP` drafts
-/// 3. Peak-probability gated `SAM` drafts
+/// Combine v3.5+ draft sources in priority order: `PromptLookup` -> `1L MTP` -> peak-prob `SAM`.
 #[must_use]
 pub fn propose_speculative_drafts(
     bucket: SpecWidthBucket,
@@ -660,8 +701,7 @@ pub fn expected_accepted_tokens_geometric_decay(
     tau_hat
 }
 
-/// Legacy v3.4 sequential `Gated DeltaNet` `S`-state cost helper retained for backward
-/// compatibility with legacy v3.4 estimators; unused by v3.5 [`OnlineCostRatioSpecGate`].
+/// Legacy v3.4 sequential `Gated DeltaNet` `S`-state cost helper (unused by v3.5+ gate).
 #[deprecated(note = "v3.5 uses OnlineCostRatioSpecGate with zero hardcoded ms constants")]
 #[inline]
 #[must_use]
