@@ -1,6 +1,6 @@
 # DAEHAN-Najeon OS Design System (`DESIGN.md`)
 
-> Visual identity, master sculptural emblem, landscape (`16:9`) + portrait (`9:16`) wallpapers, and Ubuntu 24.04.5 LTS / GNOME Shell 46.0 desktop (`theme/`), companion (`desktop/daehan_solace/`), and web showcase (`site/`) specification for **HPE-BrainOS — DAEHAN (대한) v3.6.0**.
+> Visual identity, master sculptural emblem, landscape (`16:9`) + portrait (`9:16`) wallpapers, and Ubuntu 24.04.5 LTS / GNOME Shell 46.0 desktop (`theme/`) & companion (`desktop/daehan_solace/`) specification for **HPE-BrainOS — DAEHAN (대한) v3.6.0**.
 > Direction: **Obsidian Glass & Celadon Najeon (`시안 A`)** — clearcoated black-obsidian glass, iridescent celadon mother-of-pearl S-ribbon, hairline pale gold trim, and satin crimson/indigo Taegeuk dual-core.
 > Pure visual/theme layer only: zero edits to Rust OS runtime crates (`crates/`).
 
@@ -46,7 +46,6 @@
 ### 3.3 FreeDesktop Icon Theme (`theme/icons/Daehan-Najeon/`)
 - `index.theme` (`Inherits=Adwaita,hicolor`), 48 SVGs (`scalable/apps` `>=22`, `scalable/places` `>=8` without squircle baseplate, `scalable/status`, `symbolic/` `>=12`), plus `aliases.tsv` for Ubuntu 24.04 Snap/GNOME mappings.
 
-## 4. Internal Surfaces: `theme/`, `desktop/daehan_solace/`, & `site/`
+## 4. Internal Surfaces: `theme/` & `desktop/daehan_solace/`
 - **`theme/{gtk-4.0,gtk-3.0,gnome-shell,gdm3}`**: Frosted-obsidian elevation (`#0B0E11`/`#10151B`/`#151C24`/`#1B2430`) with `inset 0 1px 0 rgba(230,242,238,0.10)` top rim; `theme/preview/` provides the interactive Ubuntu Desktop & Theme Studio (16:9 / 9:16 / Dual-Monitor switcher, clickable top bar, Quick Settings, toast trigger, Dock, GDM3/Plymouth tabs, GTK4 5-state playground + WCAG readout).
 - **`desktop/daehan_solace/`**: GTK4 (`gtk_window.py` + `widgets.py`) hosts live segmented telemetry gauges & rolling sparklines (VRAM Reserve `>= 12%`, `10 ms` PSI, `32K RHT_INT8` KV Free %, Throughput `tok/s`) and mode/safety pills; isolated GTK3/Cairo worker (`overlay_worker.py` + `overlay_cairo.py`) renders the 60 Hz click-through optical celadon S-arc + crimson/indigo dual-dot rotating reticle, spring-damped ripples, and pointer trail; `desktop/assets/daehan-solace.svg` (`< 12 KB` vector S-ribbon + Taegeuk icon).
-- **`site/`**: Shares identical `bg-0`..`bg-3`, `#3EC9B0`, `#C9B27C`, `#E6F2EE`, `#93A3B1`, `#D64545`/`#2B6CB0` tokens and `branding/png/daehan-logo-512.png` master emblem with zero external CDN dependencies required for core tokens.

@@ -242,7 +242,7 @@ $$
 
 **단계 `④`(폐루프 OS 공존 제어)**: 커널 `/proc/pressure/{cpu,memory}`의 `total=` 카운터를 `10 ms` 간격으로 차분해 전경 부하를 `25.0 ms` 이내에 양보하고, `VirtWayland`/`evdev` 인간 입력 감지 시 `0.190 ms` 만에 GPU 배치를 선점한다. GPU 메모리는 `64 MiB` 탄력 청크 풀로 관리되어 활성 구간 `>= 12%` 여유를 보전하고 유휴 구간에 `66.4%`(`8,150 MiB`, 회수 후 `8.98 GiB`)를 OS에 돌려준다.
 
-**단계 `⑤`(Plane 3 `daehan-gated` 커밋·롤백 게이트)**: `#![forbid(unsafe_code)]`로 컴파일되는 `daehan-gated`(`daehan-sandbox`)는 자유 셸을 완전히 배제하고 폐쇄형 `SafeExecSpec` 열거형(`GitStatus`, `GitDiff`, `DfLocal`, `UnameKernel` 등)만 수락한다. `TaintLattice`가 오염된 Tier 2/3 변경을 차단하면 대역외 `approve.sock`의 일회용 `HMAC-SHA256` 서명을 검증한 뒤 `Landlock` ABI v4–v7 + `openat2(437)`(`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`)로 자식 프로세스를 단일스레드 격리한다. 파일시스템 변이는 5단계(`Prepared -> Snapshotted -> DirFsynced -> Mutating -> Committed`) 2단계 `TxJournal` WAL과 `AbsentCreated` 톰스톤으로 보호되며, `statvfs` 잔여 용량·Inode `>= 10%` 점검과 스냅샷 상한 `32`개(`Pin <= 8`)로 장기 무중단 안정성을 확보한다. 일반 사용자 프로세스는 AI용 `Landlock` 도메인 외부에서 `0%` 정상 상태 오버헤드로 공존한다.
+**단계 `⑤`(Plane 3 `daehan-gated` 커밋·롤백 게이트)**: `#![forbid(unsafe_code)]`로 컴파일되는 `daehan-gated`(`daehan-gate`)는 자유 셸을 완전히 배제하고 폐쇄형 `SafeExecSpec` 열거형(`GitStatus`, `GitDiff`, `DfLocal`, `UnameKernel` 등)만 수락한다. `TaintLattice`가 오염된 Tier 2/3 변경을 차단하면 대역외 `approve.sock`의 일회용 `HMAC-SHA256` 서명을 검증한 뒤 `Landlock` ABI v4–v7 + `openat2(437)`(`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`)로 자식 프로세스를 단일스레드 격리한다. 파일시스템 변이는 5단계(`Prepared -> Snapshotted -> DirFsynced -> Mutating -> Committed`) 2단계 `TxJournal` WAL과 `AbsentCreated` 톰스톤으로 보호되며, `statvfs` 잔여 용량·Inode `>= 10%` 점검과 스냅샷 상한 `32`개(`Pin <= 8`)로 장기 무중단 안정성을 확보한다. 일반 사용자 프로세스는 AI용 `Landlock` 도메인 외부에서 `0%` 정상 상태 오버헤드로 공존한다.
 
 ### D. `⑥` 유휴 수면 통합(`DHSLEEP1`) 및 `7-Crate` 4계층 단방향 DAG
 
@@ -257,7 +257,7 @@ $$
 | **L2** | `daehan-core` | Plane 2 | `No unsafe` | `0` | `RHT_INT8`, `Q24.40`, 온라인 `M∈{1,2,4}`·Ridge `K*`, `16K PromptLookup`, `PSI`, CFG·`TaintLattice` |
 | **L3** | `daehan-slab` | Plane 2 | 유계 `unsafe` | `0` | `2 MB hugetlbfs` Arena, `AVX2 i16` LUT, `ReadOnlyFileMmap` `posix_fadvise`, `SharedSensoryRing` |
 | **L3** | `daehan-cortex-gpu` | Plane 2 | 유계 `unsafe` | `0` | CUDA Driver/PTX `0`-Spill 커널, `27L` ViT, `30L DeltaNet` + `10L GQA`, `64 MiB` 탄력 VRAM, `DHSLEEP1` |
-| **L3** | `daehan-sandbox` | Plane 3 | `No unsafe` | `0` | `Landlock` v4–v7, `openat2`, `approve.sock` `HMAC-SHA256`, 2단계 `TxJournal` WAL (`20.6–31.0 ms`) |
+| **L3** | `daehan-gate` | Plane 3 | `No unsafe` | `0` | `Landlock` v4–v7, `openat2`, `approve.sock` `HMAC-SHA256`, 2단계 `TxJournal` WAL (`20.6–31.0 ms`) |
 | **L4** | `daehand` | Plane 2/3 | `No unsafe` | `0` | 비특권 추론 데몬, `daehan-gated` 게이트, `/run/daehan/ipc.ring` (`0750`), `10 ms PSI`·`evdev` 선점 |
 | **L4** | `daehanctl` | Plane 1 | `No unsafe` | **유일 허용** | `/v1/*`·`MCP` 게이트웨이, `AdmissionControl`, 5-Agent 커넥터, `Solace`/VLM `PNG`/`BMP` 인그레스 |
 

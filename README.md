@@ -161,9 +161,8 @@ bash theme/install.sh --user-only
 # Activate the 9:16 vertical portrait edition directly (1080x1920 / 1440x2560)
 bash theme/install.sh --user-only --portrait
 
-# Inspect interactive visual previews locally in a browser
+# Inspect interactive Theme & Dual-Monitor Studio locally in a browser
 # - Theme & Dual-Monitor Studio: theme/preview/index.html
-# - Architecture & Benchmark Showcase: site/index.html
 ```
 
 ### 4. Local Verification Suite
@@ -192,7 +191,6 @@ DAEHAN/
 ├── desktop/                     # DAEHAN Solace GTK4 telemetry HUD + isolated GTK3/Cairo overlay
 ├── theme/                       # DAEHAN-Najeon GTK4/GTK3/GNOME 46/GDM3/Plymouth + 16:9 & 9:16 wallpapers
 ├── branding/                    # Master sculptural emblem (PNG/SVG), symbolic mark & README banner
-├── site/                        # Interactive v3.6.0 architecture & equal-hardware benchmark showcase
 ├── paper/                       # Technical paper manuscript (paper/DAEHAN_Paper.md)
 ├── docs/                        # Invariant contracts (INVARIANTS.md), architecture & deep design docs
 ├── probes/                      # Kernel Landlock, sensory, motor & first-principles roofline probes
