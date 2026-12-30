@@ -7,7 +7,7 @@
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use daehan_contract::{
     crc32c_update, validate_vision_weights_image, validate_vision_weights_metadata, HotTensorDtype,
@@ -529,13 +529,23 @@ struct VisBlockTensors {
     fc2_b: VisTensorRef,
 }
 
+#[derive(Debug)]
+enum LazyVisionBacking {
+    None,
+    FilePath(PathBuf),
+    Bytes(Vec<u8>),
+}
+
 /// GPU-resident `.daehan-vis` (`DHVIS001`) runtime for native `Qwen/Qwen3.6-35B-A3B` `27L ViT`
 /// + `2x2` `PatchMerger` executing on `HotCortexPort` (`CudaDriverCortex` PTX 7.0 & `SimHotCortex`).
+///
+/// Supports lazy-load / immediate-free (`0 MiB` VRAM on text turns, `0 B` VRAM leak on release).
 #[derive(Debug)]
 pub struct VisionGpuModelRuntime {
     header: VisionWeightsHeader,
     gpu_upload_bytes: usize,
-    weights_buf: DeviceBufferId,
+    weights_buf: Option<DeviceBufferId>,
+    backing: LazyVisionBacking,
     released: bool,
     patch_embed_w: VisTensorRef,
     patch_embed_b: VisTensorRef,
@@ -610,11 +620,12 @@ fn read_f32_vec_from_slice(img: &[u8], tref: VisTensorRef) -> Vec<f32> {
 
 impl VisionGpuModelRuntime {
     fn parse_and_build<F>(
-        cortex: &mut dyn HotCortexPort,
+        cortex: Option<&mut dyn HotCortexPort>,
         header: VisionWeightsHeader,
         descriptors: &[VisionTensorDescriptor],
-        weights_buf: DeviceBufferId,
+        weights_buf: Option<DeviceBufferId>,
         gpu_upload_bytes: usize,
+        backing: LazyVisionBacking,
         mut load_f32_vec: F,
     ) -> Result<Self, CortexError>
     where
@@ -749,12 +760,15 @@ impl VisionGpuModelRuntime {
 
         let pos_embed_f32 = load_f32_vec(pos_emb_ref)?;
 
-        load_builtin_vision_kernels(cortex)?;
+        if let Some(c) = cortex {
+            load_builtin_vision_kernels(c)?;
+        }
 
         Ok(Self {
             header,
             gpu_upload_bytes,
             weights_buf,
+            backing,
             released: false,
             patch_embed_w,
             patch_embed_b: patch_embed_b_ref,
@@ -767,6 +781,67 @@ impl VisionGpuModelRuntime {
             merger_fc2_w,
             merger_fc2_b: merger_fc2_b_ref,
         })
+    }
+
+    /// Construct a lazy-loading vision runtime from a `.daehan-vis` file (`0 B` GPU VRAM allocated
+    /// until [`Self::ensure_loaded`] or [`Self::encode_image_and_unload`] is called on an image turn).
+    pub fn new_lazy_from_file(vis_path: &Path) -> Result<Self, CortexError> {
+        let mut file =
+            File::open(vis_path).map_err(|_| vis_err("failed to open DHVIS001 file"))?;
+        let file_len = file
+            .metadata()
+            .map_err(|_| vis_err("failed to stat DHVIS001 file"))?
+            .len();
+        if file_len < VISION_WEIGHTS_HEADER_SIZE as u64 {
+            return Err(vis_err("DHVIS001 file shorter than 64B header"));
+        }
+        let mut hdr_buf = [0u8; VISION_WEIGHTS_HEADER_SIZE];
+        file.read_exact(&mut hdr_buf)
+            .map_err(|_| vis_err("failed to read DHVIS001 header"))?;
+        let preview = VisionWeightsHeader::from_le_bytes(&hdr_buf);
+        let desc_bytes = (preview.tensor_count as usize)
+            .checked_mul(VISION_TENSOR_DESCRIPTOR_SIZE)
+            .ok_or_else(|| vis_err("DHVIS001 descriptor table size overflow"))?;
+        if (desc_bytes as u64) > file_len.saturating_sub(VISION_WEIGHTS_HEADER_SIZE as u64) {
+            return Err(vis_err("DHVIS001 descriptor table exceeds file length"));
+        }
+        let mut desc_table = vec![0u8; desc_bytes];
+        file.read_exact(&mut desc_table)
+            .map_err(|_| vis_err("failed to read DHVIS001 descriptor table"))?;
+        let (header, descriptors) =
+            validate_vision_weights_metadata(file_len, &hdr_buf, &desc_table)
+                .map_err(|_| vis_err("DHVIS001 metadata validation failed"))?;
+        let upload_len = usize::try_from(file_len)
+            .map_err(|_| vis_err("DHVIS001 file length overflows usize"))?;
+        Self::parse_and_build(
+            None,
+            header,
+            &descriptors,
+            None,
+            upload_len,
+            LazyVisionBacking::FilePath(vis_path.to_path_buf()),
+            |tref| read_f32_vec_from_file(&mut file, tref),
+        )
+    }
+
+    /// Construct a lazy-loading vision runtime from an in-memory `.daehan-vis` image (`0 B` GPU VRAM
+    /// allocated on text turns; call [`Self::encode_image_and_unload`] for immediate post-turn free).
+    pub fn new_lazy_from_bytes(vis_bytes: Vec<u8>) -> Result<Self, CortexError> {
+        let (header, descriptors) = validate_vision_weights_image(&vis_bytes)
+            .map_err(|_| vis_err("DHVIS001 image validation failed"))?;
+        let upload_len = vis_bytes.len();
+        let pos_bytes = &vis_bytes;
+        let mut rt = Self::parse_and_build(
+            None,
+            header,
+            &descriptors,
+            None,
+            upload_len,
+            LazyVisionBacking::None,
+            |tref| Ok(read_f32_vec_from_slice(pos_bytes, tref)),
+        )?;
+        rt.backing = LazyVisionBacking::Bytes(vis_bytes);
+        Ok(rt)
     }
 
     /// Stream-validate and upload `.daehan-vis` (`DHVIS001`) into GPU VRAM in bounded `<= 16 MiB` chunks.
@@ -842,9 +917,15 @@ impl VisionGpuModelRuntime {
         }
         drop(chunk_buf);
 
-        match Self::parse_and_build(cortex, header, &descriptors, weights_buf, upload_len, |tref| {
-            read_f32_vec_from_file(&mut file, tref)
-        }) {
+        match Self::parse_and_build(
+            Some(cortex),
+            header,
+            &descriptors,
+            Some(weights_buf),
+            upload_len,
+            LazyVisionBacking::FilePath(vis_path.to_path_buf()),
+            |tref| read_f32_vec_from_file(&mut file, tref),
+        ) {
             Ok(rt) => Ok(rt),
             Err(e) => {
                 let _ = cortex.free_device_buffer(weights_buf);
@@ -866,11 +947,12 @@ impl VisionGpuModelRuntime {
             return Err(e);
         }
         match Self::parse_and_build(
-            cortex,
+            Some(cortex),
             header,
             &descriptors,
-            weights_buf,
+            Some(weights_buf),
             vis_bytes.len(),
+            LazyVisionBacking::None,
             |tref| Ok(read_f32_vec_from_slice(vis_bytes, tref)),
         ) {
             Ok(rt) => Ok(rt),
@@ -891,13 +973,114 @@ impl VisionGpuModelRuntime {
         self.gpu_upload_bytes
     }
 
-    /// Release GPU VRAM owned by this vision runtime.
+    /// Returns `true` iff vision weights are currently resident in GPU VRAM.
+    #[must_use]
+    pub const fn is_vram_resident(&self) -> bool {
+        self.weights_buf.is_some() && !self.released
+    }
+
+    /// Current GPU VRAM bytes held by this vision runtime (`0` when lazy/unloaded/released).
+    #[must_use]
+    pub const fn resident_vram_bytes(&self) -> usize {
+        if self.is_vram_resident() {
+            self.gpu_upload_bytes
+        } else {
+            0
+        }
+    }
+
+    /// Lazily upload vision weights into GPU VRAM if not already resident (`0 B` on text turns).
+    pub fn ensure_loaded(&mut self, cortex: &mut dyn HotCortexPort) -> Result<(), CortexError> {
+        if self.released {
+            return Err(CortexError::InvalidDeviceBuffer(DeviceBufferId(0)));
+        }
+        if self.weights_buf.is_some() {
+            return Ok(());
+        }
+        load_builtin_vision_kernels(cortex)?;
+        match &self.backing {
+            LazyVisionBacking::Bytes(bytes) => {
+                let buf = cortex.alloc_device_buffer(bytes.len())?;
+                if let Err(e) = cortex.upload_device_buffer(buf, 0, bytes) {
+                    let _ = cortex.free_device_buffer(buf);
+                    return Err(e);
+                }
+                self.weights_buf = Some(buf);
+                Ok(())
+            }
+            LazyVisionBacking::FilePath(path) => {
+                let mut file =
+                    File::open(path).map_err(|_| vis_err("failed to reopen DHVIS001 for lazy load"))?;
+                let file_len = file
+                    .metadata()
+                    .map_err(|_| vis_err("failed to stat DHVIS001 for lazy load"))?
+                    .len();
+                let upload_len = usize::try_from(file_len)
+                    .map_err(|_| vis_err("DHVIS001 file length overflows usize"))?;
+                let buf = cortex.alloc_device_buffer(upload_len)?;
+                let mut chunk_buf = vec![0u8; upload_len.clamp(4096, VIS_STREAM_CHUNK_BYTES)];
+                let mut off = 0usize;
+                while off < upload_len {
+                    let take = (upload_len - off).min(chunk_buf.len());
+                    if file.read_exact(&mut chunk_buf[..take]).is_err() {
+                        let _ = cortex.free_device_buffer(buf);
+                        return Err(vis_err("failed to read DHVIS001 lazy upload chunk"));
+                    }
+                    if let Err(e) = cortex.upload_device_buffer(buf, off, &chunk_buf[..take]) {
+                        let _ = cortex.free_device_buffer(buf);
+                        return Err(e);
+                    }
+                    off += take;
+                }
+                self.weights_buf = Some(buf);
+                Ok(())
+            }
+            LazyVisionBacking::None => Err(vis_err("vision runtime has no lazy reload backing")),
+        }
+    }
+
+    /// Immediately free GPU VRAM weights (`0 B` VRAM leak) while keeping lightweight metadata so a
+    /// future multimodal turn can reload on demand via [`Self::ensure_loaded`].
+    pub fn unload_vram(&mut self, cortex: &mut dyn HotCortexPort) -> Result<(), CortexError> {
+        if let Some(buf) = self.weights_buf.take() {
+            cortex.free_device_buffer(buf)?;
+        }
+        Ok(())
+    }
+
+    /// Lazy-load vision weights, encode `image`, and immediately free GPU VRAM before returning
+    /// (guaranteed even on encode failure -> `0 MiB` retained on text turns, `0 B` VRAM leak).
+    pub fn encode_image_and_unload(
+        &mut self,
+        cortex: &mut dyn HotCortexPort,
+        image: &RgbImage,
+    ) -> Result<VisionEncodedOutput, CortexError> {
+        self.ensure_loaded(cortex)?;
+        let res = self.encode_image(cortex, image);
+        let free_res = self.unload_vram(cortex);
+        match (res, free_res) {
+            (Ok(out), Ok(())) => Ok(out),
+            (Err(e), _) => Err(e),
+            (Ok(_), Err(e)) => Err(e),
+        }
+    }
+
+    /// Permanently release GPU VRAM owned by this vision runtime (`0 B` VRAM leak).
     pub fn release(&mut self, cortex: &mut dyn HotCortexPort) -> Result<(), CortexError> {
         if self.released {
             return Ok(());
         }
         self.released = true;
-        cortex.free_device_buffer(self.weights_buf)
+        self.unload_vram(cortex)
+    }
+
+    #[inline]
+    fn live_weights_buf(&self) -> Result<DeviceBufferId, CortexError> {
+        if self.released {
+            return Err(CortexError::InvalidDeviceBuffer(DeviceBufferId(0)));
+        }
+        self.weights_buf
+            .ok_or(CortexError::InvalidDeviceBuffer(DeviceBufferId(0)))
     }
 
     fn launch_residual_add_f32(
@@ -1063,6 +1246,7 @@ impl VisionGpuModelRuntime {
         num_rows: usize,
         dim: usize,
     ) -> Result<(), CortexError> {
+        let weights_buf = self.live_weights_buf()?;
         let num_rows_u32 =
             u32::try_from(num_rows).map_err(|_| CortexError::InvalidKernelLaunchConfig)?;
         let dim_u32 = u32::try_from(dim).map_err(|_| CortexError::InvalidKernelLaunchConfig)?;
@@ -1078,11 +1262,11 @@ impl VisionGpuModelRuntime {
                 byte_offset: x_off,
             },
             KernelArg::DeviceBuffer {
-                buffer_id: self.weights_buf,
+                buffer_id: weights_buf,
                 byte_offset: w_ref.data_offset,
             },
             KernelArg::DeviceBuffer {
-                buffer_id: self.weights_buf,
+                buffer_id: weights_buf,
                 byte_offset: b_ref.data_offset,
             },
             KernelArg::DeviceBuffer {
@@ -1109,6 +1293,7 @@ impl VisionGpuModelRuntime {
         out_off: usize,
         num_rows: usize,
     ) -> Result<(), CortexError> {
+        let weights_buf = self.live_weights_buf()?;
         let rows = tref.rows as usize;
         let cols = tref.cols as usize;
         match tref.dtype {
@@ -1157,11 +1342,11 @@ impl VisionGpuModelRuntime {
                         );
                         let args = [
                             KernelArg::DeviceBuffer {
-                                buffer_id: self.weights_buf,
+                                buffer_id: weights_buf,
                                 byte_offset: tref.data_offset,
                             },
                             KernelArg::DeviceBuffer {
-                                buffer_id: self.weights_buf,
+                                buffer_id: weights_buf,
                                 byte_offset: tref.scale_offset,
                             },
                             KernelArg::DeviceBuffer {
@@ -1189,11 +1374,11 @@ impl VisionGpuModelRuntime {
                         );
                         let args = [
                             KernelArg::DeviceBuffer {
-                                buffer_id: self.weights_buf,
+                                buffer_id: weights_buf,
                                 byte_offset: tref.data_offset,
                             },
                             KernelArg::DeviceBuffer {
-                                buffer_id: self.weights_buf,
+                                buffer_id: weights_buf,
                                 byte_offset: tref.scale_offset,
                             },
                             KernelArg::DeviceBuffer {
@@ -1246,7 +1431,7 @@ impl VisionGpuModelRuntime {
                     );
                     let args = [
                         KernelArg::DeviceBuffer {
-                            buffer_id: self.weights_buf,
+                            buffer_id: weights_buf,
                             byte_offset: tref.data_offset,
                         },
                         KernelArg::DeviceBuffer {
@@ -1275,7 +1460,7 @@ impl VisionGpuModelRuntime {
             cortex,
             scratch_buf,
             out_off,
-            self.weights_buf,
+            weights_buf,
             bias_ref.data_offset,
             num_rows,
             rows,
@@ -1307,9 +1492,7 @@ impl VisionGpuModelRuntime {
         cortex: &mut dyn HotCortexPort,
         prep: &PreprocessedVisionPatches,
     ) -> Result<VisionEncodedOutput, CortexError> {
-        if self.released {
-            return Err(CortexError::InvalidDeviceBuffer(self.weights_buf));
-        }
+        let _ = self.live_weights_buf()?;
         let seq_len = prep.seq_len;
         let h = self.header.hidden_size as usize;
         let inter = self.header.intermediate_size as usize;

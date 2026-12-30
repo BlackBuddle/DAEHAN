@@ -23,11 +23,12 @@ pub mod v35_telemetry;
 pub mod vision_format;
 
 pub use arch_spec::{
-    validate_cold_expert_q4_ffn_slice, ColdExpertQ4FfnHeader, NormKind, RopeKind, WeightQuantKind,
-    COLD_EXPERT_Q4_FFN_HEADER_SIZE, COLD_EXPERT_Q4_FFN_MAGIC,
-    IQ4_XS_CANONICAL_2048_512_EXPERT_BYTES, IQ4_XS_LUT_CENTROIDS_I8, IQ4_XS_SLOTS_PER_64MIB_CHUNK,
-    IQ4_XS_SUPERBLOCK_BYTES, Q4_EXPERT_CACHE_CHUNK_BYTES, Q4_K_CANONICAL_2048_512_EXPERT_BYTES,
-    Q4_K_SLOTS_PER_64MIB_CHUNK, Q4_K_SUPERBLOCK_BYTES, Q4_SUPERBLOCK_WEIGHTS,
+    validate_cold_expert_q4_ffn_slice, ColdExpertQ4FfnHeader, NormKind, Q1TrunkPrecisionPolicy,
+    RopeKind, TrunkPrecisionTier, WeightQuantKind, COLD_EXPERT_Q4_FFN_HEADER_SIZE,
+    COLD_EXPERT_Q4_FFN_MAGIC, IQ4_XS_CANONICAL_2048_512_EXPERT_BYTES, IQ4_XS_LUT_CENTROIDS_I8,
+    IQ4_XS_SLOTS_PER_64MIB_CHUNK, IQ4_XS_SUPERBLOCK_BYTES, Q4_EXPERT_CACHE_CHUNK_BYTES,
+    Q4_K_CANONICAL_2048_512_EXPERT_BYTES, Q4_K_SLOTS_PER_64MIB_CHUNK, Q4_K_SUPERBLOCK_BYTES,
+    Q4_SUPERBLOCK_WEIGHTS,
 };
 pub use crypto::{
     crc32c, crc32c_update, ct_eq, hmac_sha256, hmac_sha256_hex, sha256, sha256_hex, to_hex_lower,

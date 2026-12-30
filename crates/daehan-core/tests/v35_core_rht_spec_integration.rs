@@ -364,9 +364,13 @@ fn test_prompt_lookup_ring_longest_match_and_32k_wraparound_soak() {
     assert_eq!(cnt2, 3);
     assert_eq!(draft, [111, 222, 333]);
 
-    // max_draft clamp (never returns > 3 even if out slice is larger).
-    let mut big_out = [0u32; 8];
-    assert_eq!(ring.propose_continuation(8, &mut big_out), 3);
+    // max_draft clamp (never returns > PROMPT_LOOKUP_MAX_DRAFT even if out slice is larger).
+    ring.ingest_slice(&[71, 72, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 71, 72]);
+    let mut big_out = [0u32; 16];
+    assert_eq!(
+        ring.propose_continuation(16, &mut big_out),
+        daehan_core::PROMPT_LOOKUP_MAX_DRAFT
+    );
 
     // 2. O(1) reset clears visibility without changing memory capacity.
     ring.reset();
@@ -462,9 +466,9 @@ fn test_online_cost_ratio_spec_gate_non_inversion_explore_recovery_and_cascade()
         );
     }
 
-    // 2. 32-round exploration recovery after regime shift (alpha: 0.85 -> 0.0 -> 0.85).
+    // 2. 32-round exploration recovery after regime shift (alpha: 0.85 -> 0.0 -> 0.85) on M=1..4 cap.
     let host = &HOST_PROFILES[0];
-    let mut gate = OnlineCostRatioSpecGate::new();
+    let mut gate = OnlineCostRatioSpecGate::with_max_batch_m(4);
     for step in 0..144 {
         let alpha = if (48..96).contains(&step) { 0.0 } else { 0.85 };
         let bucket = gate.select_bucket();
@@ -618,7 +622,7 @@ fn test_extended_sampling_params_and_exact_leviathan_chen_parity() {
 
     // Migrated core speculation invariants: config clamp, zero-TVD shortlist, greedy & stochastic verify.
     let cfg = SpeculationConfig::default();
-    assert_eq!(cfg.clamped_verify_width(), 4);
+    assert_eq!(cfg.clamped_verify_width(), 12);
     assert_eq!(cfg.shortlist_cap, ShortlistCap::Cap16K);
     assert_eq!(
         SpeculationConfig {
@@ -951,7 +955,7 @@ fn test_v35_golden_jsonl_equivalence_rht_and_online_ema() {
                     .and_then(JsonValue::as_array)
                     .expect("checkpoints");
 
-                let mut gate = OnlineCostRatioSpecGate::new();
+                let mut gate = OnlineCostRatioSpecGate::with_max_batch_m(4);
                 let mut g_out: Vec<f64> = Vec::new();
                 let mut t_out: Vec<f64> = Vec::new();
                 let mut cp_cursor = 0usize;
@@ -1001,7 +1005,7 @@ fn test_v35_golden_jsonl_equivalence_rht_and_online_ema() {
                             g_out.push(exp_w as f64);
                             g_out.extend_from_slice(&exp_all);
                             t_out.push(m_w as f64);
-                            t_out.extend_from_slice(&got_all);
+                            t_out.extend_from_slice(&got_all[..3]);
                             cp_cursor += 1;
                         }
                     }

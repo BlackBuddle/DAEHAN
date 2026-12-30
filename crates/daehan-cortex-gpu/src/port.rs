@@ -27,21 +27,27 @@ use crate::composable_kernels::{
     QSA_INDEXER_TOPK_F32_ENTRY_SYMBOL, ZERO_F32_ENTRY_SYMBOL, GEMM_F32_M4_ENTRY_SYMBOL,
 };
 use crate::hot_kernels::fused_epilogue::{
-    FUSED_RESIDUAL_RMSNORM_Q8_1_F32_ENTRY_SYMBOL, FUSED_SWIGLU_Q8_1_F32_ENTRY_SYMBOL,
+    FUSED_HC4_PRE_MIX_Q8_1_F32_ENTRY_SYMBOL, FUSED_RESIDUAL_RMSNORM_Q8_1_F32_ENTRY_SYMBOL,
+    FUSED_SWIGLU_Q8_1_F32_ENTRY_SYMBOL,
 };
-use crate::hot_kernels::gpu_sampler::GPU_SAMPLE_TOKEN_F32_ENTRY_SYMBOL;
 use crate::hot_kernels::rht_kv::{
     is_supported_rht_head_dim, GQA_ATTN_STEP_RHT_I8_KV_F32_ENTRY_SYMBOL,
     RHT_KV_WRITE_PLANAR_I8_F32_ENTRY_SYMBOL, RHT_TRANSFORM_F32_ENTRY_SYMBOL,
 };
 use crate::hot_kernels::{
-    BATCH_QUANTIZE_ROW_I8_F32_ENTRY_SYMBOL, BUILTIN_DP4A_GEMV_DSCALE_MODULE_ID,
-    BUILTIN_VQ165_GEMV_DSCALE_MODULE_ID, COPY_F32_ENTRY_SYMBOL,
+    ALL_GPU_FASTPATH_FLAG_BYTES, BATCH_QUANTIZE_ROW_I8_F32_ENTRY_SYMBOL,
+    BUILTIN_DP4A_GEMV_DSCALE_MODULE_ID, BUILTIN_VQ165_GEMV_DSCALE_MODULE_ID,
+    GPU_SAMPLER_MAX_CTAS, GPU_SAMPLER_STAGE_BYTES, GPU_SAMPLER_STATS16_BYTES,
+    GPU_SAMPLE_P1_MAX_F32_ENTRY_SYMBOL, GPU_SAMPLE_P2_EXP_HIST_F32_ENTRY_SYMBOL,
+    GPU_SAMPLE_P3_FINE_HIST_F32_ENTRY_SYMBOL, GPU_SAMPLE_P4_KEPT_F32_ENTRY_SYMBOL,
+    GPU_SAMPLE_P5_PICK_F32_ENTRY_SYMBOL, GPU_SAMPLE_TOKEN_F32_ENTRY_SYMBOL,
+    Q4_GROUPED_DOWN_Q24_40_ADD_ENTRY_SYMBOL, Q4_GROUPED_GATE_UP_SWIGLU_F32_ENTRY_SYMBOL,
+    CHECK_RESIDENCY_BITMAP_FASTPATH_U32_ENTRY_SYMBOL, COPY_F32_ENTRY_SYMBOL,
     DELTANET_CHUNK_M4_F32_ENTRY_SYMBOL, DELTANET_CONV1D_SILU_F32_ENTRY_SYMBOL,
     DELTANET_RMSNORM_GATED_BATCH_F32_ENTRY_SYMBOL, DELTANET_STEP_F32_ENTRY_SYMBOL,
     DELTANET_STEP_SIGMOID_F32_ENTRY_SYMBOL, DP4A_GEMM_M4_DSCALE_ENTRY_SYMBOL,
     DP4A_GEMV_DSCALE_ENTRY_SYMBOL, DP4A_SHORTLIST_GEMM_M4_DSCALE_ENTRY_SYMBOL,
-    F32_TO_F16_PACK_ENTRY_SYMBOL, GEMV_F32_ENTRY_SYMBOL,
+    F16_TO_F32_UNPACK_ENTRY_SYMBOL, F32_TO_F16_PACK_ENTRY_SYMBOL, GEMV_F32_ENTRY_SYMBOL,
     GQA_ATTN_STEP_F16_KV_F32_ENTRY_SYMBOL, GQA_ATTN_STEP_F32_ENTRY_SYMBOL,
     I8_2D_DOWN_Q24_40_ADD_ENTRY_SYMBOL, I8_2D_GATE_UP_SWIGLU_F32_ENTRY_SYMBOL,
     IQ4_XS_GEMV_Q24_40_F32_ENTRY_SYMBOL, LM_HEAD_LORA_A_BATCH_F32_ENTRY_SYMBOL,
@@ -49,8 +55,8 @@ use crate::hot_kernels::{
     MOE_ROUTER_TOPK_F32_ENTRY_SYMBOL, Q24_40_COMMIT_HIDDEN_F32_ENTRY_SYMBOL,
     Q4_2D_DOWN_Q24_40_ADD_ENTRY_SYMBOL, Q4_2D_GATE_UP_SWIGLU_F32_ENTRY_SYMBOL,
     Q4_K_GEMV_Q24_40_F32_ENTRY_SYMBOL, Q4_SHORTLIST_GEMM_Q24_40_F32_ENTRY_SYMBOL,
-    Q8_1_BLOCK_BYTES, QUANTIZE_Q8_1_F32_ENTRY_SYMBOL,
-    QUANTIZE_ROW_I8_F32_ENTRY_SYMBOL, RESIDUAL_SCALE_ADD_F32_ENTRY_SYMBOL,
+    Q8_1_BLOCK_BYTES, QUANTIZE_Q8_1_F32_ENTRY_SYMBOL, QUANTIZE_ROW_I8_F32_ENTRY_SYMBOL,
+    RESIDENCY_BITMAP_BYTES, RESIDENCY_BITMAP_MAX_LAYERS, RESIDUAL_SCALE_ADD_F32_ENTRY_SYMBOL,
     RESIDUAL_SIGMOID_SCALE_ADD_F32_ENTRY_SYMBOL, RMSNORM_F32_ENTRY_SYMBOL,
     RMSNORM_ZERO_CENTERED_F32_ENTRY_SYMBOL, ROPE_INPLACE_F32_ENTRY_SYMBOL,
     SWIGLU_F32_ENTRY_SYMBOL, VQ165_2D_DOWN_Q24_40_ADD_ENTRY_SYMBOL,
@@ -78,8 +84,8 @@ pub const MAX_KERNEL_ARGS: usize = 16;
 pub const ASYNC_STAGING_RING_SLOTS: usize = 128;
 /// Byte capacity of each asynchronous pinned HtoD staging ring slot (`4,096 B`).
 pub const ASYNC_STAGING_SLOT_BYTES: usize = 4096;
-/// Maximum speculative verification batch width (`M in 1..=4`).
-pub const MAX_BATCH_M: usize = 4;
+/// Maximum speculative verification batch width (`M in 1..=12`).
+pub const MAX_BATCH_M: usize = 12;
 /// Maximum top-k experts supported by GPU router Top-K kernel (`k <= 16`).
 pub const MAX_ROUTER_TOP_K: usize = 16;
 /// Compact GPU router Top-K output record size per token (`144 B` = `16*u32 + 16*f32 + 4*u32`).
@@ -1020,7 +1026,7 @@ where
             check_arity(4)?;
             check_strict_1d_launch_geometry(spec)?;
             let batch_m = spec.grid_dim[0] as usize;
-            if batch_m == 0 || batch_m > 4 || spec.block_dim != [256, 1, 1] {
+            if batch_m == 0 || batch_m > MAX_BATCH_M || spec.block_dim != [256, 1, 1] {
                 return Err(CortexError::InvalidKernelLaunchConfig);
             }
             let vocab_size = match args[3] {
@@ -1221,7 +1227,7 @@ where
                 _ => return Err(CortexError::InvalidKernelLaunchConfig),
             };
             let m_width = match args[7] {
-                KernelArg::U32(v) if v > 0 && (v as usize) <= MAX_BATCH_M => v as usize,
+                KernelArg::U32(v) if (1..=4).contains(&v) => v as usize,
                 _ => return Err(CortexError::InvalidKernelLaunchConfig),
             };
             let act_stride_bytes = match args[8] {
@@ -2110,7 +2116,7 @@ where
                 _ => return Err(CortexError::InvalidKernelLaunchConfig),
             };
             let m_width = match args[5] {
-                KernelArg::U32(v) if (1..=4).contains(&v) => v as usize,
+                KernelArg::U32(v) if (1..=MAX_BATCH_M as u32).contains(&v) => v as usize,
                 _ => return Err(CortexError::InvalidKernelLaunchConfig),
             };
             let num_blocks = cols / 256;
@@ -2213,7 +2219,7 @@ where
                 _ => return Err(CortexError::InvalidKernelLaunchConfig),
             };
             let m_width = match args[7] {
-                KernelArg::U32(v) if (1..=4).contains(&v) => v as usize,
+                KernelArg::U32(v) if (1..=MAX_BATCH_M as u32).contains(&v) => v as usize,
                 _ => return Err(CortexError::InvalidKernelLaunchConfig),
             };
             let num_blocks = cols / 256;
@@ -2403,7 +2409,7 @@ where
                 _ => return Err(CortexError::InvalidKernelLaunchConfig),
             };
             let m_width = match args[11] {
-                KernelArg::U32(v) if (1..=4).contains(&v) => v as usize,
+                KernelArg::U32(v) if (1..=MAX_BATCH_M as u32).contains(&v) => v as usize,
                 _ => return Err(CortexError::InvalidKernelLaunchConfig),
             };
             let qkv_dim = (2 * nk + nv) * hd;
@@ -2446,7 +2452,7 @@ where
                 _ => return Err(CortexError::InvalidKernelLaunchConfig),
             };
             let m_width = match args[5] {
-                KernelArg::U32(v) if (1..=4).contains(&v) => v as usize,
+                KernelArg::U32(v) if (1..=MAX_BATCH_M as u32).contains(&v) => v as usize,
                 _ => return Err(CortexError::InvalidKernelLaunchConfig),
             };
             let v_dim = nv * hd;
@@ -2483,7 +2489,7 @@ where
                 _ => return Err(CortexError::InvalidKernelLaunchConfig),
             };
             let m_width = match args[5] {
-                KernelArg::U32(v) if (1..=4).contains(&v) => v as usize,
+                KernelArg::U32(v) if (1..=MAX_BATCH_M as u32).contains(&v) => v as usize,
                 _ => return Err(CortexError::InvalidKernelLaunchConfig),
             };
             let h_stride = match args[6] {
@@ -2513,7 +2519,7 @@ where
                 _ => return Err(CortexError::InvalidKernelLaunchConfig),
             };
             let m_width = match args[5] {
-                KernelArg::U32(v) if (1..=4).contains(&v) => v as usize,
+                KernelArg::U32(v) if (1..=MAX_BATCH_M as u32).contains(&v) => v as usize,
                 _ => return Err(CortexError::InvalidKernelLaunchConfig),
             };
             let logits_stride = match args[6] {
@@ -2773,7 +2779,313 @@ where
             check_typed_ptr_arg(args[0], vec_bytes, false, config, &mut query_buffer_capacity)?;
             check_typed_ptr_arg(args[1], vec_bytes, false, config, &mut query_buffer_capacity)?;
             check_typed_ptr_arg(args[2], vec_bytes, true, config, &mut query_buffer_capacity)?;
-            check_typed_ptr_arg(args[3], 4, true, config, &mut query_buffer_capacity)?;
+            check_typed_ptr_arg(
+                args[3],
+                GPU_SAMPLER_STATS16_BYTES,
+                true,
+                config,
+                &mut query_buffer_capacity,
+            )?;
+            Ok(true)
+        }
+        GPU_SAMPLE_P1_MAX_F32_ENTRY_SYMBOL => {
+            check_arity(9)?;
+            check_strict_1d_launch_geometry(spec)?;
+            if spec.block_dim != [256, 1, 1] {
+                return Err(CortexError::InvalidKernelLaunchConfig);
+            }
+            let vocab = match args[4] {
+                KernelArg::U32(v) if v > 0 => v as usize,
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            let num_ctas = match args[5] {
+                KernelArg::U32(v) if v > 0 && (v as usize) <= GPU_SAMPLER_MAX_CTAS => v as usize,
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            if (spec.grid_dim[0] as usize) < num_ctas
+                || !matches!(args[6], KernelArg::F32(_))
+                || !matches!(args[7], KernelArg::F32(_))
+                || !matches!(args[8], KernelArg::F32(_))
+            {
+                return Err(CortexError::InvalidKernelLaunchConfig);
+            }
+            let vec_bytes = vocab.checked_mul(4).ok_or(CortexError::InvalidKernelLaunchConfig)?;
+            check_typed_ptr_arg(args[0], vec_bytes, false, config, &mut query_buffer_capacity)?;
+            check_typed_ptr_arg(args[1], vec_bytes, false, config, &mut query_buffer_capacity)?;
+            check_typed_ptr_arg(args[2], vec_bytes, true, config, &mut query_buffer_capacity)?;
+            check_typed_ptr_arg(args[3], GPU_SAMPLER_STAGE_BYTES, true, config, &mut query_buffer_capacity)?;
+            Ok(true)
+        }
+        GPU_SAMPLE_P2_EXP_HIST_F32_ENTRY_SYMBOL => {
+            check_arity(6)?;
+            check_strict_1d_launch_geometry(spec)?;
+            if spec.block_dim != [256, 1, 1] {
+                return Err(CortexError::InvalidKernelLaunchConfig);
+            }
+            let vocab = match args[2] {
+                KernelArg::U32(v) if v > 0 => v as usize,
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            let num_ctas = match args[3] {
+                KernelArg::U32(v) if v > 0 && (v as usize) <= GPU_SAMPLER_MAX_CTAS => v as usize,
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            if (spec.grid_dim[0] as usize) < num_ctas
+                || !matches!(args[4], KernelArg::F32(_))
+                || !matches!(args[5], KernelArg::F32(_))
+            {
+                return Err(CortexError::InvalidKernelLaunchConfig);
+            }
+            let vec_bytes = vocab.checked_mul(4).ok_or(CortexError::InvalidKernelLaunchConfig)?;
+            check_typed_ptr_arg(args[0], vec_bytes, true, config, &mut query_buffer_capacity)?;
+            check_typed_ptr_arg(args[1], GPU_SAMPLER_STAGE_BYTES, true, config, &mut query_buffer_capacity)?;
+            Ok(true)
+        }
+        GPU_SAMPLE_P3_FINE_HIST_F32_ENTRY_SYMBOL => {
+            check_arity(5)?;
+            check_strict_1d_launch_geometry(spec)?;
+            if spec.block_dim != [256, 1, 1] {
+                return Err(CortexError::InvalidKernelLaunchConfig);
+            }
+            let vocab = match args[2] {
+                KernelArg::U32(v) if v > 0 => v as usize,
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            let num_ctas = match args[3] {
+                KernelArg::U32(v) if v > 0 && (v as usize) <= GPU_SAMPLER_MAX_CTAS => v as usize,
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            if (spec.grid_dim[0] as usize) < num_ctas || !matches!(args[4], KernelArg::F32(_)) {
+                return Err(CortexError::InvalidKernelLaunchConfig);
+            }
+            let vec_bytes = vocab.checked_mul(4).ok_or(CortexError::InvalidKernelLaunchConfig)?;
+            check_typed_ptr_arg(args[0], vec_bytes, false, config, &mut query_buffer_capacity)?;
+            check_typed_ptr_arg(args[1], GPU_SAMPLER_STAGE_BYTES, true, config, &mut query_buffer_capacity)?;
+            Ok(true)
+        }
+        GPU_SAMPLE_P4_KEPT_F32_ENTRY_SYMBOL => {
+            check_arity(6)?;
+            check_strict_1d_launch_geometry(spec)?;
+            if spec.block_dim != [256, 1, 1] {
+                return Err(CortexError::InvalidKernelLaunchConfig);
+            }
+            let vocab = match args[2] {
+                KernelArg::U32(v) if v > 0 => v as usize,
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            let num_ctas = match args[3] {
+                KernelArg::U32(v) if v > 0 && (v as usize) <= GPU_SAMPLER_MAX_CTAS => v as usize,
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            if (spec.grid_dim[0] as usize) < num_ctas
+                || !matches!(args[4], KernelArg::F32(_))
+                || !matches!(args[5], KernelArg::F32(_))
+            {
+                return Err(CortexError::InvalidKernelLaunchConfig);
+            }
+            let vec_bytes = vocab.checked_mul(4).ok_or(CortexError::InvalidKernelLaunchConfig)?;
+            check_typed_ptr_arg(args[0], vec_bytes, false, config, &mut query_buffer_capacity)?;
+            check_typed_ptr_arg(args[1], GPU_SAMPLER_STAGE_BYTES, true, config, &mut query_buffer_capacity)?;
+            Ok(true)
+        }
+        GPU_SAMPLE_P5_PICK_F32_ENTRY_SYMBOL => {
+            check_arity(8)?;
+            check_strict_1d_launch_geometry(spec)?;
+            if spec.block_dim != [256, 1, 1] || spec.grid_dim[0] != 1 {
+                return Err(CortexError::InvalidKernelLaunchConfig);
+            }
+            let vocab = match args[3] {
+                KernelArg::U32(v) if v > 0 => v as usize,
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            let _num_ctas = match args[4] {
+                KernelArg::U32(v) if v > 0 && (v as usize) <= GPU_SAMPLER_MAX_CTAS => v as usize,
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            if !matches!(args[5], KernelArg::F32(_))
+                || !matches!(args[6], KernelArg::F32(_))
+                || !matches!(args[7], KernelArg::U64(_))
+            {
+                return Err(CortexError::InvalidKernelLaunchConfig);
+            }
+            let vec_bytes = vocab.checked_mul(4).ok_or(CortexError::InvalidKernelLaunchConfig)?;
+            check_typed_ptr_arg(args[0], vec_bytes, false, config, &mut query_buffer_capacity)?;
+            check_typed_ptr_arg(args[1], GPU_SAMPLER_STAGE_BYTES, false, config, &mut query_buffer_capacity)?;
+            check_typed_ptr_arg(args[2], GPU_SAMPLER_STATS16_BYTES, true, config, &mut query_buffer_capacity)?;
+            Ok(true)
+        }
+        FUSED_HC4_PRE_MIX_Q8_1_F32_ENTRY_SYMBOL => {
+            check_arity(8)?;
+            check_strict_2d_launch_geometry(spec)?;
+            if spec.block_dim != [32, 1, 1] {
+                return Err(CortexError::InvalidKernelLaunchConfig);
+            }
+            let m_width = match args[4] {
+                KernelArg::U32(v) if (1..=MAX_BATCH_M as u32).contains(&v) => v as usize,
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            let hc_count = match args[5] {
+                KernelArg::U32(v) if v > 0 && v <= MAX_HC4_COUNT => v as usize,
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            let h_dim = match args[6] {
+                KernelArg::U32(v) if v >= 256 && (v as usize) % Q4_SUPERBLOCK_WEIGHTS == 0 => {
+                    v as usize
+                }
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            let row_q8 = (h_dim / Q4_SUPERBLOCK_WEIGHTS) * Q8_1_BLOCK_BYTES;
+            let q8_stride = match args[7] {
+                KernelArg::U32(v) if (v as usize) >= row_q8 => v as usize,
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            let hc_bytes = m_width * hc_count * h_dim * 4;
+            let out_x_bytes = m_width * h_dim * 4;
+            let out_q8_bytes = (m_width - 1) * q8_stride + row_q8;
+            check_typed_ptr_arg(args[0], hc_bytes, false, config, &mut query_buffer_capacity)?;
+            check_typed_ptr_arg(args[1], hc_bytes, false, config, &mut query_buffer_capacity)?;
+            check_typed_ptr_arg(args[2], out_x_bytes, true, config, &mut query_buffer_capacity)?;
+            check_typed_ptr_arg(args[3], out_q8_bytes, true, config, &mut query_buffer_capacity)?;
+            Ok(true)
+        }
+        Q4_GROUPED_GATE_UP_SWIGLU_F32_ENTRY_SYMBOL => {
+            check_arity(13)?;
+            check_strict_2d_launch_geometry(spec)?;
+            if spec.block_dim[0] == 0 || spec.block_dim[0] % 32 != 0 || spec.block_dim[0] > 128 {
+                return Err(CortexError::InvalidKernelLaunchConfig);
+            }
+            let inter_dim = match args[6] {
+                KernelArg::U32(v) if v > 0 => v as usize,
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            let hidden_dim = match args[7] {
+                KernelArg::U32(v) if v >= 256 && v % 256 == 0 => v as usize,
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            let num_groups = match args[8] {
+                KernelArg::U32(v) if (1..=64).contains(&v) => v as usize,
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            let min_x_row = (hidden_dim / 256) * Q8_1_BLOCK_BYTES;
+            let x_stride = match args[9] {
+                KernelArg::U32(v) if (v as usize) >= min_x_row => v as usize,
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            if !matches!(args[10], KernelArg::U32(1 | 2)) {
+                return Err(CortexError::InvalidKernelLaunchConfig);
+            }
+            let out_stride = match args[11] {
+                KernelArg::U32(v) if (v as usize) >= inter_dim => v as usize,
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            let m_width = match args[12] {
+                KernelArg::U32(v) if (1..=MAX_BATCH_M as u32).contains(&v) => v as usize,
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            let x_bytes = (m_width - 1) * x_stride + min_x_row;
+            let _ = out_stride;
+            check_typed_ptr_arg(args[0], num_groups * 8, false, config, &mut query_buffer_capacity)?;
+            check_typed_ptr_arg(args[1], num_groups * 8, false, config, &mut query_buffer_capacity)?;
+            check_typed_ptr_arg(args[2], x_bytes, false, config, &mut query_buffer_capacity)?;
+            check_typed_ptr_arg(args[3], num_groups * 4, false, config, &mut query_buffer_capacity)?;
+            check_typed_ptr_arg(args[4], num_groups * MAX_BATCH_M * 4, false, config, &mut query_buffer_capacity)?;
+            check_typed_ptr_arg(args[5], inter_dim * 4, true, config, &mut query_buffer_capacity)?;
+            Ok(true)
+        }
+        Q4_GROUPED_DOWN_Q24_40_ADD_ENTRY_SYMBOL => {
+            check_arity(13)?;
+            check_strict_2d_launch_geometry(spec)?;
+            if spec.block_dim[0] == 0 || spec.block_dim[0] % 32 != 0 || spec.block_dim[0] > 128 {
+                return Err(CortexError::InvalidKernelLaunchConfig);
+            }
+            let hidden_dim = match args[6] {
+                KernelArg::U32(v) if v > 0 => v as usize,
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            let inter_dim = match args[7] {
+                KernelArg::U32(v) if v >= 256 && v % 256 == 0 => v as usize,
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            let num_groups = match args[8] {
+                KernelArg::U32(v) if (1..=64).contains(&v) => v as usize,
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            let min_a_row = (inter_dim / 256) * Q8_1_BLOCK_BYTES;
+            let _act_stride = match args[9] {
+                KernelArg::U32(v) if (v as usize) >= min_a_row => v as usize,
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            if !matches!(args[10], KernelArg::U32(1 | 2)) {
+                return Err(CortexError::InvalidKernelLaunchConfig);
+            }
+            let acc_stride = match args[11] {
+                KernelArg::U32(v) if (v as usize) >= hidden_dim => v as usize,
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            let m_width = match args[12] {
+                KernelArg::U32(v) if (1..=MAX_BATCH_M as u32).contains(&v) => v as usize,
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            let acc_bytes = ((m_width - 1) * acc_stride + hidden_dim) * 8;
+            check_typed_ptr_arg(args[0], num_groups * 8, false, config, &mut query_buffer_capacity)?;
+            check_typed_ptr_arg(args[1], min_a_row, false, config, &mut query_buffer_capacity)?;
+            check_typed_ptr_arg(args[2], num_groups * 4, false, config, &mut query_buffer_capacity)?;
+            check_typed_ptr_arg(args[3], num_groups * MAX_BATCH_M * 4, false, config, &mut query_buffer_capacity)?;
+            check_typed_ptr_arg(args[4], num_groups * MAX_BATCH_M * 4, false, config, &mut query_buffer_capacity)?;
+            check_typed_ptr_arg(args[5], acc_bytes, true, config, &mut query_buffer_capacity)?;
+            Ok(true)
+        }
+        F16_TO_F32_UNPACK_ENTRY_SYMBOL => {
+            check_arity(3)?;
+            check_strict_1d_launch_geometry(spec)?;
+            let n = match args[2] {
+                KernelArg::U32(v) if v > 0 => v as usize,
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            check_typed_ptr_arg(args[0], n * 2, false, config, &mut query_buffer_capacity)?;
+            check_typed_ptr_arg(args[1], n * 4, true, config, &mut query_buffer_capacity)?;
+            Ok(true)
+        }
+        CHECK_RESIDENCY_BITMAP_FASTPATH_U32_ENTRY_SYMBOL => {
+            check_arity(6)?;
+            check_strict_1d_launch_geometry(spec)?;
+            if spec.block_dim != [32, 1, 1] || spec.grid_dim[0] != 1 {
+                return Err(CortexError::InvalidKernelLaunchConfig);
+            }
+            let layer_idx = match args[3] {
+                KernelArg::U32(v) if (v as usize) < RESIDENCY_BITMAP_MAX_LAYERS => v as usize,
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            let m_width = match args[4] {
+                KernelArg::U32(v) if (1..=MAX_BATCH_M as u32).contains(&v) => v as usize,
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            let top_k = match args[5] {
+                KernelArg::U32(v) if (1..=MAX_ROUTER_TOP_K as u32).contains(&v) => v as usize,
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            let _ = (layer_idx, top_k);
+            check_typed_ptr_arg(
+                args[0],
+                m_width * ROUTER_TOPK_RECORD_BYTES,
+                false,
+                config,
+                &mut query_buffer_capacity,
+            )?;
+            check_typed_ptr_arg(
+                args[1],
+                RESIDENCY_BITMAP_BYTES,
+                false,
+                config,
+                &mut query_buffer_capacity,
+            )?;
+            check_typed_ptr_arg(
+                args[2],
+                ALL_GPU_FASTPATH_FLAG_BYTES,
+                true,
+                config,
+                &mut query_buffer_capacity,
+            )?;
             Ok(true)
         }
         _ => Ok(false),

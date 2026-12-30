@@ -16,6 +16,7 @@ pub mod aligned_arena;
 pub mod checkpoint_stream;
 pub mod cold_pool;
 pub mod dense_ffn;
+pub mod embed_cache;
 pub mod fp8_stream;
 pub mod gguf_import;
 pub mod nocow_arena;
@@ -44,8 +45,14 @@ pub use checkpoint_stream::{
     TrunkQuantPolicy, MIXED_Q4K_MIN_ELEMS, STREAM_READ_CHUNK_BYTES,
 };
 pub use cold_pool::{
-    ColdExpertWorkerPool, ColdI8ExpertMmapStore, ColdTurnSpinGuard, MAX_COLD_POOL_BATCH,
-    MAX_SPEC_BATCH_TOKENS,
+    default_cold_pool_workers_for_logical_cpus, ColdExpertWorkerPool, ColdI8ExpertMmapStore,
+    ColdTurnSpinGuard, CPU_PSI_SPIN_YIELD_THRESHOLD_PCT, MAX_COLD_POOL_BATCH,
+    MAX_SPEC_BATCH_TOKENS, MAX_SPEC_BATCH_TOKENS_EXTENDED,
+};
+pub use embed_cache::{
+    plan_elastic_ram_budget, ElasticRamBudgetDecision, TokenEmbedCache, TokenEmbedCacheStats,
+    DEFAULT_EMBED_HOT_CACHE_MAX_BYTES, DEFAULT_EMBED_HOT_CACHE_TOKENS, QWEN4_TOKEN_EMBED_HIDDEN,
+    QWEN4_TOKEN_EMBED_VOCAB, TARGET_NVME_MISS_RATE_CEILING,
 };
 pub use dense_ffn::{
     eval_dense_ffn_i8_into, eval_dense_ffn_multi_token_i8_into, eval_dense_geglu_i8_into,
@@ -82,12 +89,14 @@ pub use sensory_multi_ring::{
 pub use simd_avx2::{
     build_i16_split_luts, gemv_tiled_scalar_i32, int4_dequant_fma_gemv_checked,
     int4_dequant_fma_gemv_scalar, lut_scratch_len, pack_gemv_tiled_into, packed_gemv_tiled_len,
-    try_iq4_xs_block_weighted_dot_avx2, try_iq4_xs_row_dot_q24_40_avx2,
-    try_q4_k_block_weighted_dots_avx2, try_q4_k_row_dot_q24_40_avx2, SimdLutBackend,
-    TernaryLutDispatcher, Vq165LutDispatcher, AVX2_SLICE_ALIGN_BYTES,
+    prefetch_slice_l2, prefetch_slice_l3, try_iq4_xs_block_weighted_dot_avx2,
+    try_iq4_xs_row_dot_q24_40_avx2, try_q4_k_block_weighted_dots_avx2,
+    try_q4_k_row_dot_q24_40_avx2, SimdLutBackend, TernaryLutDispatcher, Vq165LutDispatcher,
+    AVX2_SLICE_ALIGN_BYTES,
 };
 pub use simd_avx512::{
-    host_supports_avx512_vbmi_vnni, try_iq4_xs_block_weighted_dot_avx512,
+    host_supports_avx512_vbmi_vnni, prefetch_slice_l2 as prefetch_slice_l2_avx512,
+    prefetch_slice_l3 as prefetch_slice_l3_avx512, try_iq4_xs_block_weighted_dot_avx512,
     try_iq4_xs_row_dot_q24_40_avx512, try_q4_k_block_weighted_dots_avx512,
     try_q4_k_row_dot_q24_40_avx512, AVX512_SLICE_ALIGN_BYTES,
 };

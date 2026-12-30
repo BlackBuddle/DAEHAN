@@ -164,10 +164,138 @@ pub fn plan_elastic_chunks(
 
 /// Minimum free-VRAM headroom floor percentage (`12.0%`, `docs/INVARIANTS.md` Clause 8/13).
 pub const MIN_VRAM_HEADROOM_PCT: f64 = 12.0;
+/// Default free-VRAM headroom floor percentage (`12.0%` => active VRAM `<= 88%`; pass
+/// `--vram-headroom-pct 50` for the optional `<= 50%` VRAM diet mode).
+pub const DEFAULT_VRAM_HEADROOM_PCT: f64 = 12.0;
+/// v3.7 minimum active VRAM budget floor percentage (`15.0%`) during external GPU app contention
+/// (elastic chunks retreat down to `<= 15%` active VRAM so foreground GPU apps never OOM).
+pub const PRESSURE_RETREAT_ACTIVE_VRAM_FLOOR_PCT: f64 = 15.0;
+/// v3.7 default static hot experts per layer (`0` => 100% elastic `W-TinyLFU` chunks).
+pub const DEFAULT_STATIC_HOT_EXPERTS_PER_LAYER: usize = 0;
 /// Maximum free-VRAM headroom floor percentage (`90.0%`).
 pub const MAX_VRAM_HEADROOM_PCT: f64 = 90.0;
 /// Absolute minimum free-VRAM safety floor on dGPU hosts (`768.0 MiB`).
 pub const MIN_VRAM_FLOOR_MIB: f64 = 768.0;
+
+/// Compute the active VRAM cap (`MiB`) under the v3.7 elastic budget policy:
+/// - Normal steady state: `<= (100 - effective_headroom_pct)% * V_total` (default `<= 88%`,
+///   or `<= 50%` when `--vram-headroom-pct 50` is selected).
+/// - Under external GPU contention (`external_contention == true`): retreats to the `15%`
+///   active VRAM floor (`PRESSURE_RETREAT_ACTIVE_VRAM_FLOOR_PCT`), releasing elastic chunks.
+#[must_use]
+pub fn compute_elastic_active_vram_cap_mib(
+    vram_total_mib: f64,
+    headroom_pct: f64,
+    external_contention: bool,
+) -> f64 {
+    if !vram_total_mib.is_finite() || vram_total_mib <= 0.0 {
+        return 0.0;
+    }
+    let effective_headroom = if !headroom_pct.is_finite() {
+        DEFAULT_VRAM_HEADROOM_PCT
+    } else if headroom_pct < MIN_VRAM_HEADROOM_PCT {
+        MIN_VRAM_HEADROOM_PCT
+    } else if headroom_pct > MAX_VRAM_HEADROOM_PCT {
+        MAX_VRAM_HEADROOM_PCT
+    } else {
+        headroom_pct
+    };
+    let normal_active_pct = (100.0 - effective_headroom).max(0.0);
+    let cap_pct = if external_contention {
+        normal_active_pct.min(PRESSURE_RETREAT_ACTIVE_VRAM_FLOOR_PCT)
+    } else {
+        normal_active_pct
+    };
+    (cap_pct / 100.0) * vram_total_mib
+}
+
+/// Inputs for [`plan_elastic_chunks_v37`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ElasticVramPlanInput {
+    pub vram_total_mib: f64,
+    pub vram_free_mib: f64,
+    pub fixed_spine_mib: f64,
+    pub headroom_pct: f64,
+    pub current_chunks: usize,
+    pub max_expand_per_turn: usize,
+    pub num_layers: usize,
+    pub experts_per_layer: usize,
+    pub static_hot_per_layer: usize,
+    pub bytes_per_expert: usize,
+}
+
+/// Deterministic decision emitted by [`plan_elastic_chunks_v37`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ElasticVramRetreatDecision {
+    pub next_chunks: usize,
+    pub delta_chunks: isize,
+    pub active_cap_mib: f64,
+    pub free_floor_mib: f64,
+    pub pressure_retreat_active: bool,
+}
+
+/// v3.7 elastic VRAM planner (default `12.0%` headroom => `<= 88%` active VRAM, optional `50%`
+/// diet mode) with automatic `15%` active-floor pressure retreat under external GPU app contention
+/// (`0 B` alloc, fail-closed on non-finite telemetry).
+#[must_use]
+pub fn plan_elastic_chunks_v37(inp: &ElasticVramPlanInput) -> ElasticVramRetreatDecision {
+    if !inp.vram_total_mib.is_finite()
+        || !inp.vram_free_mib.is_finite()
+        || !inp.fixed_spine_mib.is_finite()
+        || !inp.headroom_pct.is_finite()
+        || inp.vram_total_mib <= 0.0
+        || inp.fixed_spine_mib < 0.0
+        || inp.num_layers == 0
+        || inp.experts_per_layer == 0
+        || inp.bytes_per_expert == 0
+    {
+        return ElasticVramRetreatDecision {
+            next_chunks: 0,
+            delta_chunks: -(inp.current_chunks as isize),
+            active_cap_mib: 0.0,
+            free_floor_mib: 0.0,
+            pressure_retreat_active: true,
+        };
+    }
+
+    let free_floor_mib = compute_free_vram_floor_mib_pct(inp.vram_total_mib, inp.headroom_pct);
+    let current_elastic_mib = (inp.current_chunks as f64) * (CHUNK_MIB as f64);
+    let own_active_mib = inp.fixed_spine_mib + current_elastic_mib;
+    let total_used_mib = (inp.vram_total_mib - inp.vram_free_mib).max(0.0);
+    let external_used_mib = (total_used_mib - own_active_mib).max(0.0);
+    let pressure_retreat_active =
+        inp.vram_free_mib < free_floor_mib && external_used_mib >= (CHUNK_MIB as f64);
+
+    let active_cap_mib = compute_elastic_active_vram_cap_mib(
+        inp.vram_total_mib,
+        inp.headroom_pct,
+        pressure_retreat_active,
+    );
+    let max_elastic_mib = (active_cap_mib - inp.fixed_spine_mib).max(0.0);
+    let max_chunks_by_active_cap = (max_elastic_mib / (CHUNK_MIB as f64)).floor() as usize;
+
+    let (dyn_next, _) = plan_elastic_chunks_dynamic(
+        inp.vram_total_mib,
+        inp.vram_free_mib,
+        inp.headroom_pct,
+        inp.current_chunks,
+        inp.max_expand_per_turn,
+        inp.num_layers,
+        inp.experts_per_layer,
+        inp.static_hot_per_layer,
+        inp.bytes_per_expert,
+    );
+    let next_chunks = dyn_next.min(max_chunks_by_active_cap);
+    let delta_chunks = (next_chunks as isize) - (inp.current_chunks as isize);
+
+    ElasticVramRetreatDecision {
+        next_chunks,
+        delta_chunks,
+        active_cap_mib,
+        free_floor_mib,
+        pressure_retreat_active,
+    }
+}
 
 /// Proportional free-VRAM floor with runtime `--vram-headroom-pct` override (`clamped >= 12.0%`).
 ///

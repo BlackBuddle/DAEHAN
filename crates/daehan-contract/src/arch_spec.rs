@@ -6,8 +6,9 @@
 
 use crate::crypto::crc32c;
 use crate::hot_format::{
-    AttentionKind, ChatTemplateKind, FfnKind, HotFormatError, HotWeightsHeader, ModelArchSpec,
-    ResidualKind, HOT_PAYLOAD_ALIGN,
+    AttentionKind, ChatTemplateKind, FfnKind, HotFormatError, HotTensorRole, HotTensorRoleExt,
+    HotTensorRoleV3, HotWeightsHeader, ModelArchSpec, ResidualKind, HOT_LAYER_GLOBAL,
+    HOT_PAYLOAD_ALIGN,
 };
 
 /// Canonical `4-bit` super-block weight width (`256` weights per super-block).
@@ -204,6 +205,217 @@ impl WeightQuantKind {
             return 0;
         }
         ((Q4_EXPERT_CACHE_CHUNK_BYTES as u64) / exp_bytes) as usize
+    }
+}
+
+/// Q1 mixed-precision trunk protection tier (`v3.7 Q1`).
+///
+/// Enforces high-precision metadata/policy on sensitive trunk layers:
+/// - `router_gate` (`MoeRouterGate`): strictly `FP16` (`TrunkPrecisionTier::Fp16`).
+/// - `lm_head`, `HC4` (`HcMixDown`/`HcMixUp`/`HcBlockInject`/`HcFinal*`), and attention projections:
+///   `Q8_0` (`I8RowScale`) or `Q6_K` precision preservation (never downgraded to 4-bit).
+/// - MoE routed experts: unified `4-bit` (`Q4_K` / `IQ4_XS`, never lower-bit; `Q24.40` `0-ULP`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TrunkPrecisionTier {
+    /// Native IEEE-754 `FP16` (`router_gate` / `MoeRouterGate`).
+    Fp16 = 1,
+    /// `Q8_0` (`8.0 bpw` / `I8RowScale`) for `lm_head`, `HC4`, and attention projections.
+    Q8_0 = 2,
+    /// `Q6_K` (`6.56 bpw` metadata policy) for `lm_head` / attention projections.
+    Q6K = 3,
+    /// Unified `4-bit` (`Q4_K` / `IQ4_XS`) for bulk MoE experts (never lower-bit).
+    Q4Unified = 4,
+    /// Full IEEE-754 `FP32` (norms, DeltaNet recurrent parameters).
+    Fp32 = 5,
+}
+
+impl TrunkPrecisionTier {
+    /// Canonical lowercase identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fp16 => "fp16",
+            Self::Q8_0 => "q8_0",
+            Self::Q6K => "q6_k",
+            Self::Q4Unified => "q4_unified",
+            Self::Fp32 => "fp32",
+        }
+    }
+
+    /// Map a precision tier to the non-degrading wire [`WeightQuantKind`] (`Q6_K` preserves `>= Q6_K`
+    /// precision on wire via `I8RowScale` (`8 bpw`), never downgrading to 4-bit).
+    #[must_use]
+    pub const fn non_degrading_wire_quant(self) -> WeightQuantKind {
+        match self {
+            Self::Fp16 => WeightQuantKind::F16,
+            Self::Q8_0 | Self::Q6K => WeightQuantKind::I8RowScale,
+            Self::Q4Unified => WeightQuantKind::Q4K,
+            Self::Fp32 => WeightQuantKind::F32,
+        }
+    }
+}
+
+/// Q1 mixed-precision trunk protection policy metadata (`router_gate`=`FP16`, `lm_head`/`HC4`/attn
+/// protected at `Q6_K`/`Q8_0`, 4-bit MoE experts never degraded below 4-bit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Q1TrunkPrecisionPolicy {
+    /// When `true`, attention projections target `Q6_K` metadata tier; otherwise `Q8_0`.
+    pub attention_q6_k: bool,
+    /// When `true`, `lm_head` targets `Q6_K` metadata tier; otherwise `Q8_0`.
+    pub lm_head_q6_k: bool,
+}
+
+impl Default for Q1TrunkPrecisionPolicy {
+    fn default() -> Self {
+        Self {
+            attention_q6_k: false,
+            lm_head_q6_k: false,
+        }
+    }
+}
+
+impl Q1TrunkPrecisionPolicy {
+    /// Q1 preset keeping `router_gate=FP16`, `HC4=Q8_0`, `lm_head=Q6_K`, attention=`Q6_K`.
+    #[must_use]
+    pub const fn q6k_balanced() -> Self {
+        Self {
+            attention_q6_k: true,
+            lm_head_q6_k: true,
+        }
+    }
+
+    /// Resolve the protected [`TrunkPrecisionTier`] for any `DHHOT002` v3 tensor role.
+    #[must_use]
+    pub const fn resolve_v3_tier(
+        self,
+        layer_idx: u16,
+        num_layers: u16,
+        role: HotTensorRoleV3,
+    ) -> TrunkPrecisionTier {
+        match role {
+            HotTensorRoleV3::Base(HotTensorRole::MoeRouterGate) => TrunkPrecisionTier::Fp16,
+            HotTensorRoleV3::Base(HotTensorRole::LmHead) => {
+                if self.lm_head_q6_k {
+                    TrunkPrecisionTier::Q6K
+                } else {
+                    TrunkPrecisionTier::Q8_0
+                }
+            }
+            HotTensorRoleV3::Base(
+                HotTensorRole::TokenEmbed
+                | HotTensorRole::FinalNorm
+                | HotTensorRole::LayerAttnNorm
+                | HotTensorRole::LayerPostAttnNorm
+                | HotTensorRole::GqaQNorm
+                | HotTensorRole::GqaKNorm
+                | HotTensorRole::DeltaConv1d
+                | HotTensorRole::DeltaALog
+                | HotTensorRole::DeltaDtBias
+                | HotTensorRole::DeltaGatedNorm
+                | HotTensorRole::SharedExpertScalarGate,
+            )
+            | HotTensorRoleV3::Ext(
+                HotTensorRoleExt::HcNorm
+                | HotTensorRoleExt::HcFinalNorm
+                | HotTensorRoleExt::QsaQLayerNorm
+                | HotTensorRoleExt::QsaKLayerNorm
+                | HotTensorRoleExt::PleConv1d
+                | HotTensorRoleExt::PleNormConv
+                | HotTensorRoleExt::PleNormKey
+                | HotTensorRoleExt::PleNormQuery
+                | HotTensorRoleExt::PleLayerMultipliers
+                | HotTensorRoleExt::MtpPreNormEmbed
+                | HotTensorRoleExt::MtpPreNormHidden,
+            ) => TrunkPrecisionTier::Fp32,
+            HotTensorRoleV3::Ext(
+                HotTensorRoleExt::HcMixDown
+                | HotTensorRoleExt::HcMixUp
+                | HotTensorRoleExt::HcBlockInject
+                | HotTensorRoleExt::HcFinalMixDown
+                | HotTensorRoleExt::HcFinalMixUp
+                | HotTensorRoleExt::MtpFcEmbed
+                | HotTensorRoleExt::MtpFcHidden
+                | HotTensorRoleExt::PleKeyProj
+                | HotTensorRoleExt::PleValueProj,
+            )
+            | HotTensorRoleV3::Base(HotTensorRole::DeltaInProjB | HotTensorRole::DeltaInProjA) => {
+                TrunkPrecisionTier::Q8_0
+            }
+            HotTensorRoleV3::Base(
+                HotTensorRole::GqaQProj
+                | HotTensorRole::GqaQGateProj
+                | HotTensorRole::GqaKProj
+                | HotTensorRole::GqaVProj
+                | HotTensorRole::GqaOProj
+                | HotTensorRole::DeltaInProjQkv
+                | HotTensorRole::DeltaInProjZ
+                | HotTensorRole::DeltaOutProj,
+            )
+            | HotTensorRoleV3::Ext(HotTensorRoleExt::QsaIndexQkProj) => {
+                if layer_idx == HOT_LAYER_GLOBAL
+                    || layer_idx == 0
+                    || (layer_idx as usize) + 1 >= (num_layers as usize)
+                {
+                    TrunkPrecisionTier::Q8_0
+                } else if self.attention_q6_k {
+                    TrunkPrecisionTier::Q6K
+                } else {
+                    TrunkPrecisionTier::Q8_0
+                }
+            }
+            HotTensorRoleV3::Base(
+                HotTensorRole::SharedExpertGate
+                | HotTensorRole::SharedExpertUp
+                | HotTensorRole::SharedExpertDown
+                | HotTensorRole::HotExpertGate
+                | HotTensorRole::HotExpertUp
+                | HotTensorRole::HotExpertDown,
+            )
+            | HotTensorRoleV3::Ext(
+                HotTensorRoleExt::DenseGateProj
+                | HotTensorRoleExt::DenseUpProj
+                | HotTensorRoleExt::DenseDownProj,
+            ) => {
+                if layer_idx == HOT_LAYER_GLOBAL
+                    || layer_idx == 0
+                    || (layer_idx as usize) + 1 >= (num_layers as usize)
+                {
+                    TrunkPrecisionTier::Q8_0
+                } else {
+                    TrunkPrecisionTier::Q4Unified
+                }
+            }
+        }
+    }
+
+    /// True iff `role` MUST NOT be downgraded to 4-bit under Q1 trunk protection.
+    #[must_use]
+    pub const fn is_protected_from_4bit_downgrade(role: HotTensorRoleV3) -> bool {
+        matches!(
+            role,
+            HotTensorRoleV3::Base(
+                HotTensorRole::MoeRouterGate
+                    | HotTensorRole::LmHead
+                    | HotTensorRole::GqaQProj
+                    | HotTensorRole::GqaQGateProj
+                    | HotTensorRole::GqaKProj
+                    | HotTensorRole::GqaVProj
+                    | HotTensorRole::GqaOProj
+                    | HotTensorRole::DeltaInProjQkv
+                    | HotTensorRole::DeltaInProjZ
+                    | HotTensorRole::DeltaInProjB
+                    | HotTensorRole::DeltaInProjA
+                    | HotTensorRole::DeltaOutProj
+            ) | HotTensorRoleV3::Ext(
+                HotTensorRoleExt::HcMixDown
+                    | HotTensorRoleExt::HcMixUp
+                    | HotTensorRoleExt::HcBlockInject
+                    | HotTensorRoleExt::HcFinalMixDown
+                    | HotTensorRoleExt::HcFinalMixUp
+                    | HotTensorRoleExt::QsaIndexQkProj
+            )
+        )
     }
 }
 

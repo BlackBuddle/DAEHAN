@@ -640,11 +640,12 @@ fn parse_weight_quant_flag(flag_name: &str, raw: &str) -> Result<WeightQuantKind
 fn parse_trunk_quant_flag(flag_name: &str, raw: &str) -> Result<TrunkQuantPolicy, String> {
     match raw.to_ascii_lowercase().as_str() {
         "mixed_q4k" | "mixed-q4k" | "mixed_q4_k" => Ok(TrunkQuantPolicy::MixedQ4K),
+        "mixed_q1" | "mixed-q1" | "q1_protected" => Ok(TrunkQuantPolicy::MixedQ1Protected),
         _ => parse_weight_quant_flag(flag_name, raw)
             .map(TrunkQuantPolicy::Uniform)
             .map_err(|_| {
                 format!(
-                    "invalid {flag_name} '{raw}' (expected 'iq4_xs', 'q4_k', 'i8', or 'mixed_q4k')"
+                    "invalid {flag_name} '{raw}' (expected 'iq4_xs', 'q4_k', 'i8', 'mixed_q4k', or 'mixed_q1')"
                 )
             }),
     }

@@ -656,7 +656,7 @@ fn build_backend_with_native(
             model_dir,
             cfg.prefer_sim,
             cfg.max_seq_len,
-            daehan_core::MIN_VRAM_HEADROOM_PCT,
+            daehan_core::DEFAULT_VRAM_HEADROOM_PCT,
             cfg.kv_quant_mode,
         )?);
         let default_id = backend.model_id();
