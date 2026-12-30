@@ -43,9 +43,23 @@ use super::fused_epilogue::{
     FUSED_RESIDUAL_RMSNORM_Q8_1_F32_ENTRY_SYMBOL, FUSED_RESIDUAL_RMSNORM_Q8_1_F32_PTX,
     FUSED_SWIGLU_Q8_1_F32_ENTRY_SYMBOL, FUSED_SWIGLU_Q8_1_F32_PTX,
 };
-use super::gpu_sampler::{
-    BUILTIN_GPU_SAMPLE_TOKEN_F32_MODULE_ID, GPU_SAMPLE_TOKEN_F32_ENTRY_SYMBOL,
-    GPU_SAMPLE_TOKEN_F32_PTX,
+use super::gpu_sampler_ptx::{
+    BUILTIN_GPU_SAMPLE_P1_MAX_F32_MODULE_ID, BUILTIN_GPU_SAMPLE_P2_EXP_HIST_F32_MODULE_ID,
+    BUILTIN_GPU_SAMPLE_P3_FINE_HIST_F32_MODULE_ID, BUILTIN_GPU_SAMPLE_P4_KEPT_F32_MODULE_ID,
+    BUILTIN_GPU_SAMPLE_P5_PICK_F32_MODULE_ID, BUILTIN_GPU_SAMPLE_TOKEN_F32_MODULE_ID,
+    GPU_SAMPLE_P1_MAX_F32_ENTRY_SYMBOL, GPU_SAMPLE_P1_MAX_F32_PTX,
+    GPU_SAMPLE_P2_EXP_HIST_F32_ENTRY_SYMBOL, GPU_SAMPLE_P2_EXP_HIST_F32_PTX,
+    GPU_SAMPLE_P3_FINE_HIST_F32_ENTRY_SYMBOL, GPU_SAMPLE_P3_FINE_HIST_F32_PTX,
+    GPU_SAMPLE_P4_KEPT_F32_ENTRY_SYMBOL, GPU_SAMPLE_P4_KEPT_F32_PTX,
+    GPU_SAMPLE_P5_PICK_F32_ENTRY_SYMBOL, GPU_SAMPLE_P5_PICK_F32_PTX,
+    GPU_SAMPLE_TOKEN_F32_ENTRY_SYMBOL, GPU_SAMPLE_TOKEN_F32_PTX,
+};
+use super::hc4_fused::{
+    BUILTIN_HC4_GROUPED_RMSNORM_QUANT_I8_F32_MODULE_ID,
+    BUILTIN_HC4_MIX_DOWN_SILU_I8_F32_MODULE_ID, BUILTIN_HC4_MIX_UP_GATE_REDUCE_I8_F32_MODULE_ID,
+    HC4_GROUPED_RMSNORM_QUANT_I8_F32_ENTRY_SYMBOL, HC4_GROUPED_RMSNORM_QUANT_I8_F32_PTX,
+    HC4_MIX_DOWN_SILU_I8_F32_ENTRY_SYMBOL, HC4_MIX_DOWN_SILU_I8_F32_PTX,
+    HC4_MIX_UP_GATE_REDUCE_I8_F32_ENTRY_SYMBOL, HC4_MIX_UP_GATE_REDUCE_I8_F32_PTX,
 };
 use super::q4_grouped_dedup::{
     BUILTIN_Q4_GROUPED_DOWN_Q24_40_ADD_MODULE_ID, BUILTIN_Q4_GROUPED_GATE_UP_SWIGLU_F32_MODULE_ID,
@@ -2517,8 +2531,11 @@ L_done:\n\
 /// DtoH scale readback: reads `act_scale` directly from global device pointer `param_act_scale_ptr`).
 ///
 /// Uses a `128-bit` vectorized `ld.global.v4.u32` + `ld.global.nc.v4.u32` fast path (`512` INT8
-/// weights per warp step) whenever `(((row_weights | act_in) as u32) | cols) & 15 == 0`, with an
-/// automatic `32-bit` `ld.global.u32` fallback for non-16-byte-aligned shapes.
+/// weights per warp step) whenever `(((row_weights | act_in) as u32) | cols) & 15 == 0`, with:
+/// - Split-K multi-warp-per-row (`grid == rows && ntid.x >= 128 && rows <= 512 && cols >= 2048`)
+/// - 2-rows-per-warp streaming `.cs` + `2x` K-unroll (`grid * warps_per_block < rows`)
+/// - `cols == 256` `v2.u32` full-warp path
+/// - automatic `32-bit` `ld.global.u32` fallback for non-16-byte-aligned shapes.
 pub const DP4A_GEMV_DSCALE_PTX: &[u8] = b"\
 .version 7.0\n\
 .target sm_80\n\
@@ -2533,10 +2550,11 @@ pub const DP4A_GEMV_DSCALE_PTX: &[u8] = b"\
     .param .u64 param_act_scale_ptr\n\
 )\n\
 {\n\
-    .reg .pred %p<6>;\n\
-    .reg .b32 %r<28>;\n\
-    .reg .b64 %rd<18>;\n\
-    .reg .f32 %f<6>;\n\
+    .shared .align 4 .s32 s_wsum[8];\n\
+    .reg .pred %p<9>;\n\
+    .reg .b32 %r<40>;\n\
+    .reg .b64 %rd<22>;\n\
+    .reg .f32 %f<8>;\n\
 \n\
     mov.u32 %r4, %ntid.x;\n\
     shr.u32 %r8, %r4, 5;\n\
@@ -2562,10 +2580,6 @@ pub const DP4A_GEMV_DSCALE_PTX: &[u8] = b"\
     mov.u32 %r5, %ctaid.x;\n\
     shr.u32 %r6, %r3, 5;\n\
     and.b32 %r7, %r3, 31;\n\
-    mad.lo.u32 %r9, %r5, %r8, %r6;\n\
-\n\
-    setp.ge.u32 %p1, %r9, %r1;\n\
-    @%p1 bra L_done;\n\
 \n\
     cvta.to.global.u64 %rd5, %rd1;\n\
     cvta.to.global.u64 %rd6, %rd2;\n\
@@ -2573,11 +2587,28 @@ pub const DP4A_GEMV_DSCALE_PTX: &[u8] = b"\
     cvta.to.global.u64 %rd8, %rd4;\n\
     cvta.to.global.u64 %rd16, %rd16;\n\
 \n\
+    // Split-K multi-warp-per-row fast path: grid_x == rows && ntid.x >= 128 && rows <= 512 && cols >= 2048\n\
+    mov.u32 %r34, %nctaid.x;\n\
+    setp.eq.u32 %p6, %r34, %r1;\n\
+    setp.ge.and.u32 %p6, %r4, 128, %p6;\n\
+    setp.le.and.u32 %p6, %r4, 256, %p6;\n\
+    setp.le.and.u32 %p6, %r1, 512, %p6;\n\
+    setp.ge.and.u32 %p6, %r2, 2048, %p6;\n\
+    @%p6 bra L_splitk_check;\n\
+\n\
+    // 2-rows-per-warp streaming path when grid_x * warps_per_block < rows\n\
+    mul.lo.u32 %r35, %r34, %r8;\n\
+    setp.lt.u32 %p7, %r35, %r1;\n\
+    @%p7 bra L_2r_entry;\n\
+\n\
+    mad.lo.u32 %r9, %r5, %r8, %r6;\n\
+    setp.ge.u32 %p1, %r9, %r1;\n\
+    @%p1 bra L_done;\n\
+\n\
     mul.wide.u32 %rd9, %r9, %r2;\n\
     add.u64 %rd10, %rd5, %rd9;\n\
 \n\
     // C2 HcMixUp L_c256 fast path: when cols == 256 and 8B-aligned, all 32 lanes load v2.u32\n\
-    // (32 x 8 B = 256 B in 1 coalesced transaction, eliminating 50% idle warp lanes on v4 path!).\n\
     setp.eq.u32 %p5, %r2, 256;\n\
     @!%p5 bra L_check_v4;\n\
     or.b64 %rd17, %rd10, %rd7;\n\
@@ -2599,9 +2630,30 @@ L_check_v4:\n\
     mov.b32 %r12, 0;\n\
 \n\
 L_col_v4_loop:\n\
+    add.u32 %r36, %r11, 32;\n\
+    setp.ge.u32 %p2, %r36, %r10;\n\
+    @%p2 bra L_col_v4_tail;\n\
+    mul.wide.u32 %rd11, %r11, 16;\n\
+    add.u64 %rd12, %rd10, %rd11;\n\
+    add.u64 %rd13, %rd7, %rd11;\n\
+    ld.global.v4.u32 {%r20, %r21, %r22, %r23}, [%rd12];\n\
+    ld.global.nc.v4.u32 {%r24, %r25, %r26, %r27}, [%rd13];\n\
+    ld.global.cs.v4.u32 {%r28, %r29, %r30, %r31}, [%rd12+512];\n\
+    dp4a.s32.s32 %r12, %r20, %r24, %r12;\n\
+    dp4a.s32.s32 %r12, %r21, %r25, %r12;\n\
+    dp4a.s32.s32 %r12, %r22, %r26, %r12;\n\
+    dp4a.s32.s32 %r12, %r23, %r27, %r12;\n\
+    ld.global.nc.v4.u32 {%r24, %r25, %r26, %r27}, [%rd13+512];\n\
+    dp4a.s32.s32 %r12, %r28, %r24, %r12;\n\
+    dp4a.s32.s32 %r12, %r29, %r25, %r12;\n\
+    dp4a.s32.s32 %r12, %r30, %r26, %r12;\n\
+    dp4a.s32.s32 %r12, %r31, %r27, %r12;\n\
+    add.u32 %r11, %r11, 64;\n\
+    bra L_col_v4_loop;\n\
+\n\
+L_col_v4_tail:\n\
     setp.ge.u32 %p2, %r11, %r10;\n\
     @%p2 bra L_reduce;\n\
-\n\
     mul.wide.u32 %rd11, %r11, 16;\n\
     add.u64 %rd12, %rd10, %rd11;\n\
     add.u64 %rd13, %rd7, %rd11;\n\
@@ -2611,15 +2663,231 @@ L_col_v4_loop:\n\
     dp4a.s32.s32 %r12, %r21, %r25, %r12;\n\
     dp4a.s32.s32 %r12, %r22, %r26, %r12;\n\
     dp4a.s32.s32 %r12, %r23, %r27, %r12;\n\
-\n\
     add.u32 %r11, %r11, 32;\n\
-    bra L_col_v4_loop;\n\
+    bra L_col_v4_tail;\n\
+\n\
+L_splitk_check:\n\
+    mul.wide.u32 %rd9, %r5, %r2;\n\
+    add.u64 %rd10, %rd5, %rd9;\n\
+    or.b64 %rd17, %rd10, %rd7;\n\
+    cvt.u32.u64 %r18, %rd17;\n\
+    or.b32 %r18, %r18, %r2;\n\
+    and.b32 %r18, %r18, 15;\n\
+    setp.ne.u32 %p5, %r18, 0;\n\
+    @%p5 bra L_splitk_s4;\n\
+    shr.u32 %r10, %r2, 4;\n\
+    mov.u32 %r11, %r3;\n\
+    mov.b32 %r12, 0;\n\
+    mul.wide.u32 %rd18, %r4, 16;\n\
+    shl.b32 %r37, %r4, 1;\n\
+L_splitk_v4_2x:\n\
+    add.u32 %r36, %r11, %r4;\n\
+    setp.ge.u32 %p2, %r36, %r10;\n\
+    @%p2 bra L_splitk_v4_tail;\n\
+    mul.wide.u32 %rd11, %r11, 16;\n\
+    add.u64 %rd12, %rd10, %rd11;\n\
+    add.u64 %rd13, %rd7, %rd11;\n\
+    ld.global.cs.v4.u32 {%r20, %r21, %r22, %r23}, [%rd12];\n\
+    ld.global.nc.v4.u32 {%r24, %r25, %r26, %r27}, [%rd13];\n\
+    add.u64 %rd19, %rd12, %rd18;\n\
+    ld.global.cs.v4.u32 {%r28, %r29, %r30, %r31}, [%rd19];\n\
+    dp4a.s32.s32 %r12, %r20, %r24, %r12;\n\
+    dp4a.s32.s32 %r12, %r21, %r25, %r12;\n\
+    dp4a.s32.s32 %r12, %r22, %r26, %r12;\n\
+    dp4a.s32.s32 %r12, %r23, %r27, %r12;\n\
+    add.u64 %rd20, %rd13, %rd18;\n\
+    ld.global.nc.v4.u32 {%r24, %r25, %r26, %r27}, [%rd20];\n\
+    dp4a.s32.s32 %r12, %r28, %r24, %r12;\n\
+    dp4a.s32.s32 %r12, %r29, %r25, %r12;\n\
+    dp4a.s32.s32 %r12, %r30, %r26, %r12;\n\
+    dp4a.s32.s32 %r12, %r31, %r27, %r12;\n\
+    add.u32 %r11, %r11, %r37;\n\
+    bra L_splitk_v4_2x;\n\
+L_splitk_v4_tail:\n\
+    setp.ge.u32 %p2, %r11, %r10;\n\
+    @%p2 bra L_splitk_red;\n\
+    mul.wide.u32 %rd11, %r11, 16;\n\
+    add.u64 %rd12, %rd10, %rd11;\n\
+    add.u64 %rd13, %rd7, %rd11;\n\
+    ld.global.cs.v4.u32 {%r20, %r21, %r22, %r23}, [%rd12];\n\
+    ld.global.nc.v4.u32 {%r24, %r25, %r26, %r27}, [%rd13];\n\
+    dp4a.s32.s32 %r12, %r20, %r24, %r12;\n\
+    dp4a.s32.s32 %r12, %r21, %r25, %r12;\n\
+    dp4a.s32.s32 %r12, %r22, %r26, %r12;\n\
+    dp4a.s32.s32 %r12, %r23, %r27, %r12;\n\
+    add.u32 %r11, %r11, %r4;\n\
+    bra L_splitk_v4_tail;\n\
+L_splitk_s4:\n\
+    shr.u32 %r10, %r2, 2;\n\
+    mov.u32 %r11, %r3;\n\
+    mov.b32 %r12, 0;\n\
+L_splitk_s4l:\n\
+    setp.ge.u32 %p2, %r11, %r10;\n\
+    @%p2 bra L_splitk_red;\n\
+    mul.wide.u32 %rd11, %r11, 4;\n\
+    add.u64 %rd12, %rd10, %rd11;\n\
+    add.u64 %rd13, %rd7, %rd11;\n\
+    ld.global.u32 %r13, [%rd12];\n\
+    ld.global.nc.u32 %r14, [%rd13];\n\
+    dp4a.s32.s32 %r12, %r13, %r14, %r12;\n\
+    add.u32 %r11, %r11, %r4;\n\
+    bra L_splitk_s4l;\n\
+L_splitk_red:\n\
+    shfl.sync.bfly.b32 %r15, %r12, 16, 31, 0xffffffff;\n\
+    add.s32 %r12, %r12, %r15;\n\
+    shfl.sync.bfly.b32 %r15, %r12, 8, 31, 0xffffffff;\n\
+    add.s32 %r12, %r12, %r15;\n\
+    shfl.sync.bfly.b32 %r15, %r12, 4, 31, 0xffffffff;\n\
+    add.s32 %r12, %r12, %r15;\n\
+    shfl.sync.bfly.b32 %r15, %r12, 2, 31, 0xffffffff;\n\
+    add.s32 %r12, %r12, %r15;\n\
+    shfl.sync.bfly.b32 %r15, %r12, 1, 31, 0xffffffff;\n\
+    add.s32 %r12, %r12, %r15;\n\
+    mov.u64 %rd21, s_wsum;\n\
+    setp.eq.u32 %p3, %r7, 0;\n\
+    @!%p3 bra L_splitk_bs;\n\
+    mul.wide.u32 %rd11, %r6, 4;\n\
+    add.u64 %rd12, %rd21, %rd11;\n\
+    st.shared.s32 [%rd12], %r12;\n\
+L_splitk_bs:\n\
+    bar.sync 0;\n\
+    setp.ne.u32 %p3, %r3, 0;\n\
+    @%p3 bra L_done;\n\
+    mov.b32 %r12, 0;\n\
+    mov.u32 %r11, 0;\n\
+L_splitk_br:\n\
+    setp.ge.u32 %p2, %r11, %r8;\n\
+    @%p2 bra L_splitk_st;\n\
+    mul.wide.u32 %rd11, %r11, 4;\n\
+    add.u64 %rd12, %rd21, %rd11;\n\
+    ld.shared.s32 %r15, [%rd12];\n\
+    add.s32 %r12, %r12, %r15;\n\
+    add.u32 %r11, %r11, 1;\n\
+    bra L_splitk_br;\n\
+L_splitk_st:\n\
+    cvt.rn.f32.s32 %f2, %r12;\n\
+    ld.global.f32 %f1, [%rd16];\n\
+    mul.wide.u32 %rd14, %r5, 4;\n\
+    add.u64 %rd15, %rd6, %rd14;\n\
+    ld.global.f32 %f3, [%rd15];\n\
+    mul.rn.f32 %f4, %f3, %f1;\n\
+    mul.rn.f32 %f5, %f2, %f4;\n\
+    add.u64 %rd15, %rd8, %rd14;\n\
+    st.global.f32 [%rd15], %f5;\n\
+    bra L_done;\n\
+\n\
+L_2r_entry:\n\
+    mad.lo.u32 %r9, %r5, %r8, %r6;\n\
+    shl.b32 %r9, %r9, 1;\n\
+    setp.ge.u32 %p1, %r9, %r1;\n\
+    @%p1 bra L_done;\n\
+    add.u32 %r38, %r9, 1;\n\
+    setp.lt.u32 %p8, %r38, %r1;\n\
+    mul.wide.u32 %rd9, %r9, %r2;\n\
+    add.u64 %rd10, %rd5, %rd9;\n\
+    cvt.u64.u32 %rd18, %r2;\n\
+    add.u64 %rd19, %rd10, %rd18;\n\
+    or.b64 %rd17, %rd10, %rd7;\n\
+    cvt.u32.u64 %r18, %rd17;\n\
+    or.b32 %r18, %r18, %r2;\n\
+    and.b32 %r18, %r18, 15;\n\
+    setp.ne.u32 %p5, %r18, 0;\n\
+    @%p5 bra L_2r_s4;\n\
+    @!%p8 bra L_check_v4;\n\
+    shr.u32 %r10, %r2, 4;\n\
+    mov.u32 %r11, %r7;\n\
+    mov.b32 %r12, 0;\n\
+    mov.b32 %r39, 0;\n\
+L_2r_v4_loop:\n\
+    setp.ge.u32 %p2, %r11, %r10;\n\
+    @%p2 bra L_2r_red;\n\
+    mul.wide.u32 %rd11, %r11, 16;\n\
+    add.u64 %rd12, %rd10, %rd11;\n\
+    add.u64 %rd20, %rd19, %rd11;\n\
+    add.u64 %rd13, %rd7, %rd11;\n\
+    ld.global.nc.v4.u32 {%r24, %r25, %r26, %r27}, [%rd13];\n\
+    ld.global.cs.v4.u32 {%r20, %r21, %r22, %r23}, [%rd12];\n\
+    ld.global.cs.v4.u32 {%r28, %r29, %r30, %r31}, [%rd20];\n\
+    dp4a.s32.s32 %r12, %r20, %r24, %r12;\n\
+    dp4a.s32.s32 %r12, %r21, %r25, %r12;\n\
+    dp4a.s32.s32 %r12, %r22, %r26, %r12;\n\
+    dp4a.s32.s32 %r12, %r23, %r27, %r12;\n\
+    dp4a.s32.s32 %r39, %r28, %r24, %r39;\n\
+    dp4a.s32.s32 %r39, %r29, %r25, %r39;\n\
+    dp4a.s32.s32 %r39, %r30, %r26, %r39;\n\
+    dp4a.s32.s32 %r39, %r31, %r27, %r39;\n\
+    add.u32 %r11, %r11, 32;\n\
+    bra L_2r_v4_loop;\n\
+L_2r_s4:\n\
+    shr.u32 %r10, %r2, 2;\n\
+    mov.u32 %r11, %r7;\n\
+    mov.b32 %r12, 0;\n\
+    mov.b32 %r39, 0;\n\
+L_2r_s4_loop:\n\
+    setp.ge.u32 %p2, %r11, %r10;\n\
+    @%p2 bra L_2r_red;\n\
+    mul.wide.u32 %rd11, %r11, 4;\n\
+    add.u64 %rd12, %rd10, %rd11;\n\
+    add.u64 %rd13, %rd7, %rd11;\n\
+    ld.global.u32 %r13, [%rd12];\n\
+    ld.global.nc.u32 %r14, [%rd13];\n\
+    dp4a.s32.s32 %r12, %r13, %r14, %r12;\n\
+    @!%p8 bra L_2r_s4_next;\n\
+    add.u64 %rd20, %rd19, %rd11;\n\
+    ld.global.u32 %r13, [%rd20];\n\
+    dp4a.s32.s32 %r39, %r13, %r14, %r39;\n\
+L_2r_s4_next:\n\
+    add.u32 %r11, %r11, 32;\n\
+    bra L_2r_s4_loop;\n\
+L_2r_red:\n\
+    shfl.sync.bfly.b32 %r15, %r12, 16, 31, 0xffffffff;\n\
+    add.s32 %r12, %r12, %r15;\n\
+    shfl.sync.bfly.b32 %r15, %r12, 8, 31, 0xffffffff;\n\
+    add.s32 %r12, %r12, %r15;\n\
+    shfl.sync.bfly.b32 %r15, %r12, 4, 31, 0xffffffff;\n\
+    add.s32 %r12, %r12, %r15;\n\
+    shfl.sync.bfly.b32 %r15, %r12, 2, 31, 0xffffffff;\n\
+    add.s32 %r12, %r12, %r15;\n\
+    shfl.sync.bfly.b32 %r15, %r12, 1, 31, 0xffffffff;\n\
+    add.s32 %r12, %r12, %r15;\n\
+    @!%p8 bra L_2r_emit;\n\
+    shfl.sync.bfly.b32 %r15, %r39, 16, 31, 0xffffffff;\n\
+    add.s32 %r39, %r39, %r15;\n\
+    shfl.sync.bfly.b32 %r15, %r39, 8, 31, 0xffffffff;\n\
+    add.s32 %r39, %r39, %r15;\n\
+    shfl.sync.bfly.b32 %r15, %r39, 4, 31, 0xffffffff;\n\
+    add.s32 %r39, %r39, %r15;\n\
+    shfl.sync.bfly.b32 %r15, %r39, 2, 31, 0xffffffff;\n\
+    add.s32 %r39, %r39, %r15;\n\
+    shfl.sync.bfly.b32 %r15, %r39, 1, 31, 0xffffffff;\n\
+    add.s32 %r39, %r39, %r15;\n\
+L_2r_emit:\n\
+    setp.ne.u32 %p3, %r7, 0;\n\
+    @%p3 bra L_done;\n\
+    ld.global.f32 %f1, [%rd16];\n\
+    mul.wide.u32 %rd14, %r9, 4;\n\
+    add.u64 %rd15, %rd6, %rd14;\n\
+    ld.global.f32 %f3, [%rd15];\n\
+    cvt.rn.f32.s32 %f2, %r12;\n\
+    mul.rn.f32 %f4, %f3, %f1;\n\
+    mul.rn.f32 %f5, %f2, %f4;\n\
+    add.u64 %rd15, %rd8, %rd14;\n\
+    st.global.f32 [%rd15], %f5;\n\
+    @!%p8 bra L_done;\n\
+    add.u64 %rd15, %rd6, %rd14;\n\
+    ld.global.f32 %f3, [%rd15+4];\n\
+    cvt.rn.f32.s32 %f2, %r39;\n\
+    mul.rn.f32 %f4, %f3, %f1;\n\
+    mul.rn.f32 %f5, %f2, %f4;\n\
+    add.u64 %rd15, %rd8, %rd14;\n\
+    st.global.f32 [%rd15+4], %f5;\n\
+    bra L_done;\n\
 \n\
 L_c256_entry:\n\
     mul.wide.u32 %rd11, %r7, 8;\n\
     add.u64 %rd12, %rd10, %rd11;\n\
     add.u64 %rd13, %rd7, %rd11;\n\
-    ld.global.v2.u32 {%r20, %r21}, [%rd12];\n\
+    ld.global.cs.v2.u32 {%r20, %r21}, [%rd12];\n\
     ld.global.nc.v2.u32 {%r24, %r25}, [%rd13];\n\
     mov.b32 %r12, 0;\n\
     dp4a.s32.s32 %r12, %r20, %r24, %r12;\n\
@@ -3806,7 +4074,7 @@ L_v4_loop:\n\
     @%p2 bra L_reduce;\n\
     mul.wide.u32 %rd11, %r11, 16;\n\
     add.u64 %rd12, %rd10, %rd11;\n\
-    ld.global.v4.u32 {%r20, %r21, %r22, %r23}, [%rd12];\n\
+    ld.global.cs.v4.u32 {%r20, %r21, %r22, %r23}, [%rd12];\n\
 \n\
     add.u64 %rd13, %rd7, %rd11;\n\
     ld.global.nc.v4.u32 {%r24, %r25, %r26, %r27}, [%rd13];\n\
@@ -3846,7 +4114,7 @@ L_v4_next:\n\
 L_c256_entry:\n\
     mul.wide.u32 %rd11, %r7, 8;\n\
     add.u64 %rd12, %rd10, %rd11;\n\
-    ld.global.v2.u32 {%r20, %r21}, [%rd12];\n\
+    ld.global.cs.v2.u32 {%r20, %r21}, [%rd12];\n\
     add.u64 %rd13, %rd7, %rd11;\n\
     ld.global.nc.v2.u32 {%r24, %r25}, [%rd13];\n\
     dp4a.s32.s32 %r12, %r20, %r24, %r12;\n\
@@ -4107,7 +4375,7 @@ L_v4_loop:\n\
     @%p2 bra L_reduce;\n\
     mul.wide.u32 %rd11, %r11, 16;\n\
     add.u64 %rd12, %rd10, %rd11;\n\
-    ld.global.v4.u32 {%r20, %r21, %r22, %r23}, [%rd12];\n\
+    ld.global.cs.v4.u32 {%r20, %r21, %r22, %r23}, [%rd12];\n\
 \n\
     add.u64 %rd13, %rd7, %rd11;\n\
     ld.global.nc.v4.u32 {%r24, %r25, %r26, %r27}, [%rd13];\n\
@@ -4147,7 +4415,7 @@ L_v4_next:\n\
 L_c256_entry:\n\
     mul.wide.u32 %rd11, %r7, 8;\n\
     add.u64 %rd12, %rd10, %rd11;\n\
-    ld.global.v2.u32 {%r20, %r21}, [%rd12];\n\
+    ld.global.cs.v2.u32 {%r20, %r21}, [%rd12];\n\
     add.u64 %rd13, %rd7, %rd11;\n\
     ld.global.nc.v2.u32 {%r24, %r25}, [%rd13];\n\
     dp4a.s32.s32 %r12, %r20, %r24, %r12;\n\
@@ -5002,9 +5270,9 @@ pub const I8_2D_GATE_UP_SWIGLU_F32_PTX: &[u8] = b"\
     .param .u32 param_out_stride_elems\n\
 )\n\
 {\n\
-    .reg .pred %p<5>;\n\
-    .reg .b32 %r<24>;\n\
-    .reg .b64 %rd<22>;\n\
+    .reg .pred %p<6>;\n\
+    .reg .b32 %r<36>;\n\
+    .reg .b64 %rd<23>;\n\
     .reg .f32 %f<16>;\n\
 \n\
     mov.u32 %r4, %ntid.x;\n\
@@ -5056,11 +5324,43 @@ pub const I8_2D_GATE_UP_SWIGLU_F32_PTX: &[u8] = b"\
     mul.wide.u32 %rd9, %r9, %r2;\n\
     add.u64 %rd10, %rd5, %rd9;\n\
     add.u64 %rd19, %rd17, %rd9;\n\
-\n\
-    shr.u32 %r10, %r2, 2;\n\
-    mov.u32 %r11, %r7;\n\
     mov.b32 %r12, 0;\n\
     mov.b32 %r13, 0;\n\
+\n\
+    or.b64 %rd22, %rd10, %rd19;\n\
+    or.b64 %rd22, %rd22, %rd7;\n\
+    cvt.u32.u64 %r21, %rd22;\n\
+    or.b32 %r21, %r21, %r2;\n\
+    and.b32 %r21, %r21, 15;\n\
+    setp.ne.u32 %p5, %r21, 0;\n\
+    @%p5 bra L_s4_entry;\n\
+\n\
+    shr.u32 %r10, %r2, 4;\n\
+    mov.u32 %r11, %r7;\n\
+L_v4_loop:\n\
+    setp.ge.u32 %p2, %r11, %r10;\n\
+    @%p2 bra L_reduce;\n\
+    mul.wide.u32 %rd11, %r11, 16;\n\
+    add.u64 %rd12, %rd10, %rd11;\n\
+    add.u64 %rd20, %rd19, %rd11;\n\
+    add.u64 %rd13, %rd7, %rd11;\n\
+    ld.global.nc.v4.u32 {%r24, %r25, %r26, %r27}, [%rd13];\n\
+    ld.global.cs.v4.u32 {%r28, %r29, %r30, %r31}, [%rd12];\n\
+    ld.global.cs.v4.u32 {%r32, %r33, %r34, %r35}, [%rd20];\n\
+    dp4a.s32.s32 %r12, %r28, %r24, %r12;\n\
+    dp4a.s32.s32 %r12, %r29, %r25, %r12;\n\
+    dp4a.s32.s32 %r12, %r30, %r26, %r12;\n\
+    dp4a.s32.s32 %r12, %r31, %r27, %r12;\n\
+    dp4a.s32.s32 %r13, %r32, %r24, %r13;\n\
+    dp4a.s32.s32 %r13, %r33, %r25, %r13;\n\
+    dp4a.s32.s32 %r13, %r34, %r26, %r13;\n\
+    dp4a.s32.s32 %r13, %r35, %r27, %r13;\n\
+    add.u32 %r11, %r11, 32;\n\
+    bra L_v4_loop;\n\
+\n\
+L_s4_entry:\n\
+    shr.u32 %r10, %r2, 2;\n\
+    mov.u32 %r11, %r7;\n\
 L_col_loop:\n\
     setp.ge.u32 %p2, %r11, %r10;\n\
     @%p2 bra L_reduce;\n\
@@ -5501,9 +5801,9 @@ pub const I8_2D_DOWN_Q24_40_ADD_PTX: &[u8] = b"\
     .param .u32 param_accum_stride_elems\n\
 )\n\
 {\n\
-    .reg .pred %p<7>;\n\
-    .reg .b32 %r<26>;\n\
-    .reg .b64 %rd<22>;\n\
+    .reg .pred %p<8>;\n\
+    .reg .b32 %r<34>;\n\
+    .reg .b64 %rd<23>;\n\
     .reg .f32 %f<10>;\n\
     .reg .f64 %fd<3>;\n\
 \n\
@@ -5554,10 +5854,35 @@ pub const I8_2D_DOWN_Q24_40_ADD_PTX: &[u8] = b"\
 \n\
     mul.wide.u32 %rd9, %r9, %r2;\n\
     add.u64 %rd10, %rd5, %rd9;\n\
+    mov.b32 %r12, 0;\n\
 \n\
+    or.b64 %rd22, %rd10, %rd7;\n\
+    cvt.u32.u64 %r24, %rd22;\n\
+    or.b32 %r24, %r24, %r2;\n\
+    and.b32 %r24, %r24, 15;\n\
+    setp.ne.u32 %p7, %r24, 0;\n\
+    @%p7 bra L_s4_entry;\n\
+\n\
+    shr.u32 %r10, %r2, 4;\n\
+    mov.u32 %r11, %r7;\n\
+L_v4_loop:\n\
+    setp.ge.u32 %p2, %r11, %r10;\n\
+    @%p2 bra L_reduce;\n\
+    mul.wide.u32 %rd11, %r11, 16;\n\
+    add.u64 %rd12, %rd10, %rd11;\n\
+    add.u64 %rd13, %rd7, %rd11;\n\
+    ld.global.cs.v4.u32 {%r26, %r27, %r28, %r29}, [%rd12];\n\
+    ld.global.nc.v4.u32 {%r30, %r31, %r32, %r33}, [%rd13];\n\
+    dp4a.s32.s32 %r12, %r26, %r30, %r12;\n\
+    dp4a.s32.s32 %r12, %r27, %r31, %r12;\n\
+    dp4a.s32.s32 %r12, %r28, %r32, %r12;\n\
+    dp4a.s32.s32 %r12, %r29, %r33, %r12;\n\
+    add.u32 %r11, %r11, 32;\n\
+    bra L_v4_loop;\n\
+\n\
+L_s4_entry:\n\
     shr.u32 %r10, %r2, 2;\n\
     mov.u32 %r11, %r7;\n\
-    mov.b32 %r12, 0;\n\
 L_col_loop:\n\
     setp.ge.u32 %p2, %r11, %r10;\n\
     @%p2 bra L_reduce;\n\
@@ -6997,6 +7322,46 @@ pub const BUILTIN_HOT_PTX_MODULES: &[(&str, &[u8], &str)] = &[
         BUILTIN_GPU_SAMPLE_TOKEN_F32_MODULE_ID,
         GPU_SAMPLE_TOKEN_F32_PTX,
         GPU_SAMPLE_TOKEN_F32_ENTRY_SYMBOL,
+    ),
+    (
+        BUILTIN_GPU_SAMPLE_P1_MAX_F32_MODULE_ID,
+        GPU_SAMPLE_P1_MAX_F32_PTX,
+        GPU_SAMPLE_P1_MAX_F32_ENTRY_SYMBOL,
+    ),
+    (
+        BUILTIN_GPU_SAMPLE_P2_EXP_HIST_F32_MODULE_ID,
+        GPU_SAMPLE_P2_EXP_HIST_F32_PTX,
+        GPU_SAMPLE_P2_EXP_HIST_F32_ENTRY_SYMBOL,
+    ),
+    (
+        BUILTIN_GPU_SAMPLE_P3_FINE_HIST_F32_MODULE_ID,
+        GPU_SAMPLE_P3_FINE_HIST_F32_PTX,
+        GPU_SAMPLE_P3_FINE_HIST_F32_ENTRY_SYMBOL,
+    ),
+    (
+        BUILTIN_GPU_SAMPLE_P4_KEPT_F32_MODULE_ID,
+        GPU_SAMPLE_P4_KEPT_F32_PTX,
+        GPU_SAMPLE_P4_KEPT_F32_ENTRY_SYMBOL,
+    ),
+    (
+        BUILTIN_GPU_SAMPLE_P5_PICK_F32_MODULE_ID,
+        GPU_SAMPLE_P5_PICK_F32_PTX,
+        GPU_SAMPLE_P5_PICK_F32_ENTRY_SYMBOL,
+    ),
+    (
+        BUILTIN_HC4_GROUPED_RMSNORM_QUANT_I8_F32_MODULE_ID,
+        HC4_GROUPED_RMSNORM_QUANT_I8_F32_PTX,
+        HC4_GROUPED_RMSNORM_QUANT_I8_F32_ENTRY_SYMBOL,
+    ),
+    (
+        BUILTIN_HC4_MIX_DOWN_SILU_I8_F32_MODULE_ID,
+        HC4_MIX_DOWN_SILU_I8_F32_PTX,
+        HC4_MIX_DOWN_SILU_I8_F32_ENTRY_SYMBOL,
+    ),
+    (
+        BUILTIN_HC4_MIX_UP_GATE_REDUCE_I8_F32_MODULE_ID,
+        HC4_MIX_UP_GATE_REDUCE_I8_F32_PTX,
+        HC4_MIX_UP_GATE_REDUCE_I8_F32_ENTRY_SYMBOL,
     ),
     (
         BUILTIN_VIS_GELU_TANH_F32_MODULE_ID,

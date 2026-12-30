@@ -46,7 +46,8 @@ use daehan_cortex_gpu::{
     BUILTIN_F32_TO_F16_PACK_MODULE_ID, BUILTIN_FUSED_HC4_PRE_MIX_Q8_1_F32_MODULE_ID,
     BUILTIN_HOT_PTX_MODULES, BUILTIN_Q4_GROUPED_DOWN_Q24_40_ADD_MODULE_ID,
     BUILTIN_Q4_GROUPED_GATE_UP_SWIGLU_F32_MODULE_ID, BUILTIN_QSA_INDEXER_TOPK_F32_MODULE_ID,
-    GPU_SAMPLER_STATS16_BYTES, IQ4_NL_LUT_WORDS_U32, IQ4_XS_GEMV_Q24_40_F32_PTX, MAX_BATCH_M,
+    GPU_SAMPLER_STAGE_BYTES, GPU_SAMPLER_STATS16_BYTES, IQ4_NL_LUT_WORDS_U32,
+    IQ4_XS_GEMV_Q24_40_F32_PTX, MAX_BATCH_M,
     Q4_2D_DOWN_Q24_40_ADD_PTX, Q4_2D_GATE_UP_SWIGLU_F32_PTX, Q4_GROUPED_DOWN_Q24_40_ADD_PTX,
     Q4_GROUPED_GATE_UP_SWIGLU_F32_PTX, Q4_SHORTLIST_GEMM_Q24_40_F32_PTX, Q8_1_BLOCK_BYTES,
     RESIDENCY_BITMAP_BYTES, RESIDENCY_BITMAP_EXPERTS_PER_LAYER, RESIDENCY_BITMAP_MAX_LAYERS,
@@ -899,7 +900,10 @@ fn test_v37_residency_bitmap_40x256_fastpath_and_gpu_sampler_stats16_parity() {
     // 3. GpuSamplerStats16 (`16 B`) parity against exact f64 softmax (T = 0.0 and T > 0.0)
     let vocab = 256usize;
     let mut sampler = GpuParallelSampler::init(&mut cortex, vocab).unwrap();
-    assert_eq!(sampler.init_alloc_bytes(), vocab * 8 + 16);
+    assert_eq!(
+        sampler.init_alloc_bytes(),
+        vocab * 8 + GPU_SAMPLER_STAGE_BYTES + GPU_SAMPLER_STATS16_BYTES
+    );
     assert_eq!(sampler.post_init_alloc_bytes(), 0);
     let logits: Vec<f32> = (0..vocab)
         .map(|i| match i {

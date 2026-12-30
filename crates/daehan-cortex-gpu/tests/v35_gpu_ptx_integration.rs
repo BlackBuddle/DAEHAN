@@ -28,7 +28,8 @@ use daehan_cortex_gpu::{
     BUILTIN_HOT_PTX_MODULES, BUILTIN_QUANTIZE_Q8_1_F32_MODULE_ID,
     BUILTIN_RESIDUAL_SCALE_ADD_F32_MODULE_ID, BUILTIN_RHT_KV_WRITE_PLANAR_I8_F32_MODULE_ID,
     BUILTIN_RHT_TRANSFORM_F32_MODULE_ID, BUILTIN_RMSNORM_F32_MODULE_ID,
-    BUILTIN_RMSNORM_ZERO_CENTERED_F32_MODULE_ID, BUILTIN_SWIGLU_F32_MODULE_ID, Q8_1_BLOCK_BYTES,
+    BUILTIN_RMSNORM_ZERO_CENTERED_F32_MODULE_ID, BUILTIN_SWIGLU_F32_MODULE_ID,
+    GPU_SAMPLER_STAGE_BYTES, GPU_SAMPLER_STATS16_BYTES, Q8_1_BLOCK_BYTES,
     RHT_FALLBACK_SCALE_SENTINEL,
 };
 
@@ -754,7 +755,10 @@ fn test_v35_gpu_parallel_sampler_zero_alloc_greedy_and_stochastic_parity() {
     let vocab = 512usize;
     let mut sampler = GpuParallelSampler::init(&mut cortex, vocab).expect("init sampler");
     assert_eq!(sampler.vocab_size(), vocab);
-    assert_eq!(sampler.init_alloc_bytes(), vocab * 8 + 16);
+    assert_eq!(
+        sampler.init_alloc_bytes(),
+        vocab * 8 + GPU_SAMPLER_STAGE_BYTES + GPU_SAMPLER_STATS16_BYTES
+    );
     assert_eq!(sampler.post_init_alloc_bytes(), 0);
 
     let buf_logits = cortex.alloc_device_buffer(vocab * 4).unwrap();

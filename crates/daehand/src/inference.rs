@@ -96,6 +96,7 @@ pub struct TurnPhaseTimings {
     pub cpu_cold_ms: f64,
     pub commit_ms: f64,
     pub lm_head_ms: f64,
+    pub sampler_ms: f64,
     pub promo_ms: f64,
     pub steps: u64,
 }
@@ -5523,6 +5524,11 @@ impl HeterogeneousInferenceEngine {
                                     self.turn_spec_steps_m1 += 1;
                                     rng_state = xorshift64star_step(rng_state);
 
+                                    let t_compact = if self.profiling_enabled {
+                                        Some(Instant::now())
+                                    } else {
+                                        None
+                                    };
                                     let mut provider = self
                                         .compact_sampler_provider
                                         .take()
@@ -5535,6 +5541,11 @@ impl HeterogeneousInferenceEngine {
                                         vocab_size,
                                     );
                                     self.compact_sampler_provider = Some(provider);
+                                    if let Some(s) = t_compact {
+                                        let elapsed_ms = s.elapsed().as_secs_f64() * 1000.0;
+                                        self.turn_phase_timings.lm_head_ms += elapsed_ms;
+                                        self.turn_phase_timings.sampler_ms += elapsed_ms;
+                                    }
 
                                     let valid_stats = compact_res
                                         .ok()

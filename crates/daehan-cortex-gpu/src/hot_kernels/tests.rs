@@ -850,6 +850,54 @@ fn test_all_builtin_ptx70_kernels_syntax_signatures_and_registers() {
             &[8, 8, 8, 8, 4, 4, 4, 4, 4, 4, 4, 8],
         ),
         (
+            BUILTIN_GPU_SAMPLE_P1_MAX_F32_MODULE_ID,
+            GPU_SAMPLE_P1_MAX_F32_PTX,
+            GPU_SAMPLE_P1_MAX_F32_ENTRY_SYMBOL,
+            &[8, 8, 8, 8, 4, 4, 4, 4, 4],
+        ),
+        (
+            BUILTIN_GPU_SAMPLE_P2_EXP_HIST_F32_MODULE_ID,
+            GPU_SAMPLE_P2_EXP_HIST_F32_PTX,
+            GPU_SAMPLE_P2_EXP_HIST_F32_ENTRY_SYMBOL,
+            &[8, 8, 4, 4, 4, 4],
+        ),
+        (
+            BUILTIN_GPU_SAMPLE_P3_FINE_HIST_F32_MODULE_ID,
+            GPU_SAMPLE_P3_FINE_HIST_F32_PTX,
+            GPU_SAMPLE_P3_FINE_HIST_F32_ENTRY_SYMBOL,
+            &[8, 8, 4, 4, 4],
+        ),
+        (
+            BUILTIN_GPU_SAMPLE_P4_KEPT_F32_MODULE_ID,
+            GPU_SAMPLE_P4_KEPT_F32_PTX,
+            GPU_SAMPLE_P4_KEPT_F32_ENTRY_SYMBOL,
+            &[8, 8, 4, 4, 4, 4],
+        ),
+        (
+            BUILTIN_GPU_SAMPLE_P5_PICK_F32_MODULE_ID,
+            GPU_SAMPLE_P5_PICK_F32_PTX,
+            GPU_SAMPLE_P5_PICK_F32_ENTRY_SYMBOL,
+            &[8, 8, 8, 4, 4, 4, 4, 8],
+        ),
+        (
+            BUILTIN_HC4_GROUPED_RMSNORM_QUANT_I8_F32_MODULE_ID,
+            HC4_GROUPED_RMSNORM_QUANT_I8_F32_PTX,
+            HC4_GROUPED_RMSNORM_QUANT_I8_F32_ENTRY_SYMBOL,
+            &[8, 8, 8, 8, 8, 4, 4, 4, 4, 4, 4],
+        ),
+        (
+            BUILTIN_HC4_MIX_DOWN_SILU_I8_F32_MODULE_ID,
+            HC4_MIX_DOWN_SILU_I8_F32_PTX,
+            HC4_MIX_DOWN_SILU_I8_F32_ENTRY_SYMBOL,
+            &[8, 8, 8, 8, 4, 4, 8, 4],
+        ),
+        (
+            BUILTIN_HC4_MIX_UP_GATE_REDUCE_I8_F32_MODULE_ID,
+            HC4_MIX_UP_GATE_REDUCE_I8_F32_PTX,
+            HC4_MIX_UP_GATE_REDUCE_I8_F32_ENTRY_SYMBOL,
+            &[8, 8, 8, 8, 8, 8, 8, 4, 4, 4, 4],
+        ),
+        (
             BUILTIN_VIS_GELU_TANH_F32_MODULE_ID,
             VIS_GELU_TANH_F32_PTX,
             VIS_GELU_TANH_F32_ENTRY_SYMBOL,
@@ -2021,6 +2069,86 @@ fn test_builtin_hot_kernels_oob_forged_ptr_and_ptx_guards() {
         KernelArg::F32(1.0),
         KernelArg::U64(42),
     ];
+    let gpu_sample_p1_valid_args = [
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::U32(64),
+        KernelArg::U32(1),
+        KernelArg::F32(0.0),
+        KernelArg::F32(0.0),
+        KernelArg::F32(1.0),
+    ];
+    let gpu_sample_p2_valid_args = [
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::U32(64),
+        KernelArg::U32(1),
+        KernelArg::F32(0.7),
+        KernelArg::F32(0.9),
+    ];
+    let gpu_sample_p3_valid_args = [
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::U32(64),
+        KernelArg::U32(1),
+        KernelArg::F32(0.9),
+    ];
+    let gpu_sample_p4_valid_args = [
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::U32(64),
+        KernelArg::U32(1),
+        KernelArg::F32(0.9),
+        KernelArg::F32(0.0),
+    ];
+    let gpu_sample_p5_valid_args = [
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::U32(64),
+        KernelArg::U32(1),
+        KernelArg::F32(0.7),
+        KernelArg::F32(0.9),
+        KernelArg::U64(42),
+    ];
+    let hc4_gnorm_q8_valid_args = [
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::U32(1),
+        KernelArg::U32(4),
+        KernelArg::U32(16),
+        KernelArg::F32(1e-6),
+        KernelArg::U32(0),
+        KernelArg::U32(64),
+    ];
+    let hc4_md_silu_valid_args = [
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::U32(16),
+        KernelArg::U32(64),
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::F32(0.25),
+    ];
+    let hc4_mu_gred_valid_args = [
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::U32(4),
+        KernelArg::U32(16),
+        KernelArg::U32(16),
+        KernelArg::U32(0),
+    ];
     let vis_gelu_valid_args = [
         KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
         KernelArg::U32(16),
@@ -2182,6 +2310,38 @@ fn test_builtin_hot_kernels_oob_forged_ptr_and_ptx_guards() {
         (
             BUILTIN_GPU_SAMPLE_TOKEN_F32_MODULE_ID,
             &gpu_sample_valid_args,
+        ),
+        (
+            BUILTIN_GPU_SAMPLE_P1_MAX_F32_MODULE_ID,
+            &gpu_sample_p1_valid_args,
+        ),
+        (
+            BUILTIN_GPU_SAMPLE_P2_EXP_HIST_F32_MODULE_ID,
+            &gpu_sample_p2_valid_args,
+        ),
+        (
+            BUILTIN_GPU_SAMPLE_P3_FINE_HIST_F32_MODULE_ID,
+            &gpu_sample_p3_valid_args,
+        ),
+        (
+            BUILTIN_GPU_SAMPLE_P4_KEPT_F32_MODULE_ID,
+            &gpu_sample_p4_valid_args,
+        ),
+        (
+            BUILTIN_GPU_SAMPLE_P5_PICK_F32_MODULE_ID,
+            &gpu_sample_p5_valid_args,
+        ),
+        (
+            BUILTIN_HC4_GROUPED_RMSNORM_QUANT_I8_F32_MODULE_ID,
+            &hc4_gnorm_q8_valid_args,
+        ),
+        (
+            BUILTIN_HC4_MIX_DOWN_SILU_I8_F32_MODULE_ID,
+            &hc4_md_silu_valid_args,
+        ),
+        (
+            BUILTIN_HC4_MIX_UP_GATE_REDUCE_I8_F32_MODULE_ID,
+            &hc4_mu_gred_valid_args,
         ),
         (BUILTIN_VIS_GELU_TANH_F32_MODULE_ID, &vis_gelu_valid_args),
         (BUILTIN_VIS_GELU_ERF_F32_MODULE_ID, &vis_gelu_valid_args),
@@ -7257,4 +7417,290 @@ fn test_v34_fix3b_shortlist_lm_head_hit_fallback_mask_and_m1_to_m4_parity_i8_and
         rt.release(&mut sim).unwrap();
         assert_eq!(sim.allocated_device_bytes(), 0);
     }
+}
+
+#[test]
+fn test_c1_dp4a_gemv_dscale_splitk_and_2row_tuned_parity() {
+    let mut cortex = open_hot_cortex_auto(false, 4).expect("open hot cortex");
+    let _ = cortex.wake_p0_if_needed().expect("wake P0");
+    load_builtin_hot_kernels(cortex.as_mut()).expect("load builtin hot kernels");
+
+    // Verify tuned launcher selects Split-K for (256, 2048)/(512, 2048) and 2-row for (1024, 2048)
+    let sp_256 = KernelLaunchSpec::for_dp4a_gemv_dscale_tuned(256, 2048, 0);
+    assert_eq!(sp_256.grid_dim, [256, 1, 1]);
+    assert_eq!(sp_256.block_dim, [256, 1, 1]);
+    let sp_512 = KernelLaunchSpec::for_dp4a_gemv_dscale_tuned(512, 2048, 0);
+    assert_eq!(sp_512.grid_dim, [512, 1, 1]);
+    assert_eq!(sp_512.block_dim, [128, 1, 1]);
+    let sp_1024 = KernelLaunchSpec::for_dp4a_gemv_dscale_tuned(1024, 2048, 0);
+    assert_eq!(sp_1024.grid_dim, [64, 1, 1]);
+    assert_eq!(sp_1024.block_dim, [256, 1, 1]);
+
+    for &(rows, cols) in &[(256usize, 2048usize), (512, 2048), (1024, 2048)] {
+        let mut w_bytes = vec![0u8; rows * cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                w_bytes[r * cols + c] = ((((r * 41 + c * 17 + 5) % 251) as i32 - 125) as i8) as u8;
+            }
+        }
+        let mut x_bytes = vec![0u8; cols];
+        for (c, slot) in x_bytes.iter_mut().enumerate() {
+            *slot = ((((c * 31 + 11) % 241) as i32 - 120) as i8) as u8;
+        }
+        let row_scales: Vec<f32> = (0..rows)
+            .map(|r| 0.00390625 * (1.0 + (r % 13) as f32 * 0.125))
+            .collect();
+        let act_scale = 0.015625f32;
+        let mut expected = vec![0.0f32; rows];
+        for r in 0..rows {
+            let mut acc: i32 = 0;
+            for c in 0..cols {
+                acc = acc.wrapping_add(
+                    i32::from(w_bytes[r * cols + c] as i8) * i32::from(x_bytes[c] as i8),
+                );
+            }
+            expected[r] = (acc as f32) * (row_scales[r] * act_scale);
+        }
+
+        let mut s_bytes = vec![0u8; rows * 4];
+        write_f32_slice_le(&row_scales, &mut s_bytes);
+        let buf_w = cortex.alloc_device_buffer(w_bytes.len()).unwrap();
+        let buf_s = cortex.alloc_device_buffer(s_bytes.len()).unwrap();
+        let buf_x = cortex.alloc_device_buffer(x_bytes.len()).unwrap();
+        let buf_out = cortex.alloc_device_buffer(rows * 4).unwrap();
+        let buf_as = cortex.alloc_device_buffer(4).unwrap();
+        cortex.upload_device_buffer(buf_w, 0, &w_bytes).unwrap();
+        cortex.upload_device_buffer(buf_s, 0, &s_bytes).unwrap();
+        cortex.upload_device_buffer(buf_x, 0, &x_bytes).unwrap();
+        cortex.upload_device_buffer(buf_as, 0, &act_scale.to_le_bytes()).unwrap();
+
+        let spec = KernelLaunchSpec::for_dp4a_gemv_dscale_tuned(rows as u32, cols as u32, 0);
+        cortex
+            .launch_kernel_with_args(
+                &spec,
+                &[
+                    KernelArg::DeviceBuffer { buffer_id: buf_w, byte_offset: 0 },
+                    KernelArg::DeviceBuffer { buffer_id: buf_s, byte_offset: 0 },
+                    KernelArg::DeviceBuffer { buffer_id: buf_x, byte_offset: 0 },
+                    KernelArg::DeviceBuffer { buffer_id: buf_out, byte_offset: 0 },
+                    KernelArg::U32(rows as u32),
+                    KernelArg::U32(cols as u32),
+                    KernelArg::DeviceBuffer { buffer_id: buf_as, byte_offset: 0 },
+                ],
+            )
+            .unwrap();
+
+        let mut out_raw = vec![0u8; rows * 4];
+        cortex.download_device_buffer(buf_out, 0, &mut out_raw).unwrap();
+        let mut got = vec![0.0f32; rows];
+        read_f32_slice_le(&out_raw, &mut got);
+        let max_err = got
+            .iter()
+            .zip(expected.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err <= 1e-5, "shape ({rows},{cols}) max_err={max_err}");
+
+        cortex.free_device_buffer(buf_as).unwrap();
+        cortex.free_device_buffer(buf_out).unwrap();
+        cortex.free_device_buffer(buf_x).unwrap();
+        cortex.free_device_buffer(buf_s).unwrap();
+        cortex.free_device_buffer(buf_w).unwrap();
+    }
+}
+
+#[test]
+fn test_c1_hc4_fused_kernels_parity() {
+    let mut cortex = SimHotCortex::new(4).expect("sim cortex");
+    let _ = cortex.wake_p0_if_needed().expect("wake");
+    load_builtin_hot_kernels(&mut cortex).expect("load");
+
+    let hc_count = 4usize;
+    let h_dim = 64usize;
+    let hc_flat = hc_count * h_dim;
+    let lowrank = 256usize;
+    let eps = 1e-6f32;
+
+    let x_in: Vec<f32> = (0..hc_flat).map(|i| ((i * 29 + 7) % 97) as f32 * 0.05 - 2.4).collect();
+    let norm_w: Vec<f32> = (0..hc_flat).map(|i| 0.75 + ((i * 13) % 19) as f32 * 0.03).collect();
+    let mut ref_f32 = vec![0.0f32; hc_flat];
+    let mut ref_i8 = vec![0u8; hc_flat];
+    let mut ref_sc = vec![0.0f32; 1];
+    hc4_grouped_rmsnorm_quant_i8_reference_f32(
+        &x_in,
+        &norm_w,
+        &mut ref_f32,
+        &mut ref_i8,
+        &mut ref_sc,
+        Hc4NormQuantShape {
+            m_width: 1,
+            hc_count,
+            h_dim,
+            eps,
+            zero_centered: true,
+            out_i8_stride: hc_flat,
+        },
+    )
+    .unwrap();
+
+    let b_xin = cortex.alloc_device_buffer(hc_flat * 4).unwrap();
+    let b_nw = cortex.alloc_device_buffer(hc_flat * 4).unwrap();
+    let b_out_f32 = cortex.alloc_device_buffer(hc_flat * 4).unwrap();
+    let b_out_i8 = cortex.alloc_device_buffer(hc_flat).unwrap();
+    let b_out_sc = cortex.alloc_device_buffer(4).unwrap();
+    let mut raw = vec![0u8; hc_flat * 4];
+    write_f32_slice_le(&x_in, &mut raw);
+    cortex.upload_device_buffer(b_xin, 0, &raw).unwrap();
+    write_f32_slice_le(&norm_w, &mut raw);
+    cortex.upload_device_buffer(b_nw, 0, &raw).unwrap();
+
+    let spec = KernelLaunchSpec::single_layer_1d(BUILTIN_HC4_GROUPED_RMSNORM_QUANT_I8_F32_MODULE_ID, 1, 256, 0);
+    cortex
+        .launch_kernel_with_args(
+            &spec,
+            &[
+                KernelArg::DeviceBuffer { buffer_id: b_xin, byte_offset: 0 },
+                KernelArg::DeviceBuffer { buffer_id: b_nw, byte_offset: 0 },
+                KernelArg::DeviceBuffer { buffer_id: b_out_f32, byte_offset: 0 },
+                KernelArg::DeviceBuffer { buffer_id: b_out_i8, byte_offset: 0 },
+                KernelArg::DeviceBuffer { buffer_id: b_out_sc, byte_offset: 0 },
+                KernelArg::U32(1),
+                KernelArg::U32(hc_count as u32),
+                KernelArg::U32(h_dim as u32),
+                KernelArg::F32(eps),
+                KernelArg::U32(1),
+                KernelArg::U32(hc_flat as u32),
+            ],
+        )
+        .unwrap();
+
+    let mut got_i8 = vec![0u8; hc_flat];
+    cortex.download_device_buffer(b_out_i8, 0, &mut got_i8).unwrap();
+    assert_eq!(got_i8, ref_i8);
+
+    // Fused mix_up + gate_reduce + zero_hidden parity on cols == 256
+    let w_mu: Vec<u8> = (0..hc_flat * lowrank).map(|i| (((i * 37 + 3) % 211) as i32 - 105) as i8 as u8).collect();
+    let s_mu: Vec<f32> = (0..hc_flat).map(|i| 0.01 * (1.0 + (i % 7) as f32 * 0.1)).collect();
+    let act_u: Vec<u8> = (0..lowrank).map(|i| (((i * 19 + 5) % 199) as i32 - 99) as i8 as u8).collect();
+    let act_sc = 0.02f32;
+    let mut ref_x = vec![0.0f32; h_dim];
+    let mut ref_zh = vec![1.0f32; h_dim];
+    hc4_mix_up_gate_reduce_i8_reference_f32(
+        &w_mu,
+        &s_mu,
+        &act_u,
+        act_sc,
+        &ref_f32,
+        &mut ref_x,
+        Some(&mut ref_zh),
+        Hc4MixUpShape {
+            hc_count,
+            h_dim,
+            lowrank_cols: lowrank,
+        },
+    )
+    .unwrap();
+    assert!(ref_zh.iter().all(|&v| v == 0.0));
+
+    let b_wmu = cortex.alloc_device_buffer(w_mu.len()).unwrap();
+    let b_smu = cortex.alloc_device_buffer(hc_flat * 4).unwrap();
+    let b_au = cortex.alloc_device_buffer(lowrank).unwrap();
+    let b_asc = cortex.alloc_device_buffer(4).unwrap();
+    let b_ox = cortex.alloc_device_buffer(h_dim * 4).unwrap();
+    let b_zh = cortex.alloc_device_buffer(h_dim * 4).unwrap();
+    cortex.upload_device_buffer(b_wmu, 0, &w_mu).unwrap();
+    write_f32_slice_le(&s_mu, &mut raw);
+    cortex.upload_device_buffer(b_smu, 0, &raw).unwrap();
+    cortex.upload_device_buffer(b_au, 0, &act_u).unwrap();
+    cortex.upload_device_buffer(b_asc, 0, &act_sc.to_le_bytes()).unwrap();
+    let ones = vec![1.0f32; h_dim];
+    let mut hraw = vec![0u8; h_dim * 4];
+    write_f32_slice_le(&ones, &mut hraw);
+    cortex.upload_device_buffer(b_zh, 0, &hraw).unwrap();
+
+    let mu_spec = KernelLaunchSpec::single_layer_1d(BUILTIN_HC4_MIX_UP_GATE_REDUCE_I8_F32_MODULE_ID, (h_dim as u32).div_ceil(8), 256, 0);
+    cortex
+        .launch_kernel_with_args(
+            &mu_spec,
+            &[
+                KernelArg::DeviceBuffer { buffer_id: b_wmu, byte_offset: 0 },
+                KernelArg::DeviceBuffer { buffer_id: b_smu, byte_offset: 0 },
+                KernelArg::DeviceBuffer { buffer_id: b_au, byte_offset: 0 },
+                KernelArg::DeviceBuffer { buffer_id: b_asc, byte_offset: 0 },
+                KernelArg::DeviceBuffer { buffer_id: b_out_f32, byte_offset: 0 },
+                KernelArg::DeviceBuffer { buffer_id: b_ox, byte_offset: 0 },
+                KernelArg::DeviceBuffer { buffer_id: b_zh, byte_offset: 0 },
+                KernelArg::U32(hc_count as u32),
+                KernelArg::U32(h_dim as u32),
+                KernelArg::U32(lowrank as u32),
+                KernelArg::U32(1),
+            ],
+        )
+        .unwrap();
+    cortex.download_device_buffer(b_ox, 0, &mut hraw).unwrap();
+    let mut got_x = vec![0.0f32; h_dim];
+    read_f32_slice_le(&hraw, &mut got_x);
+    let max_err = got_x.iter().zip(ref_x.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(max_err <= 1e-5, "hc4 mix_up_gate_reduce max_err={max_err}");
+    cortex.download_device_buffer(b_zh, 0, &mut hraw).unwrap();
+    let mut got_zh = vec![1.0f32; h_dim];
+    read_f32_slice_le(&hraw, &mut got_zh);
+    assert!(got_zh.iter().all(|&v| v == 0.0));
+}
+
+#[test]
+fn test_c1_multi_cta_gpu_parallel_sampler_parity_and_zero_post_alloc() {
+    let mut cortex = SimHotCortex::new(4).expect("sim cortex");
+    let _ = cortex.wake_p0_if_needed().expect("wake");
+    load_builtin_hot_kernels(&mut cortex).expect("load");
+
+    let vocab = 4096usize;
+    let mut sampler = GpuParallelSampler::init(&mut cortex, vocab).expect("init sampler");
+    assert_eq!(sampler.post_init_alloc_bytes(), 0);
+
+    let mut logits = vec![0.0f32; vocab];
+    for (i, slot) in logits.iter_mut().enumerate() {
+        let wave = ((i * 73 + 19) % 1009) as f32 * 0.004 - 2.0;
+        *slot = wave;
+    }
+    logits[37] = 6.2;
+    logits[1024] = 5.9;
+    logits[2718] = 5.4;
+    logits[3999] = f32::NEG_INFINITY;
+
+    let buf_l = cortex.alloc_device_buffer(vocab * 4).unwrap();
+    let mut lraw = vec![0u8; vocab * 4];
+    write_f32_slice_le(&logits, &mut lraw);
+    cortex.upload_device_buffer(buf_l, 0, &lraw).unwrap();
+
+    let counts = vec![0u32; vocab];
+    let mut scratch = vec![0.0f32; vocab];
+
+    // 1. Greedy T=0 exact argmax + entropy parity
+    let g_params = GpuSamplerParams::greedy();
+    let ref_g = gpu_sample_token_with_stats_reference_f32(&logits, &counts, &mut scratch, &g_params).unwrap();
+    let got_g = sampler.sample_with_stats_from_device_logits(&mut cortex, buf_l, 0, &g_params, 0).unwrap();
+    assert_eq!(got_g.sampled_id, ref_g.sampled_id);
+    assert_eq!(got_g.sampled_id, 37);
+    assert!((got_g.top1_prob - ref_g.top1_prob).abs() <= 1e-5);
+    assert!((got_g.entropy - ref_g.entropy).abs() <= 1e-4);
+    assert!((0.0..=1.0).contains(&got_g.entropy));
+
+    // 2. Stochastic T=0.7 top_p=0.9 min_p=0.05 across multiple seeds
+    for seed in [1u64, 42, 1337, 99999] {
+        let s_params = GpuSamplerParams::stochastic(0.7, 0.9, 0.05, seed);
+        let ref_s = gpu_sample_token_with_stats_reference_f32(&logits, &counts, &mut scratch, &s_params).unwrap();
+        let got_s = sampler.sample_with_stats_from_device_logits(&mut cortex, buf_l, 0, &s_params, 0).unwrap();
+        assert!((got_s.sampled_id as usize) < vocab);
+        assert_ne!(got_s.sampled_id, 3999);
+        assert!((got_s.top1_prob - ref_s.top1_prob).abs() <= 1e-4);
+        assert!((got_s.entropy - ref_s.entropy).abs() <= 1e-4);
+        assert!((0.0..=1.0).contains(&got_s.entropy));
+        assert!(got_s.sampled_prob > 0.0 && got_s.sampled_prob <= 1.0);
+    }
+
+    assert_eq!(sampler.post_init_alloc_bytes(), 0);
+    sampler.release(&mut cortex).unwrap();
+    cortex.free_device_buffer(buf_l).unwrap();
+    assert_eq!(cortex.allocated_device_bytes(), 0);
 }

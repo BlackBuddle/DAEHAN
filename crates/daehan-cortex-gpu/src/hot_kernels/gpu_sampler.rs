@@ -10,12 +10,17 @@
 //! `(sampled_id, top1_prob, entropy, sampled_prob)` so `T > 0` decode never copies `1 MiB`
 //! `FullLogits` DtoH.
 
+pub use crate::hot_kernels::gpu_sampler_ptx::{
+    BUILTIN_GPU_SAMPLE_TOKEN_F32_MODULE_ID, GPU_SAMPLE_TOKEN_F32_ENTRY_SYMBOL,
+    GPU_SAMPLE_TOKEN_F32_PTX,
+};
+use crate::hot_kernels::gpu_sampler_ptx::{
+    sampler_cta_count, BUILTIN_GPU_SAMPLE_P1_MAX_F32_MODULE_ID,
+    BUILTIN_GPU_SAMPLE_P2_EXP_HIST_F32_MODULE_ID, BUILTIN_GPU_SAMPLE_P3_FINE_HIST_F32_MODULE_ID,
+    BUILTIN_GPU_SAMPLE_P4_KEPT_F32_MODULE_ID, BUILTIN_GPU_SAMPLE_P5_PICK_F32_MODULE_ID,
+    GPU_SAMPLER_STAGE_BYTES,
+};
 use crate::port::{CortexError, DeviceBufferId, HotCortexPort, KernelArg, KernelLaunchSpec};
-
-/// Built-in module ID for [`GPU_SAMPLE_TOKEN_F32_PTX`].
-pub const BUILTIN_GPU_SAMPLE_TOKEN_F32_MODULE_ID: &str = "__builtin_gpu_sample_token_f32";
-/// Entry symbol inside [`GPU_SAMPLE_TOKEN_F32_PTX`].
-pub const GPU_SAMPLE_TOKEN_F32_ENTRY_SYMBOL: &str = "daehan_gpu_sample_token_f32";
 
 /// Temperature ceiling at or below which sampling executes exact greedy lowest-index argmax.
 pub const GPU_SAMPLER_GREEDY_TEMP_THRESHOLD: f32 = 1e-6;
@@ -353,6 +358,7 @@ pub struct GpuParallelSampler {
     vocab_size: usize,
     probs_buf: DeviceBufferId,
     token_counts_buf: DeviceBufferId,
+    stage_buf: DeviceBufferId,
     out_stats_buf: DeviceBufferId,
     init_alloc_bytes: usize,
     post_init_alloc_bytes: usize,
@@ -378,9 +384,18 @@ impl GpuParallelSampler {
                 return Err(e);
             }
         };
+        let stage_buf = match cortex.alloc_device_buffer(GPU_SAMPLER_STAGE_BYTES) {
+            Ok(id) => id,
+            Err(e) => {
+                let _ = cortex.free_device_buffer(token_counts_buf);
+                let _ = cortex.free_device_buffer(probs_buf);
+                return Err(e);
+            }
+        };
         let out_stats_buf = match cortex.alloc_device_buffer(GPU_SAMPLER_STATS16_BYTES) {
             Ok(id) => id,
             Err(e) => {
+                let _ = cortex.free_device_buffer(stage_buf);
                 let _ = cortex.free_device_buffer(token_counts_buf);
                 let _ = cortex.free_device_buffer(probs_buf);
                 return Err(e);
@@ -389,11 +404,13 @@ impl GpuParallelSampler {
         let zero_chunk = vec![0u8; vec_bytes.min(64 * 1024)];
         let init_alloc_bytes = vec_bytes
             .saturating_mul(2)
+            .saturating_add(GPU_SAMPLER_STAGE_BYTES)
             .saturating_add(GPU_SAMPLER_STATS16_BYTES);
         let mut sampler = Self {
             vocab_size,
             probs_buf,
             token_counts_buf,
+            stage_buf,
             out_stats_buf,
             init_alloc_bytes,
             post_init_alloc_bytes: 0,
@@ -464,9 +481,10 @@ impl GpuParallelSampler {
         cortex.upload_device_buffer(self.token_counts_buf, idx * 4, &next.to_le_bytes())
     }
 
-    /// Execute parallel GPU sampling directly on device logits and download ONLY the compact
-    /// `16 B` [`GpuSamplerStats16`] `(sampled_id, top1_prob, entropy, sampled_prob)` record
-    /// (`post_init_alloc_bytes == 0`, zero `1 MiB` `FullLogits` DtoH copy).
+    /// Execute multi-CTA (`B <= 112` CTAs x `256` threads) parallel GPU sampling directly on
+    /// device logits and download ONLY the compact `16 B` [`GpuSamplerStats16`]
+    /// `(sampled_id, top1_prob, entropy, sampled_prob)` record (`post_init_alloc_bytes == 0`,
+    /// zero `1 MiB` `FullLogits` DtoH copy, zero thread-0 `248K` serial CDF scan).
     pub fn sample_with_stats_from_device_logits(
         &mut self,
         cortex: &mut dyn HotCortexPort,
@@ -478,27 +496,161 @@ impl GpuParallelSampler {
         if self.released {
             return Err(CortexError::InvalidDeviceBuffer(self.out_stats_buf));
         }
-        let spec = KernelLaunchSpec::single_layer_1d(
-            BUILTIN_GPU_SAMPLE_TOKEN_F32_MODULE_ID,
+        let num_ctas = sampler_cta_count(self.vocab_size);
+        let vocab_u32 = self.vocab_size as u32;
+        let temp = if params.temperature.is_finite() {
+            params.temperature
+        } else {
+            0.0
+        };
+        let is_greedy = temp <= GPU_SAMPLER_GREEDY_TEMP_THRESHOLD;
+        let top_p = if params.top_p.is_finite() {
+            params.top_p.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+
+        // Stage 1: multi-CTA penalties + per-block max/argmax + histogram zeroing.
+        let p1_spec = KernelLaunchSpec::single_layer_1d(
+            BUILTIN_GPU_SAMPLE_P1_MAX_F32_MODULE_ID,
+            num_ctas,
+            256,
+            target_layer,
+        );
+        cortex.launch_kernel_with_args(
+            &p1_spec,
+            &[
+                KernelArg::DeviceBuffer {
+                    buffer_id: logits_buf,
+                    byte_offset: logits_byte_offset,
+                },
+                KernelArg::DeviceBuffer {
+                    buffer_id: self.token_counts_buf,
+                    byte_offset: 0,
+                },
+                KernelArg::DeviceBuffer {
+                    buffer_id: self.probs_buf,
+                    byte_offset: 0,
+                },
+                KernelArg::DeviceBuffer {
+                    buffer_id: self.stage_buf,
+                    byte_offset: 0,
+                },
+                KernelArg::U32(vocab_u32),
+                KernelArg::U32(num_ctas),
+                KernelArg::F32(params.presence_penalty),
+                KernelArg::F32(params.frequency_penalty),
+                KernelArg::F32(params.repetition_penalty),
+            ],
+        )?;
+
+        // Stage 2: multi-CTA global max + exp + single-pass entropy (e*x) + L1 256-bin histogram.
+        let p2_spec = KernelLaunchSpec::single_layer_1d(
+            BUILTIN_GPU_SAMPLE_P2_EXP_HIST_F32_MODULE_ID,
+            num_ctas,
+            256,
+            target_layer,
+        );
+        cortex.launch_kernel_with_args(
+            &p2_spec,
+            &[
+                KernelArg::DeviceBuffer {
+                    buffer_id: self.probs_buf,
+                    byte_offset: 0,
+                },
+                KernelArg::DeviceBuffer {
+                    buffer_id: self.stage_buf,
+                    byte_offset: 0,
+                },
+                KernelArg::U32(vocab_u32),
+                KernelArg::U32(num_ctas),
+                KernelArg::F32(temp),
+                KernelArg::F32(top_p),
+            ],
+        )?;
+
+        if !is_greedy && top_p > 0.0 {
+            if top_p < 1.0 {
+                // Stage 3: multi-CTA L2 256-bin fine log-radix histogram inside winning L1 bin.
+                let p3_spec = KernelLaunchSpec::single_layer_1d(
+                    BUILTIN_GPU_SAMPLE_P3_FINE_HIST_F32_MODULE_ID,
+                    num_ctas,
+                    256,
+                    target_layer,
+                );
+                cortex.launch_kernel_with_args(
+                    &p3_spec,
+                    &[
+                        KernelArg::DeviceBuffer {
+                            buffer_id: self.probs_buf,
+                            byte_offset: 0,
+                        },
+                        KernelArg::DeviceBuffer {
+                            buffer_id: self.stage_buf,
+                            byte_offset: 0,
+                        },
+                        KernelArg::U32(vocab_u32),
+                        KernelArg::U32(num_ctas),
+                        KernelArg::F32(top_p),
+                    ],
+                )?;
+            }
+            // Stage 4: multi-CTA exact tau_e resolution + per-block kept mass & last kept index.
+            let p4_spec = KernelLaunchSpec::single_layer_1d(
+                BUILTIN_GPU_SAMPLE_P4_KEPT_F32_MODULE_ID,
+                num_ctas,
+                256,
+                target_layer,
+            );
+            cortex.launch_kernel_with_args(
+                &p4_spec,
+                &[
+                    KernelArg::DeviceBuffer {
+                        buffer_id: self.probs_buf,
+                        byte_offset: 0,
+                    },
+                    KernelArg::DeviceBuffer {
+                        buffer_id: self.stage_buf,
+                        byte_offset: 0,
+                    },
+                    KernelArg::U32(vocab_u32),
+                    KernelArg::U32(num_ctas),
+                    KernelArg::F32(top_p),
+                    KernelArg::F32(params.min_p),
+                ],
+            )?;
+        }
+
+        // Stage 5: single-CTA block-prefix select + 256-thread parallel inclusive-scan CDF.
+        let p5_spec = KernelLaunchSpec::single_layer_1d(
+            BUILTIN_GPU_SAMPLE_P5_PICK_F32_MODULE_ID,
             1,
             256,
             target_layer,
         );
-        let args = [
-            KernelArg::DeviceBuffer { buffer_id: logits_buf, byte_offset: logits_byte_offset },
-            KernelArg::DeviceBuffer { buffer_id: self.token_counts_buf, byte_offset: 0 },
-            KernelArg::DeviceBuffer { buffer_id: self.probs_buf, byte_offset: 0 },
-            KernelArg::DeviceBuffer { buffer_id: self.out_stats_buf, byte_offset: 0 },
-            KernelArg::U32(self.vocab_size as u32),
-            KernelArg::F32(params.temperature),
-            KernelArg::F32(params.top_p),
-            KernelArg::F32(params.min_p),
-            KernelArg::F32(params.presence_penalty),
-            KernelArg::F32(params.frequency_penalty),
-            KernelArg::F32(params.repetition_penalty),
-            KernelArg::U64(params.seed),
-        ];
-        cortex.launch_kernel_with_args(&spec, &args)?;
+        cortex.launch_kernel_with_args(
+            &p5_spec,
+            &[
+                KernelArg::DeviceBuffer {
+                    buffer_id: self.probs_buf,
+                    byte_offset: 0,
+                },
+                KernelArg::DeviceBuffer {
+                    buffer_id: self.stage_buf,
+                    byte_offset: 0,
+                },
+                KernelArg::DeviceBuffer {
+                    buffer_id: self.out_stats_buf,
+                    byte_offset: 0,
+                },
+                KernelArg::U32(vocab_u32),
+                KernelArg::U32(num_ctas),
+                KernelArg::F32(temp),
+                KernelArg::F32(top_p),
+                KernelArg::U64(params.seed),
+            ],
+        )?;
+
         let mut raw = [0u8; GPU_SAMPLER_STATS16_BYTES];
         cortex.download_device_buffer(self.out_stats_buf, 0, &mut raw)?;
         let stats = GpuSamplerStats16::from_le_bytes(raw);
@@ -535,161 +687,9 @@ impl GpuParallelSampler {
         }
         self.released = true;
         let r1 = cortex.free_device_buffer(self.out_stats_buf);
-        let r2 = cortex.free_device_buffer(self.token_counts_buf);
-        let r3 = cortex.free_device_buffer(self.probs_buf);
-        r1.and(r2).and(r3)
+        let r2 = cortex.free_device_buffer(self.stage_buf);
+        let r3 = cortex.free_device_buffer(self.token_counts_buf);
+        let r4 = cortex.free_device_buffer(self.probs_buf);
+        r1.and(r2).and(r3).and(r4)
     }
 }
-
-/// Null-terminated PTX 7.0 (`sm_80+`, `0` `.local` spill, `<= 128` regs) single-block (`256`
-/// threads) GPU parallel sampler writing `16 B` [`GpuSamplerStats16`]
-/// `(sampled_id: u32, top1_prob: f32, entropy: f32, sampled_prob: f32)` into `param_out_stats_16b`.
-pub const GPU_SAMPLE_TOKEN_F32_PTX: &[u8] = b"\
-.version 7.0\n.target sm_80\n.address_size 64\n\
-.visible .entry daehan_gpu_sample_token_f32(\n\
-    .param .u64 param_logits_f32,\n    .param .u64 param_token_counts_u32,\n\
-    .param .u64 param_probs_scratch_f32,\n    .param .u64 param_out_stats_16b,\n\
-    .param .u32 param_vocab_size,\n    .param .f32 param_temperature,\n\
-    .param .f32 param_top_p,\n    .param .f32 param_min_p,\n\
-    .param .f32 param_presence_penalty,\n    .param .f32 param_frequency_penalty,\n\
-    .param .f32 param_repetition_penalty,\n    .param .u64 param_seed\n)\n{\n\
-    .shared .align 8 .b8 s_red[192];\n\
-    .reg .pred %p<11>;\n    .reg .b32 %r<22>;\n    .reg .b64 %rd<16>;\n    .reg .f32 %f<26>;\n\
-    mov.u32 %r0, %ntid.x; setp.ne.u32 %p0, %r0, 256; @%p0 bra L_done;\n\
-    ld.param.u32 %r1, [param_vocab_size]; setp.eq.u32 %p0, %r1, 0; @%p0 bra L_done;\n\
-    ld.param.u64 %rd0, [param_logits_f32]; ld.param.u64 %rd1, [param_token_counts_u32];\n\
-    ld.param.u64 %rd2, [param_probs_scratch_f32]; ld.param.u64 %rd3, [param_out_stats_16b];\n\
-    ld.param.f32 %f0, [param_temperature]; ld.param.f32 %f1, [param_top_p]; ld.param.f32 %f2, [param_min_p];\n\
-    ld.param.f32 %f3, [param_presence_penalty]; ld.param.f32 %f4, [param_frequency_penalty];\n\
-    ld.param.f32 %f5, [param_repetition_penalty]; ld.param.u64 %rd4, [param_seed];\n\
-    cvta.to.global.u64 %rd0, %rd0; cvta.to.global.u64 %rd1, %rd1;\n\
-    cvta.to.global.u64 %rd2, %rd2; cvta.to.global.u64 %rd3, %rd3; mov.u64 %rd5, s_red;\n\
-    mov.u32 %r2, %tid.x; shr.u32 %r3, %r2, 5; and.b32 %r4, %r2, 31;\n\
-    mov.f32 %f6, 0fFF800000; mov.u32 %r5, 0xffffffff; mov.f32 %f7, 0f00000000; mov.f32 %f8, 0f3F800000;\n\
-    abs.f32 %f10, %f3; mov.b32 %r7, %f10; setp.ge.u32 %p3, %r7, 0x7f800000; selp.f32 %f3, %f7, %f3, %p3;\n\
-    abs.f32 %f10, %f4; mov.b32 %r7, %f10; setp.ge.u32 %p3, %r7, 0x7f800000; selp.f32 %f4, %f7, %f4, %p3;\n\
-    abs.f32 %f10, %f5; mov.b32 %r7, %f10; setp.lt.u32 %p3, %r7, 0x7f800000;\n\
-    setp.gt.f32 %p1, %f5, %f7; setp.ne.f32 %p2, %f5, %f8; and.pred %p1, %p1, %p2; and.pred %p1, %p1, %p3; mov.u32 %r6, %r2;\n\
-L_p1:\n    setp.ge.u32 %p0, %r6, %r1; @%p0 bra L_p1w;\n\
-    mul.wide.u32 %rd6, %r6, 4; add.u64 %rd7, %rd0, %rd6; ld.global.f32 %f9, [%rd7];\n\
-    abs.f32 %f10, %f9; mov.b32 %r7, %f10; setp.ge.u32 %p3, %r7, 0x7f800000; @%p3 bra L_p1b;\n\
-    add.u64 %rd8, %rd1, %rd6; ld.global.u32 %r8, [%rd8]; setp.eq.u32 %p4, %r8, 0; @%p4 bra L_p1c;\n\
-    @!%p1 bra L_p1f; setp.gt.f32 %p5, %f9, %f7; div.rn.f32 %f11, %f9, %f5; mul.rn.f32 %f12, %f9, %f5;\n\
-    selp.f32 %f9, %f11, %f12, %p5;\n\
-L_p1f:\n    cvt.rn.f32.u32 %f11, %r8; mul.rn.f32 %f11, %f11, %f4; sub.rn.f32 %f9, %f9, %f11; sub.rn.f32 %f9, %f9, %f3;\n\
-    abs.f32 %f10, %f9; mov.b32 %r7, %f10; setp.ge.u32 %p3, %r7, 0x7f800000; @%p3 bra L_p1b;\n\
-L_p1c:\n    add.u64 %rd9, %rd2, %rd6; st.global.f32 [%rd9], %f9;\n\
-    setp.gt.f32 %p6, %f9, %f6; setp.eq.f32 %p7, %f9, %f6; setp.lt.u32 %p8, %r6, %r5;\n\
-    and.pred %p9, %p7, %p8; or.pred %p9, %p6, %p9; selp.f32 %f6, %f9, %f6, %p9; selp.u32 %r5, %r6, %r5, %p9; bra L_p1n;\n\
-L_p1b:\n    mov.f32 %f10, 0f7FC00000; add.u64 %rd9, %rd2, %rd6; st.global.f32 [%rd9], %f10;\n\
-L_p1n:\n    add.u32 %r6, %r6, 256; bra L_p1;\n\
-L_p1w:\n    mov.u32 %r9, 16;\n\
-L_p1wl:\n    setp.eq.u32 %p0, %r9, 0; @%p0 bra L_p1s;\n\
-    mov.b32 %r10, %f6;\n    shfl.sync.bfly.b32 %r11, %r10, %r9, 31, 0xffffffff;\n    mov.b32 %f10, %r11;\n\
-    shfl.sync.bfly.b32 %r12, %r5, %r9, 31, 0xffffffff;\n\
-    setp.gt.f32 %p6, %f10, %f6; setp.eq.f32 %p7, %f10, %f6; setp.lt.u32 %p8, %r12, %r5;\n\
-    and.pred %p9, %p7, %p8; or.pred %p9, %p6, %p9; selp.f32 %f6, %f10, %f6, %p9; selp.u32 %r5, %r12, %r5, %p9;\n\
-    shr.u32 %r9, %r9, 1; bra L_p1wl;\n\
-L_p1s:\n    setp.eq.u32 %p0, %r4, 0; @!%p0 bra L_p1b1;\n\
-    mul.wide.u32 %rd6, %r3, 4; add.u64 %rd7, %rd5, %rd6; st.shared.f32 [%rd7], %f6; st.shared.u32 [%rd7+32], %r5;\n\
-L_p1b1:\n    bar.sync 0; setp.eq.u32 %p0, %r2, 0; @!%p0 bra L_p1b2;\n\
-    mov.f32 %f6, 0fFF800000; mov.u32 %r5, 0xffffffff; mov.u32 %r6, 0;\n\
-L_p1br:\n    setp.ge.u32 %p0, %r6, 8; @%p0 bra L_p1bc;\n\
-    mul.wide.u32 %rd6, %r6, 4; add.u64 %rd7, %rd5, %rd6; ld.shared.f32 %f10, [%rd7]; ld.shared.u32 %r12, [%rd7+32];\n\
-    setp.gt.f32 %p6, %f10, %f6; setp.eq.f32 %p7, %f10, %f6; setp.lt.u32 %p8, %r12, %r5;\n\
-    and.pred %p9, %p7, %p8; or.pred %p9, %p6, %p9; selp.f32 %f6, %f10, %f6, %p9; selp.u32 %r5, %r12, %r5, %p9;\n\
-    add.u32 %r6, %r6, 1; bra L_p1br;\n\
-L_p1bc:\n    st.shared.f32 [%rd5+64], %f6; st.shared.u32 [%rd5+68], %r5;\n\
-L_p1b2:\n    bar.sync 0; ld.shared.f32 %f6, [%rd5+64]; ld.shared.u32 %r5, [%rd5+68];\n\
-    setp.eq.u32 %p0, %r5, 0xffffffff; @%p0 bra L_zout;\n\
-    mov.f32 %f13, 0f358637BD; abs.f32 %f10, %f0; mov.b32 %r7, %f10; setp.ge.u32 %p3, %r7, 0x7f800000; selp.f32 %f0, %f7, %f0, %p3;\n\
-    setp.le.f32 %p10, %f0, %f13; div.rn.f32 %f14, %f8, %f0; selp.f32 %f14, %f8, %f14, %p10;\n\
-    mov.f32 %f15, 0f3FB8AA3B; mov.f32 %f16, 0fC2FC0000; mov.f32 %f17, 0f00000000; mov.u32 %r6, %r2;\n\
-L_exp:\n    setp.ge.u32 %p0, %r6, %r1; @%p0 bra L_ew;\n\
-    mul.wide.u32 %rd6, %r6, 4; add.u64 %rd9, %rd2, %rd6; ld.global.f32 %f11, [%rd9];\n\
-    abs.f32 %f10, %f11; mov.b32 %r7, %f10; setp.ge.u32 %p3, %r7, 0x7f800000; @%p3 bra L_ebad;\n\
-    sub.rn.f32 %f11, %f11, %f6; mul.rn.f32 %f11, %f11, %f14; mul.rn.f32 %f11, %f11, %f15; max.f32 %f11, %f11, %f16; min.f32 %f11, %f11, %f7;\n\
-    ex2.approx.f32 %f11, %f11; st.global.f32 [%rd9], %f11; add.rn.f32 %f17, %f17, %f11; bra L_en;\n\
-L_ebad:\n    st.global.f32 [%rd9], %f7;\n\
-L_en:\n    add.u32 %r6, %r6, 256; bra L_exp;\n\
-L_ew:\n    mov.u32 %r9, 16;\n\
-L_ewl:\n    setp.eq.u32 %p0, %r9, 0; @%p0 bra L_es;\n\
-    mov.b32 %r10, %f17;\n    shfl.sync.bfly.b32 %r11, %r10, %r9, 31, 0xffffffff;\n    mov.b32 %f10, %r11; add.rn.f32 %f17, %f17, %f10; shr.u32 %r9, %r9, 1; bra L_ewl;\n\
-L_es:\n    setp.eq.u32 %p0, %r4, 0; @!%p0 bra L_eb1;\n\
-    mul.wide.u32 %rd6, %r3, 4; add.u64 %rd7, %rd5, %rd6; st.shared.f32 [%rd7], %f17;\n\
-L_eb1:\n    bar.sync 0; setp.eq.u32 %p0, %r2, 0; @!%p0 bra L_eb2;\n\
-    mov.f32 %f17, 0f00000000; mov.u32 %r6, 0;\n\
-L_ebr:\n    setp.ge.u32 %p0, %r6, 8; @%p0 bra L_ebc;\n\
-    mul.wide.u32 %rd6, %r6, 4; add.u64 %rd7, %rd5, %rd6; ld.shared.f32 %f10, [%rd7]; add.rn.f32 %f17, %f17, %f10; add.u32 %r6, %r6, 1; bra L_ebr;\n\
-L_ebc:\n    st.shared.f32 [%rd5+72], %f17;\n\
-L_eb2:\n    bar.sync 0; ld.shared.f32 %f17, [%rd5+72]; setp.le.f32 %p0, %f17, %f7; @%p0 bra L_gdeg;\n\
-    div.rn.f32 %f18, %f8, %f17; mov.f32 %f22, 0f00000000; mov.f32 %f23, 0f3F317218; mov.u32 %r6, %r2;\n\
-L_nm:\n    setp.ge.u32 %p0, %r6, %r1; @%p0 bra L_hw;\n\
-    mul.wide.u32 %rd6, %r6, 4; add.u64 %rd9, %rd2, %rd6; ld.global.f32 %f11, [%rd9]; mul.rn.f32 %f11, %f11, %f18;\n\
-    st.global.f32 [%rd9], %f11; setp.gt.f32 %p6, %f11, %f7; @!%p6 bra L_nmn;\n\
-    lg2.approx.f32 %f24, %f11; mul.rn.f32 %f24, %f24, %f23; mul.rn.f32 %f24, %f11, %f24; sub.rn.f32 %f22, %f22, %f24;\n\
-L_nmn:\n    add.u32 %r6, %r6, 256; bra L_nm;\n\
-L_hw:\n    mov.u32 %r9, 16;\n\
-L_hwl:\n    setp.eq.u32 %p0, %r9, 0; @%p0 bra L_hs;\n\
-    mov.b32 %r10, %f22;\n    shfl.sync.bfly.b32 %r11, %r10, %r9, 31, 0xffffffff;\n    mov.b32 %f10, %r11; add.rn.f32 %f22, %f22, %f10; shr.u32 %r9, %r9, 1; bra L_hwl;\n\
-L_hs:\n    setp.eq.u32 %p0, %r4, 0; @!%p0 bra L_hb1;\n\
-    mul.wide.u32 %rd6, %r3, 4; add.u64 %rd7, %rd5, %rd6; st.shared.f32 [%rd7], %f22;\n\
-L_hb1:\n    bar.sync 0; setp.eq.u32 %p0, %r2, 0; @!%p0 bra L_hb2;\n\
-    mov.f32 %f22, 0f00000000; mov.u32 %r6, 0;\n\
-L_hbr:\n    setp.ge.u32 %p0, %r6, 8; @%p0 bra L_hbc;\n\
-    mul.wide.u32 %rd6, %r6, 4; add.u64 %rd7, %rd5, %rd6; ld.shared.f32 %f10, [%rd7]; add.rn.f32 %f22, %f22, %f10; add.u32 %r6, %r6, 1; bra L_hbr;\n\
-L_hbc:\n    setp.le.u32 %p0, %r1, 1; @%p0 bra L_hbz;\n\
-    cvt.rn.f32.u32 %f10, %r1; lg2.approx.f32 %f10, %f10; mul.rn.f32 %f10, %f10, %f23;\n\
-    div.rn.f32 %f22, %f22, %f10; max.f32 %f22, %f22, %f7; min.f32 %f22, %f22, %f8; bra L_hbs;\n\
-L_hbz:\n    mov.f32 %f22, %f7;\n\
-L_hbs:\n    st.shared.f32 [%rd5+80], %f22;\n\
-L_hb2:\n    bar.sync 0; ld.shared.f32 %f22, [%rd5+80];\n\
-    @%p10 bra L_gout;\n\
-    max.f32 %f2, %f2, %f7; min.f32 %f2, %f2, %f8; mul.rn.f32 %f19, %f2, %f18; mov.f32 %f20, %f18;\n\
-    setp.ge.f32 %p0, %f1, %f8; @%p0 bra L_dr; setp.le.f32 %p0, %f1, %f7; @%p0 bra L_gout; mov.u32 %r13, 0;\n\
-L_bi:\n    setp.ge.u32 %p0, %r13, 20; @%p0 bra L_dr;\n\
-    add.rn.f32 %f21, %f19, %f20; mov.f32 %f10, 0f3F000000; mul.rn.f32 %f21, %f21, %f10; mov.f32 %f17, 0f00000000; mov.u32 %r6, %r2;\n\
-L_bs:\n    setp.ge.u32 %p0, %r6, %r1; @%p0 bra L_bw;\n\
-    mul.wide.u32 %rd6, %r6, 4; add.u64 %rd9, %rd2, %rd6; ld.global.f32 %f11, [%rd9];\n\
-    setp.ge.f32 %p6, %f11, %f21; setp.eq.u32 %p7, %r6, %r5; or.pred %p8, %p6, %p7;\n\
-    selp.f32 %f11, %f11, %f7, %p8; add.rn.f32 %f17, %f17, %f11; add.u32 %r6, %r6, 256; bra L_bs;\n\
-L_bw:\n    mov.u32 %r9, 16;\n\
-L_bwl:\n    setp.eq.u32 %p0, %r9, 0; @%p0 bra L_bsh;\n\
-    mov.b32 %r10, %f17;\n    shfl.sync.bfly.b32 %r11, %r10, %r9, 31, 0xffffffff;\n    mov.b32 %f10, %r11; add.rn.f32 %f17, %f17, %f10; shr.u32 %r9, %r9, 1; bra L_bwl;\n\
-L_bsh:\n    setp.eq.u32 %p0, %r4, 0; @!%p0 bra L_bb1;\n\
-    mul.wide.u32 %rd6, %r3, 4; add.u64 %rd7, %rd5, %rd6; st.shared.f32 [%rd7], %f17;\n\
-L_bb1:\n    bar.sync 0; setp.eq.u32 %p0, %r2, 0; @!%p0 bra L_bb2;\n\
-    mov.f32 %f17, 0f00000000; mov.u32 %r6, 0;\n\
-L_bbr:\n    setp.ge.u32 %p0, %r6, 8; @%p0 bra L_bbc;\n\
-    mul.wide.u32 %rd6, %r6, 4; add.u64 %rd7, %rd5, %rd6; ld.shared.f32 %f10, [%rd7]; add.rn.f32 %f17, %f17, %f10; add.u32 %r6, %r6, 1; bra L_bbr;\n\
-L_bbc:\n    st.shared.f32 [%rd5+76], %f17;\n\
-L_bb2:\n    bar.sync 0; ld.shared.f32 %f17, [%rd5+76]; setp.ge.f32 %p6, %f17, %f1;\n\
-    selp.f32 %f19, %f21, %f19, %p6; selp.f32 %f20, %f20, %f21, %p6; add.u32 %r13, %r13, 1; bra L_bi;\n\
-L_dr:\n    setp.eq.u32 %p0, %r2, 0; @!%p0 bra L_done;\n\
-    mov.u64 %rd10, 0x9E3779B97F4A7C15; setp.eq.u64 %p1, %rd4, 0; selp.u64 %rd11, %rd10, %rd4, %p1;\n\
-    shr.b64 %rd12, %rd11, 12; xor.b64 %rd11, %rd11, %rd12; shl.b64 %rd12, %rd11, 25; xor.b64 %rd11, %rd11, %rd12;\n\
-    shr.b64 %rd12, %rd11, 27; xor.b64 %rd11, %rd11, %rd12; mov.u64 %rd13, 0x2545F4914F6CDD1D; mul.lo.u64 %rd11, %rd11, %rd13;\n\
-    shr.b64 %rd12, %rd11, 40; cvt.u32.u64 %r14, %rd12; cvt.rn.f32.u32 %f10, %r14; mov.f32 %f11, 0f33800000; mul.rn.f32 %f10, %f10, %f11;\n\
-    mov.f32 %f17, 0f00000000; mov.u32 %r15, %r5; mov.u32 %r6, 0;\n\
-L_ks:\n    setp.ge.u32 %p0, %r6, %r1; @%p0 bra L_ci;\n\
-    mul.wide.u32 %rd6, %r6, 4; add.u64 %rd9, %rd2, %rd6; ld.global.f32 %f12, [%rd9];\n\
-    setp.ge.f32 %p6, %f12, %f19; setp.eq.u32 %p7, %r6, %r5; or.pred %p8, %p6, %p7;\n\
-    @!%p8 bra L_ksn; add.rn.f32 %f17, %f17, %f12; mov.u32 %r15, %r6;\n\
-L_ksn:\n    add.u32 %r6, %r6, 1; bra L_ks;\n\
-L_ci:\n    mul.rn.f32 %f10, %f10, %f17; mov.f32 %f17, 0f00000000; mov.u32 %r6, 0;\n\
-L_cf:\n    setp.ge.u32 %p0, %r6, %r1; @%p0 bra L_el;\n\
-    mul.wide.u32 %rd6, %r6, 4; add.u64 %rd9, %rd2, %rd6; ld.global.f32 %f12, [%rd9];\n\
-    setp.ge.f32 %p6, %f12, %f19; setp.eq.u32 %p7, %r6, %r5; or.pred %p8, %p6, %p7;\n\
-    @!%p8 bra L_cfn; add.rn.f32 %f17, %f17, %f12; setp.gt.f32 %p9, %f17, %f10; @%p9 bra L_ec;\n\
-L_cfn:\n    add.u32 %r6, %r6, 1; bra L_cf;\n\
-L_ec:\n    mov.u32 %r15, %r6;\n\
-L_el:\n    mul.wide.u32 %rd6, %r15, 4; add.u64 %rd9, %rd2, %rd6; ld.global.f32 %f25, [%rd9];\n\
-    st.global.u32 [%rd3], %r15; st.global.f32 [%rd3+4], %f18; st.global.f32 [%rd3+8], %f22; st.global.f32 [%rd3+12], %f25; bra L_done;\n\
-L_gout:\n    setp.eq.u32 %p0, %r2, 0; @!%p0 bra L_done;\n\
-    mul.wide.u32 %rd6, %r5, 4; add.u64 %rd9, %rd2, %rd6; ld.global.f32 %f25, [%rd9];\n\
-    st.global.u32 [%rd3], %r5; st.global.f32 [%rd3+4], %f18; st.global.f32 [%rd3+8], %f22; st.global.f32 [%rd3+12], %f25; bra L_done;\n\
-L_gdeg:\n    setp.eq.u32 %p0, %r2, 0; @!%p0 bra L_done;\n\
-    st.global.u32 [%rd3], %r5; st.global.f32 [%rd3+4], %f8; st.global.f32 [%rd3+8], %f7; st.global.f32 [%rd3+12], %f8; bra L_done;\n\
-L_zout:\n    setp.eq.u32 %p0, %r2, 0; @!%p0 bra L_done;\n\
-    mov.u32 %r6, 0; st.global.u32 [%rd3], %r6; st.global.f32 [%rd3+4], %f8; st.global.f32 [%rd3+8], %f7; st.global.f32 [%rd3+12], %f8;\n\
-L_done:\n    ret;\n}\n\0";

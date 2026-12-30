@@ -3513,12 +3513,12 @@ pub const GEMM_F32_M4_PTX: &[u8] = b"\
     shr.u32 %r6, %r3, 5;\n\
     and.b32 %r7, %r3, 31;\n\
 \n\
-    // Fast 256-thread 8-warp-per-(row, m) CTA path when `grid_x == rows * m_width && ntid.x == 256 && rows <= 32`.\n\
+    // Fast 256-thread 8-warp-per-(row, m) CTA path when `grid_x == rows * m_width && ntid.x == 256 && rows <= 256`.\n\
     mul.lo.u32 %r21, %r1, %r11;\n\
     mov.u32 %r22, %nctaid.x;\n\
     setp.eq.u32 %p8, %r22, %r21;\n\
     setp.eq.and.u32 %p8, %r4, 256, %p8;\n\
-    setp.le.and.u32 %p8, %r1, 32, %p8;\n\
+    setp.le.and.u32 %p8, %r1, 256, %p8;\n\
     @%p8 bra L_cta_per_rm;\n\
 \n\
     mad.lo.u32 %r9, %r5, %r8, %r6;\n\
@@ -3769,7 +3769,7 @@ L_cta_v4:\n\
     @%p6 bra L_cta_red;\n\
     mul.wide.u32 %rd9, %r10, 16;\n\
     add.u64 %rd10, %rd8, %rd9;\n\
-    ld.global.v4.f32 {%f6, %f7, %f8, %f9}, [%rd10];\n\
+    ld.global.cs.v4.f32 {%f6, %f7, %f8, %f9}, [%rd10];\n\
     add.u64 %rd11, %rd5, %rd9;\n\
     ld.global.nc.v4.f32 {%f10, %f11, %f12, %f13}, [%rd11];\n\
     fma.rn.f32 %f1, %f6, %f10, %f1;\n\
