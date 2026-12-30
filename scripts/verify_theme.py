@@ -2,11 +2,11 @@
 """Automated Verification Gate for DAEHAN-Najeon OS Visual & Desktop Theme.
 
 Verifies all visual and desktop theme contracts in DESIGN.md:
-  1. Brand SVGs (branding/svg/)
+  1. Brand SVGs & README Banner (branding/svg/)
   2. FreeDesktop Icon Theme (theme/icons/Daehan-Najeon/)
-  3. Wallpapers & Plymouth PNGs (theme/wallpapers/, theme/plymouth/daehan-najeon/)
-  4. CSS & Theme Files + WCAG 2.1 AA Contrast Ratios
-  5. Plymouth & Shell Scripts (LF, set -euo pipefail, no GTK_THEME hack, bash -n)
+  3. Landscape + Portrait Wallpapers, Master Emblem PNGs & Plymouth PNGs (zero purple pixels)
+  4. CSS & Theme Files + WCAG 2.2 AA Contrast Ratios (zero purple/magenta hexes)
+  5. Plymouth & Shell Scripts (LF, set -euo pipefail, no GTK_THEME hack, --portrait, bash -n)
   6. Preview HTML asset link integrity (theme/preview/index.html)
 
 Exit code: 0 on full pass, 1 on any failure.
@@ -33,7 +33,6 @@ HEX_RE = re.compile(r"#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b")
 CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 SRC_ATTR_RE = re.compile(r"""\bsrc\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
 
-# Explicit AI-slop purple/magenta hexes plus HSV purple/magenta band check
 EXPLICIT_BANNED_HEX = {
     "#8b5cf6", "#a855f7", "#9333ea", "#7c3aed", "#6d28d9",
     "#c084fc", "#d8b4fe", "#ec4899", "#db2777", "#d946ef",
@@ -77,7 +76,6 @@ def is_banned_purple_magenta(hex_str: str) -> bool:
     r, g, b = hex_to_rgb(norm)
     h, s, v = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
     deg = h * 360.0
-    # Purple/violet/magenta range: 265°..335° with noticeable chroma & brightness
     return (265.0 <= deg <= 335.0) and (s >= 0.25) and (v >= 0.20)
 
 
@@ -88,6 +86,28 @@ def find_banned_colors(text: str) -> List[str]:
         if is_banned_purple_magenta(token):
             found.append(token)
     return sorted(set(found))
+
+
+def count_banned_purple_pixels(img: Image.Image) -> int:
+    """Count opaque pixels in HSV 265..335 deg (S >= 0.25, V >= 0.20)."""
+    rgba = np.asarray(img.convert("RGBA"), dtype=np.float32)
+    arr01 = rgba[..., :3] / 255.0
+    alpha = rgba[..., 3] / 255.0
+    r, g, b = arr01[..., 0], arr01[..., 1], arr01[..., 2]
+    mx = np.maximum(np.maximum(r, g), b)
+    mn = np.minimum(np.minimum(r, g), b)
+    df = mx - mn
+    h = np.zeros_like(mx)
+    nz = df > 1e-6
+    mr = nz & (mx == r)
+    mg = nz & (mx == g) & (~mr)
+    mb = nz & (mx == b) & (~mr) & (~mg)
+    h[mr] = (60.0 * ((g[mr] - b[mr]) / df[mr]) + 360.0) % 360.0
+    h[mg] = (60.0 * ((b[mg] - r[mg]) / df[mg]) + 120.0) % 360.0
+    h[mb] = (60.0 * ((r[mb] - g[mb]) / df[mb]) + 240.0) % 360.0
+    s = np.where(mx > 1e-6, df / np.maximum(mx, 1e-6), 0.0)
+    bad = (alpha >= 0.05) & (h >= 265.0) & (h <= 335.0) & (s >= 0.25) & (mx >= 0.20)
+    return int(bad.sum())
 
 
 def relative_luminance(hex_str: str) -> float:
@@ -131,11 +151,11 @@ def validate_svg(path: Path) -> Tuple[bool, str, ET.Element | None, str]:
 
 
 def check_brand_svgs(c: Checker) -> None:
-    # Master Nacre Glow hero/48 SVGs embed lossless PNG artwork (identical to Plymouth/GDM3 quality)
     specs = [
         ("branding/svg/daehan-logo-hero.svg", 220 * 1024, None, None),
         ("branding/svg/daehan-logo-48.svg", 40 * 1024, False, None),
         ("branding/svg/daehan-logo-symbolic.svg", 3 * 1024, None, True),
+        ("branding/svg/daehan-readme-banner.svg", 16 * 1024, False, None),
     ]
     for rel, max_bytes, allow_filter, require_current_color in specs:
         p = ROOT / rel
@@ -193,7 +213,6 @@ def check_icon_theme(c: Checker) -> None:
             if sz >= svg_limit:
                 oversize.append(f"{svg.name} ({sz} B)")
             if is_places:
-                # M-04: places/ SVGs must NOT have the outer app squircle baseplate (rx="14" width="56")
                 if re.search(r"""\brx\s*=\s*["']14["']""", text) and re.search(r"""\bwidth\s*=\s*["']56["']""", text):
                     squircle_places.append(svg.name)
 
@@ -235,13 +254,20 @@ def check_icon_theme(c: Checker) -> None:
 
 def check_pngs(c: Checker) -> None:
     png_specs = [
-        ("theme/wallpapers/daehan-najeon-dark-1920x1080.png", (1920, 1080), None),
-        ("theme/wallpapers/daehan-najeon-dark-2560x1440.png", (2560, 1440), None),
-        ("theme/wallpapers/daehan-najeon-gdm-blur.png", (1920, 1080), None),
-        ("theme/plymouth/daehan-najeon/daehan-logo.png", (256, 256), "RGBA"),
-        ("theme/plymouth/daehan-najeon/watermark.png", (128, 128), "RGBA"),
+        ("theme/wallpapers/daehan-najeon-dark-1920x1080.png", (1920, 1080), None, True, False),
+        ("theme/wallpapers/daehan-najeon-dark-2560x1440.png", (2560, 1440), None, True, False),
+        ("theme/wallpapers/daehan-najeon-gdm-blur-1920x1080.png", (1920, 1080), None, False, False),
+        ("theme/wallpapers/daehan-najeon-gdm-blur.png", (1920, 1080), None, False, False),
+        ("theme/wallpapers/daehan-najeon-dark-portrait-1080x1920.png", (1080, 1920), None, True, False),
+        ("theme/wallpapers/daehan-najeon-dark-portrait-1440x2560.png", (1440, 2560), None, True, False),
+        ("branding/png/daehan-logo-512.png", (512, 512), "RGBA", False, True),
+        ("branding/png/daehan-logo-256.png", (256, 256), "RGBA", False, True),
+        ("branding/png/daehan-logo-128.png", (128, 128), "RGBA", False, True),
+        ("branding/png/daehan-logo-48.png", (48, 48), "RGBA", False, True),
+        ("theme/plymouth/daehan-najeon/daehan-logo.png", (256, 256), "RGBA", False, True),
+        ("theme/plymouth/daehan-najeon/watermark.png", (128, 128), "RGBA", False, True),
     ]
-    for rel, expected_size, expected_mode in png_specs:
+    for rel, expected_size, expected_mode, check_ding, check_corners in png_specs:
         p = ROOT / rel
         if not p.exists():
             c.check(False, f"PNG exists: {rel}", "file missing")
@@ -257,17 +283,23 @@ def check_pngs(c: Checker) -> None:
                     f"PNG valid ({expected_size[0]}x{expected_size[1]}{' ' + expected_mode if expected_mode else ''}): {rel}",
                     f"format={img.format}, size={img.size}, mode={img.mode}",
                 )
-                if rel.endswith("daehan-najeon-dark-1920x1080.png"):
+                purp_px = count_banned_purple_pixels(img)
+                c.check(purp_px == 0, f"PNG zero purple/magenta pixels: {rel}", f"purple_px={purp_px}")
+
+                if check_corners:
+                    alpha = np.asarray(img.convert("RGBA"))[..., 3]
+                    corners = (int(alpha[0, 0]), int(alpha[0, -1]), int(alpha[-1, 0]), int(alpha[-1, -1]))
+                    c.check(all(v == 0 for v in corners), f"PNG 4 corners alpha == 0: {rel}", f"corners={corners}")
+
+                if check_ding:
                     arr = np.asarray(img.convert("RGB"), dtype=np.float32)
                     h, w, _ = arr.shape
-                    x0 = int(w * 0.88)
-                    y0 = int(h * 0.60)
-                    roi = arr[y0:, x0:, :]
+                    roi = arr[int(h * 0.60):, int(w * 0.88):, :]
                     lum = 0.2126 * roi[:, :, 0] + 0.7152 * roi[:, :, 1] + 0.0722 * roi[:, :, 2]
                     max_lum = float(np.max(lum))
                     c.check(
                         max_lum <= 75.0,
-                        "M-02: 1920x1080 wallpaper bottom-right DING zone (x>88%, y>60%) max lum <= 75",
+                        f"DING zone (x>88%, y>60%) max lum <= 75: {rel}",
                         f"max_lum={max_lum:.2f}",
                     )
         except Exception as exc:
@@ -280,10 +312,13 @@ def check_css_and_contrast(c: Checker) -> None:
         "theme/gtk-3.0/gtk.css",
         "theme/gnome-shell/gnome-shell.css",
         "theme/gdm3/daehan-gdm3.css",
+        "theme/preview/preview.css",
     ]
     for rel in css_files:
         p = ROOT / rel
         if not p.exists():
+            if rel == "theme/preview/preview.css":
+                continue
             c.check(False, f"CSS exists: {rel}", "file missing")
             continue
         text = p.read_text(encoding="utf-8")
@@ -312,8 +347,10 @@ def check_css_and_contrast(c: Checker) -> None:
 
     pairs = [
         ("#E6F2EE", "#0B0E11"),
-        ("#E6F2EE", "#13181E"),
-        ("#E6F2EE", "#1B232C"),
+        ("#E6F2EE", "#10151B"),
+        ("#E6F2EE", "#151C24"),
+        ("#E6F2EE", "#1B2430"),
+        ("#93A3B1", "#10151B"),
         ("#9AB0AC", "#13181E"),
         ("#0B0E11", "#3EC9B0"),
         ("#0B0E11", "#C9B27C"),
@@ -321,7 +358,7 @@ def check_css_and_contrast(c: Checker) -> None:
     ]
     for fg, bg in pairs:
         ratio = contrast_ratio(fg, bg)
-        c.check(ratio >= 4.5, f"WCAG 2.1 AA contrast >= 4.5:1 ({fg} on {bg})", f"{ratio:.2f}:1")
+        c.check(ratio >= 4.5, f"WCAG 2.2 AA contrast >= 4.5:1 ({fg} on {bg})", f"{ratio:.2f}:1")
 
 
 def check_plymouth_and_scripts(c: Checker) -> None:
@@ -341,13 +378,15 @@ def check_plymouth_and_scripts(c: Checker) -> None:
         c.check(b"\r\n" not in raw, f"Shell script uses LF (no CRLF): {rel}", "found CRLF")
         text = raw.decode("utf-8")
         c.check("set -euo pipefail" in text, f"Shell script has 'set -euo pipefail': {rel}")
-        # Ensure zero active `export GTK_THEME` hacks (ignore comments)
         has_gtk_theme_hack = any(
             re.search(r"\bexport\s+GTK_THEME\b", line)
             for line in text.splitlines()
             if not line.lstrip().startswith("#")
         )
         c.check(not has_gtk_theme_hack, f"Shell script has zero 'export GTK_THEME' hacks: {rel}")
+        if rel == "theme/install.sh":
+            c.check("--portrait" in text, "theme/install.sh supports --portrait flag")
+            c.check("daehan-najeon-portrait.xml" in text, "theme/install.sh writes daehan-najeon-portrait.xml")
         if bash_path:
             proc = subprocess.run([bash_path, "-n"], input=raw, capture_output=True)
             c.check(proc.returncode == 0, f"bash -n syntax check: {rel}", proc.stderr.decode("utf-8", errors="replace").strip())
@@ -370,6 +409,8 @@ def check_preview_html(c: Checker) -> None:
     if not html.exists():
         return
     text = html.read_text(encoding="utf-8")
+    banned = find_banned_colors(text)
+    c.check(not banned, "Preview HTML zero banned purple/magenta colors", str(banned))
     srcs = SRC_ATTR_RE.findall(text)
     rel_srcs = [s for s in srcs if not s.startswith(("http://", "https://", "data:", "//"))]
     c.check(len(rel_srcs) > 0, "Preview HTML references relative src assets", f"count={len(rel_srcs)}")
@@ -391,7 +432,7 @@ def main() -> int:
     check_plymouth_and_scripts(c)
     check_preview_html(c)
 
-    print(f"=== DAEHAN-Najeon Theme Verification ===")
+    print("=== DAEHAN-Najeon Theme Verification ===")
     print(f"Passed: {len(c.passed)} | Failed: {len(c.failed)}")
     for n in c.notes:
         print(f"[NOTE] {n}")

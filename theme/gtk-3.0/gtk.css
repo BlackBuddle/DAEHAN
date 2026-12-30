@@ -1,32 +1,32 @@
-/* DAEHAN-NAJEON-THEME: GTK3 Dark Obsidian Lacquer Parity
- * HPE-BrainOS (DAEHAN v3.6.0) — Obsidian Lacquer & Jade Najeon
- * Spec: DESIGN.md Sections 1, 2 & 4 (B-01 WCAG AA, M-05)
+/* DAEHAN-NAJEON-THEME: GTK3 Frosted-Obsidian Parity
+ * HPE-BrainOS (DAEHAN v3.6.0) — Obsidian Glass & Celadon Najeon
+ * Spec: DESIGN.md Sections 1, 2 & 4 (WCAG 2.2 AA)
  */
 
 /* ── 1. GTK3 & Cross-Toolkit Named Colors ─────────────────────────────────── */
 @define-color theme_bg_color #0B0E11;
 @define-color theme_fg_color #E6F2EE;
-@define-color theme_base_color #13181E;
+@define-color theme_base_color #10151B;
 @define-color theme_text_color #E6F2EE;
 @define-color theme_selected_bg_color #3EC9B0;
 @define-color theme_selected_fg_color #0B0E11;
 
-@define-color insensitive_bg_color #0F141A;
+@define-color insensitive_bg_color #10151B;
 @define-color insensitive_fg_color #7E919B;
-@define-color insensitive_base_color #13181E;
+@define-color insensitive_base_color #10151B;
 
 @define-color theme_unfocused_bg_color #0B0E11;
-@define-color theme_unfocused_fg_color #9AB0AC;
-@define-color theme_unfocused_base_color #13181E;
-@define-color theme_unfocused_text_color #9AB0AC;
+@define-color theme_unfocused_fg_color #93A3B1;
+@define-color theme_unfocused_base_color #10151B;
+@define-color theme_unfocused_text_color #93A3B1;
 @define-color theme_unfocused_selected_bg_color #2A9D8F;
 @define-color theme_unfocused_selected_fg_color #0B0E11;
 
 @define-color borders #26323D;
 @define-color unfocused_borders #26323D;
 
-@define-color sidebar_bg_color #0F141A;
-@define-color secondary_sidebar_bg_color #13181E;
+@define-color sidebar_bg_color #10151B;
+@define-color secondary_sidebar_bg_color #151C24;
 
 @define-color accent_bg_color #3EC9B0;
 @define-color accent_fg_color #0B0E11;
@@ -36,8 +36,9 @@
 @define-color warning_color #E0B866;
 @define-color error_color #E26D67;
 
-@define-color daehan_bg_elevated #1B232C;
-@define-color daehan_fg_muted #9AB0AC;
+@define-color daehan_bg_surface #151C24;
+@define-color daehan_bg_elevated #1B2430;
+@define-color daehan_fg_muted #93A3B1;
 @define-color daehan_border_interactive #4A5D6E;
 @define-color daehan_gold #C9B27C;
 
@@ -50,11 +51,11 @@ window,
 
 headerbar,
 .titlebar {
-  background-color: #13181E;
+  background-color: @daehan_bg_surface;
   background-image: none;
   color: @theme_fg_color;
-  border-bottom: 1px solid rgba(62, 201, 176, 0.20);
-  box-shadow: inset 0 -1px 0 rgba(38, 50, 61, 0.65);
+  border-bottom: 1px solid rgba(62, 201, 176, 0.22);
+  box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10), inset 0 -1px 0 rgba(38, 50, 61, 0.72);
 }
 
 headerbar:backdrop,
@@ -62,6 +63,7 @@ headerbar:backdrop,
   background-color: #0B0E11;
   color: @daehan_fg_muted;
   border-bottom-color: @borders;
+  box-shadow: none;
 }
 
 placessidebar,
@@ -82,7 +84,7 @@ stacksidebar row:selected {
 
 /* ── 3. Notebooks & Tabs ──────────────────────────────────────────────────── */
 notebook > header {
-  background-color: #0F141A;
+  background-color: #10151B;
   border-color: @borders;
 }
 
@@ -101,7 +103,7 @@ notebook > header tab:hover {
 notebook > header tab:checked {
   background-color: @daehan_bg_elevated;
   color: @theme_fg_color;
-  box-shadow: inset 0 -2px 0 #3EC9B0;
+  box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10), inset 0 -2px 0 #3EC9B0;
 }
 
 notebook > stack {
@@ -111,7 +113,7 @@ notebook > stack {
 /* ── 4. Entries, Buttons & Interactive Controls ───────────────────────────── */
 entry,
 spinbutton {
-  background-color: #0F141A;
+  background-color: #10151B;
   color: @theme_fg_color;
   border: 1px solid @daehan_border_interactive;
   border-radius: 6px;
@@ -121,11 +123,13 @@ spinbutton {
 entry:hover,
 spinbutton:hover {
   border-color: #3EC9B0;
+  background-color: @daehan_bg_surface;
 }
 
 entry:focus,
 spinbutton:focus {
   border-color: #3EC9B0;
+  background-color: @daehan_bg_surface;
   box-shadow: inset 0 0 0 1px rgba(62, 201, 176, 0.45);
 }
 
@@ -145,17 +149,19 @@ entry.warning {
 }
 
 button {
-  background-color: #13181E;
+  background-color: @daehan_bg_surface;
   background-image: none;
   color: @theme_fg_color;
   border: 1px solid @daehan_border_interactive;
   border-radius: 6px;
+  box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10);
   transition: background-color 120ms ease-out, border-color 120ms ease-out;
 }
 
 button.flat {
   background-color: transparent;
   border-color: transparent;
+  box-shadow: none;
 }
 
 button:hover {
@@ -181,6 +187,7 @@ button:disabled {
   background-color: @insensitive_bg_color;
   color: @insensitive_fg_color;
   border-color: @borders;
+  box-shadow: none;
 }
 
 button.suggested-action {
@@ -220,7 +227,7 @@ button.destructive-action:hover {
 /* Checkbutton, Radiobutton & Switch */
 checkbutton check,
 radiobutton radio {
-  background-color: #0F141A;
+  background-color: #10151B;
   border: 1px solid @daehan_border_interactive;
   color: #0B0E11;
 }
@@ -275,10 +282,11 @@ treeview.view:selected {
 }
 
 treeview.view header button {
-  background-color: #0F141A;
+  background-color: #10151B;
   color: @daehan_fg_muted;
   border-color: @borders;
   border-radius: 0;
+  box-shadow: none;
 }
 
 menu,
@@ -287,6 +295,7 @@ popover.background {
   background-color: @daehan_bg_elevated;
   color: @theme_fg_color;
   border: 1px solid @borders;
+  box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10);
 }
 
 menu menuitem:hover,
@@ -300,6 +309,7 @@ tooltip.background {
   background-color: @daehan_bg_elevated;
   color: @theme_fg_color;
   border: 1px solid @borders;
+  box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10);
 }
 
 progressbar trough {
@@ -322,7 +332,7 @@ scale highlight {
 }
 
 scrollbar slider {
-  background-color: rgba(154, 176, 172, 0.35);
+  background-color: rgba(147, 163, 177, 0.35);
   border-radius: 6px;
 }
 

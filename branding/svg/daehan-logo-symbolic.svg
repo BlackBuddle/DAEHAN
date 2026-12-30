@@ -1,20 +1,13 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" role="img" aria-label="DAEHAN BrainOS Symbolic Logo">
-  <title>DAEHAN BrainOS Symbolic</title>
-  <!-- 4 crisp outer phoenix feather islands (monochrome currentColor) -->
-  <g fill="currentColor">
-    <!-- Island 1: Phoenix head, crest & arched neck -->
-    <path d="M 6.0 1.6 C 6.4 2.7 7.6 3.1 8.8 3.6 C 9.3 3.9 9.6 4.4 9.6 5.0 C 8.8 4.6 7.8 4.6 7.0 4.9 C 6.0 5.3 5.5 6.4 5.5 7.9 C 5.5 8.8 5.8 9.6 6.3 10.2 C 5.1 9.5 4.4 8.2 4.5 6.6 C 4.6 4.9 5.5 3.7 6.8 3.2 C 6.3 2.8 6.0 2.2 6.0 1.6 Z"/>
-    <!-- Island 2: Outer sweeping left wing arc -->
-    <path d="M 5.4 3.4 C 3.3 4.6 2.1 6.9 2.3 9.4 C 2.6 12.1 4.8 14.0 7.7 14.2 C 6.0 13.3 4.6 11.7 4.2 9.7 C 3.8 7.4 4.3 5.2 5.4 3.4 Z"/>
-    <!-- Island 3: Right wing fan -->
-    <path d="M 9.8 2.8 C 12.0 3.6 13.7 5.7 13.9 8.3 C 14.0 9.6 13.7 10.9 13.1 11.9 C 12.8 10.4 12.6 9.1 12.0 7.8 C 11.4 6.5 10.6 5.5 9.6 4.9 C 10.1 4.2 10.1 3.4 9.8 2.8 Z"/>
-    <!-- Island 4: Flowing lower-right tail plume -->
-    <path d="M 11.4 8.9 C 12.7 10.2 12.6 12.4 10.9 13.6 C 9.7 14.4 8.1 14.6 6.6 14.3 C 8.6 13.8 10.2 12.8 10.9 11.3 C 11.3 10.5 11.5 9.7 11.4 8.9 Z"/>
-  </g>
-
-  <!-- Centered upright Korean Taegeuk at (8, 8) with top 1.0 / bottom 0.45 opacity contrast -->
-  <g>
-    <path d="M 5.2 8 A 2.8 2.8 0 0 1 10.8 8 A 1.4 1.4 0 0 0 8 8 A 1.4 1.4 0 0 1 5.2 8 Z" fill="currentColor" fill-opacity="1.0"/>
-    <path d="M 10.8 8 A 2.8 2.8 0 0 1 5.2 8 A 1.4 1.4 0 0 0 8 8 A 1.4 1.4 0 0 1 10.8 8 Z" fill="currentColor" fill-opacity="0.45"/>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" color="#E6F2EE" role="img" aria-label="DAEHAN BrainOS Symbolic Logo">
+  <title>DAEHAN BrainOS — S-Ribbon &amp; Taegeuk Symbolic</title>
+  <!-- Upper celadon S-ribbon wing arc -->
+  <path d="M 8.6 1.4 C 6.2 2.9 4.0 4.2 2.4 6.1 C 1.4 7.3 1.4 9.1 2.2 10.6 C 2.7 8.4 4.1 6.7 6.3 5.4 C 7.7 4.6 8.8 3.3 9.2 1.8 C 9.1 1.5 8.9 1.3 8.6 1.4 Z" fill="currentColor"/>
+  <!-- Lower celadon S-ribbon wing arc (180-deg symmetric embrace) -->
+  <path d="M 7.4 14.6 C 9.8 13.1 12.0 11.8 13.6 9.9 C 14.6 8.7 14.6 6.9 13.8 5.4 C 13.3 7.6 11.9 9.3 9.7 10.6 C 8.3 11.4 7.2 12.7 6.8 14.2 C 6.9 14.5 7.1 14.7 7.4 14.6 Z" fill="currentColor"/>
+  <!-- Outer obsidian-glass rim arcs (subtle secondary weight) -->
+  <path d="M 10.4 3.5 C 12.3 3.4 13.7 4.5 14.1 6.2 C 13.2 5.0 11.9 4.4 10.2 4.6 Z" fill="currentColor" fill-opacity="0.55"/>
+  <path d="M 5.6 12.5 C 3.7 12.6 2.3 11.5 1.9 9.8 C 2.8 11.0 4.1 11.6 5.8 11.4 Z" fill="currentColor" fill-opacity="0.55"/>
+  <!-- Centered dual-core Taegeuk sphere at (8, 8) -->
+  <path d="M 5.4 8 A 2.6 2.6 0 0 1 10.6 8 A 1.3 1.3 0 0 0 8 8 A 1.3 1.3 0 0 1 5.4 8 Z" fill="currentColor" fill-opacity="1.0"/>
+  <path d="M 10.6 8 A 2.6 2.6 0 0 1 5.4 8 A 1.3 1.3 0 0 0 8 8 A 1.3 1.3 0 0 1 10.6 8 Z" fill="currentColor" fill-opacity="0.45"/>
 </svg>

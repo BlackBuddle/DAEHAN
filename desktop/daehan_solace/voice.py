@@ -357,15 +357,12 @@ class PipeWireVoicePipeline:
             self._terminate_proc(proc)
         return b"".join(chunks)
 
-    def transcribe_pcm(self, pcm_s16le: bytes) -> str | None:
-        """Run optional CPU-only local ASR on 16 kHz mono s16le PCM."""
-        if not pcm_s16le:
-            return None
-        if self._asr_hook is not None:
-            return self._asr_hook(pcm_s16le)
-        caps = self.probe_capabilities()
-        if not caps.asr_binary:
-            return None
+    @staticmethod
+    def default_asr_hook(pcm_s16le: bytes) -> str:
+        """Default local CPU-only ASR hook delegating to installed whisper binary."""
+        caps = PipeWireVoicePipeline.probe_capabilities()
+        if not pcm_s16le or not caps.asr_binary:
+            return ""
         with tempfile.TemporaryDirectory(prefix="solace-asr-") as tmp_dir:
             wav_path = os.path.join(tmp_dir, "capture.wav")
             try:
@@ -374,15 +371,8 @@ class PipeWireVoicePipeline:
                     wf.setsampwidth(PCM_SAMPLE_WIDTH)
                     wf.setframerate(PCM_SAMPLE_RATE)
                     wf.writeframes(pcm_s16le)
-                cmd = self.build_asr_command(caps.asr_binary, wav_path, tmp_dir)
-                res = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=15.0,
-                    env=cpu_only_env(),
-                    check=False,
-                )
+                cmd = PipeWireVoicePipeline.build_asr_command(caps.asr_binary, wav_path, tmp_dir)
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=15.0, env=cpu_only_env(), check=False)
                 if res.returncode == 0:
                     txt_path = os.path.join(tmp_dir, "capture.txt")
                     if os.path.isfile(txt_path):
@@ -390,10 +380,54 @@ class PipeWireVoicePipeline:
                             text_out = fh.read().strip()
                         if text_out:
                             return text_out
-                    return res.stdout.strip() or None
+                    return res.stdout.strip()
             except (OSError, subprocess.SubprocessError):
-                return None
+                return ""
+        return ""
+
+    @staticmethod
+    def default_tts_hook(text: str) -> bytes | None:
+        """Default local CPU-only WAV synthesis hook (piper or espeak-ng)."""
+        clean = text.strip()
+        caps = PipeWireVoicePipeline.probe_capabilities()
+        if not clean or not caps.tts_binary or not caps.pw_play:
+            return None
+        base = os.path.basename(caps.tts_binary).lower()
+        try:
+            if base == "piper":
+                piper_model = os.environ.get("DAEHAN_PIPER_MODEL", "").strip()
+                if not piper_model or not os.path.isfile(piper_model):
+                    return None
+                synth = subprocess.run(
+                    [caps.tts_binary, "--model", piper_model, "--output_file", "-"],
+                    input=clean.encode("utf-8"),
+                    capture_output=True,
+                    timeout=10.0,
+                    env=cpu_only_env(),
+                    check=False,
+                )
+                return synth.stdout if (synth.returncode == 0 and synth.stdout) else None
+            if base == "espeak-ng":
+                synth = subprocess.run(
+                    [caps.tts_binary, "-v", "ko", "--stdout", "--", clean],
+                    capture_output=True,
+                    timeout=10.0,
+                    env=cpu_only_env(),
+                    check=False,
+                )
+                return synth.stdout if (synth.returncode == 0 and synth.stdout) else None
+        except (OSError, subprocess.SubprocessError):
+            return None
         return None
+
+    def transcribe_pcm(self, pcm_s16le: bytes) -> str | None:
+        """Run optional CPU-only local ASR on 16 kHz mono s16le PCM."""
+        if not pcm_s16le:
+            return None
+        if self._asr_hook is not None:
+            out = self._asr_hook(pcm_s16le)
+            return out or None
+        return self.default_asr_hook(pcm_s16le) or None
 
     def speak(self, text: str, sim: bool = False) -> bool:
         """Speak short Korean guidance using CPU-only TTS + `pw-play`, interruptible via `barge_in()`."""
