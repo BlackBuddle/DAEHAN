@@ -456,6 +456,8 @@ fn test_eng07_heterogeneous_engine_mtp_kv_tracking_across_non_mtp_reject_and_pre
         stop_sequences: &[],
         seed: Some(7),
         enable_thinking: false,
+        top_logprobs: 0,
+        allowed_token_ids: &[],
     };
     let _sampled = eng
         .run_prompt_turn_with_options(None, prompt_a, None, 6, 0.7, false, &opts_sample, None)
@@ -579,6 +581,8 @@ fn test_eng01_eng03_eng18_streaming_parity_ipc_validation_survival_and_length_re
             tool_choice: daehan_core::ToolChoicePolicy::Auto,
             seed: None,
             enable_thinking: false,
+            top_logprobs: 0,
+            allowed_token_ids: Vec::new(),
         };
         let mut streamed = String::new();
         let rep = backend
@@ -671,6 +675,8 @@ fn test_eng01_eng03_eng18_streaming_parity_ipc_validation_survival_and_length_re
             sensory_slots: Vec::new(),
             system_utf8: String::new(),
             tool_choice_utf8: String::new(),
+            top_logprobs: 0,
+            allowed_token_ids: Vec::new(),
         },
         Duration::from_secs(5),
     )
@@ -701,6 +707,8 @@ fn test_eng01_eng03_eng18_streaming_parity_ipc_validation_survival_and_length_re
             sensory_slots: Vec::new(),
             system_utf8: String::new(),
             tool_choice_utf8: String::new(),
+            top_logprobs: 0,
+            allowed_token_ids: Vec::new(),
         },
         Duration::from_secs(5),
         |d| {

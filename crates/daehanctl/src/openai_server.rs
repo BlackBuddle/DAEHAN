@@ -25,17 +25,18 @@ use daehan_core::{
     parse_json, parse_structured_tool_calls_with_policy, BackendCapabilities, BackendError,
     BackendFinishReason, BackendInferRequest, BackendInferResponse, BackendKind, BackendToolCall,
     BackendToolDef, CascadeRouteDecision, CascadeRouterPolicy, ExtendedSamplingParams,
-    InferenceBackendPort, JsonValue, ModelDescriptor, StreamTokenChunk, ToolChoicePolicy,
+    InferenceBackendPort, JsonValue, ModelDescriptor, StreamTokenChunk, TokenLogprobEntry,
+    ToolChoicePolicy,
 };
 use crate::apps::vlm::{
     smart_resize_for_slot_cap, MAX_IMAGES_PER_REQUEST, MAX_MULTIMODAL_BODY_BYTES,
 };
 use crate::openai_wire::{
-    estimate_reasoning_tokens, format_health_json, format_timings_json, format_usage_json,
-    format_wire_error_json, http_status_text, map_backend_error_to_wire, parse_chat_request_v36,
-    probe_tcp_peer_disconnected, split_non_stream_reasoning, validate_http_json_body_bounds,
-    GatewayAdmissionControl, SseReasoningAndToolSplitter, DEFAULT_QUEUE_TIMEOUT_SECS,
-    MAX_OPENAI_BODY_BYTES,
+    estimate_reasoning_tokens, format_health_json, format_logprobs_openai_json,
+    format_timings_json, format_usage_json, format_wire_error_json, http_status_text,
+    map_backend_error_to_wire, parse_chat_request_v36, probe_tcp_peer_disconnected,
+    split_non_stream_reasoning, validate_http_json_body_bounds, GatewayAdmissionControl,
+    SseReasoningAndToolSplitter, DEFAULT_QUEUE_TIMEOUT_SECS, MAX_OPENAI_BODY_BYTES,
 };
 use daehan_gate::{
     ActionPacket, ApprovalToken, ChannelKind, DaehanGate, GateError, GateOutcome, TaintSource,
@@ -294,6 +295,18 @@ impl IpcRingOpenAiBackend {
         })?;
         let now_ns = unix_epoch_secs().saturating_mul(1_000_000_000);
         let cap = ring.slot_payload_cap();
+        // v3.7 zero-copy fast path: reuse sensory://screen when identical without ipc_0 re-copy.
+        if images.len() == 1 {
+            let img = images[0];
+            if let Ok(snap) = ring.read_rgb24("screen") {
+                if snap.width as usize == img.width
+                    && snap.height as usize == img.height
+                    && snap.rgb24 == img.data
+                {
+                    return Ok(vec!["screen".to_owned()]);
+                }
+            }
+        }
         let mut slot_names = Vec::with_capacity(images.len());
         for (idx, img) in images.into_iter().enumerate() {
             let slot_name = format!("ipc_{idx}");
@@ -347,6 +360,8 @@ impl IpcRingOpenAiBackend {
             sensory_slots,
             system_utf8,
             tool_choice_utf8,
+            top_logprobs: req.top_logprobs,
+            allowed_token_ids: req.allowed_token_ids.clone(),
         }
     }
 }
@@ -412,6 +427,15 @@ impl InferenceBackendPort for IpcRingOpenAiBackend {
         };
         let elapsed_ms = rtt_ms.max(t0.elapsed().as_secs_f64() * 1000.0).max(0.001);
         let tps = f64::from(resp.completion_tokens) * 1000.0 / elapsed_ms;
+        let first_token_logprobs = resp
+            .first_token_logprobs
+            .into_iter()
+            .map(|e| TokenLogprobEntry {
+                token_id: e.token_id,
+                token_utf8: String::from_utf8_lossy(&e.token_bytes).into_owned(),
+                logprob: e.logprob_f32,
+            })
+            .collect();
         Ok(BackendInferResponse {
             model_id: self.current_model_id(),
             content: resp.text_utf8,
@@ -421,6 +445,7 @@ impl InferenceBackendPort for IpcRingOpenAiBackend {
             completion_tokens: resp.completion_tokens,
             elapsed_ms,
             tokens_per_sec: tps,
+            first_token_logprobs,
         })
     }
 
@@ -519,6 +544,7 @@ impl InferenceBackendPort for IpcRingOpenAiBackend {
             completion_tokens,
             elapsed_ms,
             tokens_per_sec: tps,
+            first_token_logprobs: Vec::new(),
         })
     }
 
@@ -1979,8 +2005,16 @@ pub fn handle_http_connection_v36(
                             reasoning_tokens,
                         );
                         let timings_json = format_timings_json(&timings);
+                        let logprobs_prefix = if resp.first_token_logprobs.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                "\"logprobs\":{},",
+                                format_logprobs_openai_json(&resp.first_token_logprobs)
+                            )
+                        };
                         let json = format!(
-                            "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{created},\"model\":{},\"provider_origin\":{},\"hippocampus_persist_allowed\":{},\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}{reasoning_field}{tool_calls_field}}},\"finish_reason\":{}}}],\"usage\":{usage_json},\"timings\":{timings_json}}}",
+                            "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{created},\"model\":{},\"provider_origin\":{},\"hippocampus_persist_allowed\":{},\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}{reasoning_field}{tool_calls_field}}},{logprobs_prefix}\"finish_reason\":{}}}],\"usage\":{usage_json},\"timings\":{timings_json}}}",
                             json_escape_str(&chat_id),
                             json_escape_str(&resp.model_id),
                             json_escape_str(origin_str),
@@ -2248,6 +2282,7 @@ mod tests {
                 completion_tokens: 3,
                 elapsed_ms: 10.0,
                 tokens_per_sec: 300.0,
+                first_token_logprobs: Vec::new(),
             })
         }
         fn infer_stream(
@@ -2279,6 +2314,7 @@ mod tests {
                         completion_tokens: (idx + 1) as u32,
                         elapsed_ms: 60.0,
                         tokens_per_sec: 16.0,
+                        first_token_logprobs: Vec::new(),
                     });
                 }
             }
@@ -2291,6 +2327,7 @@ mod tests {
                 completion_tokens: pieces.len() as u32,
                 elapsed_ms: 300.0,
                 tokens_per_sec: 16.0,
+                first_token_logprobs: Vec::new(),
             })
         }
         fn health_check(&self) -> Result<(), BackendError> {
@@ -2489,6 +2526,7 @@ mod tests {
                 completion_tokens: 12,
                 elapsed_ms: 4.0,
                 tokens_per_sec: 3000.0,
+                first_token_logprobs: Vec::new(),
             })
         }
         fn health_check(&self) -> Result<(), BackendError> {

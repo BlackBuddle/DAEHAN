@@ -116,7 +116,7 @@ impl LocalBridgeClient {
         &self.base_url
     }
 
-    fn request_json(
+    pub(crate) fn request_json(
         &self,
         method: &str,
         path: &str,
@@ -388,8 +388,9 @@ fn mcp_tool_result(text: &str, is_error: bool) -> String {
     )
 }
 
-fn tools_list_result_json() -> &'static str {
-    r#"{"tools":[{"name":"daehan_status","description":"Query DAEHAN local gateway health, loaded models, and Solace safety FSM status.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},{"name":"daehan_infer","description":"Run non-streaming inference against the local DAEHAN OpenAI-compatible bridge.","inputSchema":{"type":"object","properties":{"prompt":{"type":"string","description":"User prompt text"},"system":{"type":"string","description":"Optional system instruction"},"max_tokens":{"type":"integer","minimum":1,"maximum":16384,"default":256},"temperature":{"type":"number","minimum":0.0,"maximum":2.0,"default":0.0},"model":{"type":"string","description":"Optional model override"}},"required":["prompt"],"additionalProperties":false}},{"name":"daehan_solace_plan","description":"Generate a Solace desktop guidance or approval-gated action plan (fail-closed; defaults to GuideOnly).","inputSchema":{"type":"object","properties":{"goal":{"type":"string","description":"User goal description"},"mode":{"type":"string","enum":["GuideOnly","CoPilot","Autonomous"],"default":"GuideOnly"},"session_id":{"type":"string","default":"mcp-solace"},"motion_profile":{"type":"string","enum":["natural","fast","instant"],"default":"natural"},"monitors":{"type":"array","items":{"type":"object"}},"elements":{"type":"array","items":{"type":"object"}}},"required":["goal"],"additionalProperties":false}},{"name":"daehan_solace_cancel","description":"Preempt active Solace planning/actuation in <10 ms and emit ReleaseAll.","inputSchema":{"type":"object","properties":{"reason":{"type":"string","default":"mcp_cancel"}},"additionalProperties":false}},{"name":"daehan_solace_rollback","description":"Reset Solace FSM to Idle and dispatch ReleaseAll rollback hook.","inputSchema":{"type":"object","properties":{"session_id":{"type":"string","default":"mcp-solace"}},"additionalProperties":false}},{"name":"daehan_models_manage","description":"List, unload, or hot-swap models on the local DAEHAN bridge.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["list","unload","swap"]},"model_dir":{"type":"string","description":"Target model directory (required when action is swap)"}},"required":["action"],"additionalProperties":false}}]}"#
+fn tools_list_result_json() -> String {
+    let base = r#"{"tools":[{"name":"daehan_status","description":"Query DAEHAN local gateway health, loaded models, and Solace safety FSM status.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},{"name":"daehan_infer","description":"Run non-streaming inference against the local DAEHAN OpenAI-compatible bridge.","inputSchema":{"type":"object","properties":{"prompt":{"type":"string","description":"User prompt text"},"system":{"type":"string","description":"Optional system instruction"},"max_tokens":{"type":"integer","minimum":1,"maximum":16384,"default":256},"temperature":{"type":"number","minimum":0.0,"maximum":2.0,"default":0.0},"model":{"type":"string","description":"Optional model override"}},"required":["prompt"],"additionalProperties":false}},{"name":"daehan_solace_plan","description":"Generate a Solace desktop guidance or approval-gated action plan (fail-closed; defaults to GuideOnly).","inputSchema":{"type":"object","properties":{"goal":{"type":"string","description":"User goal description"},"mode":{"type":"string","enum":["GuideOnly","CoPilot","Autonomous"],"default":"GuideOnly"},"session_id":{"type":"string","default":"mcp-solace"},"motion_profile":{"type":"string","enum":["natural","fast","instant"],"default":"natural"},"monitors":{"type":"array","items":{"type":"object"}},"elements":{"type":"array","items":{"type":"object"}}},"required":["goal"],"additionalProperties":false}},{"name":"daehan_solace_cancel","description":"Preempt active Solace planning/actuation in <10 ms and emit ReleaseAll.","inputSchema":{"type":"object","properties":{"reason":{"type":"string","default":"mcp_cancel"}},"additionalProperties":false}},{"name":"daehan_solace_rollback","description":"Reset Solace FSM to Idle and dispatch ReleaseAll rollback hook.","inputSchema":{"type":"object","properties":{"session_id":{"type":"string","default":"mcp-solace"}},"additionalProperties":false}},{"name":"daehan_models_manage","description":"List, unload, or hot-swap models on the local DAEHAN bridge.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["list","unload","swap"]},"model_dir":{"type":"string","description":"Target model directory (required when action is swap)"}},"required":["action"],"additionalProperties":false}}"#;
+    format!("{base}{}]}}", crate::mcp_solace_tools::SOLACE_MCP_TOOLS_JSON_SUFFIX)
 }
 
 fn raw_or_string_json(body: &str) -> String {
@@ -614,7 +615,16 @@ fn exec_tool_call(
                 )),
             }
         }
-        other => Err(format!("unknown MCP tool '{other}'")),
+        other => {
+            if let Some(res) = crate::mcp_solace_tools::try_exec_solace_mcp_tool(
+                |method, path, body, timeout| bridge.request_json(method, path, body, timeout),
+                other,
+                args,
+            ) {
+                return res;
+            }
+            Err(format!("unknown MCP tool '{other}'"))
+        }
     }
 }
 
@@ -651,7 +661,7 @@ fn dispatch_jsonrpc_request(raw: &str, bridge: &LocalBridgeClient) -> Option<Str
             ),
         ),
         "ping" => jsonrpc_ok(id_json, "{}"),
-        "tools/list" => jsonrpc_ok(id_json, tools_list_result_json()),
+        "tools/list" => jsonrpc_ok(id_json, &tools_list_result_json()),
         "tools/call" => {
             let tool_name = match params.and_then(|p| p.get("name")).and_then(JsonValue::as_str) {
                 Some(n) => n,
@@ -761,7 +771,7 @@ mod tests {
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(|a| a.len()),
-            Some(6)
+            Some(10)
         );
 
         // Content-Length framing

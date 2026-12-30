@@ -571,5 +571,7 @@ pub fn build_solace_infer_request(
         tool_choice: ToolChoicePolicy::Auto,
         seed: Some(42),
         enable_thinking: false,
+        top_logprobs: 0,
+        allowed_token_ids: Vec::new(),
     }
 }

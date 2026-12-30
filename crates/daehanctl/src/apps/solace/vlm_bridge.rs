@@ -116,7 +116,31 @@ pub fn query_live_vram_free_pct() -> f32 {
 pub fn is_password_element(el: &SolaceElementRef) -> bool {
     if el.is_password { return true; }
     let role_lc = el.role.to_ascii_lowercase();
-    role_lc.contains("password") || role_lc.contains("sensitive")
+    if role_lc.contains("password") || role_lc.contains("sensitive") {
+        return true;
+    }
+    let label_lc = el.label.to_lowercase();
+    for tok in ["password", "passcode", "passphrase", "secret", "비밀번호", "암호", "보안코드"] {
+        if label_lc.contains(tok) {
+            return true;
+        }
+    }
+    for word in ["pin", "otp", "2fa", "cvv", "totp"] {
+        let lb = label_lc.as_bytes();
+        let wb = word.as_bytes();
+        if lb.len() >= wb.len() {
+            for i in 0..=(lb.len() - wb.len()) {
+                if &lb[i..i + wb.len()] == wb {
+                    let left_ok = i == 0 || !lb[i - 1].is_ascii_alphanumeric();
+                    let right_ok = i + wb.len() == lb.len() || !lb[i + wb.len()].is_ascii_alphanumeric();
+                    if left_ok && right_ok {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Returns `true` if any AT-SPI2 element on screen is a password/sensitive control.
@@ -148,16 +172,69 @@ fn resolve_sensory_ring_file(sensory_dir: Option<&Path>) -> Option<PathBuf> {
     Some(if p.is_dir() { p.join("sensory_multi.ring") } else { p.to_path_buf() })
 }
 
-/// Enforce privacy invariant, decode `screen_image`, and resize via `smart_resize_grid`.
+/// Blackout (`0x00` solid RGB) every password/sensitive AT-SPI element ROI with `+8 px` padding
+/// on `img` before any VLM prefill/inference. Fails closed on degenerate/un-maskable bounds.
+pub fn blackout_password_element_rois(
+    img: &mut RgbImage,
+    mon: &MonitorRect,
+    elements: &[SolaceElementRef],
+) -> Result<usize, String> {
+    if mon.width == 0 || mon.height == 0 || img.width == 0 || img.height == 0 {
+        return Err("degenerate monitor or image dimensions for password ROI masking".to_owned());
+    }
+    let sx = (img.width as f64) / (mon.width as f64);
+    let sy = (img.height as f64) / (mon.height as f64);
+    let mut masked = 0usize;
+    for el in elements.iter().filter(|e| is_password_element(e)) {
+        let [bx, by, bw, bh] = el.bounds;
+        if bw <= 0 || bh <= 0 {
+            return Err("degenerate password element bounds cannot be masked fail-closed".to_owned());
+        }
+        let rel_x0 = f64::from(bx.saturating_sub(mon.x)) * sx;
+        let rel_y0 = f64::from(by.saturating_sub(mon.y)) * sy;
+        let rel_x1 = f64::from(bx.saturating_sub(mon.x).saturating_add(bw)) * sx;
+        let rel_y1 = f64::from(by.saturating_sub(mon.y).saturating_add(bh)) * sy;
+        let x0 = (rel_x0.floor() as isize).saturating_sub(8).clamp(0, img.width as isize) as usize;
+        let y0 = (rel_y0.floor() as isize).saturating_sub(8).clamp(0, img.height as isize) as usize;
+        let x1 = (rel_x1.ceil() as isize).saturating_add(8).clamp(0, img.width as isize) as usize;
+        let y1 = (rel_y1.ceil() as isize).saturating_add(8).clamp(0, img.height as isize) as usize;
+        for py in y0..y1 {
+            let row_start = (py * img.width + x0) * 3;
+            let row_end = (py * img.width + x1) * 3;
+            if row_end <= img.data.len() {
+                img.data[row_start..row_end].fill(0x00);
+            }
+        }
+        masked += 1;
+    }
+    Ok(masked)
+}
+
+/// 1-shot crop-zoom helper clamping `[x, y, w, h]` into `10..=500 px` within `raw_img`.
+pub fn crop_zoom_region(raw_img: &RgbImage, rect: [i32; 4]) -> Result<RgbImage, String> {
+    if raw_img.width < 10 || raw_img.height < 10 {
+        return Err("source image too small for crop_zoom_region (min 10x10)".to_owned());
+    }
+    let w = (rect[2].clamp(10, 500) as usize).min(raw_img.width);
+    let h = (rect[3].clamp(10, 500) as usize).min(raw_img.height);
+    let x0 = (rect[0].max(0) as usize).min(raw_img.width.saturating_sub(w));
+    let y0 = (rect[1].max(0) as usize).min(raw_img.height.saturating_sub(h));
+    let mut out = vec![0u8; w * h * 3];
+    for row in 0..h {
+        let src_off = ((y0 + row) * raw_img.width + x0) * 3;
+        let dst_off = row * w * 3;
+        out[dst_off..dst_off + w * 3].copy_from_slice(&raw_img.data[src_off..src_off + w * 3]);
+    }
+    RgbImage::from_raw_rgb24(w, h, out)
+}
+
+/// Enforce privacy ROI masking, decode `screen_image`, and resize via `smart_resize_grid`.
 pub fn prepare_solace_vlm_image(
     req: &SolacePlanRequest,
     supports_vision: bool,
     sensory_dir: Option<&Path>,
 ) -> Result<Option<PreparedVlmImage>, (u16, &'static str, String)> {
     let Some(ref uri) = req.screen_image else { return Ok(None); };
-    if has_sensitive_or_password_element(&req.elements) {
-        return Err((400, "Bad Request", "screen_image rejected on sensitive/password screen".to_owned()));
-    }
     if !supports_vision {
         if req.elements.is_empty() {
             return Err((400, "Bad Request", "screen_image requires a vision-capable backend when elements is empty".to_owned()));
@@ -170,8 +247,12 @@ pub fn prepare_solace_vlm_image(
         return Err((400, "Bad Request", "target screen_monitor has zero width or height".to_owned()));
     }
     let ring_file = resolve_sensory_ring_file(sensory_dir);
-    let raw_img = decode_wire_image_url(uri, true, ring_file.as_deref())
+    let mut raw_img = decode_wire_image_url(uri, true, ring_file.as_deref())
         .map_err(|e| (e.http_status, http_status_text(e.http_status), e.message))?;
+    if has_sensitive_or_password_element(&req.elements) {
+        blackout_password_element_rois(&mut raw_img, mon, &req.elements)
+            .map_err(|msg| (400, "Bad Request", msg))?;
+    }
     let (resized, meta) = smart_resize_grid(&raw_img, DEFAULT_VLM_MIN_PIXELS, DEFAULT_VLM_MAX_PIXELS)
         .map_err(|msg| (400, "Bad Request", msg))?;
     Ok(Some(PreparedVlmImage { image: resized, meta, monitor: mon.clone() }))
@@ -273,7 +354,7 @@ mod tests {
             Ok(BackendInferResponse {
                 model_id: req.model_id.clone(), content: self.reply.clone(), tool_calls: Vec::new(),
                 finish_reason: BackendFinishReason::Stop, prompt_tokens: 24, completion_tokens: 18,
-                elapsed_ms: 9.0, tokens_per_sec: 145.5,
+                elapsed_ms: 9.0, tokens_per_sec: 145.5, first_token_logprobs: Vec::new(),
             })
         }
         fn infer_stream(
@@ -355,7 +436,7 @@ mod tests {
         assert_eq!(st.get("queued_requests").and_then(JsonValue::as_u64), Some(0));
         assert_eq!(st.get("kv_free_pct").and_then(JsonValue::as_f64), Some(84.25));
         assert_eq!(st.get("vlm_capable"), Some(&JsonValue::Bool(true)));
-        assert_eq!(st.get("solace_version").and_then(JsonValue::as_str), Some("3.6.0"));
+        assert_eq!(st.get("solace_version").and_then(JsonValue::as_str), Some("3.7.0"));
         let vram = st.get("vram_free_pct").and_then(JsonValue::as_f64).unwrap();
         assert!((vram - 15.0).abs() > 0.01 && (vram - 15.2).abs() > 0.01);
 
@@ -375,14 +456,32 @@ mod tests {
         let deep = format!("{}{}", "[".repeat(70), "]".repeat(70));
         assert_eq!(loopback_v36("POST", "/v1/solace/plan", &deep, &backend, &solace, &admission, Duration::from_secs(1)).0, 400);
 
-        // 3. Hard Privacy Invariant: password text + screen_image -> 400 BEFORE backend call
-        let pw_req = format!(
-            "{{\"session_id\":\"s-pw\",\"goal\":\"로그인\",\"mode\":\"GuideOnly\",\"screen_image\":\"{bmp_uri}\",\"elements\":[{{\"mark_id\":1,\"app_name\":\"firefox\",\"role\":\"password text\",\"label\":\"pw\",\"bounds\":[1200,300,200,36]}}]}}"
+        // 3. v3.7 Password ROI Blackout: degenerate password rect -> 400 BEFORE backend call;
+        //    valid password rect -> masked 0x00 in-place and succeeds cleanly (200).
+        let bad_pw_req = format!(
+            "{{\"session_id\":\"s-pw-bad\",\"goal\":\"로그인 화면 안내\",\"mode\":\"GuideOnly\",\"screen_image\":\"{bmp_uri}\",\"elements\":[{{\"mark_id\":1,\"app_name\":\"firefox\",\"role\":\"password text\",\"label\":\"pw\",\"bounds\":[1200,300,0,0]}}]}}"
         );
-        let (pw_code, pw_body) = loopback_v36("POST", "/v1/solace/plan", &pw_req, &backend, &solace, &admission, Duration::from_secs(1));
-        assert_eq!(pw_code, 400, "password screen: {pw_body}");
-        assert!(pw_body.contains("screen_image rejected on sensitive/password screen"));
+        let (bad_pw_code, bad_pw_body) = loopback_v36("POST", "/v1/solace/plan", &bad_pw_req, &backend, &solace, &admission, Duration::from_secs(1));
+        assert_eq!(bad_pw_code, 400, "degenerate password screen: {bad_pw_body}");
         assert_eq!(calls.load(Ordering::Acquire), 0);
+
+        let mut test_roi_img = RgbImage::from_raw_rgb24(64, 64, vec![0xCCu8; 64 * 64 * 3]).unwrap();
+        let test_mon = MonitorRect { name: "DP-1".to_owned(), x: 0, y: 0, width: 64, height: 64, is_primary: true };
+        let pw_el = SolaceElementRef {
+            mark_id: 1, app_name: "firefox".to_owned(), role: "password text".to_owned(),
+            label: "pw".to_owned(), bounds: [20, 20, 16, 12], focused: false, enabled: true,
+            is_password: true, tainted: false,
+        };
+        assert_eq!(blackout_password_element_rois(&mut test_roi_img, &test_mon, &[pw_el]).unwrap(), 1);
+        assert_eq!(test_roi_img.data[(25 * 64 + 25) * 3], 0x00);
+        assert_eq!(test_roi_img.data[(0 * 64 + 0) * 3], 0xCC);
+        assert_eq!(crop_zoom_region(&test_roi_img, [4, 4, 24, 24]).unwrap().width, 24);
+
+        let ok_pw_req = format!(
+            "{{\"session_id\":\"s-pw-ok\",\"goal\":\"로그인 화면 안내\",\"mode\":\"GuideOnly\",\"screen_image\":\"{bmp_uri}\",\"elements\":[{{\"mark_id\":1,\"app_name\":\"firefox\",\"role\":\"password text\",\"label\":\"pw\",\"bounds\":[1200,300,200,36]}}]}}"
+        );
+        let (ok_pw_code, ok_pw_body) = loopback_v36("POST", "/v1/solace/plan", &ok_pw_req, &backend, &solace, &admission, Duration::from_secs(1));
+        assert_eq!(ok_pw_code, 200, "masked password screen: {ok_pw_body}");
 
         // 4. VLM screen_image + <think> + click_visual_point(500,500) -> exact center (2040, 540)
         let mon_json = r#"[{"name":"HDMI-0","x":1080,"y":0,"width":1920,"height":1080,"is_primary":true}]"#;

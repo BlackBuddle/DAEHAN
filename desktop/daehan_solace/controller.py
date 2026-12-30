@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # Required Notice: Copyright (c) 2026 BlackBuddle (https://github.com/BlackBuddle/DAEHAN)
-"""Headless-testable controller owning Solace UI states, live telemetry deck,
-safety states, and human-click-only operator HMAC approval signing.
+"""L4-Application: Headless-testable controller owning Solace v3.7 UI states,
+live telemetry deck, Drive-default autonomy, DHSENS02 sensory auto-discovery,
+speculative screen prewarm, Password Hand-off, Spoken Challenge approval,
+pre-click TOCTOU + 35 ms overlap auto-park, and post-action OutcomeVerifier.
+
+Zero direct Gtk, gi, or Xlib imports.
 """
 from __future__ import annotations
 
@@ -13,12 +17,13 @@ import logging
 import os
 from pathlib import Path
 import threading
-from typing import Any
+from typing import Any, Callable
 import uuid
 
 from . import DEFAULT_BRIDGE_URL, DEFAULT_HMAC_KEY_PATH
 from .actuator import ActuationReport, SolaceActuator
 from .client import SolaceBridgeClient, sign_approval_challenge_from_key_file
+from .duplex_session import DuplexVoiceSession, FORBIDDEN_HINT_NUMBERS, SPOKEN_CHALLENGE_MAX, SPOKEN_CHALLENGE_MIN
 from .eye import FrameChangeDetector, discover_monitors, harvest_atspi_elements
 from .models import (
     ApprovalChallenge,
@@ -26,8 +31,11 @@ from .models import (
     ElementRef,
     MonitorRect,
     MotionProfile,
+    OutcomeVerdict,
     PlanRequest,
     PlanResponse,
+    PrewarmResult,
+    SOLACE_VERSION,
     SafetyState,
     SolaceMode,
     SolaceRiskTier,
@@ -35,11 +43,15 @@ from .models import (
     SolaceStatus,
     UiState,
 )
+from .motion_core import HumanPointerGuard
+from .outcome_verifier import ActionSnapshot, OutcomeVerifier
 from .overlay import OverlayController
-from .pointer_motion import HumanPointerGuard
-from .vision_capture import prepare_vlm_screen_attachment
+from .sensory_ring_writer import discover_sensory_dir
+from .turn_detector import ScreenPrewarmGate
+from .vision_capture import capture_screen_luma_160x90, prepare_vlm_screen_attachment
 from .voice import PipeWireVoicePipeline
 from .widgets import TelemetryDeckModel
+from .workflow_slots import CompactContextFolder, WorkflowLessonStore
 
 _LOG = logging.getLogger(__name__)
 
@@ -51,7 +63,7 @@ class ActivityLogEntry:
 
 
 class SolaceAppController:
-    """Headless-testable controller for DAEHAN Solace companion window & CLI."""
+    """Headless-testable controller for DAEHAN Solace v3.7 companion window & CLI."""
 
     MAX_LOG_ROWS: int = 50
 
@@ -64,6 +76,7 @@ class SolaceAppController:
         overlay: OverlayController | None = None,
         actuator: SolaceActuator | None = None,
         voice: PipeWireVoicePipeline | None = None,
+        sensory_dir: Path | None = None,
     ) -> None:
         self.sim = bool(sim)
         self.session_id: str = f"solace-{uuid.uuid4().hex[:10]}"
@@ -72,33 +85,34 @@ class SolaceAppController:
         self.monitors: list[MonitorRect] = discover_monitors(sim=self.sim)
         self.guard: HumanPointerGuard = HumanPointerGuard()
         self.overlay: OverlayController = overlay if overlay is not None else OverlayController(self.monitors, sim=self.sim)
+        self._park_window_cb: Callable[[], None] | None = None
+        self._restore_window_cb: Callable[[], None] | None = None
         self.actuator: SolaceActuator = (
             actuator
             if actuator is not None
             else SolaceActuator(
-                monitors=self.monitors,
-                guard=self.guard,
-                overlay=self.overlay,
-                sim=self.sim,
-                on_preempt=self.on_physical_preemption,
+                monitors=self.monitors, guard=self.guard, overlay=self.overlay,
+                sim=self.sim, on_preempt=self.on_physical_preemption,
             )
         )
         self.voice: PipeWireVoicePipeline = (
             voice
             if voice is not None
-            else PipeWireVoicePipeline(
-                asr_hook=PipeWireVoicePipeline.default_asr_hook,
-                tts_hook=PipeWireVoicePipeline.default_tts_hook,
-            )
+            else PipeWireVoicePipeline(asr_hook=PipeWireVoicePipeline.default_asr_hook, tts_hook=PipeWireVoicePipeline.default_tts_hook)
         )
         self.telemetry_deck: TelemetryDeckModel = TelemetryDeckModel()
+        self.prewarm_gate: ScreenPrewarmGate = ScreenPrewarmGate()
+        self.outcome_verifier: OutcomeVerifier = OutcomeVerifier()
+        self.workflow_store: WorkflowLessonStore = WorkflowLessonStore()
+        self.context_folder: CompactContextFolder = CompactContextFolder()
 
-        self.mode: SolaceMode = SolaceMode.GUIDE_ONLY
+        # v3.7 Default Mode: Autonomous (자율 주행 Drive)
+        self.mode: SolaceMode = SolaceMode.AUTONOMOUS
         self.motion_profile: MotionProfile = MotionProfile.NATURAL
         self.ui_state: UiState = UiState.DEFAULT
         self.safety_state: SafetyState = SafetyState.DISCONNECTED
-        self.status_headline_ko: str = "준비 완료 · 원하는 작업을 입력하면 화면을 안내합니다."
-        self.status_detail_ko: str = "기본값은 보기만 (안내) 모드이며 OS 입력 조작이 차단됩니다."
+        self.status_headline_ko: str = "준비 완료 · 자율 주행 (Drive) 모드로 대기 중입니다."
+        self.status_detail_ko: str = "원하는 작업을 말하거나 입력하면 화면을 인식해 즉시 수행합니다."
         self.last_status: SolaceStatus = SolaceStatus(connected=False)
         self.pending_challenge: ApprovalChallenge | None = None
         self.pending_plan_response: PlanResponse | None = None
@@ -107,12 +121,47 @@ class SolaceAppController:
         self.hybrid_backend_enabled: bool = False
         self.vlm_grounding_enabled: bool = True
         self.vision_frame_detector: FrameChangeDetector = FrameChangeDetector()
-        self.sensory_dir: Path | None = None
+        self.sensory_dir: Path | None = sensory_dir if sensory_dir is not None else (None if self.sim else discover_sensory_dir())
         self.last_vlm_capture_status: str = "idle"
         self.last_reasoning_summary: str = ""
+        self.last_decision_tier: str = ""
+        self.last_screen_luma: list[int] | None = None
+        self.last_screen_luma_hash: str | None = None
+        self.previous_goal: str | None = None
+        self.last_outcome_verdict: OutcomeVerdict | None = None
+        self.password_handoff_active: bool = False
+        self.password_handoff_reason_ko: str = ""
+        self.partial_transcript: str = ""
+        self.duplex_session: DuplexVoiceSession | None = None
+        self._luma_capture_fn: Callable[[], tuple[bytes, int, int, int] | None] | None = None
         self._epoch_lock = threading.Lock()
         self._estop_epoch: int = 0
         self.logs: deque[ActivityLogEntry] = deque(maxlen=self.MAX_LOG_ROWS)
+
+    def bind_window_park_hooks(
+        self, park_cb: Callable[[], None] | None, restore_cb: Callable[[], None] | None
+    ) -> None:
+        self._park_window_cb = park_cb
+        self._restore_window_cb = restore_cb
+        self.actuator.set_window_park_hooks(self._park_own_window, self._restore_own_window)
+
+    def diagnostics_snapshot(self) -> dict[str, Any]:
+        return {
+            "version": SOLACE_VERSION,
+            "mode": self.mode.value,
+            "decision_tier": self.last_decision_tier,
+            "workflow_lessons": len(self.workflow_store.lessons),
+            "last_outcome_verdict": self.last_outcome_verdict.verdict if self.last_outcome_verdict else None,
+            "duplex_running": bool(self.duplex_session and self.duplex_session.is_running),
+        }
+
+    def _park_own_window(self) -> None:
+        if self._park_window_cb is not None:
+            self._park_window_cb()
+
+    def _restore_own_window(self) -> None:
+        if self._restore_window_cb is not None:
+            self._restore_window_cb()
 
     def _read_estop_epoch(self) -> int:
         with self._epoch_lock:
@@ -124,15 +173,15 @@ class SolaceAppController:
             return self._estop_epoch
 
     def append_log(self, message_ko: str) -> None:
-        ts = datetime.now().strftime("%H:%M:%S")
-        self.logs.append(ActivityLogEntry(timestamp=ts, message_ko=message_ko))
+        self.logs.append(ActivityLogEntry(timestamp=datetime.now().strftime("%H:%M:%S"), message_ko=message_ko))
 
     def _sync_telemetry_deck(self) -> None:
-        self.telemetry_deck.ingest_status(
-            self.last_status,
-            mode=self.mode,
-            safety_state=self.safety_state,
-        )
+        self.telemetry_deck.ingest_status(self.last_status, mode=self.mode, safety_state=self.safety_state)
+
+    def set_window_park_hooks(
+        self, park_cb: Callable[[], None] | None, restore_cb: Callable[[], None] | None
+    ) -> None:
+        self.actuator.set_window_park_hooks(park_cb, restore_cb)
 
     def set_mode(self, mode: SolaceMode) -> None:
         self.mode = mode
@@ -151,9 +200,100 @@ class SolaceAppController:
     def set_vlm_grounding(self, enabled: bool) -> None:
         self.vlm_grounding_enabled = bool(enabled)
         self.vision_frame_detector.reset()
+        self.last_screen_luma = None
+        self.last_screen_luma_hash = None
         self.last_vlm_capture_status = "enabled" if self.vlm_grounding_enabled else "disabled"
-        state_ko = "활성화" if self.vlm_grounding_enabled else "비활성화"
-        self.append_log(f"시각 그라운딩 (27L ViT) {state_ko}")
+        self.append_log(f"시각 그라운딩 (27L ViT) {'활성화' if self.vlm_grounding_enabled else '비활성화'}")
+
+    def _live_cursor_pos(self) -> tuple[int, int] | None:
+        try:
+            return self.actuator.backend.query_pointer() if self.sim else None
+        except Exception:
+            return None
+
+    def _capture_luma_snapshot(self) -> tuple[list[int] | None, str | None]:
+        res = capture_screen_luma_160x90(sim=self.sim, capture_fn=self._luma_capture_fn)
+        if res is None:
+            return (None, None)
+        self.last_screen_luma, self.last_screen_luma_hash = res
+        return res
+
+    def prewarm_current_screen(self) -> PrewarmResult | None:
+        """Speculatively capture + publish DHSENS02 screen frame and invoke `/v1/solace/prewarm`."""
+        if not self.vlm_grounding_enabled or not self.prewarm_gate.should_prewarm():
+            return None
+        self.monitors = discover_monitors(sim=self.sim)
+        elems, _ = harvest_atspi_elements(self.monitors, sim=self.sim)
+        self.last_elements = elems
+        _luma, luma_hash = self._capture_luma_snapshot()
+        screen_image, screen_mon, vlm_status = prepare_vlm_screen_attachment(
+            self.monitors, elems, enabled=self.vlm_grounding_enabled, sim=self.sim,
+            sensory_dir=self.sensory_dir, capture_fn=self._luma_capture_fn,
+            allow_blackout_instead_of_suppress=True,
+        )
+        self.last_vlm_capture_status = f"prewarm:{vlm_status}"
+        if screen_image is None:
+            return PrewarmResult(ok=False, screen_luma_hash=luma_hash or "", reason=vlm_status)
+        try:
+            res = self.client.post_prewarm(
+                self.session_id, screen_image=screen_image, screen_monitor=screen_mon,
+                screen_luma_hash=luma_hash, elements_count=len(elems),
+            )
+            self.append_log(f"화면 사전 예열 완료 ({res.elapsed_ms:.0f} ms)")
+            return res
+        except Exception as exc:
+            _LOG.debug("Prewarm skipped: %s", exc)
+            return PrewarmResult(ok=False, screen_luma_hash=luma_hash or "", reason=str(exc))
+
+    def get_or_create_duplex_session(self) -> DuplexVoiceSession:
+        if self.duplex_session is None:
+            self.duplex_session = DuplexVoiceSession(
+                self,
+                stt_fn=lambda pcm: self.voice.transcribe_pcm(pcm) or "",
+                tts_speak_fn=lambda text, _ep: self.voice.speak(text, sim=self.sim),
+                tts_stop_fn=self.voice.barge_in,
+                on_partial_transcript=self._on_partial_transcript,
+            )
+        return self.duplex_session
+
+    def _on_partial_transcript(self, text: str) -> None:
+        self.partial_transcript = text
+
+    def toggle_voice_duplex(self) -> bool:
+        """Start or stop live full-duplex voice session."""
+        sess = self.get_or_create_duplex_session()
+        if sess.is_running:
+            sess.stop()
+            self.partial_transcript = ""
+            self.append_log("실시간 양방향 음성 세션 중지")
+            return False
+        sess.start()
+        self.append_log("실시간 양방향 음성 세션 시작 (0 MiB VRAM)")
+        return True
+
+    def enter_password_handoff(self, reason_ko: str = "비밀번호 입력이 필요합니다. 직접 입력 후 '계속'을 눌러 주십시오.") -> None:
+        self.password_handoff_active = True
+        self.password_handoff_reason_ko = reason_ko
+        self.safety_state = SafetyState.PASSWORD_HANDOFF
+        self.ui_state = UiState.DEFAULT
+        self.status_headline_ko = "비밀번호 직접 입력 인계 중"
+        self.status_detail_ko = reason_ko
+        self._sync_telemetry_deck()
+        self.append_log("비밀번호 직접 입력 인계 대기")
+
+    def resume_from_password_handoff(self) -> None:
+        """Resume after user password entry, invalidating cached screen luma hash cleanly."""
+        self.password_handoff_active = False
+        self.password_handoff_reason_ko = ""
+        self.last_screen_luma = None
+        self.last_screen_luma_hash = None
+        self.vision_frame_detector.reset()
+        self.safety_state = SafetyState.NORMAL
+        self.ui_state = UiState.DEFAULT
+        self.status_headline_ko = "비밀번호 인계 해제 · 작업 재개 준비 완료"
+        self.status_detail_ko = "화면 캐시를 무효화하고 최신 상태로 계속 진행합니다."
+        self._sync_telemetry_deck()
+        self.append_log("비밀번호 인계 해제 (화면 해시 캐시 무효화)")
 
     def refresh_status(self) -> SolaceStatus:
         st = self.client.get_status()
@@ -163,10 +303,9 @@ class SolaceAppController:
                 self.safety_state = SafetyState.DISCONNECTED
                 self.status_headline_ko = "브리지 연결 안 됨 · 로컬 화면 점검만 가능"
                 self.status_detail_ko = st.error or "daehanctl serve-openai가 127.0.0.1에서 실행 중인지 확인하십시오."
-        else:
-            if self.safety_state is SafetyState.DISCONNECTED:
-                self.safety_state = SafetyState.NORMAL
-                self.status_headline_ko = "브리지 연결됨 · 작업 입력 대기 중"
+        elif self.safety_state is SafetyState.DISCONNECTED:
+            self.safety_state = SafetyState.NORMAL
+            self.status_headline_ko = "브리지 연결됨 · 작업 입력 대기 중"
         self._sync_telemetry_deck()
         return st
 
@@ -178,10 +317,9 @@ class SolaceAppController:
         eff_tps = st.decode_tok_s if st.decode_tok_s is not None else st.tokens_per_sec
         if eff_tps is not None:
             parts.append(f"{eff_tps:.1f} tok/s")
-        if st.vram_free_pct is not None:
-            parts.append(f"VRAM {st.vram_free_pct:.1f}% 여유")
-        else:
-            parts.append("VRAM 여유")
+        parts.append(f"VRAM {st.vram_free_pct:.1f}% 여유" if st.vram_free_pct is not None else "VRAM 여유")
+        if self.last_decision_tier:
+            parts.append(self.last_decision_tier)
         if st.vlm_capable:
             parts.append("27L ViT")
         return " · ".join(parts)
@@ -190,14 +328,11 @@ class SolaceAppController:
         plan_id = self.pending_plan_response.plan.plan_id if self.pending_plan_response is not None else "없음"
         hybrid_mode = "하이브리드 활성" if self.hybrid_backend_enabled else "로컬 우선"
         vlm_tag = f"VLM {'ON' if self.vlm_grounding_enabled else 'OFF'} ({self.last_vlm_capture_status})"
-        return (
-            f"백엔드: {self.last_status.backend_kind} ({hybrid_mode}) · "
-            f"{vlm_tag} · 감지 요소: {len(self.last_elements)}개 · 최근 계획: {plan_id}"
-        )
+        tier_tag = f" · 티어: {self.last_decision_tier}" if self.last_decision_tier else ""
+        return f"백엔드: {self.last_status.backend_kind} ({hybrid_mode}) · {vlm_tag}{tier_tag} · 감지 요소: {len(self.last_elements)}개 · 최근 계획: {plan_id}"
 
     def human_yield_status_text(self) -> str:
-        cd = self.guard.remaining_cooldown_ms()
-        couse = self.guard.co_use_remaining_ms()
+        cd, couse = self.guard.remaining_cooldown_ms(), self.guard.co_use_remaining_ms()
         if cd > 0:
             return f"사람 입력 감지 양보 중 ({cd / 1000.0:.1f}초 남음) · 동시작업 즉시전환 활성"
         if couse > 0:
@@ -211,11 +346,7 @@ class SolaceAppController:
             self.append_log("화면 번호 표시 [1..N] 숨김")
             return []
         self.monitors = discover_monitors(sim=self.sim)
-        elems, _bus_ok = harvest_atspi_elements(
-            self.monitors,
-            solace_window_bounds=solace_window_bounds,
-            sim=self.sim,
-        )
+        elems, _ = harvest_atspi_elements(self.monitors, solace_window_bounds=solace_window_bounds, sim=self.sim)
         self.last_elements = elems
         if not elems:
             self.ui_state = UiState.EMPTY
@@ -230,11 +361,7 @@ class SolaceAppController:
         self.append_log(f"번호 표시 [1..{len(elems)}] 활성화")
         return elems
 
-    def submit_goal(
-        self,
-        goal: str,
-        solace_window_bounds: tuple[int, int, int, int] | None = None,
-    ) -> PlanResponse | None:
+    def submit_goal(self, goal: str, solace_window_bounds: tuple[int, int, int, int] | None = None) -> PlanResponse | None:
         clean_goal = goal.strip()
         if not clean_goal:
             return None
@@ -244,81 +371,59 @@ class SolaceAppController:
         self.status_detail_ko = clean_goal
         self.pending_challenge = None
         self.pending_plan_response = None
+        self.context_folder.add_turn("user", clean_goal)
 
         self.monitors = discover_monitors(sim=self.sim)
-        elems, _ = harvest_atspi_elements(
-            self.monitors,
-            solace_window_bounds=solace_window_bounds,
-            sim=self.sim,
-        )
+        elems, _ = harvest_atspi_elements(self.monitors, solace_window_bounds=solace_window_bounds, sim=self.sim)
         self.last_elements = elems
         self.actuator.set_solace_window_bounds(solace_window_bounds)
 
+        prev_hash = self.last_screen_luma_hash
+        pre_luma, luma_hash = self._capture_luma_snapshot()
+        if prev_hash is not None and luma_hash is not None:
+            _p_stable = self.prewarm_gate.observe_outcome(prev_hash == luma_hash)
+            self.append_log(f"프리웜 안정성 확률 EMA: {_p_stable:.2f}")
+
         screen_image, screen_monitor, vlm_status = prepare_vlm_screen_attachment(
-            self.monitors,
-            elems,
-            enabled=self.vlm_grounding_enabled,
-            sim=self.sim,
-            detector=self.vision_frame_detector,
-            sensory_dir=self.sensory_dir,
+            self.monitors, elems, enabled=self.vlm_grounding_enabled, sim=self.sim,
+            detector=self.vision_frame_detector, sensory_dir=self.sensory_dir, capture_fn=self._luma_capture_fn,
         )
         self.last_vlm_capture_status = vlm_status
         if vlm_status == "suppressed_sensitive":
             self.append_log("비밀번호/민감 요소 감지 · 27L ViT 화면 캡처 자동 차단")
 
         req = PlanRequest(
-            session_id=self.session_id,
-            goal=clean_goal,
-            mode=self.mode,
+            session_id=self.session_id, goal=clean_goal, mode=self.mode,
             motion_profile=self.guard.effective_profile(self.motion_profile),
-            monitors=self.monitors,
-            elements=elems,
-            solace_window_bounds=solace_window_bounds,
-            screen_image=screen_image,
-            screen_monitor=screen_monitor,
+            monitors=self.monitors, elements=elems, solace_window_bounds=solace_window_bounds,
+            screen_image=screen_image, screen_monitor=screen_monitor,
+            cursor_pos_px=self._live_cursor_pos(), screen_luma_hash=luma_hash, previous_goal=self.previous_goal,
         )
         try:
             resp = self.client.post_plan(req)
         except ConnectionError as exc:
             if self._read_estop_epoch() != estop_epoch:
-                self.pending_challenge = None
-                self.pending_plan_response = None
-                self.safety_state = SafetyState.E_STOP
-                self.ui_state = UiState.ERROR
-                self._sync_telemetry_deck()
-                return None
-            self.safety_state = SafetyState.DISCONNECTED
-            self.ui_state = UiState.ERROR
-            self.status_headline_ko = "브리지 연결 안 됨 · 로컬 화면 점검만 가능"
-            self.status_detail_ko = str(exc)
+                return self._discard_late_estop()
+            self.safety_state, self.ui_state = SafetyState.DISCONNECTED, UiState.ERROR
+            self.status_headline_ko, self.status_detail_ko = "브리지 연결 안 됨 · 로컬 화면 점검만 가능", str(exc)
             self._sync_telemetry_deck()
             self.append_log("계획 요청 실패: 브리지 오프라인")
             return None
         except Exception as exc:
             if self._read_estop_epoch() != estop_epoch:
-                self.pending_challenge = None
-                self.pending_plan_response = None
-                self.safety_state = SafetyState.E_STOP
-                self.ui_state = UiState.ERROR
-                self._sync_telemetry_deck()
-                return None
-            self.ui_state = UiState.ERROR
-            self.status_headline_ko = "계획 수립 오류"
-            self.status_detail_ko = str(exc)
+                return self._discard_late_estop()
+            self.ui_state, self.status_headline_ko, self.status_detail_ko = UiState.ERROR, "계획 수립 오류", str(exc)
             self.append_log(f"계획 오류: {str(exc)[:80]}")
             return None
 
         if self._read_estop_epoch() != estop_epoch:
-            self.pending_challenge = None
-            self.pending_plan_response = None
-            self.safety_state = SafetyState.E_STOP
-            self.ui_state = UiState.ERROR
-            self._sync_telemetry_deck()
             self.append_log("비상 중단 이후 도착한 지연 계획 응답 폐기")
-            return None
+            return self._discard_late_estop()
 
+        self.previous_goal = clean_goal
         self.pending_plan_response = resp
         self.last_reasoning_summary = resp.reasoning_summary
+        self.last_decision_tier = resp.decision_tier or resp.plan.decision_tier or ""
         live_tps = resp.decode_tok_s if (resp.decode_tok_s is not None and resp.decode_tok_s > 0.0) else resp.tokens_per_sec
         if live_tps > 0.0:
             self.telemetry_deck.tps_gauge.update(live_tps)
@@ -327,10 +432,12 @@ class SolaceAppController:
             self.overlay.set_hud(self.mode.hud_tag(), visible=True)
             self.overlay.apply_overlay_ops(resp.plan.overlay_ops)
 
+        if resp.password_handoff_required or resp.plan.password_handoff_required:
+            self.enter_password_handoff(resp.plan.assistant_message_ko or "비밀번호 입력을 사용자에게 인계합니다.")
+            return resp
+
         if resp.plan.risk_tier is SolaceRiskTier.BLOCKED:
-            self.pending_challenge = None
-            self.safety_state = SafetyState.NORMAL
-            self.ui_state = UiState.ERROR
+            self.pending_challenge, self.safety_state, self.ui_state = None, SafetyState.NORMAL, UiState.ERROR
             self.status_headline_ko = "안전 정책에 의해 차단된 계획"
             self.status_detail_ko = resp.plan.assistant_message_ko or "Blocked 위험 등급 계획은 실행할 수 없습니다."
             self._sync_telemetry_deck()
@@ -340,65 +447,40 @@ class SolaceAppController:
         if resp.state is SolaceSessionState.AWAITING_APPROVAL:
             challenge = resp.approval_challenge()
             if challenge is None:
-                self.pending_challenge = None
-                self.safety_state = SafetyState.NORMAL
-                self.ui_state = UiState.ERROR
+                self.pending_challenge, self.safety_state, self.ui_state = None, SafetyState.NORMAL, UiState.ERROR
                 self.status_headline_ko = "승인 챌린지 정보 누락으로 실행 차단"
                 self.status_detail_ko = "브리지 승인 응답에 nonce/digest/만료 정보가 없어 안전하게 차단했습니다."
                 self._sync_telemetry_deck()
                 self.append_log("차단: 승인 챌린지 누락")
                 return resp
             if self._read_estop_epoch() != estop_epoch:
-                self.pending_challenge = None
-                self.pending_plan_response = None
-                self.safety_state = SafetyState.E_STOP
-                self.ui_state = UiState.ERROR
-                self._sync_telemetry_deck()
-                return None
-            self.pending_challenge = challenge
-            self.safety_state = SafetyState.AWAITING_APPROVAL
-            self.ui_state = UiState.DEFAULT
-            self.status_headline_ko = f"승인 대기 · 해시 {challenge.short_digest()} ({resp.plan.risk_tier.value})"
-            self.status_detail_ko = resp.plan.assistant_message_ko or "아래 승인 실행 버튼을 직접 클릭하면 실행됩니다."
+                return self._discard_late_estop()
+            self.pending_challenge, self.safety_state, self.ui_state = challenge, SafetyState.AWAITING_APPROVAL, UiState.DEFAULT
+            code_tag = f" · 음성 '승인 {challenge.spoken_challenge_code}'" if challenge.spoken_challenge_code else ""
+            hijack_tag = " [목표 변조 경고]" if (resp.goal_hijack_flagged or resp.plan.goal_hijack_flagged) else ""
+            self.status_headline_ko = f"승인 대기{hijack_tag} · 해시 {challenge.short_digest()}{code_tag}"
+            self.status_detail_ko = resp.plan.assistant_message_ko or "아래 승인 실행 버튼을 클릭하거나 화면 코드를 말해 승인하십시오."
             self._sync_telemetry_deck()
-            self.append_log(f"승인 대기: {challenge.short_digest()}")
+            self.append_log(f"승인 대기: {challenge.short_digest()}{code_tag}")
             return resp
 
         if resp.state is SolaceSessionState.E_STOP:
-            self.pending_challenge = None
-            self.safety_state = SafetyState.E_STOP
-            self.ui_state = UiState.ERROR
-            self.status_headline_ko = "브리지 비상 중단 상태"
-            self.status_detail_ko = resp.plan.assistant_message_ko or "브리지 세션이 비상 중단 상태입니다."
+            self.pending_challenge, self.safety_state, self.ui_state = None, SafetyState.E_STOP, UiState.ERROR
+            self.status_headline_ko, self.status_detail_ko = "브리지 비상 중단 상태", resp.plan.assistant_message_ko or "비상 중단됨"
             self._sync_telemetry_deck()
-            self.append_log("차단: 브리지 E_STOP 상태")
             return resp
-
         if resp.state is SolaceSessionState.PREEMPTED:
-            self.pending_challenge = None
-            self.safety_state = SafetyState.PREEMPTED
-            self.ui_state = UiState.DEFAULT
-            self.status_headline_ko = "사람 입력 양보로 중단됨"
-            self.status_detail_ko = resp.plan.assistant_message_ko or "세션이 선점되어 중단되었습니다."
+            self.pending_challenge, self.safety_state, self.ui_state = None, SafetyState.PREEMPTED, UiState.DEFAULT
+            self.status_headline_ko, self.status_detail_ko = "사람 입력 양보로 중단됨", resp.plan.assistant_message_ko or "선점 중단"
             self._sync_telemetry_deck()
-            self.append_log("중단: 브리지 Preempted 상태")
             return resp
-
         if resp.state not in (SolaceSessionState.EXECUTING, SolaceSessionState.GUIDING):
-            self.pending_challenge = None
-            self.ui_state = UiState.ERROR
+            self.pending_challenge, self.ui_state = None, UiState.ERROR
             self.status_headline_ko = f"실행 불가 상태 ({resp.state.value})"
-            self.status_detail_ko = resp.plan.assistant_message_ko or "브리지가 실행/안내 가능 상태를 반환하지 않았습니다."
-            self.append_log(f"차단: 비실행 상태 ({resp.state.value})")
+            self.status_detail_ko = resp.plan.assistant_message_ko or "비실행 상태 반환"
             return resp
-
         if self._read_estop_epoch() != estop_epoch:
-            self.pending_challenge = None
-            self.pending_plan_response = None
-            self.safety_state = SafetyState.E_STOP
-            self.ui_state = UiState.ERROR
-            self._sync_telemetry_deck()
-            return None
+            return self._discard_late_estop()
 
         self.safety_state = SafetyState.NORMAL
         msg = resp.plan.assistant_message_ko or "안내가 완료되었습니다."
@@ -406,25 +488,51 @@ class SolaceAppController:
         self.status_headline_ko = "안내 완료" if self.mode is SolaceMode.GUIDE_ONLY else "계획 실행"
         self.status_detail_ko = msg
 
-        if (
-            self.mode is not SolaceMode.GUIDE_ONLY
-            and resp.state in (SolaceSessionState.EXECUTING, SolaceSessionState.GUIDING)
-            and resp.plan.risk_tier is not SolaceRiskTier.BLOCKED
-            and resp.plan.desktop_exec_ops
-            and not resp.plan.requires_approval
-        ):
+        if self.mode is not SolaceMode.GUIDE_ONLY and resp.plan.desktop_exec_ops and not resp.plan.requires_approval:
             if self._read_estop_epoch() != estop_epoch:
-                self.pending_challenge = None
-                self.pending_plan_response = None
-                self.safety_state = SafetyState.E_STOP
-                self.ui_state = UiState.ERROR
-                self._sync_telemetry_deck()
-                return None
-            report = self.actuator.execute_ops(resp.plan.desktop_exec_ops, self.mode, self.motion_profile)
-            self._apply_actuation_report(report, estop_epoch=estop_epoch)
+                return self._discard_late_estop()
+            pre_snap = ActionSnapshot.capture(elems, pre_luma)
+            report = self.actuator.execute_ops(
+                resp.plan.desktop_exec_ops, self.mode, self.motion_profile,
+                baseline_luma=pre_luma, live_luma_fn=lambda: self._capture_luma_snapshot()[0],
+            )
+            self._apply_actuation_report(report, estop_epoch=estop_epoch, pre_snapshot=pre_snap)
         self._sync_telemetry_deck()
         self.append_log(f"완료 ({resp.elapsed_ms:.0f} ms)")
         return resp
+
+    def _discard_late_estop(self) -> None:
+        self.pending_challenge = None
+        self.pending_plan_response = None
+        self.safety_state = SafetyState.E_STOP
+        self.ui_state = UiState.ERROR
+        self._sync_telemetry_deck()
+        return None
+
+    def approve_spoken_challenge(
+        self, code: int, transcript: str, enforce_0600: bool = True
+    ) -> ActuationReport | None:
+        """Approve pending challenge via spoken code (`22..=99`, excluding `21`/`35`)."""
+        ch = self.pending_challenge
+        if ch is None or ch.spoken_challenge_code is None:
+            return None
+        if code in FORBIDDEN_HINT_NUMBERS or (int(code) % 10 == 0) or not (SPOKEN_CHALLENGE_MIN <= int(code) <= SPOKEN_CHALLENGE_MAX):
+            self.append_log(f"음성 승인 코드 거부: {code}")
+            return None
+        if int(code) != int(ch.spoken_challenge_code):
+            tries = getattr(self, "_spoken_wrong_tries", 0) + 1
+            self._spoken_wrong_tries = tries
+            if tries >= 3:
+                self.pending_challenge = None
+                self.pending_plan_response = None
+                self.safety_state = SafetyState.NORMAL
+                self._spoken_wrong_tries = 0
+                self.append_log("음성 승인 3회 오답 · 챌린지 폐기")
+            else:
+                self.append_log(f"음성 승인 코드 불일치 ({tries}/3)")
+            return None
+        self._spoken_wrong_tries = 0
+        return self._execute_approval(ch, enforce_0600=enforce_0600, spoken_code=int(code), spoken_transcript=transcript)
 
     def approve_pending_on_human_click(
         self,
@@ -439,89 +547,69 @@ class SolaceAppController:
             self.status_detail_ko = "승인 실행은 물리적 사용자 클릭으로만 허용됩니다."
             self.append_log("합성 클릭 승인 시도 차단")
             return None
-
         challenge = self.pending_challenge
         if challenge is None:
             return None
-
-        estop_epoch = self._read_estop_epoch()
         if solace_window_bounds is not None:
             self.actuator.set_solace_window_bounds(solace_window_bounds)
+        return self._execute_approval(challenge, enforce_0600=enforce_0600)
 
+    def _execute_approval(
+        self,
+        challenge: ApprovalChallenge,
+        *,
+        enforce_0600: bool = True,
+        spoken_code: int | None = None,
+        spoken_transcript: str | None = None,
+    ) -> ActuationReport | None:
+        estop_epoch = self._read_estop_epoch()
         try:
-            approve_req = sign_approval_challenge_from_key_file(
-                challenge,
-                hmac_key_file=self.hmac_key_file,
-                enforce_0600=enforce_0600,
-            )
+            approve_req = sign_approval_challenge_from_key_file(challenge, hmac_key_file=self.hmac_key_file, enforce_0600=enforce_0600)
+            approve_req.spoken_code = spoken_code
+            approve_req.spoken_transcript = spoken_transcript
             approve_resp = self.client.post_approve(approve_req)
         except Exception as exc:
             if self._read_estop_epoch() != estop_epoch:
-                self.pending_challenge = None
-                self.safety_state = SafetyState.E_STOP
-                self.ui_state = UiState.ERROR
-                self._sync_telemetry_deck()
-                return None
-            self.ui_state = UiState.ERROR
-            self.status_headline_ko = "승인 서명/검증 실패"
-            self.status_detail_ko = str(exc)
+                return self._discard_late_estop()
+            self.ui_state, self.status_headline_ko, self.status_detail_ko = UiState.ERROR, "승인 서명/검증 실패", str(exc)
             self.append_log(f"승인 실패: {str(exc)[:80]}")
             return None
 
         self.pending_challenge = None
         if self._read_estop_epoch() != estop_epoch:
-            self.safety_state = SafetyState.E_STOP
-            self.ui_state = UiState.ERROR
-            self._sync_telemetry_deck()
             self.append_log("비상 중단 이후 도착한 지연 승인 응답 폐기")
-            return None
-
+            return self._discard_late_estop()
         if (
             approve_resp.state is not SolaceSessionState.EXECUTING
             or not approve_resp.action_digest_hex
             or not hmac.compare_digest(approve_resp.action_digest_hex, challenge.action_digest_hex)
         ):
-            self.safety_state = SafetyState.NORMAL
-            self.ui_state = UiState.ERROR
+            self.safety_state, self.ui_state = SafetyState.NORMAL, UiState.ERROR
             self.status_headline_ko = "승인 응답 무결성 검증 실패"
-            self.status_detail_ko = (
-                f"승인 응답 상태({approve_resp.state.value}) 또는 액션 다이제스트가 일치하지 않아 차단했습니다."
-            )
+            self.status_detail_ko = f"승인 응답 상태({approve_resp.state.value}) 또는 액션 다이제스트 불일치"
             self._sync_telemetry_deck()
             self.append_log("차단: 승인 응답 상태/다이제스트 불일치")
-            return None
-
-        if self._read_estop_epoch() != estop_epoch:
-            self.safety_state = SafetyState.E_STOP
-            self.ui_state = UiState.ERROR
-            self._sync_telemetry_deck()
             return None
 
         self.safety_state = SafetyState.NORMAL
         if approve_resp.overlay_ops:
             self.overlay.apply_overlay_ops(approve_resp.overlay_ops)
-
         if self._read_estop_epoch() != estop_epoch:
             self.overlay.clear_all()
-            self.safety_state = SafetyState.E_STOP
-            self.ui_state = UiState.ERROR
-            self._sync_telemetry_deck()
-            return None
+            return self._discard_late_estop()
 
+        pre_snap = ActionSnapshot.capture(self.last_elements, self.last_screen_luma)
         report = self.actuator.execute_ops(
-            approve_resp.desktop_exec_ops,
-            mode=self.mode,
-            configured_profile=self.motion_profile,
+            approve_resp.desktop_exec_ops, mode=self.mode, configured_profile=self.motion_profile,
+            baseline_luma=self.last_screen_luma, live_luma_fn=lambda: self._capture_luma_snapshot()[0],
         )
-        self._apply_actuation_report(report, estop_epoch=estop_epoch)
+        self._apply_actuation_report(report, estop_epoch=estop_epoch, pre_snapshot=pre_snap)
         return report
 
     def reject_pending(self) -> None:
-        """Reject pending plan via `/v1/solace/cancel` (`operator_reject`) WITHOUT reading HMAC key."""
         self.pending_challenge = None
         self.pending_plan_response = None
-        self.safety_state = SafetyState.NORMAL
-        self.ui_state = UiState.DEFAULT
+        self.safety_state, self.ui_state = SafetyState.NORMAL, UiState.DEFAULT
         self.status_headline_ko = "요청이 거절되었습니다."
         self.status_detail_ko = "계획이 폐기되었으며 키 파일에 접근하지 않았습니다."
         self.overlay.clear_all()
@@ -529,18 +617,17 @@ class SolaceAppController:
         try:
             self.client.post_cancel(self.session_id, reason="operator_reject")
         except Exception as exc:
-            _LOG.debug("Bridge cancel notification skipped on reject: %s", exc)
+            _LOG.debug("Bridge cancel skipped on reject: %s", exc)
         self.append_log("사용자 거절 (operator_reject)")
 
     def trigger_estop_local(self, reason: str = "estop") -> None:
-        """Non-blocking immediate local E-Stop (abort + ReleaseAll + voice barge-in + state update)."""
         self._bump_estop_epoch()
         self.pending_challenge = None
         self.pending_plan_response = None
+        self.password_handoff_active = False
         self.actuator.request_abort(reason=reason, notify_preempt=False)
         self.voice.barge_in()
-        self.safety_state = SafetyState.E_STOP
-        self.ui_state = UiState.ERROR
+        self.safety_state, self.ui_state = SafetyState.E_STOP, UiState.ERROR
         self.status_headline_ko = "비상 중단됨 · 모든 버튼/키 해제 완료"
         self.status_detail_ko = f"즉시 중단 사유: {reason}"
         self._sync_telemetry_deck()
@@ -551,7 +638,7 @@ class SolaceAppController:
         try:
             self.client.post_cancel(self.session_id, reason=reason)
         except Exception as exc:
-            _LOG.debug("Bridge cancel notification skipped on estop: %s", exc)
+            _LOG.debug("Bridge cancel skipped on estop: %s", exc)
 
     def trigger_rollback(self) -> dict[str, Any] | None:
         self.pending_challenge = None
@@ -559,19 +646,15 @@ class SolaceAppController:
         self.overlay.clear_all()
         try:
             res = self.client.post_rollback(self.session_id, reason="user_rollback")
-            raw_elapsed = res.get("elapsed_ms")
-            elapsed = float(raw_elapsed if raw_elapsed is not None else 0.0)
-            self.safety_state = SafetyState.NORMAL
-            self.ui_state = UiState.DEFAULT
+            elapsed = float(res.get("elapsed_ms") or 0.0)
+            self.safety_state, self.ui_state = SafetyState.NORMAL, UiState.DEFAULT
             self.status_headline_ko = f"되돌리기 완료 ({elapsed:.1f} ms)"
             self.status_detail_ko = "TxJournal 원자적 롤백 및 입력 해제가 완료되었습니다."
             self._sync_telemetry_deck()
             self.append_log(f"되돌리기 완료 ({elapsed:.1f} ms)")
             return res
         except Exception as exc:
-            self.ui_state = UiState.ERROR
-            self.status_headline_ko = "되돌리기 실패"
-            self.status_detail_ko = str(exc)
+            self.ui_state, self.status_headline_ko, self.status_detail_ko = UiState.ERROR, "되돌리기 실패", str(exc)
             self.append_log(f"되돌리기 실패: {str(exc)[:80]}")
             return None
 
@@ -585,44 +668,56 @@ class SolaceAppController:
         try:
             self.client.post_cancel(self.session_id, reason=reason)
         except Exception as exc:
-            _LOG.debug("Bridge cancel notification skipped on preemption: %s", exc)
+            _LOG.debug("Bridge cancel skipped on preemption: %s", exc)
         self.append_log(f"사람 입력 양보 ({reason})")
 
     def _apply_actuation_report(
         self,
         report: ActuationReport,
         estop_epoch: int | None = None,
+        pre_snapshot: ActionSnapshot | None = None,
     ) -> None:
-        if self.safety_state is SafetyState.E_STOP or (
-            estop_epoch is not None and self._read_estop_epoch() != estop_epoch
-        ):
-            self.safety_state = SafetyState.E_STOP
-            self.ui_state = UiState.ERROR
+        if self.safety_state is SafetyState.E_STOP or (estop_epoch is not None and self._read_estop_epoch() != estop_epoch):
+            self.safety_state, self.ui_state = SafetyState.E_STOP, UiState.ERROR
+            self._sync_telemetry_deck()
+            return
+        if report.status == "PASSWORD_HANDOFF":
+            self.enter_password_handoff(report.error or "비밀번호 입력을 사용자에게 인계합니다.")
+            return
+        if report.status == "ABORTED_TOCTOU_STALE":
+            self.safety_state, self.ui_state = SafetyState.NORMAL, UiState.ERROR
+            self.status_headline_ko = "화면 변경 감지로 클릭 안전 중단 (TOCTOU)"
+            self.status_detail_ko = report.error or "대상 영역이 변경되어 클릭을 중단했습니다."
+            self.append_log("중단: 클릭 직전 ROI 변경 감지")
             self._sync_telemetry_deck()
             return
         if report.status == "OK":
-            self.safety_state = SafetyState.NORMAL
-            self.ui_state = UiState.DEFAULT
+            self.safety_state, self.ui_state = SafetyState.NORMAL, UiState.DEFAULT
             self.status_headline_ko = f"실행 완료 ({report.executed_ops}개 동작)"
             for line in report.log_entries:
                 self.append_log(line)
+            if pre_snapshot is not None and report.executed_ops > 0:
+                post_elems, _ = harvest_atspi_elements(self.monitors, sim=self.sim)
+                post_luma, _ = self._capture_luma_snapshot()
+                verdict = self.outcome_verifier.verify(pre_snapshot, ActionSnapshot.capture(post_elems, post_luma), executed_ops=report.executed_ops)
+                self.last_outcome_verdict = verdict
+                if verdict.verdict == "claimed_done_but_wrong":
+                    self.append_log("검증 경고: 화면·AT-SPI 변화 미감지 (claimed_done_but_wrong)")
         elif report.status == "PREEMPTED":
             self.safety_state = SafetyState.PREEMPTED
             self.status_headline_ko = "사람 입력 감지로 즉시 양보됨"
             self.status_detail_ko = f"사유: {report.preempt_reason or 'human_pointer_yield'}"
         elif report.status.startswith("BLOCKED"):
-            self.ui_state = UiState.ERROR
-            self.status_headline_ko = "안전 정책에 의해 차단됨"
-            self.status_detail_ko = report.error or report.status
+            self.ui_state, self.status_headline_ko, self.status_detail_ko = UiState.ERROR, "안전 정책에 의해 차단됨", report.error or report.status
             self.append_log(f"차단: {report.error or report.status}")
         else:
-            self.ui_state = UiState.ERROR
-            self.status_headline_ko = "실행 오류"
-            self.status_detail_ko = report.error or "알 수 없는 오류"
+            self.ui_state, self.status_headline_ko, self.status_detail_ko = UiState.ERROR, "실행 오류", report.error or "알 수 없는 오류"
             self.append_log(f"오류: {report.error or report.status}")
         self._sync_telemetry_deck()
 
     def close(self) -> None:
+        if self.duplex_session is not None:
+            self.duplex_session.stop()
         self.voice.close()
         self.overlay.close()
         self.actuator.close()

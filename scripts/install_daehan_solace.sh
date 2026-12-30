@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # Required Notice: Copyright (c) 2026 BlackBuddle (https://github.com/BlackBuddle/DAEHAN)
-# Idempotent user-space OS launcher & Najeon icon installer for DAEHAN Solace v3.6.0 (撫民).
+# Idempotent user-space OS launcher & Najeon icon installer for DAEHAN Solace v3.7.0 (撫民).
 # Zero sudo, zero apt, zero pip, zero GTK_THEME exports.
 set -euo pipefail
 
-SOLACE_VERSION="3.6.0"
+SOLACE_VERSION="3.7.0"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -219,7 +219,7 @@ do_check() {
     exit 1
   fi
   echo "[CHECK PASS] DAEHAN Solace v${SOLACE_VERSION} OS launcher & icon installation valid."
-  echo "             Verify v3.6.0 runtime & 27L ViT privacy guard via: ${BIN_DST} --self-check --sim"
+  echo "             Verify v3.7.0 runtime & 27L ViT privacy guard via: ${BIN_DST} --self-check --sim"
 }
 
 do_uninstall() {

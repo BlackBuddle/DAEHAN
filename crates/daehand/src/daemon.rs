@@ -922,6 +922,7 @@ struct UnifiedTurnOutcome {
     structured_tool_calls: Vec<BackendToolCall>,
     timings: TurnTimingsReport,
     kv_free_pct: f32,
+    first_token_logprobs: Vec<daehan_core::TokenLogprobEntry>,
 }
 
 fn ensure_slot_loaded(
@@ -986,6 +987,8 @@ fn run_unified_turn(
     seed: Option<u64>,
     enable_thinking: bool,
     tainted: bool,
+    top_logprobs: u8,
+    allowed_token_ids: &[u32],
     mut on_delta: Option<&mut dyn FnMut(Option<u32>, &str, u32, u32) -> bool>,
 ) -> Result<UnifiedTurnOutcome, String> {
     ensure_slot_loaded(slot, config, headroom_pct)?;
@@ -1003,6 +1006,8 @@ fn run_unified_turn(
                 stop_sequences,
                 seed,
                 enable_thinking,
+                top_logprobs,
+                allowed_token_ids,
             };
             let has_delta_cb = on_delta.is_some();
             let mut adapter = |tok_id: u32, delta: &str, p_toks: usize, g_toks: usize| -> bool {
@@ -1070,6 +1075,7 @@ fn run_unified_turn(
                 structured_tool_calls,
                 timings: rep.timings,
                 kv_free_pct: rep.kv_free_pct,
+                first_token_logprobs: rep.first_token_logprobs,
             })
         }
         DaemonRuntimeSlot::Unloaded { .. } => {
@@ -1635,6 +1641,8 @@ pub fn run_resident_daemon(
                                                             large.seed,
                                                             large.enable_thinking,
                                                             large.tainted,
+                                                            large.top_logprobs,
+                                                            &large.allowed_token_ids,
                                                             Some(&mut on_delta),
                                                         )
                                                     });
@@ -1800,6 +1808,8 @@ pub fn run_resident_daemon(
                                                             large.seed,
                                                             large.enable_thinking,
                                                             large.tainted,
+                                                            large.top_logprobs,
+                                                            &large.allowed_token_ids,
                                                             None,
                                                         )
                                                     }) {
@@ -1851,6 +1861,10 @@ pub fn run_resident_daemon(
                                                                     ),
                                                                 timings: Some(out.timings),
                                                                 kv_free_pct: out.kv_free_pct,
+                                                                first_token_logprobs:
+                                                                    crate::logprob_capture::to_ipc_token_logprobs(
+                                                                        &out.first_token_logprobs,
+                                                                    ),
                                                             }
                                                         }
                                                         Err(err) => {
@@ -2035,6 +2049,8 @@ pub fn run_resident_daemon(
                                     None,
                                     false,
                                     pkt.tainted,
+                                    0,
+                                    &[],
                                     None,
                                 ) {
                                     Ok(out) => {
@@ -2588,6 +2604,8 @@ pub fn run_resident_daemon(
                                             None,
                                             false,
                                             ctrl.tainted,
+                                            0,
+                                            &[],
                                             None,
                                         )
                                     }) {

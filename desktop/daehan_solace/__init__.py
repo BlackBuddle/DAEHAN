@@ -3,7 +3,8 @@
 """DAEHAN Solace (撫民) — Local AI Desktop Companion for HPE-BrainOS."""
 from __future__ import annotations
 
-__version__ = "3.6.0"
+__version__ = "3.7.0"
+SOLACE_VERSION = __version__
 APP_ID = "org.blackbuddle.daehan.solace"
 APP_TITLE = "DAEHAN Solace"
 APP_SUBTITLE = "撫民"

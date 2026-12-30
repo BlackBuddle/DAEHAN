@@ -507,6 +507,8 @@ impl NativeDaehanBackend {
             stop_sequences: &req.stop_sequences,
             seed: req.seed,
             enable_thinking: req.enable_thinking,
+            top_logprobs: req.top_logprobs,
+            allowed_token_ids: &req.allowed_token_ids,
         };
         let has_stream_cb = on_chunk.is_some();
         let mut stream_adapter =
@@ -605,6 +607,7 @@ impl NativeDaehanBackend {
             completion_tokens: rep.generated_tokens as u32,
             elapsed_ms,
             tokens_per_sec: tps,
+            first_token_logprobs: rep.first_token_logprobs,
         })
     }
 }

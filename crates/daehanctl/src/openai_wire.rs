@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use daehan_contract::{GatewayHealthSnapshot, KvQuantMode, OpenAiErrorCode, TurnTimingsReport};
 use daehan_core::{
     json_escape_str, parse_json, BackendChatMessage, BackendChatRole, BackendError,
-    BackendInferRequest, BackendToolDef, ExtendedSamplingParams, JsonValue,
+    BackendInferRequest, BackendToolDef, ExtendedSamplingParams, JsonValue, TokenLogprobEntry,
 };
 
 use crate::apps::vlm::wire_images::{body_hints_multimodal_image, MAX_MULTIMODAL_BODY_BYTES};
@@ -303,10 +303,59 @@ pub fn parse_chat_request_v36(
         .and_then(|so| so.get("include_usage"))
         .is_some_and(|v| matches!(v, JsonValue::Bool(true)));
 
+    let logprobs_flag = matches!(root.get("logprobs"), Some(JsonValue::Bool(true)));
+    let top_logprobs = match root.get("top_logprobs") {
+        None | Some(JsonValue::Null) => if logprobs_flag { 5u8 } else { 0u8 },
+        Some(v) => {
+            let n = v.as_u64().ok_or_else(|| {
+                OpenAiWireError::new(
+                    OpenAiErrorCode::InvalidRequest,
+                    "field 'top_logprobs' must be an integer in 0..=20",
+                )
+            })?;
+            if n > 20 {
+                return Err(OpenAiWireError::new(
+                    OpenAiErrorCode::InvalidRequest,
+                    format!("field 'top_logprobs' ({n}) exceeds maximum 20"),
+                ));
+            }
+            n as u8
+        }
+    };
+    let mut allowed_token_ids: Vec<u32> = Vec::new();
+    if let Some(lb) = root.get("logit_bias").filter(|v| !matches!(v, JsonValue::Null)) {
+        let obj = lb.as_object().ok_or_else(|| {
+            OpenAiWireError::new(
+                OpenAiErrorCode::InvalidRequest,
+                "field 'logit_bias' must be a JSON object mapping token_id to numeric bias",
+            )
+        })?;
+        for (k, val) in obj {
+            let bias = val.as_f64().ok_or_else(|| {
+                OpenAiWireError::new(
+                    OpenAiErrorCode::InvalidRequest,
+                    format!("logit_bias['{k}'] must be a finite number"),
+                )
+            })?;
+            if !bias.is_finite() {
+                return Err(OpenAiWireError::new(
+                    OpenAiErrorCode::InvalidRequest,
+                    format!("logit_bias['{k}'] must be finite"),
+                ));
+            }
+            if bias >= 50.0 {
+                if let Ok(tid) = k.trim().parse::<u32>() {
+                    if !allowed_token_ids.contains(&tid) && allowed_token_ids.len() < 64 {
+                        allowed_token_ids.push(tid);
+                    }
+                }
+            }
+        }
+    }
+
     let _ = (
         root.get("parallel_tool_calls"), root.get("store"), root.get("reasoning_effort"),
         root.get("metadata"), root.get("service_tier"), root.get("user"),
-        root.get("logprobs"), root.get("top_logprobs"), root.get("logit_bias"),
         root.get("response_format"),
     );
 
@@ -336,6 +385,7 @@ pub fn parse_chat_request_v36(
         infer_req: BackendInferRequest {
             model_id, messages, max_tokens, temperature, top_p,
             stop_sequences, tools, tool_choice, seed, enable_thinking,
+            top_logprobs, allowed_token_ids,
         },
         stream,
         include_usage,
@@ -360,6 +410,30 @@ pub fn estimate_reasoning_tokens(reasoning_text: &str, reported_reasoning_tokens
     let words = reasoning_text.split_whitespace().count();
     let by_bytes = (reasoning_text.len() + 3) / 4;
     words.max(by_bytes).max(1).min(u32::MAX as usize) as u32
+}
+
+/// Format OpenAI `choices[0].logprobs` JSON object when `first_token_logprobs` is non-empty.
+#[must_use]
+pub fn format_logprobs_openai_json(entries: &[TokenLogprobEntry]) -> String {
+    let Some(top0) = entries.first() else {
+        return "null".to_owned();
+    };
+    let top_list = entries
+        .iter()
+        .map(|e| {
+            let lp = if e.logprob.is_finite() { e.logprob } else { -100.0 };
+            format!(
+                "{{\"token\":{},\"logprob\":{lp:.6},\"bytes\":null}}",
+                json_escape_str(&e.token_utf8)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let top0_lp = if top0.logprob.is_finite() { top0.logprob } else { -100.0 };
+    format!(
+        "{{\"content\":[{{\"token\":{},\"logprob\":{top0_lp:.6},\"bytes\":null,\"top_logprobs\":[{top_list}]}}]}}",
+        json_escape_str(&top0.token_utf8)
+    )
 }
 
 /// Format 4-field precision OpenAI `usage` JSON object.

@@ -29,12 +29,15 @@ use super::bridge_state::{
     serialize_status_response, SolaceBridgeState,
 };
 use super::contract::{
-    SolaceActionPlan, SolaceMode, SolaceMotionProfile, SolaceOverlayOp, SolacePlanResponse,
-    SolaceRiskTier, SolaceRollbackResponse, SolaceSessionState, SolaceStatusResponse,
-    SOLACE_VERSION,
+    SolaceActionPlan, SolacePlanResponse, SolaceRiskTier, SolaceRollbackResponse,
+    SolaceSessionState, SolaceStatusResponse, SOLACE_VERSION,
+};
+use super::goal_hijack::detect_prompt_injection_signals;
+use super::http_prewarm::{
+    build_cancelled_plan_http_response, handle_prewarm, try_handle_l0_or_l1_plan,
 };
 use super::lowering::parse_solace_tool_calls_with_monitor;
-use super::plan_compile::compile_solace_action_plan;
+use super::plan_compile::compile_solace_action_plan_with_tier;
 use super::prompt_plan::{
     build_solace_infer_request, rank_set_of_mark_elements, SolaceApprovalError,
 };
@@ -85,6 +88,9 @@ pub fn handle_solace_route(
     }
     match (method, path) {
         ("GET", "/v1/solace/status") => Some(handle_status(backend, default_model_id, solace, ctx)),
+        ("POST", "/v1/solace/prewarm") => {
+            Some(handle_prewarm(body_str, backend, default_model_id, solace, ctx))
+        }
         ("POST", "/v1/solace/plan") => {
             Some(handle_plan(body_str, backend, default_model_id, solace, ctx))
         }
@@ -218,9 +224,28 @@ fn handle_plan(
         Ok(r) => r,
         Err(msg) => return (400, "Bad Request", err_json(&msg)),
     };
-    let prepared_vlm = match prepare_solace_vlm_image(&req, backend.capabilities().supports_vision, ctx.sensory_dir) {
-        Ok(v) => v,
-        Err((code, status, msg)) => return (code, status, err_json(&msg)),
+    let model_id = default_model_id.read().map(|g| g.clone()).unwrap_or_else(|_| "daehan".to_owned());
+    let ranked = rank_set_of_mark_elements(&req.elements, &req.monitors, req.solace_window_bounds, &req.goal);
+
+    // v3.7 L0 Fast Lane (0 LLM tokens) -> L1 1-Token Calibrated Chow Decider -> L2 Multimodal
+    if let Some(fast_resp) = try_handle_l0_or_l1_plan(&req, &ranked, backend, &model_id, solace) {
+        return fast_resp;
+    }
+
+    let prepared_vlm = if let Some(mut cached) = solace.take_valid_prewarm(req.screen_luma_hash) {
+        if let Err(msg) = super::vlm_bridge::blackout_password_element_rois(
+            &mut cached.image,
+            &cached.monitor,
+            &req.elements,
+        ) {
+            return (400, "Bad Request", err_json(&msg));
+        }
+        Some(cached)
+    } else {
+        match prepare_solace_vlm_image(&req, backend.capabilities().supports_vision, ctx.sensory_dir) {
+            Ok(v) => v,
+            Err((code, status, msg)) => return (code, status, err_json(&msg)),
+        }
     };
     let vlm_used = prepared_vlm.is_some();
     let target_monitor = prepared_vlm
@@ -229,8 +254,6 @@ fn handle_plan(
         .or_else(|| resolve_screen_monitor(&req.monitors, req.screen_monitor).ok().cloned());
     let sensitive_input_active = has_sensitive_or_password_element(&req.elements);
 
-    let model_id = default_model_id.read().map(|g| g.clone()).unwrap_or_else(|_| "daehan".to_owned());
-    let ranked = rank_set_of_mark_elements(&req.elements, &req.monitors, req.solace_window_bounds, &req.goal);
     let mut infer_req = build_solace_infer_request(&model_id, &req, &ranked);
     if let Some(vlm) = prepared_vlm {
         attach_vlm_image_to_infer_req(&mut infer_req, vlm);
@@ -304,9 +327,14 @@ fn handle_plan(
         cancel_flag.load(Ordering::Acquire) || solace.cancel_epoch.load(Ordering::Acquire) != plan_cancel_epoch
     };
 
+    let injection_tainted =
+        detect_prompt_injection_signals(&req.elements) || detect_prompt_injection_signals(&ranked);
     if infer_resp.finish_reason == BackendFinishReason::Cancelled || is_cancelled() {
         let cur = solace.fsm.lock().map(|g| g.state()).unwrap_or(SolaceSessionState::Preempted);
-        return build_cancelled_plan_http_response(cur, plan_id, req.session_id, req.mode, req.motion_profile, !ranked.is_empty(), tel);
+        return build_cancelled_plan_http_response(
+            cur, plan_id, req.session_id, req.mode, req.motion_profile, injection_tainted,
+            tel.model_id, tel.elapsed_ms, tel.ttft_ms, tel.decode_tok_s, tel.vlm_used,
+        );
     }
 
     let (reasoning_raw, visible_after_think) = split_non_stream_reasoning(&infer_resp.content);
@@ -323,7 +351,11 @@ fn handle_plan(
                 motion_profile: req.motion_profile,
                 risk_tier: SolaceRiskTier::Blocked,
                 requires_approval: false,
-                tainted_context: !ranked.is_empty(),
+                tainted_context: injection_tainted,
+                decision_tier: "L2_Multimodal".to_owned(),
+                goal_hijack_flagged: injection_tainted,
+                password_handoff_required: false,
+                spoken_challenge_code: None,
                 assistant_message_ko: format!("안전 검증 실패로 차단됨: {err}"),
                 intents: Vec::new(),
                 overlay_ops: Vec::new(),
@@ -333,7 +365,11 @@ fn handle_plan(
             };
             if let Ok(mut fsm) = solace.fsm.lock() {
                 if is_cancelled() {
-                    return build_cancelled_plan_http_response(fsm.state(), plan_id, req.session_id, req.mode, req.motion_profile, !ranked.is_empty(), tel);
+                    return build_cancelled_plan_http_response(
+                        fsm.state(), plan_id, req.session_id, req.mode, req.motion_profile,
+                        injection_tainted, tel.model_id, tel.elapsed_ms, tel.ttft_ms,
+                        tel.decode_tok_s, tel.vlm_used,
+                    );
                 }
                 let _ = fsm.submit_plan(blocked.clone(), solace.mono_now_ms(), [0u8; 16]);
             }
@@ -351,22 +387,36 @@ fn handle_plan(
                 ttft_ms: tel.ttft_ms,
                 decode_tok_s: tel.decode_tok_s,
                 vlm_used: tel.vlm_used,
+                decision_tier: "L2_Multimodal".to_owned(),
+                goal_hijack_flagged: injection_tainted,
+                password_handoff_required: false,
+                spoken_challenge_code: None,
             }));
         }
     };
 
-    let compiled = compile_solace_action_plan(plan_id.clone(), &req, &ranked, assistant_msg_ko, intents);
+    let compiled = compile_solace_action_plan_with_tier(
+        plan_id.clone(), &req, &ranked, assistant_msg_ko, intents, "L2_Multimodal",
+    );
     let now_ms = solace.mono_now_ms();
     let nonce = solace.next_challenge_nonce(&compiled.plan_sha256, now_ms);
     let outcome = match solace.fsm.lock() {
         Ok(mut fsm) => {
             if is_cancelled() {
-                return build_cancelled_plan_http_response(fsm.state(), plan_id, req.session_id, req.mode, req.motion_profile, !ranked.is_empty(), tel);
+                return build_cancelled_plan_http_response(
+                    fsm.state(), plan_id, req.session_id, req.mode, req.motion_profile,
+                    injection_tainted, tel.model_id, tel.elapsed_ms, tel.ttft_ms,
+                    tel.decode_tok_s, tel.vlm_used,
+                );
             }
             fsm.submit_plan(compiled, now_ms, nonce)
         }
         Err(_) => return (500, "Internal Server Error", err_json("solace FSM lock poisoned")),
     };
+    let goal_hijack_flagged = outcome.wire_plan.goal_hijack_flagged;
+    let password_handoff_required = outcome.wire_plan.password_handoff_required;
+    let spoken_challenge_code = outcome.spoken_challenge_code;
+    let decision_tier = outcome.wire_plan.decision_tier.clone();
     (200, "OK", serialize_plan_response(&SolacePlanResponse {
         state: outcome.state,
         plan: outcome.wire_plan,
@@ -381,45 +431,10 @@ fn handle_plan(
         ttft_ms: tel.ttft_ms,
         decode_tok_s: tel.decode_tok_s,
         vlm_used: tel.vlm_used,
-    }))
-}
-
-fn build_cancelled_plan_http_response(
-    state: SolaceSessionState,
-    plan_id: String,
-    session_id: String,
-    mode: SolaceMode,
-    motion_profile: SolaceMotionProfile,
-    tainted_context: bool,
-    tel: PlanTelemetry,
-) -> (u16, &'static str, String) {
-    let plan_sha256 = SolaceActionPlan::compute_plan_sha256(&session_id, mode, &[], &[], &[]);
-    let cancelled_plan = SolaceActionPlan {
-        plan_id, session_id, mode, motion_profile,
-        risk_tier: SolaceRiskTier::ReadOnly,
-        requires_approval: false,
-        tainted_context,
-        assistant_message_ko: "사용자 요청으로 계획 수립이 즉시 중단되었습니다.".to_owned(),
-        intents: Vec::new(),
-        overlay_ops: vec![SolaceOverlayOp::ClearAll],
-        bounded_gui_ops: Vec::new(),
-        desktop_exec_ops: Vec::new(),
-        plan_sha256,
-    };
-    (200, "OK", serialize_plan_response(&SolacePlanResponse {
-        state,
-        plan: cancelled_plan,
-        approval_nonce_hex: None,
-        approval_session_id: None,
-        action_digest_hex: None,
-        approval_expires_unix_ms: None,
-        model_id: tel.model_id,
-        elapsed_ms: tel.elapsed_ms,
-        tokens_per_sec: tel.decode_tok_s,
-        reasoning_summary: String::new(),
-        ttft_ms: tel.ttft_ms,
-        decode_tok_s: tel.decode_tok_s,
-        vlm_used: tel.vlm_used,
+        decision_tier,
+        goal_hijack_flagged,
+        password_handoff_required,
+        spoken_challenge_code,
     }))
 }
 
@@ -428,58 +443,45 @@ fn handle_approve(body_str: &str, solace: &SolaceBridgeState) -> (u16, &'static 
         Ok(r) => r,
         Err(msg) => return (400, "Bad Request", err_json(&msg)),
     };
-    let key = match solace.load_operator_hmac_key() {
-        Ok(k) => k,
-        Err(msg) => return (403, "Forbidden", err_json(&msg)),
+    // Hardened deployments with an operator HMAC key MUST always verify HMAC.
+    let key_opt = if solace.hmac_key_file.is_some()
+        || !(req.provided_hmac_hex.trim().is_empty() && (req.spoken_code.is_some() || req.spoken_transcript.is_some()))
+    {
+        match solace.load_operator_hmac_key() {
+            Ok(k) => Some(k),
+            Err(msg) => return (403, "Forbidden", err_json(&msg)),
+        }
+    } else {
+        None
     };
     let now_ms = solace.mono_now_ms();
-    let approved = {
+    let (approved, rollback_snapshot) = {
         let Ok(mut fsm) = solace.fsm.lock() else {
             return (500, "Internal Server Error", err_json("solace FSM lock poisoned"));
         };
-        match fsm.approve(&req, &key, now_ms) {
-            Ok(resp) => resp,
-            Err(
-                err @ (SolaceApprovalError::InvalidHmacOrDigest
-                | SolaceApprovalError::Expired
-                | SolaceApprovalError::AlreadyConsumed
-                | SolaceApprovalError::SessionOrNonceMismatch
-                | SolaceApprovalError::NoPendingApproval),
-            ) => return (403, "Forbidden", err_json(&err.to_string())),
-            Err(err @ SolaceApprovalError::MalformedHex(_)) => {
-                return (400, "Bad Request", err_json(&err.to_string()));
-            }
+        let snap = fsm.clone_armed_plan();
+        match fsm.approve_with_spoken(&req, key_opt.as_ref().map(|k| k.as_slice()), now_ms) {
+            Ok(resp) => (resp, snap),
+            Err(err @ SolaceApprovalError::MalformedHex(_)) => return (400, "Bad Request", err_json(&err.to_string())),
+            Err(err) => return (403, "Forbidden", err_json(&err.to_string())),
         }
     };
-
     if !solace.prefer_sim && !approved.bounded_gui_ops.is_empty() {
         if let Some(ref sock) = solace.gate_agent_sock {
-            let mut client = match GateSocketClient::connect_agent(sock, Duration::from_millis(200)) {
-                Ok(c) => c,
-                Err(err) => {
-                    return (
-                        503,
-                        "Service Unavailable",
-                        err_json(&format!("daehan-gated spinal hook connect failed: {err}")),
-                    );
+            let err_msg = match GateSocketClient::connect_agent(sock, Duration::from_millis(200)) {
+                Err(err) => Some(format!("daehan-gated spinal hook connect failed: {err}")),
+                Ok(mut client) => {
+                    let spec = GuiMotorSpec::shared_primary("x11-solace", approved.bounded_gui_ops.clone(), DEFAULT_HOLDOFF_COOLDOWN_MS);
+                    client.submit_action(&req.session_id, ActionPacket::GuiMotorAct { spec }, None, now_ms)
+                        .err()
+                        .map(|err| format!("daehan-gated spinal actuation hook rejected: {err}"))
                 }
             };
-            let spec = GuiMotorSpec::shared_primary(
-                "x11-solace",
-                approved.bounded_gui_ops.clone(),
-                DEFAULT_HOLDOFF_COOLDOWN_MS,
-            );
-            if let Err(err) = client.submit_action(
-                &req.session_id,
-                ActionPacket::GuiMotorAct { spec },
-                None,
-                now_ms,
-            ) {
-                return (
-                    503,
-                    "Service Unavailable",
-                    err_json(&format!("daehan-gated spinal actuation hook rejected: {err}")),
-                );
+            if let Some(msg) = err_msg {
+                if let (Ok(mut fsm), Some((plan, code))) = (solace.fsm.lock(), rollback_snapshot) {
+                    fsm.restore_unconsumed_approval(plan, code);
+                }
+                return (503, "Service Unavailable", err_json(&msg));
             }
         }
     }
@@ -587,6 +589,7 @@ mod tests {
                 completion_tokens: 16,
                 elapsed_ms: 5.0,
                 tokens_per_sec: 3200.0,
+                first_token_logprobs: Vec::new(),
             })
         }
         fn infer_stream(
@@ -620,6 +623,7 @@ mod tests {
                         completion_tokens: step + 1,
                         elapsed_ms: 5.0,
                         tokens_per_sec: 100.0,
+                        first_token_logprobs: Vec::new(),
                     });
                 }
             }

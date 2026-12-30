@@ -17,6 +17,7 @@ pub mod general_90tps;
 pub mod host_planner;
 pub mod image_codec;
 pub mod json_mini;
+pub mod logprob_subspace;
 pub mod math;
 pub mod motor_sleep;
 pub mod prompt_lookup;
@@ -36,8 +37,9 @@ pub mod vision;
 pub use backend_port::{
     BackendCapabilities, BackendChatMessage, BackendChatRole, BackendError, BackendFinishReason,
     BackendInferRequest, BackendInferResponse, BackendKind, BackendToolCall, BackendToolDef,
-    InferenceBackendPort, ModelDescriptor, StreamTokenChunk, ToolChoicePolicy,
+    InferenceBackendPort, ModelDescriptor, StreamTokenChunk, TokenLogprobEntry, ToolChoicePolicy,
 };
+pub use logprob_subspace::{extract_top_logprobs_subspace, softmax_temp_probs};
 pub use cfg_validator::{
     validate_action_packet, CfgValidationError, MAX_MUTATE_PAYLOAD_BYTES,
     MAX_SCRATCH_PAYLOAD_BYTES,

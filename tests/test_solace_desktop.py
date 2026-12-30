@@ -410,7 +410,7 @@ class TestVisualAssetsInstallerAndCli(unittest.TestCase):
     def test_cli_self_check_and_overlay_demo_sim(self) -> None:
         rc, report = run_self_check(sim=True)
         self.assertEqual(rc, 0, f"self-check failed: {report}")
-        self.assertEqual(report["version"], "3.6.0")
+        self.assertEqual(report["version"], "3.7.0")
         for k in ("dead_zone_rejected", "static_screen_suppression_ok", "pointer_pacer_guard_ok", "guide_only_hard_block_ok", "overlay_worker_ok", "vlm_bmp_codec_ok", "password_vision_suppression_ok"):
             self.assertTrue(report[k], f"{k} expected True")
         self.assertTrue(report["svg_audit"]["valid_xml"] and report["svg_audit"]["under_12kb"])
@@ -630,7 +630,7 @@ class TestU13HeadlessAndSimQuarantine(unittest.TestCase):
 
 class TestV36VisionAndTelemetry(unittest.TestCase):
     def test_bmp_codec_header_padding_bgr_and_downsampling_bounds(self) -> None:
-        self.assertEqual(__version__, "3.6.0")
+        self.assertEqual(__version__, "3.7.0")
         self.assertEqual(DEFAULT_MODEL_ID, "Qwen3.6-35B-A3B")
         self.assertEqual(BG_1, "#10151B")
         self.assertEqual(BG_2, "#151C24")
@@ -686,7 +686,7 @@ class TestV36VisionAndTelemetry(unittest.TestCase):
             self.assertEqual(uri_s, "sensory://screen")
             self.assertEqual(mon_s, 1)
             self.assertEqual(st_s, "sensory://screen")
-            self.assertTrue((Path(td) / "screen.ring").is_file())
+            self.assertTrue((Path(td) / "sensory_multi.ring").is_file())
 
     def test_v36_wire_parity_and_unspoofed_telemetry_deck(self) -> None:
         st_v36 = SolaceStatus.from_dict({"state": "Idle", "mode": "CoPilot", "ready": True, "vram_free_pct": 66.4, "kv_free_pct": 94.2, "psi_10ms_pct": 1.8, "decode_tok_s": 124.9, "free_slots": 3, "queued_requests": 1, "generation_epoch": 7, "vlm_capable": True, "solace_version": "3.6.0"})

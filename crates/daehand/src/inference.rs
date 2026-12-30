@@ -128,6 +128,8 @@ pub struct PromptTurnOptions<'a> {
     pub stop_sequences: &'a [String],
     pub seed: Option<u64>,
     pub enable_thinking: bool,
+    pub top_logprobs: u8,
+    pub allowed_token_ids: &'a [u32],
 }
 
 impl Default for PromptTurnOptions<'_> {
@@ -137,6 +139,8 @@ impl Default for PromptTurnOptions<'_> {
             stop_sequences: &[],
             seed: None,
             enable_thinking: false,
+            top_logprobs: 0,
+            allowed_token_ids: &[],
         }
     }
 }
@@ -4764,7 +4768,13 @@ impl HeterogeneousInferenceEngine {
             }
             let (mut cur_top1_prob, cur_norm_ent) =
                 logit_uncertainty_metrics(&self.masked_logits[..vocab_size]);
-            let mut cur_tok = if greedy_gpu && !has_ext_penalties {
+            let mut cur_tok = if max_new_tokens == 1 && !opts.allowed_token_ids.is_empty() {
+                crate::logprob_capture::pick_constrained_argmax(
+                    &self.masked_logits[..vocab_size],
+                    opts.allowed_token_ids,
+                )
+                .unwrap_or_else(|| sample_token_f32(&self.masked_logits[..vocab_size], 0.0))
+            } else if greedy_gpu && !has_ext_penalties {
                 sample_token_f32(&self.masked_logits[..vocab_size], 0.0)
             } else {
                 let gpu_tok = if self.lm_head_lora.is_none() || self.gpu.has_gpu_lm_head_lora() {

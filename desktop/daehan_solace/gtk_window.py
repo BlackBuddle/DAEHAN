@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # Required Notice: Copyright (c) 2026 BlackBuddle (https://github.com/BlackBuddle/DAEHAN)
-"""GTK4 Window Runner for DAEHAN Solace (撫民).
+"""GTK4 Window Runner for DAEHAN Solace (撫民) v3.7.
 
 CRITICAL ISOLATION INVARIANT:
 - Imports ONLY `Gtk 4.0` lazily inside `run_gtk4_app` (NEVER `Gtk 3.0`).
@@ -20,16 +20,18 @@ from .client import inspect_hmac_key_status
 from .controller import SolaceAppController
 from .gtk_theme import NAJEON_GTK4_CSS, query_gtk4_window_bounds
 from .models import MotionProfile, SafetyState, SolaceMode, UiState
-from .pointer_motion import DEFAULT_YIELD_COOLDOWN_MS
+from .motion_core import DEFAULT_YIELD_COOLDOWN_MS
 from .widgets import build_telemetry_deck_widget
 
 _LOG = logging.getLogger(__name__)
 
 
 class DaehanSolaceWindow:
-    """GTK4 companion window wiring SolaceAppController + TelemetryDeckModel gauges."""
+    """GTK4 companion window wiring SolaceAppController + live duplex voice + v3.7 badges."""
 
-    def __init__(self, app: Any, controller: SolaceAppController, gtk_mod: Any, gdk_mod: Any, glib_mod: Any, pango_mod: Any) -> None:
+    def __init__(
+        self, app: Any, controller: SolaceAppController, gtk_mod: Any, gdk_mod: Any, glib_mod: Any, pango_mod: Any
+    ) -> None:
         self.controller = controller
         self.Gtk = gtk_mod
         self.Gdk = gdk_mod
@@ -43,7 +45,7 @@ class DaehanSolaceWindow:
 
         win = Gtk.ApplicationWindow(application=app)
         win.set_title(f"{APP_TITLE} ({APP_SUBTITLE})")
-        win.set_default_size(500, 720)
+        win.set_default_size(500, 740)
         win.set_size_request(430, 560)
         win.add_css_class("solace-window")
 
@@ -59,8 +61,12 @@ class DaehanSolaceWindow:
         lbl_title.add_css_class("solace-title")
         lbl_hanja = Gtk.Label(label=APP_SUBTITLE)
         lbl_hanja.add_css_class("solace-hanja-badge")
-        title_box.append(lbl_title)
-        title_box.append(lbl_hanja)
+        tier_badge_lbl = Gtk.Label(label="L0")
+        tier_badge_lbl.add_css_class("solace-badge-ok")
+        tier_badge_lbl.add_css_class("numeric")
+        tier_badge_lbl.set_visible(False)
+        for w in (lbl_title, lbl_hanja, tier_badge_lbl):
+            title_box.append(w)
         hb.set_title_widget(title_box)
 
         telemetry_lbl = Gtk.Label(label=controller.telemetry_pill_text())
@@ -109,16 +115,23 @@ class DaehanSolaceWindow:
         btn_rollback.add_css_class("solace-secondary")
         btn_marks = Gtk.Button(label="번호 표시 [1..N]")
         btn_marks.add_css_class("solace-secondary")
-        btn_voice = Gtk.Button(label="음성")
+        btn_voice = Gtk.Button(label="음성 대기")
         btn_voice.add_css_class("solace-secondary")
         for b in (btn_estop, btn_rollback, btn_marks, btn_voice):
             util_box.append(b)
         root_box.append(util_box)
 
+        partial_lbl = Gtk.Label(label="")
+        partial_lbl.add_css_class("solace-muted")
+        partial_lbl.set_xalign(0.0)
+        partial_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        partial_lbl.set_visible(False)
+        root_box.append(partial_lbl)
+
         vlm_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         btn_vlm = Gtk.Button(label="시각 그라운딩 (27L ViT)")
         btn_vlm.add_css_class("solace-vlm-toggle")
-        vlm_status_lbl = Gtk.Label(label="27L ViT 시각 그라운딩 대기 · 비밀번호 화면 자동 차단")
+        vlm_status_lbl = Gtk.Label(label="27L ViT 시각 그라운딩 대기 · 비밀번호 영역 자동 차단")
         vlm_status_lbl.add_css_class("solace-muted")
         vlm_status_lbl.set_xalign(0.0)
         vlm_status_lbl.set_hexpand(True)
@@ -131,12 +144,26 @@ class DaehanSolaceWindow:
         cmd_entry = Gtk.Entry()
         cmd_entry.add_css_class("solace-entry")
         cmd_entry.set_hexpand(True)
-        cmd_entry.set_placeholder_text("무엇을 도와드릴까요? (예: 화면 해상도 설정 위치 안내해 줘)")
+        cmd_entry.set_placeholder_text("무엇을 도와드릴까요? (음성 또는 텍스트 입력)")
         btn_run = Gtk.Button(label="실행")
         btn_run.add_css_class("solace-primary")
         cmd_box.append(cmd_entry)
         cmd_box.append(btn_run)
         root_box.append(cmd_box)
+
+        handoff_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        handoff_box.add_css_class("solace-card")
+        handoff_box.add_css_class("state-warn")
+        handoff_lbl = Gtk.Label(label="비밀번호 직접 입력 후 '계속'을 누르십시오.")
+        handoff_lbl.set_xalign(0.0)
+        handoff_lbl.set_hexpand(True)
+        handoff_lbl.set_wrap(True)
+        btn_handoff_resume = Gtk.Button(label="계속")
+        btn_handoff_resume.add_css_class("solace-primary")
+        handoff_box.append(handoff_lbl)
+        handoff_box.append(btn_handoff_resume)
+        handoff_box.set_visible(False)
+        root_box.append(handoff_box)
 
         status_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         status_card.add_css_class("solace-card")
@@ -162,11 +189,16 @@ class DaehanSolaceWindow:
         approval_digest_lbl = Gtk.Label(label="")
         approval_digest_lbl.add_css_class("solace-badge-warn")
         approval_digest_lbl.add_css_class("numeric")
+        spoken_code_badge = Gtk.Label(label="")
+        spoken_code_badge.add_css_class("solace-badge-warn")
+        spoken_code_badge.add_css_class("solace-capture-excluded")
+        spoken_code_badge.add_css_class("numeric")
+        spoken_code_badge.set_visible(False)
         btn_approve = Gtk.Button(label="승인 실행")
         btn_approve.add_css_class("solace-primary")
         btn_reject = Gtk.Button(label="거절")
         btn_reject.add_css_class("solace-secondary")
-        for w in (approval_digest_lbl, btn_approve, btn_reject):
+        for w in (approval_digest_lbl, spoken_code_badge, btn_approve, btn_reject):
             approval_box.append(w)
         approval_box.set_visible(False)
 
@@ -233,6 +265,14 @@ class DaehanSolaceWindow:
         timeout_id: list[int | None] = [None]
         verified_approve_ts = [0.0]
 
+        def _park_win() -> None:
+            GLib.idle_add(lambda: (win.set_visible(False), False)[1])
+
+        def _restore_win() -> None:
+            GLib.idle_add(lambda: (win.set_visible(True), False)[1])
+
+        controller.set_window_park_hooks(_park_win, _restore_win)
+
         def _set_sensitive(sensitive: bool) -> None:
             for w in (btn_run, cmd_entry, btn_approve, btn_reject, btn_rollback, btn_marks):
                 w.set_sensitive(sensitive)
@@ -246,6 +286,20 @@ class DaehanSolaceWindow:
             for p, b in speed_buttons.items():
                 (b.add_css_class if p is controller.motion_profile else b.remove_css_class)("active")
             (btn_vlm.add_css_class if controller.vlm_grounding_enabled else btn_vlm.remove_css_class)("active")
+            duplex_on = controller.duplex_session is not None and controller.duplex_session.is_running
+            btn_voice.set_label("음성 활성 ●" if duplex_on else "음성 대기")
+            (btn_voice.add_css_class if duplex_on else btn_voice.remove_css_class)("active")
+            pt = controller.partial_transcript.strip()
+            partial_lbl.set_visible(bool(pt))
+            if pt:
+                partial_lbl.set_text(f"🎙 {pt}")
+            tier = controller.last_decision_tier.strip()
+            tier_badge_lbl.set_visible(bool(tier))
+            if tier:
+                tier_badge_lbl.set_text(tier)
+            handoff_box.set_visible(controller.password_handoff_active)
+            if controller.password_handoff_active:
+                handoff_lbl.set_text(controller.password_handoff_reason_ko or "비밀번호 직접 입력 후 '계속'을 누르십시오.")
             vlm_status_lbl.set_text(
                 f"시각 그라운딩: {'활성' if controller.vlm_grounding_enabled else '비활성'} ({controller.last_vlm_capture_status})"
             )
@@ -264,7 +318,7 @@ class DaehanSolaceWindow:
             yield_lbl.set_text(controller.human_yield_status_text())
             for cls_name in ("state-warn", "state-err", "state-stale"):
                 status_card.remove_css_class(cls_name)
-            if controller.safety_state in (SafetyState.AWAITING_APPROVAL, SafetyState.PREEMPTED):
+            if controller.safety_state in (SafetyState.AWAITING_APPROVAL, SafetyState.PREEMPTED, SafetyState.PASSWORD_HANDOFF):
                 status_card.add_css_class("state-warn")
             elif controller.safety_state is SafetyState.E_STOP or controller.ui_state is UiState.ERROR:
                 status_card.add_css_class("state-err")
@@ -274,6 +328,12 @@ class DaehanSolaceWindow:
             approval_box.set_visible(ch is not None)
             if ch is not None:
                 approval_digest_lbl.set_text(f"SHA256 {ch.short_digest()}")
+                has_spoken = ch.spoken_challenge_code is not None
+                spoken_code_badge.set_visible(has_spoken)
+                if has_spoken:
+                    spoken_code_badge.set_text(f"승인 {ch.spoken_challenge_code}")
+            else:
+                spoken_code_badge.set_visible(False)
             child = log_list.get_first_child()
             while child is not None:
                 nxt = child.get_next_sibling()
@@ -339,20 +399,21 @@ class DaehanSolaceWindow:
                 return
             controller.trigger_estop_local("user_button")
             _sync_ui()
+            threading.Thread(
+                target=lambda: controller.client.post_cancel(controller.session_id, reason="user_button"),
+                name="solace-estop-cancel", daemon=True,
+            ).start()
 
-            def _send_cancel() -> None:
-                try:
-                    controller.client.post_cancel(controller.session_id, reason="user_button")
-                except Exception as exc:
-                    _LOG.debug("Async E-Stop cancel skipped: %s", exc)
-
-            threading.Thread(target=_send_cancel, name="solace-estop-cancel", daemon=True).start()
+        def _on_voice_clicked(_b: Any) -> None:
+            controller.toggle_voice_duplex()
+            _sync_ui()
 
         btn_estop.connect("clicked", _on_estop)
         btn_rollback.connect("clicked", lambda _b: _run_worker(controller.trigger_rollback, loading_headline="되돌리기 실행 중..."))
         btn_marks.connect("clicked", lambda _b: _run_worker(lambda: controller.toggle_marks(solace_window_bounds=query_gtk4_window_bounds(win))))
-        btn_voice.connect("clicked", lambda _b: (controller.append_log(controller.voice.probe_capabilities().status_summary_ko()), _sync_ui()))
+        btn_voice.connect("clicked", _on_voice_clicked)
         btn_vlm.connect("clicked", lambda _b: (controller.set_vlm_grounding(not controller.vlm_grounding_enabled), _sync_ui()))
+        btn_handoff_resume.connect("clicked", lambda _b: (controller.resume_from_password_handoff(), _sync_ui()))
 
         def _on_submit_goal(_w: Any) -> None:
             goal_text = cmd_entry.get_text()
@@ -470,6 +531,7 @@ def run_gtk4_app(
     bridge_url: str = DEFAULT_BRIDGE_URL,
     hmac_key_file: str | Path = DEFAULT_HMAC_KEY_PATH,
     sim: bool = False,
+    voice_duplex: bool = False,
 ) -> int:
     """Launch the GTK4 DAEHAN Solace companion window (imports Gtk 4.0 exclusively)."""
     os.environ.pop("GTK_THEME", None)
@@ -479,6 +541,8 @@ def run_gtk4_app(
     from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # type: ignore[import-not-found]
 
     controller = SolaceAppController(bridge_url=bridge_url, hmac_key_file=hmac_key_file, sim=sim)
+    if voice_duplex:
+        controller.toggle_voice_duplex()
     app = Gtk.Application(application_id=APP_ID, flags=Gio.ApplicationFlags.FLAGS_NONE)
     active_win: list[DaehanSolaceWindow | None] = [None]
 
@@ -492,7 +556,9 @@ def run_gtk4_app(
         if display is not None:
             Gtk.StyleContext.add_provider_for_display(display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         active_win[0] = DaehanSolaceWindow(gtk_app, controller, Gtk, Gdk, GLib, Pango)
-        active_win[0].win.present()
+        _w = active_win[0].win
+        controller.bind_window_park_hooks(lambda: _w.set_opacity(0.0), lambda: _w.set_opacity(1.0))
+        _w.present()
 
     app.connect("activate", _on_activate)
     try:

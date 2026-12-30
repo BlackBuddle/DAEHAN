@@ -1267,6 +1267,8 @@ fn cmd_infer(args: &[String]) -> Result<(), String> {
                 sensory_slots: Vec::new(),
                 system_utf8: String::new(),
                 tool_choice_utf8: String::new(),
+                top_logprobs: 0,
+                allowed_token_ids: Vec::new(),
             };
             let (lresp, ms) =
                 send_large_prompt_over_shared_ipc(&ring_path, &large, Duration::from_secs(180))?;
@@ -1526,6 +1528,8 @@ fn cmd_chat(args: &[String]) -> Result<(), String> {
                 sensory_slots: Vec::new(),
                 system_utf8: String::new(),
                 tool_choice_utf8: String::new(),
+                top_logprobs: 0,
+                allowed_token_ids: Vec::new(),
             };
             let (lresp, ms) =
                 send_large_prompt_over_shared_ipc(&ring_path, &large, Duration::from_secs(180))?;

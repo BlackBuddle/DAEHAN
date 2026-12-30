@@ -10,8 +10,13 @@ use super::contract::{
     SolaceCancelResponse, SolaceMode, SolaceMotionProfile, SolaceOverlayOp, SolaceRiskTier,
     SolaceSessionState, SOLACE_APPROVAL_TTL_MS,
 };
+use super::goal_hijack::{
+    generate_spoken_challenge_code, is_valid_spoken_challenge_code, parse_spoken_approval_code,
+};
 use super::pointer_motion::{HumanPointerGuard, OverlayEvent, OverlaySlotPool};
 use super::prompt_plan::{SolaceApprovalError, SolaceValidationError};
+
+const MAX_SPOKEN_WRONG_TRIES: u8 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SolaceFsmPlanOutcome {
@@ -21,6 +26,7 @@ pub struct SolaceFsmPlanOutcome {
     pub approval_session_id: Option<String>,
     pub action_digest_hex: Option<String>,
     pub approval_expires_unix_ms: Option<u64>,
+    pub spoken_challenge_code: Option<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -32,6 +38,8 @@ pub struct SolaceSessionFsm {
     overlay_pool: OverlaySlotPool,
     pending_approval: Option<PendingApproval>,
     armed_plan: Option<SolaceActionPlan>,
+    pending_spoken_code: Option<u8>,
+    spoken_wrong_tries: u8,
 }
 
 impl Default for SolaceSessionFsm {
@@ -51,6 +59,8 @@ impl SolaceSessionFsm {
             overlay_pool: OverlaySlotPool::default(),
             pending_approval: None,
             armed_plan: None,
+            pending_spoken_code: None,
+            spoken_wrong_tries: 0,
         }
     }
 
@@ -126,6 +136,8 @@ impl SolaceSessionFsm {
         self.motion_profile = plan.motion_profile;
         self.pending_approval = None;
         self.armed_plan = None;
+        self.pending_spoken_code = None;
+        self.spoken_wrong_tries = 0;
 
         if plan.risk_tier == SolaceRiskTier::Blocked {
             self.state = SolaceSessionState::Error;
@@ -136,6 +148,7 @@ impl SolaceSessionFsm {
                 approval_session_id: None,
                 action_digest_hex: None,
                 approval_expires_unix_ms: None,
+                spoken_challenge_code: None,
             };
         }
 
@@ -153,6 +166,7 @@ impl SolaceSessionFsm {
                 approval_session_id: None,
                 action_digest_hex: None,
                 approval_expires_unix_ms: None,
+                spoken_challenge_code: None,
             };
         }
 
@@ -165,16 +179,27 @@ impl SolaceSessionFsm {
                 expires_mono_ms: expires_ms,
                 consumed: false,
             };
+            let spoken_code = if plan.goal_hijack_flagged
+                || plan.risk_tier == SolaceRiskTier::SensitiveRequiresApproval
+            {
+                Some(generate_spoken_challenge_code(&plan.plan_sha256, &challenge_nonce))
+            } else {
+                plan.spoken_challenge_code
+            };
             let nonce_hex = to_hex_lower(&challenge_nonce);
             let digest_hex = plan.action_digest_hex();
             let sess = plan.session_id.clone();
 
-            let mut wire_plan = plan.clone();
+            let mut armed = plan;
+            armed.spoken_challenge_code = spoken_code;
+            let mut wire_plan = armed.clone();
             wire_plan.bounded_gui_ops.clear();
             wire_plan.desktop_exec_ops.clear();
 
             self.pending_approval = Some(pending);
-            self.armed_plan = Some(plan);
+            self.armed_plan = Some(armed);
+            self.pending_spoken_code = spoken_code;
+            self.spoken_wrong_tries = 0;
             self.state = SolaceSessionState::AwaitingApproval;
 
             return SolaceFsmPlanOutcome {
@@ -184,6 +209,7 @@ impl SolaceSessionFsm {
                 approval_session_id: Some(sess),
                 action_digest_hex: Some(digest_hex),
                 approval_expires_unix_ms: Some(expires_ms),
+                spoken_challenge_code: spoken_code,
             };
         }
 
@@ -195,6 +221,7 @@ impl SolaceSessionFsm {
             approval_session_id: None,
             action_digest_hex: None,
             approval_expires_unix_ms: None,
+            spoken_challenge_code: None,
         }
     }
 
@@ -202,6 +229,15 @@ impl SolaceSessionFsm {
         &mut self,
         req: &SolaceApproveRequest,
         operator_hmac_key: &[u8],
+        now_unix_ms: u64,
+    ) -> Result<SolaceApproveResponse, SolaceApprovalError> {
+        self.approve_with_spoken(req, Some(operator_hmac_key), now_unix_ms)
+    }
+
+    pub fn approve_with_spoken(
+        &mut self,
+        req: &SolaceApproveRequest,
+        operator_hmac_key: Option<&[u8]>,
         now_unix_ms: u64,
     ) -> Result<SolaceApproveResponse, SolaceApprovalError> {
         let Some(pending) = self.pending_approval.as_mut() else {
@@ -214,17 +250,78 @@ impl SolaceSessionFsm {
             parse_hex_16(&req.nonce_hex).ok_or(SolaceApprovalError::MalformedHex("nonce_hex"))?;
         let digest = parse_hex_32(&req.action_digest_hex)
             .ok_or(SolaceApprovalError::MalformedHex("action_digest_hex"))?;
-        let provided_hmac = parse_hex_32(&req.provided_hmac_hex)
-            .ok_or(SolaceApprovalError::MalformedHex("provided_hmac_hex"))?;
         if pending.session_id != req.session_id || !ct_eq(&pending.challenge_nonce, &nonce) {
             return Err(SolaceApprovalError::SessionOrNonceMismatch);
+        }
+        if !ct_eq(&pending.action_sha256, &digest) {
+            return Err(SolaceApprovalError::InvalidHmacOrDigest);
         }
         if now_unix_ms > pending.expires_mono_ms {
             return Err(SolaceApprovalError::Expired);
         }
-        if !pending.verify_and_consume(operator_hmac_key, &provided_hmac, now_unix_ms, &digest) {
-            return Err(SolaceApprovalError::InvalidHmacOrDigest);
+
+        let has_spoken = req.spoken_code.is_some() || req.spoken_transcript.is_some();
+        let use_spoken_only = operator_hmac_key.is_none()
+            && req.provided_hmac_hex.trim().is_empty()
+            && has_spoken;
+        if use_spoken_only {
+            let Some(expected_code) = self.pending_spoken_code else {
+                return Err(SolaceApprovalError::InvalidHmacOrDigest);
+            };
+            let candidate = req
+                .spoken_code
+                .filter(|&c| is_valid_spoken_challenge_code(c))
+                .or_else(|| {
+                    req.spoken_transcript
+                        .as_deref()
+                        .and_then(parse_spoken_approval_code)
+                });
+            if candidate != Some(expected_code) {
+                self.spoken_wrong_tries = self.spoken_wrong_tries.saturating_add(1);
+                if self.spoken_wrong_tries >= MAX_SPOKEN_WRONG_TRIES {
+                    pending.consumed = true;
+                    self.armed_plan = None;
+                    self.pending_spoken_code = None;
+                    self.state = SolaceSessionState::Idle;
+                }
+                return Err(SolaceApprovalError::InvalidHmacOrDigest);
+            }
+            pending.consumed = true;
+            self.pending_spoken_code = None;
+            self.spoken_wrong_tries = 0;
+        } else {
+            let key = operator_hmac_key.ok_or(SolaceApprovalError::InvalidHmacOrDigest)?;
+            let provided_hmac = parse_hex_32(&req.provided_hmac_hex)
+                .ok_or(SolaceApprovalError::MalformedHex("provided_hmac_hex"))?;
+            if let Some(expected_code) = self.pending_spoken_code {
+                if has_spoken {
+                    let candidate = req
+                        .spoken_code
+                        .filter(|&c| is_valid_spoken_challenge_code(c))
+                        .or_else(|| {
+                            req.spoken_transcript
+                                .as_deref()
+                                .and_then(parse_spoken_approval_code)
+                        });
+                    if candidate != Some(expected_code) {
+                        self.spoken_wrong_tries = self.spoken_wrong_tries.saturating_add(1);
+                        if self.spoken_wrong_tries >= MAX_SPOKEN_WRONG_TRIES {
+                            pending.consumed = true;
+                            self.armed_plan = None;
+                            self.pending_spoken_code = None;
+                            self.state = SolaceSessionState::Idle;
+                        }
+                        return Err(SolaceApprovalError::InvalidHmacOrDigest);
+                    }
+                }
+            }
+            if !pending.verify_and_consume(key, &provided_hmac, now_unix_ms, &digest) {
+                return Err(SolaceApprovalError::InvalidHmacOrDigest);
+            }
+            self.pending_spoken_code = None;
+            self.spoken_wrong_tries = 0;
         }
+
         let Some(plan) = self.armed_plan.take() else {
             return Err(SolaceApprovalError::NoPendingApproval);
         };
@@ -239,9 +336,28 @@ impl SolaceSessionFsm {
         })
     }
 
+    /// Restore an approval consumed just before a transient spinal-gate IPC failure (`503`).
+    pub fn restore_unconsumed_approval(&mut self, plan: SolaceActionPlan, spoken_code: Option<u8>) {
+        if let Some(pending) = self.pending_approval.as_mut() {
+            pending.consumed = false;
+        }
+        self.armed_plan = Some(plan);
+        self.pending_spoken_code = spoken_code;
+        self.state = SolaceSessionState::AwaitingApproval;
+    }
+
+    #[must_use]
+    pub fn clone_armed_plan(&self) -> Option<(SolaceActionPlan, Option<u8>)> {
+        self.armed_plan
+            .clone()
+            .map(|p| (p, self.pending_spoken_code))
+    }
+
     pub fn cancel(&mut self, reason: &str, now_ms: u64) -> SolaceCancelResponse {
         self.pending_approval = None;
         self.armed_plan = None;
+        self.pending_spoken_code = None;
+        self.spoken_wrong_tries = 0;
         self.overlay_pool.force_hide_all();
         match reason {
             "estop" => {
@@ -265,6 +381,8 @@ impl SolaceSessionFsm {
     pub fn rollback_reset(&mut self) {
         self.pending_approval = None;
         self.armed_plan = None;
+        self.pending_spoken_code = None;
+        self.spoken_wrong_tries = 0;
         self.overlay_pool.force_hide_all();
         self.state = SolaceSessionState::Idle;
     }
@@ -324,6 +442,9 @@ mod tests {
             solace_window_bounds: Some([2500, 20, 480, 640]),
             screen_image: None,
             screen_monitor: None,
+            cursor_pos_px: None,
+            screen_luma_hash: None,
+            previous_goal: None,
         };
         assert!(build_solace_infer_request("qwen4", &req, &ranked).validate().is_ok());
 
@@ -363,6 +484,8 @@ mod tests {
             nonce_hex,
             action_digest_hex: digest_hex,
             provided_hmac_hex: mac_hex,
+            spoken_code: None,
+            spoken_transcript: None,
         };
         let approved = fsm.approve(&approve_req, &key, 1500).expect("approve ok");
         assert_eq!(approved.bounded_gui_ops.len(), 1);

@@ -101,6 +101,7 @@ impl InferenceBackendPort for MockLocalBackend {
             completion_tokens: 4,
             elapsed_ms: 2.0,
             tokens_per_sec: 2000.0,
+            first_token_logprobs: Vec::new(),
         })
     }
     fn health_check(&self) -> Result<(), BackendError> {
@@ -728,6 +729,8 @@ fn u3_5_cascade_router_blocks_untrusted_egress_overflow_and_external_persistence
             tool_choice: daehan_core::ToolChoicePolicy::Auto,
             seed: None,
             enable_thinking: false,
+            top_logprobs: 0,
+            allowed_token_ids: Vec::new(),
         },
         prompt_tokens_est: 4096,
         user_confirmed_context_overflow: false,
@@ -777,6 +780,8 @@ fn u3_5_cascade_router_blocks_untrusted_egress_overflow_and_external_persistence
             tool_choice: daehan_core::ToolChoicePolicy::Auto,
             seed: None,
             enable_thinking: false,
+            top_logprobs: 0,
+            allowed_token_ids: Vec::new(),
         },
         prompt_tokens_est: 32,
         user_confirmed_context_overflow: false,
@@ -1236,6 +1241,8 @@ fn m02_streaming_cloud_failover_delivers_local_sse_chunks() {
             tool_choice: daehan_core::ToolChoicePolicy::Auto,
             seed: None,
             enable_thinking: false,
+            top_logprobs: 0,
+            allowed_token_ids: Vec::new(),
         },
         prompt_tokens_est: 12,
         user_confirmed_context_overflow: false,

@@ -92,6 +92,7 @@ pub struct ComposableTurnResult {
     pub elapsed_ms: f64,
     pub finish_by_stop: bool,
     pub telemetry: ComposableV3Telemetry,
+    pub first_token_logits: Vec<f32>,
 }
 
 #[derive(Clone)]
@@ -301,6 +302,7 @@ struct CompactComposableBackend {
     prompt_lookup_ring: PromptLookupRing,
     kv_quant_mode: KvQuantMode,
     pending_extended_sampling: Option<ExtendedSamplingParams>,
+    pending_allowed_token_ids: Vec<u32>,
     last_turn_timings: TurnTimingsReport,
     last_kv_free_pct: f32,
     speculative_enabled: bool,
@@ -1047,6 +1049,7 @@ impl CompactComposableBackend {
             prompt_lookup_ring: PromptLookupRing::new(),
             kv_quant_mode: KvQuantMode::RhtInt8,
             pending_extended_sampling: None,
+            pending_allowed_token_ids: Vec::new(),
             last_turn_timings: TurnTimingsReport::default(),
             last_kv_free_pct: 100.0,
             speculative_enabled: true,
@@ -1220,6 +1223,16 @@ impl CompactComposableBackend {
 
     pub fn set_pending_extended_sampling(&mut self, params: Option<ExtendedSamplingParams>) {
         self.pending_extended_sampling = params;
+    }
+
+    pub fn set_pending_allowed_token_ids(&mut self, allowed: &[u32]) {
+        self.pending_allowed_token_ids.clear();
+        self.pending_allowed_token_ids.extend_from_slice(allowed);
+    }
+
+    #[must_use]
+    pub fn tokenizer(&self) -> &TokenizerCodec {
+        &self.tokenizer
     }
 
     #[must_use]
@@ -2691,6 +2704,7 @@ impl CompactComposableBackend {
 
         let prompt_tokens = prompt_ids.len();
         let ext_sampling = self.pending_extended_sampling.take();
+        let allowed_ids_turn = std::mem::take(&mut self.pending_allowed_token_ids);
         let has_ext_penalties = ext_sampling.is_some_and(|p| {
             p.min_p > 0.0
                 || p.presence_penalty != 0.0
@@ -2824,6 +2838,7 @@ impl CompactComposableBackend {
             self.cached_prefix_tainted = tainted;
             self.cached_prefix_vis_tags = prompt_vis_tags[..prompt_tokens].to_vec();
         }
+        let first_token_logits = last_logits.clone();
 
         let mut generated_ids: Vec<u32> = Vec::with_capacity(max_new_tokens);
         let mut finish_by_stop = false;
@@ -2934,7 +2949,17 @@ impl CompactComposableBackend {
                 &self.valid_vocab_mask,
                 &mut masked_logits[..logits_n],
             );
-            let (next_tok, top1_margin) = if has_ext_penalties {
+            let (next_tok, top1_margin) =
+                if generated_ids.is_empty() && max_new_tokens == 1 && !allowed_ids_turn.is_empty() {
+                    let constrained = crate::logprob_capture::pick_constrained_argmax(
+                        &masked_logits[..logits_n],
+                        &allowed_ids_turn,
+                    );
+                    match constrained {
+                        Some(tok) => (tok, 1.0),
+                        None => argmax_and_margin(&masked_logits[..logits_n]),
+                    }
+                } else if has_ext_penalties {
                 let p = ext_sampling.expect("checked");
                 (
                     sample_logits_extended_f32(
@@ -3218,6 +3243,7 @@ impl CompactComposableBackend {
             elapsed_ms,
             finish_by_stop,
             telemetry: self.telemetry.clone(),
+            first_token_logits,
         })
     }
 
@@ -3998,6 +4024,8 @@ impl UnifiedComposableEngine {
                     stop_sequences,
                     seed,
                     enable_thinking: false,
+                    top_logprobs: 0,
+                    allowed_token_ids: &[],
                 };
                 let rep = eng.run_prompt_turn_with_options(
                     None,
@@ -4016,6 +4044,7 @@ impl UnifiedComposableEngine {
                     elapsed_ms: rep.prefill_ms + rep.decode_ms,
                     finish_by_stop: rep.finish_by_stop,
                     telemetry: ComposableV3Telemetry::default(),
+                    first_token_logits: rep.first_token_logits,
                 })
             }
             UnifiedEngineCore::Unloaded => Err("UnifiedComposableEngine is unloaded".to_owned()),
@@ -4054,6 +4083,8 @@ impl UnifiedComposableEngine {
                     stop_sequences,
                     seed,
                     enable_thinking: false,
+                    top_logprobs: 0,
+                    allowed_token_ids: &[],
                 };
                 let rep = eng.run_prompt_turn_multimodal(
                     None,
@@ -4072,6 +4103,7 @@ impl UnifiedComposableEngine {
                     elapsed_ms: rep.prefill_ms + rep.decode_ms,
                     finish_by_stop: rep.finish_by_stop,
                     telemetry: ComposableV3Telemetry::default(),
+                    first_token_logits: rep.first_token_logits,
                 })
             }
             UnifiedEngineCore::Unloaded => Err("UnifiedComposableEngine is unloaded".to_owned()),
@@ -4136,9 +4168,21 @@ impl UnifiedComposableEngine {
                 )?;
                 let timings = eng.last_turn_timings();
                 let kv_free_pct = eng.last_kv_free_pct();
-                Ok(UnifiedTurnReport::from_heterogeneous(rep, timings, kv_free_pct))
+                let first_token_logprobs = crate::logprob_capture::build_first_token_logprobs(
+                    &rep.first_token_logits,
+                    opts.allowed_token_ids,
+                    opts.top_logprobs,
+                    eng.tokenizer(),
+                );
+                Ok(UnifiedTurnReport::from_heterogeneous(
+                    rep,
+                    timings,
+                    kv_free_pct,
+                    first_token_logprobs,
+                ))
             }
             UnifiedEngineCore::CompactComposable(eng) => {
+                eng.set_pending_allowed_token_ids(opts.allowed_token_ids);
                 let full_prompt = match chat_template {
                     ChatTemplateKind::Qwen | ChatTemplateKind::ChatMl => {
                         format_chatml_prompt_with_thinking(
@@ -4183,6 +4227,12 @@ impl UnifiedComposableEngine {
                     tainted,
                     cb_opt,
                 )?;
+                let first_token_logprobs = crate::logprob_capture::build_first_token_logprobs(
+                    &res.first_token_logits,
+                    opts.allowed_token_ids,
+                    opts.top_logprobs,
+                    eng.tokenizer(),
+                );
                 Ok(UnifiedTurnReport {
                     prompt_tokens: res.prompt_tokens,
                     generated_tokens: res.generated_ids.len(),
@@ -4196,6 +4246,7 @@ impl UnifiedComposableEngine {
                     validated_tool_calls: Vec::new(),
                     timings: eng.last_turn_timings(),
                     kv_free_pct: eng.last_kv_free_pct(),
+                    first_token_logprobs,
                 })
             }
             UnifiedEngineCore::Unloaded => Err("UnifiedComposableEngine is unloaded".to_owned()),
@@ -4218,6 +4269,7 @@ pub struct UnifiedTurnReport {
     pub validated_tool_calls: Vec<String>,
     pub timings: TurnTimingsReport,
     pub kv_free_pct: f32,
+    pub first_token_logprobs: Vec<daehan_core::TokenLogprobEntry>,
 }
 
 impl UnifiedTurnReport {
@@ -4225,6 +4277,7 @@ impl UnifiedTurnReport {
         rep: InferenceTurnReport,
         timings: TurnTimingsReport,
         kv_free_pct: f32,
+        first_token_logprobs: Vec<daehan_core::TokenLogprobEntry>,
     ) -> Self {
         Self {
             prompt_tokens: rep.prompt_tokens + rep.vision_tokens_injected,
@@ -4239,6 +4292,7 @@ impl UnifiedTurnReport {
             validated_tool_calls: rep.validated_tool_calls,
             timings,
             kv_free_pct,
+            first_token_logprobs,
         }
     }
 }

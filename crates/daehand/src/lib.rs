@@ -13,6 +13,7 @@ pub mod hippocampus;
 pub mod inference;
 pub mod ipc_ring;
 pub mod lm_head_lora;
+pub mod logprob_capture;
 pub mod ppl_eval;
 pub mod psi;
 pub mod sensory_slots;
@@ -60,6 +61,10 @@ pub use ipc_ring::{
     MAX_SLOT_PAYLOAD, SHARED_IPC_RING_MAGIC, SUBMIT_DEADLINE_NS,
 };
 pub use lm_head_lora::{LmHeadLoraAdapter, LmHeadLoraConfig, DEFAULT_LM_HEAD_LORA_ENV};
+pub use logprob_capture::{
+    build_first_token_logprobs, decode_bounded_token_utf8, pick_constrained_argmax,
+    to_ipc_token_logprobs,
+};
 pub use ppl_eval::{
     compare_models_ppl_kld, eval_model_ppl, eval_model_ppl_with_kv_quant,
     kl_divergence_from_log_probs, ModelPplReport, PplCompareDomainMetrics, PplCompareReport,

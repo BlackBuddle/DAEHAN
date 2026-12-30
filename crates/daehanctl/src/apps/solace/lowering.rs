@@ -10,8 +10,9 @@ use daehan_core::{
 
 use super::contract::{
     MonitorRect, SolaceActionIntent, SolaceDesktopExecOp, SolaceElementRef, SOLACE_COORD_MAX_PX,
-    SOLACE_MAX_BOUNDED_OPS, SOLACE_MAX_KEY_MODIFIERS, SOLACE_MAX_PLAN_STEPS,
-    SOLACE_MAX_SCROLL_DELTA, SOLACE_MAX_TYPE_TEXT_CHARS,
+    SOLACE_MAX_BOUNDED_OPS, SOLACE_MAX_KEY_HOLD_MS, SOLACE_MAX_KEY_MODIFIERS,
+    SOLACE_MAX_PATH_STROKE_POINTS, SOLACE_MAX_PLAN_STEPS, SOLACE_MAX_SCROLL_DELTA,
+    SOLACE_MAX_TYPE_TEXT_CHARS,
 };
 use super::prompt_plan::{
     sanitize_atspi_text, SolaceLoweringError, SolaceValidationError, ALLOWED_MODIFIER_KEYCODES,
@@ -373,6 +374,48 @@ pub fn parse_solace_tool_calls_with_monitor(
                     .to_owned();
                 SolaceActionIntent::Rollback { reason }
             }
+            "solace_atspi_act" => SolaceActionIntent::SemanticAtspiAct {
+                mark_id: json_u8(&args, "mark_id").ok_or_else(|| {
+                    SolaceValidationError::InvalidToolArguments("solace_atspi_act requires mark_id".to_owned())
+                })?,
+                action_kind: args.get("action_kind").and_then(JsonValue::as_str).unwrap_or("invoke").to_owned(),
+                value_utf8: args.get("value_utf8").and_then(JsonValue::as_str).map(str::to_owned),
+            },
+            "solace_path_stroke" => {
+                let arr = args.get("points_px").and_then(JsonValue::as_array).ok_or_else(|| {
+                    SolaceValidationError::InvalidToolArguments("solace_path_stroke requires points_px".to_owned())
+                })?;
+                let mut points_px = Vec::with_capacity(arr.len());
+                for pt in arr {
+                    let p = pt.as_array().filter(|p| p.len() == 2).ok_or_else(|| {
+                        SolaceValidationError::InvalidToolArguments("path_stroke point must be [x,y]".to_owned())
+                    })?;
+                    points_px.push([
+                        i32::try_from(p[0].as_i64().unwrap_or(-1)).unwrap_or(-1),
+                        i32::try_from(p[1].as_i64().unwrap_or(-1)).unwrap_or(-1),
+                    ]);
+                }
+                SolaceActionIntent::PathStroke {
+                    points_px,
+                    button: json_u8(&args, "button").unwrap_or(1),
+                    duration_ms: json_u16(&args, "duration_ms").unwrap_or(200),
+                }
+            }
+            "solace_key_hold" => SolaceActionIntent::KeyHold {
+                keycode: json_u16(&args, "keycode").ok_or_else(|| {
+                    SolaceValidationError::InvalidToolArguments("solace_key_hold requires keycode".to_owned())
+                })?,
+                duration_ms: json_u16(&args, "duration_ms").unwrap_or(250),
+            },
+            "solace_window_manage" => SolaceActionIntent::WindowManage {
+                op: args.get("op").and_then(JsonValue::as_str).unwrap_or("").to_owned(),
+                rect_px: json_bounds_4(&args, "rect_px"),
+            },
+            "solace_password_handoff" => SolaceActionIntent::PasswordHandoff {
+                mark_id: json_u8(&args, "mark_id"),
+                prompt_ko: args.get("prompt_ko").and_then(JsonValue::as_str)
+                    .unwrap_or("비밀번호 입력란은 직접 입력해 주세요.").to_owned(),
+            },
             "click_visual_point" => parse_click_visual_point_args(&args, target_monitor)?,
             other => return Err(SolaceValidationError::UnknownTool(other.to_owned())),
         };
@@ -481,7 +524,12 @@ pub fn lower_to_bounded_gui_ops(
             | SolaceActionIntent::KeyCombo { .. }
             | SolaceActionIntent::TypeText { .. }
             | SolaceActionIntent::Scroll { .. }
-            | SolaceActionIntent::Rollback { .. } => {}
+            | SolaceActionIntent::Rollback { .. }
+            | SolaceActionIntent::SemanticAtspiAct { .. }
+            | SolaceActionIntent::PathStroke { .. }
+            | SolaceActionIntent::KeyHold { .. }
+            | SolaceActionIntent::WindowManage { .. }
+            | SolaceActionIntent::PasswordHandoff { .. } => {}
         }
         if out.len() > SOLACE_MAX_BOUNDED_OPS {
             return Err(SolaceLoweringError::OpCeilingExceeded {
@@ -599,6 +647,82 @@ pub fn lower_to_desktop_client_ops(
             }
             SolaceActionIntent::ReleaseAll => {
                 out.push(SolaceDesktopExecOp::Spinal(BoundedGuiOp::ReleaseAll));
+            }
+            SolaceActionIntent::SemanticAtspiAct { mark_id, action_kind, value_utf8 } => {
+                if let Some(v) = value_utf8 {
+                    let chars = v.chars().count();
+                    if chars > SOLACE_MAX_TYPE_TEXT_CHARS {
+                        return Err(SolaceLoweringError::TextTooLong {
+                            chars,
+                            max: SOLACE_MAX_TYPE_TEXT_CHARS,
+                        });
+                    }
+                }
+                out.push(SolaceDesktopExecOp::SemanticAtspiAct {
+                    mark_id: *mark_id,
+                    action_kind: action_kind.clone(),
+                    value_utf8: value_utf8.clone(),
+                });
+            }
+            SolaceActionIntent::PathStroke { points_px, button, duration_ms } => {
+                if !(*button >= 1 && *button <= 3) {
+                    return Err(SolaceLoweringError::InvalidButton(*button));
+                }
+                if points_px.len() < 2 || points_px.len() > SOLACE_MAX_PATH_STROKE_POINTS {
+                    return Err(SolaceLoweringError::OpCeilingExceeded {
+                        count: points_px.len(),
+                        max: SOLACE_MAX_PATH_STROKE_POINTS,
+                    });
+                }
+                if *duration_ms > SOLACE_MAX_KEY_HOLD_MS {
+                    return Err(SolaceLoweringError::ForbiddenKeyCombo(format!(
+                        "PathStroke duration_ms {duration_ms} exceeds {SOLACE_MAX_KEY_HOLD_MS} ms"
+                    )));
+                }
+                let mut pts = Vec::with_capacity(points_px.len());
+                for &[x, y] in points_px {
+                    let (ux, uy) = check_coord_u16(x, y)?;
+                    pts.push([ux, uy]);
+                }
+                out.push(SolaceDesktopExecOp::PathStroke {
+                    points_px: pts,
+                    button: *button,
+                    duration_ms: *duration_ms,
+                });
+            }
+            SolaceActionIntent::KeyHold { keycode, duration_ms } => {
+                if !is_valid_solace_keycode(*keycode) {
+                    return Err(SolaceLoweringError::ForbiddenKeycode(*keycode));
+                }
+                if *duration_ms == 0 || *duration_ms > SOLACE_MAX_KEY_HOLD_MS {
+                    return Err(SolaceLoweringError::ForbiddenKeyCombo(format!(
+                        "KeyHold duration_ms {duration_ms} outside 1..={SOLACE_MAX_KEY_HOLD_MS}"
+                    )));
+                }
+                out.push(SolaceDesktopExecOp::KeyHold {
+                    keycode: *keycode,
+                    duration_ms: *duration_ms,
+                });
+            }
+            SolaceActionIntent::WindowManage { op, rect_px } => {
+                if !matches!(
+                    op.as_str(),
+                    "tile_left" | "tile_right" | "maximize" | "minimize" | "restore" | "move_resize"
+                ) {
+                    return Err(SolaceLoweringError::ForbiddenKeyCombo(format!(
+                        "invalid WindowManage op '{op}'"
+                    )));
+                }
+                out.push(SolaceDesktopExecOp::WindowManage {
+                    op: op.clone(),
+                    rect_px: *rect_px,
+                });
+            }
+            SolaceActionIntent::PasswordHandoff { mark_id, prompt_ko } => {
+                out.push(SolaceDesktopExecOp::PasswordHandoff {
+                    mark_id: *mark_id,
+                    prompt_ko: prompt_ko.clone(),
+                });
             }
             SolaceActionIntent::Annotate { .. }
             | SolaceActionIntent::ClearOverlay

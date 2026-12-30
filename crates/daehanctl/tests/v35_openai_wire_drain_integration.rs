@@ -99,6 +99,7 @@ impl InferenceBackendPort for WireTestBackend {
             completion_tokens: 12,
             elapsed_ms: 10.0,
             tokens_per_sec: 120.0,
+            first_token_logprobs: Vec::new(),
         })
     }
 
@@ -136,6 +137,7 @@ impl InferenceBackendPort for WireTestBackend {
             completion_tokens: self.chunks.len() as u32,
             elapsed_ms: 20.0,
             tokens_per_sec: 150.0,
+            first_token_logprobs: Vec::new(),
         })
     }
 
