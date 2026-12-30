@@ -372,6 +372,57 @@ impl BoundedWTinyLfuPleCache {
     }
 }
 
+thread_local! {
+    static SCOPED_PLE_BUDGET_CAP_MIB: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
+/// RAII thread-local guard capping newly opened [`PleDirectStore`] instances to `<= cap_mib` MiB
+/// (`0` `unsafe`, zero cross-thread interference, zero transient boot RAM spike).
+pub struct ScopedPleBudgetCapGuard {
+    prev: Option<f64>,
+}
+
+impl Drop for ScopedPleBudgetCapGuard {
+    fn drop(&mut self) {
+        let prev = self.prev;
+        SCOPED_PLE_BUDGET_CAP_MIB.with(|c| c.set(prev));
+    }
+}
+
+/// Install an optional thread-local max PLE RAM cache budget cap (`MiB`) for the duration of the
+/// returned [`ScopedPleBudgetCapGuard`].
+#[must_use]
+pub fn with_scoped_ple_budget_cap_mib(cap_mib: Option<f64>) -> ScopedPleBudgetCapGuard {
+    let normalized = cap_mib.map(|v| if v.is_finite() && v > 0.0 { v } else { 0.0 });
+    let prev = SCOPED_PLE_BUDGET_CAP_MIB.with(|c| {
+        let p = c.get();
+        c.set(normalized);
+        p
+    });
+    ScopedPleBudgetCapGuard { prev }
+}
+
+/// Read the active thread-local PLE RAM cache budget cap (`MiB`), if set.
+#[must_use]
+pub fn current_scoped_ple_budget_cap_mib() -> Option<f64> {
+    SCOPED_PLE_BUDGET_CAP_MIB.with(std::cell::Cell::get)
+}
+
+fn compute_slots_for_budget_mib(quant: PleQuantKind, total_rows: u64, budget_mib: f64) -> usize {
+    if !budget_mib.is_finite() || budget_mib <= 0.0 {
+        return 0;
+    }
+    let capped_mib = budget_mib.min(PLE_MAX_CACHE_CAP_MIB);
+    let slot_bytes = if quant == PleQuantKind::Nf4G32 {
+        PLE_CACHE_SLOT_BYTES
+    } else {
+        (quant.row_bytes() + core::mem::size_of::<PleCacheSlotMeta>()).max(PLE_CACHE_SLOT_BYTES)
+    };
+    let budget_bytes = (capped_mib * 1024.0 * 1024.0).floor() as usize;
+    let file_rows_usize = usize::try_from(total_rows).unwrap_or(usize::MAX);
+    (budget_bytes / slot_bytes).min(file_rows_usize)
+}
+
 /// Read-only `DHPLE001` `O_DIRECT` + bounded `W-TinyLFU` RAM cache PLE lookup store
 /// (`0` `unsafe`, `0 B` hot-loop heap allocation).
 pub struct PleDirectStore {
@@ -384,6 +435,7 @@ pub struct PleDirectStore {
     cache: BoundedWTinyLfuPleCache,
     last_budget_decision: PleRamBudgetDecision,
     max_cache_slots_override: Option<usize>,
+    max_budget_mib_cap: Option<f64>,
 }
 
 impl PleDirectStore {
@@ -449,9 +501,17 @@ impl PleDirectStore {
             budget_bytes / slot_bytes.max(PLE_CACHE_SLOT_BYTES)
         };
         let file_rows_usize = usize::try_from(header.total_rows).unwrap_or(usize::MAX);
+        let max_budget_mib_cap = current_scoped_ple_budget_cap_mib();
         let mut target_slots = policy_slots.min(file_rows_usize);
         if let Some(ov) = max_cache_slots_override {
             target_slots = target_slots.min(ov);
+        }
+        if let Some(cap_mib) = max_budget_mib_cap {
+            target_slots = target_slots.min(compute_slots_for_budget_mib(
+                quant,
+                header.total_rows,
+                cap_mib,
+            ));
         }
 
         let cache = BoundedWTinyLfuPleCache::new(quant.row_bytes(), target_slots)?;
@@ -478,7 +538,29 @@ impl PleDirectStore {
             cache,
             last_budget_decision: budget_dec,
             max_cache_slots_override,
+            max_budget_mib_cap,
         })
+    }
+
+    #[must_use]
+    pub const fn max_budget_mib_cap(&self) -> Option<f64> {
+        self.max_budget_mib_cap
+    }
+
+    /// Set or clear an explicit max PLE RAM cache budget cap (`MiB`), resizing backing cache
+    /// allocations immediately while never exceeding [`PleRamCachePolicy`]'s ceiling.
+    pub fn set_max_budget_mib_cap(
+        &mut self,
+        cap_mib: Option<f64>,
+    ) -> Result<usize, PleStoreError> {
+        self.max_budget_mib_cap =
+            cap_mib.map(|v| if v.is_finite() && v > 0.0 { v } else { 0.0 });
+        let policy_mib = self.last_budget_decision.budget_mib;
+        let effective_mib = match self.max_budget_mib_cap {
+            Some(c) => policy_mib.min(c),
+            None => policy_mib,
+        };
+        self.resize_to_budget_mib(effective_mib)
     }
 
     #[must_use]
@@ -536,32 +618,33 @@ impl PleDirectStore {
     ) -> PleRamBudgetDecision {
         let dec = PleRamCachePolicy::compute_budget(ram_total_mib, fixed_rss_mib, desktop_extra_mib);
         self.last_budget_decision = dec;
-        let max_slots = if self.quant == PleQuantKind::Nf4G32 {
+        let mut max_slots = if self.quant == PleQuantKind::Nf4G32 {
             dec.max_cached_rows
         } else {
             let slot_bytes = self.quant.row_bytes() + core::mem::size_of::<PleCacheSlotMeta>();
             let budget_bytes = (dec.budget_mib * 1024.0 * 1024.0).floor() as usize;
             budget_bytes / slot_bytes.max(PLE_CACHE_SLOT_BYTES)
         };
+        if let Some(ov) = self.max_cache_slots_override {
+            max_slots = max_slots.min(ov);
+        }
+        if let Some(cap_mib) = self.max_budget_mib_cap {
+            max_slots = max_slots.min(compute_slots_for_budget_mib(
+                self.quant,
+                self.header.total_rows,
+                cap_mib,
+            ));
+        }
         self.cache.set_active_max_slots(max_slots);
         dec
     }
 
     fn budget_mib_to_target_slots(&self, budget_mib: f64) -> usize {
-        if !budget_mib.is_finite() || budget_mib <= 0.0 {
-            return 0;
-        }
-        let capped_mib = budget_mib.min(PLE_MAX_CACHE_CAP_MIB);
-        let slot_bytes = if self.quant == PleQuantKind::Nf4G32 {
-            PLE_CACHE_SLOT_BYTES
-        } else {
-            (self.quant.row_bytes() + core::mem::size_of::<PleCacheSlotMeta>())
-                .max(PLE_CACHE_SLOT_BYTES)
+        let eff_mib = match self.max_budget_mib_cap {
+            Some(cap) => budget_mib.min(cap),
+            None => budget_mib,
         };
-        let budget_bytes = (capped_mib * 1024.0 * 1024.0).floor() as usize;
-        let mut slots = budget_bytes / slot_bytes;
-        let file_rows_usize = usize::try_from(self.header.total_rows).unwrap_or(usize::MAX);
-        slots = slots.min(file_rows_usize);
+        let mut slots = compute_slots_for_budget_mib(self.quant, self.header.total_rows, eff_mib);
         if let Some(ov) = self.max_cache_slots_override {
             slots = slots.min(ov);
         }

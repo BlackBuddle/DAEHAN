@@ -40,13 +40,16 @@ impl Drop for TempDirGuard {
     }
 }
 
-fn temp_test_dir(tag: &str) -> PathBuf {
+static UNIV_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn temp_test_dir(_tag: &str) -> PathBuf {
+    let seq = UNIV_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(|p| p.parent())
         .expect("workspace root")
         .join(".tmp")
-        .join(format!("ua1_{tag}_{}", std::process::id()));
+        .join(format!("u_{seq}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp test dir");
     dir

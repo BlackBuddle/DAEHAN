@@ -3444,6 +3444,14 @@ impl HotGpuModelRuntime {
             .is_some_and(|c| c.global_slots.iter().any(|s| s.expert_id.is_none()))
     }
 
+    /// Number of currently occupied slots in the elastic global `VQFF` / `Q4FF` cache.
+    #[must_use]
+    pub fn vq_cache_occupied_slots(&self) -> usize {
+        self.vq_cache.as_ref().map_or(0, |c| {
+            c.global_slots.iter().filter(|s| s.expert_id.is_some()).count()
+        })
+    }
+
     /// Return `true` iff the requested pool (`I8` or `VQ165`) has at least one unoccupied slot.
     #[must_use]
     pub fn vq_cache_has_empty_slot_for_kind(&self, is_i8: bool) -> bool {
@@ -6116,22 +6124,535 @@ impl HotGpuModelRuntime {
         cortex: &mut dyn HotCortexPort,
         src_m: usize,
     ) -> Result<(), CortexError> {
+        self.copy_hc_streams_rows_to_mtp(mtp, cortex, &[src_m])
+    }
+
+    /// Copy `1..=MAX_BATCH_M` trunk `hc_streams[src_ms[dst_m]]` rows directly on device into
+    /// `mtp.scratch.hc_streams[0..src_ms.len()]` (`0` CPU round-trip; coalesced into a single copy
+    /// kernel whenever `src_ms` is contiguous).
+    pub fn copy_hc_streams_rows_to_mtp(
+        &self,
+        mtp: &mut Self,
+        cortex: &mut dyn HotCortexPort,
+        src_ms: &[usize],
+    ) -> Result<(), CortexError> {
         self.ensure_live()?;
         mtp.ensure_live()?;
-        if !self.is_hc4 || !mtp.is_hc4 || src_m >= MAX_BATCH_M {
+        if !self.is_hc4
+            || !mtp.is_hc4
+            || self.hc_count != mtp.hc_count
+            || self.header.hidden_dim != mtp.header.hidden_dim
+            || src_ms.is_empty()
+            || src_ms.len() > MAX_BATCH_M
+            || src_ms.iter().any(|&s| s >= MAX_BATCH_M)
+        {
             return Err(CortexError::InvalidKernelLaunchConfig);
         }
         let hc_flat = self.hc_count * (self.header.hidden_dim as usize);
+        let row_bytes = hc_flat * 4;
         let target_layer = self.clamped_target_layer(cortex, 0);
-        self.launch_copy_f32(
-            cortex,
-            mtp.scratch_buf,
-            mtp.scratch.hc_streams,
+        let is_contiguous = src_ms.windows(2).all(|w| w[1] == w[0] + 1);
+        if is_contiguous {
+            return self.launch_copy_f32(
+                cortex,
+                mtp.scratch_buf,
+                mtp.scratch.hc_streams,
+                self.scratch_buf,
+                self.scratch.hc_streams + src_ms[0] * row_bytes,
+                (src_ms.len() * hc_flat) as u32,
+                target_layer,
+            );
+        }
+        for (dst_m, &src_m) in src_ms.iter().enumerate() {
+            self.launch_copy_f32(
+                cortex,
+                mtp.scratch_buf,
+                mtp.scratch.hc_streams + dst_m * row_bytes,
+                self.scratch_buf,
+                self.scratch.hc_streams + src_m * row_bytes,
+                hc_flat as u32,
+                target_layer,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Execute batched (`m_width in 1..=MAX_BATCH_M`) `1L MTP` `residual_linear_shared` pre-FC
+    /// norms + shared-branch `fc_hidden` + broadcast `fc_embedding` directly on GPU, placing the
+    /// combined 4-stream states into `self.scratch.hc_streams[0..m_width]`.
+    pub fn begin_mtp_draft_batch_on_device(
+        &mut self,
+        cortex: &mut dyn HotCortexPort,
+        embed_batch: &[&[f32]],
+        pos_thw_batch: &[[u32; 3]],
+        m_width: usize,
+    ) -> Result<(), CortexError> {
+        self.ensure_live()?;
+        let mtp_c = self
+            .mtp_combine
+            .ok_or_else(|| hot_err("missing MTP combine tensors"))?;
+        if m_width == 0 || m_width > MAX_BATCH_M {
+            return Err(CortexError::InvalidKernelLaunchConfig);
+        }
+        if embed_batch.len() < m_width || pos_thw_batch.len() < m_width {
+            return Err(CortexError::OutputBufferTooSmall {
+                got: embed_batch.len().min(pos_thw_batch.len()),
+                min: m_width,
+            });
+        }
+        let h_dim = self.header.hidden_dim as usize;
+        let h_bytes = h_dim * 4;
+        let hc_count = self.hc_count;
+        let hc_flat = hc_count * h_dim;
+        for (m, emb) in embed_batch.iter().take(m_width).enumerate() {
+            if emb.len() < h_dim {
+                return Err(CortexError::OutputBufferTooSmall {
+                    got: emb.len(),
+                    min: h_dim,
+                });
+            }
+            write_f32_slice_le(
+                &emb[..h_dim],
+                &mut self.host_byte_scratch[m * h_bytes..(m + 1) * h_bytes],
+            );
+        }
+        cortex.upload_device_buffer(
             self.scratch_buf,
-            self.scratch.hc_streams + src_m * hc_flat * 4,
-            hc_flat as u32,
+            self.scratch.hidden,
+            &self.host_byte_scratch[..m_width * h_bytes],
+        )?;
+
+        let rotary_dim = self.header.rotary_dim as usize;
+        let half = rotary_dim / 2;
+        if half > 0 {
+            let half_bytes = half * 4;
+            let stride = self.scratch.rope_pair_stride;
+            let total_bytes = m_width * stride;
+            self.host_byte_scratch[..total_bytes].fill(0);
+            for (m, &pos_thw) in pos_thw_batch.iter().take(m_width).enumerate() {
+                compute_mrope_cos_sin_f32(
+                    rotary_dim,
+                    pos_thw,
+                    self.rope_theta,
+                    &mut self.host_rope_cos[..half],
+                    &mut self.host_rope_sin[..half],
+                );
+                let base = m * stride;
+                write_f32_slice_le(
+                    &self.host_rope_cos[..half],
+                    &mut self.host_byte_scratch[base..base + half_bytes],
+                );
+                write_f32_slice_le(
+                    &self.host_rope_sin[..half],
+                    &mut self.host_byte_scratch[base + half_bytes..base + half_bytes * 2],
+                );
+            }
+            self.upload_bytes_chunked_async(
+                cortex,
+                self.scratch_buf,
+                self.scratch.rope_cos,
+                total_bytes,
+            )?;
+        }
+
+        let target_layer = self.clamped_target_layer(cortex, 0);
+        let rms_eps = self.header.rms_eps_f32();
+        let zc = u32::from(self.zero_centered_rms_norm);
+        let gnorm_m = KernelLaunchSpec::single_layer_1d(
+            BUILTIN_HC4_GROUPED_RMSNORM_F32_MODULE_ID,
+            m_width as u32,
+            256,
             target_layer,
-        )
+        );
+        cortex.launch_kernel_with_args(
+            &gnorm_m,
+            &[
+                KernelArg::DeviceBuffer {
+                    buffer_id: self.scratch_buf,
+                    byte_offset: self.scratch.hidden,
+                },
+                KernelArg::DeviceBuffer {
+                    buffer_id: self.weights_buf,
+                    byte_offset: mtp_c.pre_norm_embed.data_offset,
+                },
+                KernelArg::DeviceBuffer {
+                    buffer_id: self.scratch_buf,
+                    byte_offset: self.scratch.norm,
+                },
+                KernelArg::U32(m_width as u32),
+                KernelArg::U32(1),
+                KernelArg::U32(h_dim as u32),
+                KernelArg::F32(rms_eps),
+                KernelArg::U32(zc),
+            ],
+        )?;
+        if mtp_c.fc_embed.dtype == HotTensorDtypeV3::I8RowScale {
+            self.launch_batch_quantize_row_i8(
+                cortex,
+                self.scratch.norm,
+                self.scratch.quant_i8,
+                self.scratch.quant_scale,
+                h_dim as u32,
+                m_width as u32,
+                h_dim as u32,
+                self.scratch.quant_i8_stride as u32,
+                target_layer,
+            )?;
+        }
+        self.launch_linear_batch_m4(
+            cortex,
+            mtp_c.fc_embed,
+            self.scratch.norm,
+            h_dim,
+            self.scratch.quant_i8,
+            self.scratch.quant_i8_stride,
+            self.scratch.quant_scale,
+            self.scratch_buf,
+            self.scratch.attn_out,
+            h_dim,
+            m_width,
+            target_layer,
+        )?;
+
+        cortex.launch_kernel_with_args(
+            &gnorm_m,
+            &[
+                KernelArg::DeviceBuffer {
+                    buffer_id: self.scratch_buf,
+                    byte_offset: self.scratch.hc_streams,
+                },
+                KernelArg::DeviceBuffer {
+                    buffer_id: self.weights_buf,
+                    byte_offset: mtp_c.pre_norm_hidden.data_offset,
+                },
+                KernelArg::DeviceBuffer {
+                    buffer_id: self.scratch_buf,
+                    byte_offset: self.scratch.hc_norm,
+                },
+                KernelArg::U32(m_width as u32),
+                KernelArg::U32(1),
+                KernelArg::U32(hc_flat as u32),
+                KernelArg::F32(rms_eps),
+                KernelArg::U32(zc),
+            ],
+        )?;
+        let hc_row_bytes = hc_flat * 4;
+        for m in 0..m_width {
+            let src_off = self.scratch.hc_norm + m * hc_row_bytes;
+            let dst_off = self.scratch.hc_streams + m * hc_row_bytes;
+            if mtp_c.fc_hidden.dtype == HotTensorDtypeV3::I8RowScale {
+                self.launch_batch_quantize_row_i8(
+                    cortex,
+                    src_off,
+                    self.scratch.quant_i8,
+                    self.scratch.quant_scale,
+                    h_dim as u32,
+                    hc_count as u32,
+                    h_dim as u32,
+                    self.scratch.quant_i8_stride as u32,
+                    target_layer,
+                )?;
+            }
+            self.launch_linear_batch_m4(
+                cortex,
+                mtp_c.fc_hidden,
+                src_off,
+                h_dim,
+                self.scratch.quant_i8,
+                self.scratch.quant_i8_stride,
+                self.scratch.quant_scale,
+                self.scratch_buf,
+                dst_off,
+                h_dim,
+                hc_count,
+                target_layer,
+            )?;
+        }
+        self.launch_zero_f32(
+            cortex,
+            self.scratch.hc_alpha,
+            (m_width * hc_count) as u32,
+            target_layer,
+        )?;
+        self.post_norm_q8_1_ready = false;
+        self.launch_hc4_post_inject_batch(cortex, self.scratch.attn_out, m_width, target_layer)
+    }
+
+    /// Zero-DtoH-sync GPU-only `1L MTP` Layer-0 KV population for `m_width in 1..=MAX_BATCH_M`
+    /// tokens once MTP's elastic VQ cache is already warm (`!vq_cache_has_empty_slot()`) and
+    /// Layer 0 is causal `GQA` (`!header.is_deltanet_layer(0)`).
+    ///
+    /// Computes ONLY Layer-0 pre-attention norm (`HC4` pre-mix / `RMSNorm`) + `K_proj` + `V_proj`
+    /// + `K_norm` + `RoPE(K)` (+ planar `RHT_INT8` KV cache write when active), skipping `Q_proj`,
+    /// `Q_gate_proj`, causal attention scan, `O_proj`, `hc4_post_inject`, `mlp_hc`, `post_norm`,
+    /// `router_gate`, `moe_router_topk`, and `cuMemcpyDtoH` (`0` host synchronization!).
+    pub fn populate_mtp_layer0_kv_only_batch_on_device(
+        &mut self,
+        cortex: &mut dyn HotCortexPort,
+        base_pos: usize,
+        m_width: usize,
+    ) -> Result<(), CortexError> {
+        self.ensure_live()?;
+        if self.layers.is_empty()
+            || self.header.is_deltanet_layer(0)
+            || m_width == 0
+            || m_width > MAX_BATCH_M
+            || base_pos.saturating_add(m_width) > self.max_seq_len
+        {
+            return Err(CortexError::InvalidKernelLaunchConfig);
+        }
+        let LayerAttentionTensors::Gqa {
+            k_proj,
+            v_proj,
+            k_norm,
+            k_cache_offset,
+            v_cache_offset,
+            k_scales_offset,
+            v_scales_offset,
+            gqa_layer_idx,
+            ..
+        } = self.layers[0].attn
+        else {
+            return Err(CortexError::InvalidKernelLaunchConfig);
+        };
+
+        let h_dim = self.header.hidden_dim as usize;
+        let num_kv_heads = self.header.num_kv_heads as usize;
+        let head_dim = self.header.head_dim as usize;
+        let rotary_dim = self.header.rotary_dim as usize;
+        let gqa_kv_dim = self.header.gqa_kv_dim();
+        let target_layer = self.clamped_target_layer(cortex, 0);
+        let rms_eps = self.header.rms_eps_f32();
+        self.post_norm_q8_1_ready = false;
+
+        if let Some(hc) = self.layers[0].attn_hc {
+            self.enqueue_hc4_pre_mix_batch(cortex, hc, m_width, self.scratch.norm, target_layer)?;
+        } else {
+            let an = self.layers[0]
+                .attn_norm
+                .ok_or_else(|| hot_err("missing LayerAttnNorm"))?;
+            self.launch_rmsnorm_multihead(
+                cortex,
+                self.scratch_buf,
+                self.scratch.hidden,
+                an.data_offset,
+                self.scratch_buf,
+                self.scratch.norm,
+                m_width as u32,
+                h_dim as u32,
+                rms_eps,
+                target_layer,
+            )?;
+        }
+
+        let any_i8 = k_proj.dtype == HotTensorDtypeV3::I8RowScale
+            || v_proj.dtype == HotTensorDtypeV3::I8RowScale;
+        let any_q4 = k_proj.q4_quant_kind().is_some() || v_proj.q4_quant_kind().is_some();
+        if any_i8 {
+            self.launch_batch_quantize_row_i8(
+                cortex,
+                self.scratch.norm,
+                self.scratch.quant_i8,
+                self.scratch.quant_scale,
+                h_dim as u32,
+                m_width as u32,
+                h_dim as u32,
+                self.scratch.quant_i8_stride as u32,
+                target_layer,
+            )?;
+        }
+        let norm_q8_1 = if any_q4 {
+            launch_quantize_q8_1_f32(
+                cortex,
+                self.scratch_buf,
+                self.scratch.norm,
+                self.scratch_buf,
+                self.scratch.q8_1_quant,
+                h_dim,
+                m_width,
+                h_dim,
+                self.scratch.q8_1_quant_stride,
+                target_layer,
+            )?;
+            Some((self.scratch.q8_1_quant, self.scratch.q8_1_quant_stride))
+        } else {
+            None
+        };
+
+        match self.kv_quant_mode {
+            KvQuantMode::F32 => {
+                let kv_base_bytes = base_pos
+                    .checked_mul(gqa_kv_dim)
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+                let k_base_off = k_cache_offset
+                    .checked_add(kv_base_bytes)
+                    .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+                let v_base_off = v_cache_offset
+                    .checked_add(kv_base_bytes)
+                    .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+
+                self.launch_linear_batch_m4_with_q8_1(
+                    cortex,
+                    k_proj,
+                    self.scratch.norm,
+                    h_dim,
+                    self.scratch.quant_i8,
+                    self.scratch.quant_i8_stride,
+                    self.scratch.quant_scale,
+                    norm_q8_1,
+                    self.kv_cache_buf,
+                    k_base_off,
+                    gqa_kv_dim,
+                    m_width,
+                    target_layer,
+                )?;
+                self.launch_linear_batch_m4_with_q8_1(
+                    cortex,
+                    v_proj,
+                    self.scratch.norm,
+                    h_dim,
+                    self.scratch.quant_i8,
+                    self.scratch.quant_i8_stride,
+                    self.scratch.quant_scale,
+                    norm_q8_1,
+                    self.kv_cache_buf,
+                    v_base_off,
+                    gqa_kv_dim,
+                    m_width,
+                    target_layer,
+                )?;
+                self.launch_rmsnorm_multihead(
+                    cortex,
+                    self.kv_cache_buf,
+                    k_base_off,
+                    k_norm.data_offset,
+                    self.kv_cache_buf,
+                    k_base_off,
+                    (m_width * num_kv_heads) as u32,
+                    head_dim as u32,
+                    rms_eps,
+                    target_layer,
+                )?;
+
+                for m in 0..m_width {
+                    let k_slot_off = k_base_off + m * gqa_kv_dim * 4;
+                    let cos_off = self.scratch.rope_cos + m * self.scratch.rope_pair_stride;
+                    let sin_off = self.scratch.rope_sin + m * self.scratch.rope_pair_stride;
+                    self.launch_rope_inplace_at(
+                        cortex,
+                        self.kv_cache_buf,
+                        k_slot_off,
+                        cos_off,
+                        sin_off,
+                        num_kv_heads as u32,
+                        head_dim as u32,
+                        rotary_dim as u32,
+                        target_layer,
+                    )?;
+                }
+            }
+            KvQuantMode::RhtInt8 => {
+                self.launch_linear_batch_m4_with_q8_1(
+                    cortex,
+                    k_proj,
+                    self.scratch.norm,
+                    h_dim,
+                    self.scratch.quant_i8,
+                    self.scratch.quant_i8_stride,
+                    self.scratch.quant_scale,
+                    norm_q8_1,
+                    self.scratch_buf,
+                    self.scratch.kv_tmp_k,
+                    gqa_kv_dim,
+                    m_width,
+                    target_layer,
+                )?;
+                self.launch_linear_batch_m4_with_q8_1(
+                    cortex,
+                    v_proj,
+                    self.scratch.norm,
+                    h_dim,
+                    self.scratch.quant_i8,
+                    self.scratch.quant_i8_stride,
+                    self.scratch.quant_scale,
+                    norm_q8_1,
+                    self.scratch_buf,
+                    self.scratch.kv_tmp_v,
+                    gqa_kv_dim,
+                    m_width,
+                    target_layer,
+                )?;
+                self.launch_rmsnorm_multihead(
+                    cortex,
+                    self.scratch_buf,
+                    self.scratch.kv_tmp_k,
+                    k_norm.data_offset,
+                    self.scratch_buf,
+                    self.scratch.kv_tmp_k,
+                    (m_width * num_kv_heads) as u32,
+                    head_dim as u32,
+                    rms_eps,
+                    target_layer,
+                )?;
+
+                let k_fb_off =
+                    self.scratch.rht_k_fallback + gqa_layer_idx * self.scratch.rht_fallback_layer_stride;
+                let v_fb_off =
+                    self.scratch.rht_v_fallback + gqa_layer_idx * self.scratch.rht_fallback_layer_stride;
+
+                for m in 0..m_width {
+                    let k_tmp_off = self.scratch.kv_tmp_k + m * gqa_kv_dim * 4;
+                    let v_tmp_off = self.scratch.kv_tmp_v + m * gqa_kv_dim * 4;
+                    let cos_off = self.scratch.rope_cos + m * self.scratch.rope_pair_stride;
+                    let sin_off = self.scratch.rope_sin + m * self.scratch.rope_pair_stride;
+                    self.launch_rope_inplace_at(
+                        cortex,
+                        self.scratch_buf,
+                        k_tmp_off,
+                        cos_off,
+                        sin_off,
+                        num_kv_heads as u32,
+                        head_dim as u32,
+                        rotary_dim as u32,
+                        target_layer,
+                    )?;
+                    launch_rht_kv_write_planar_i8_f32(
+                        cortex,
+                        self.scratch_buf,
+                        k_tmp_off,
+                        self.kv_cache_buf,
+                        k_cache_offset,
+                        self.kv_cache_buf,
+                        k_scales_offset,
+                        self.scratch_buf,
+                        k_fb_off,
+                        base_pos + m,
+                        num_kv_heads,
+                        head_dim,
+                        RHT_RUNTIME_FALLBACK_SLOTS,
+                        target_layer,
+                    )?;
+                    launch_rht_kv_write_planar_i8_f32(
+                        cortex,
+                        self.scratch_buf,
+                        v_tmp_off,
+                        self.kv_cache_buf,
+                        v_cache_offset,
+                        self.kv_cache_buf,
+                        v_scales_offset,
+                        self.scratch_buf,
+                        v_fb_off,
+                        base_pos + m,
+                        num_kv_heads,
+                        head_dim,
+                        RHT_RUNTIME_FALLBACK_SLOTS,
+                        target_layer,
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Execute `1L MTP` `residual_linear_shared` pre-FC norms + shared-branch `fc_hidden` +

@@ -8,17 +8,19 @@
 //!   `Gemma`, `Mistral`) with unload-before-load `0 B` VRAM leak live cross-family hot-swap.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use daehan_contract::{ChatTemplateKind, KvQuantMode, ModelArchSpec, TurnTimingsReport};
 use daehan_core::{
     format_multiturn_chatml_messages, parse_structured_tool_calls_with_policy,
     split_thinking_and_content, BackendCapabilities, BackendChatMessage, BackendChatRole,
     BackendError, BackendFinishReason, BackendInferRequest, BackendInferResponse, BackendKind,
-    BackendToolDef, ExtendedSamplingParams, InferenceBackendPort, ModelDescriptor, RgbImage,
-    StreamTokenChunk, ToolChoicePolicy, MIN_VRAM_HEADROOM_PCT,
+    BackendToolDef, ExtendedSamplingParams, InferenceBackendPort, ModelDescriptor, ReclaimDecision,
+    RgbImage, StreamTokenChunk, ToolChoicePolicy, MIN_VRAM_HEADROOM_PCT,
 };
+use daehan_slab::ple_store::with_scoped_ple_budget_cap_mib;
 
 fn sanitize_backend_internal_err(raw: String) -> String {
     let low = raw.to_ascii_lowercase();
@@ -40,7 +42,9 @@ fn sanitize_backend_internal_err(raw: String) -> String {
 }
 
 use crate::composable_engine::{ComposableV3Telemetry, UnifiedComposableEngine};
-use crate::inference::{HeterogeneousInferenceEngine, PromptTurnOptions};
+use crate::inference::{
+    read_host_meminfo_mib, BackgroundReclaimReport, HeterogeneousInferenceEngine, PromptTurnOptions,
+};
 
 /// Air-gapped local backend mode for `daehand` (`Clause 19`: `daehand` is strictly local compute
 /// + Unix/SHM IPC with zero TCP/HTTP networking; external/cloud/companion HTTP routing lives in `daehanctl`).
@@ -185,10 +189,28 @@ pub struct NativeDaehanBackend {
     prefer_sim: bool,
     max_seq_len: usize,
     vram_headroom_pct: f64,
+    ple_cache_mib: Option<f64>,
     kv_quant_mode: RwLock<KvQuantMode>,
     last_turn_timings: RwLock<TurnTimingsReport>,
     last_kv_free_pct: RwLock<f32>,
+    boot_instant: Instant,
+    active_turns: AtomicUsize,
+    turn_epoch: AtomicU64,
+    last_activity_mono_ms: AtomicU64,
+    idle_reclaim_events: AtomicU64,
     inner: Mutex<Option<UnifiedComposableEngine>>,
+}
+
+struct ActiveTurnActivityGuard<'a> {
+    backend: &'a NativeDaehanBackend,
+}
+
+impl Drop for ActiveTurnActivityGuard<'_> {
+    fn drop(&mut self) {
+        self.backend.record_activity_now();
+        self.backend.turn_epoch.fetch_add(1, Ordering::AcqRel);
+        self.backend.active_turns.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl NativeDaehanBackend {
@@ -201,6 +223,7 @@ impl NativeDaehanBackend {
     ) -> Self {
         let id = model_id.into();
         let headroom = engine.vram_headroom_pct();
+        let ple_cap = engine.ple_cache_mib_cap();
         let unified = UnifiedComposableEngine::from_heterogeneous(
             id.clone(),
             PathBuf::new(),
@@ -216,9 +239,15 @@ impl NativeDaehanBackend {
             prefer_sim: false,
             max_seq_len: max_context_tokens as usize,
             vram_headroom_pct: headroom,
+            ple_cache_mib: ple_cap,
             kv_quant_mode: RwLock::new(KvQuantMode::RhtInt8),
             last_turn_timings: RwLock::new(TurnTimingsReport::default()),
             last_kv_free_pct: RwLock::new(100.0),
+            boot_instant: Instant::now(),
+            active_turns: AtomicUsize::new(0),
+            turn_epoch: AtomicU64::new(1),
+            last_activity_mono_ms: AtomicU64::new(0),
+            idle_reclaim_events: AtomicU64::new(0),
             inner: Mutex::new(Some(unified)),
         }
     }
@@ -253,6 +282,31 @@ impl NativeDaehanBackend {
         vram_headroom_pct: f64,
         kv_quant_mode: KvQuantMode,
     ) -> Result<Self, String> {
+        Self::load_with_runtime_options(
+            model_dir,
+            prefer_sim,
+            max_seq_len,
+            vram_headroom_pct,
+            kv_quant_mode,
+            None,
+        )
+    }
+
+    /// Load with explicit VRAM headroom floor, [`KvQuantMode`], and optional `--ple-cache-mib` cap.
+    pub fn load_with_runtime_options(
+        model_dir: &Path,
+        prefer_sim: bool,
+        max_seq_len: usize,
+        vram_headroom_pct: f64,
+        kv_quant_mode: KvQuantMode,
+        ple_cache_mib: Option<f64>,
+    ) -> Result<Self, String> {
+        if let Some(cap) = ple_cache_mib {
+            if !cap.is_finite() || cap < 0.0 {
+                return Err(format!("invalid ple_cache_mib '{cap}': must be finite and >= 0"));
+            }
+        }
+        let _ple_cap_guard = ple_cache_mib.map(|c| with_scoped_ple_budget_cap_mib(Some(c)));
         let unified = UnifiedComposableEngine::load_with_headroom_and_kv_quant(
             model_dir,
             prefer_sim,
@@ -271,11 +325,130 @@ impl NativeDaehanBackend {
             prefer_sim,
             max_seq_len,
             vram_headroom_pct,
+            ple_cache_mib,
             kv_quant_mode: RwLock::new(active_kv),
             last_turn_timings: RwLock::new(TurnTimingsReport::default()),
             last_kv_free_pct: RwLock::new(100.0),
+            boot_instant: Instant::now(),
+            active_turns: AtomicUsize::new(0),
+            turn_epoch: AtomicU64::new(1),
+            last_activity_mono_ms: AtomicU64::new(0),
+            idle_reclaim_events: AtomicU64::new(0),
             inner: Mutex::new(Some(unified)),
         })
+    }
+
+    #[inline]
+    fn record_activity_now(&self) {
+        let ms = self
+            .boot_instant
+            .elapsed()
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+        self.last_activity_mono_ms.store(ms, Ordering::Release);
+    }
+
+    /// Configured optional `--ple-cache-mib` ceiling on `DHPLE001` host RAM cache.
+    #[must_use]
+    pub const fn ple_cache_mib(&self) -> Option<f64> {
+        self.ple_cache_mib
+    }
+
+    /// Currently allocated `DHPLE001` host RAM cache bytes (`0` when unloaded or non-PLE model).
+    #[must_use]
+    pub fn ple_cache_allocated_bytes(&self) -> usize {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.as_ref()
+                    .and_then(UnifiedComposableEngine::as_heterogeneous)
+                    .map(HeterogeneousInferenceEngine::ple_cache_allocated_bytes)
+            })
+            .unwrap_or(0)
+    }
+
+    /// Number of currently executing inference turns on this backend (`0` when idle).
+    #[must_use]
+    pub fn active_turns(&self) -> usize {
+        self.active_turns.load(Ordering::Acquire)
+    }
+
+    /// Monotonic completed-turn / load activity epoch (used by `--idle-reclaim-secs` to fire at
+    /// most once per idle window).
+    #[must_use]
+    pub fn turn_epoch(&self) -> u64 {
+        self.turn_epoch.load(Ordering::Acquire)
+    }
+
+    /// Elapsed wall-clock duration since the last completed turn or model load.
+    #[must_use]
+    pub fn elapsed_since_last_activity(&self) -> Duration {
+        let now_ms = self
+            .boot_instant
+            .elapsed()
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+        let last_ms = self.last_activity_mono_ms.load(Ordering::Acquire);
+        Duration::from_millis(now_ms.saturating_sub(last_ms))
+    }
+
+    /// Cumulative idle background slab-reclaim events executed on this backend.
+    #[must_use]
+    pub fn idle_reclaim_events(&self) -> u64 {
+        self.idle_reclaim_events.load(Ordering::Acquire)
+    }
+
+    /// Record one completed idle background reclaim cycle and return the updated count.
+    pub fn record_idle_reclaim_event(&self) -> u64 {
+        self.idle_reclaim_events.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Immediately reclaim dynamic VRAM VQ chunks, cold `DHSLAB02` mmap page cache (`MADV_DONTNEED`),
+    /// prefix cache, and `DHPLE001` RAM cache (`POST /v1/reclaim`).
+    pub fn reclaim_memory(&self) -> Result<BackgroundReclaimReport, BackendError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| BackendError::BackendUnavailable("native engine lock poisoned".to_owned()))?;
+        match guard.as_mut() {
+            Some(eng) => eng
+                .reclaim_memory_now()
+                .map_err(|e| BackendError::InferenceFailed(sanitize_backend_internal_err(e))),
+            None => Ok(BackgroundReclaimReport {
+                triggered: false,
+                reason: "unloaded",
+                mem_available_mib: read_host_meminfo_mib().1,
+                ..BackgroundReclaimReport::default()
+            }),
+        }
+    }
+
+    /// Lightweight idle page-cache drop: reclaims cold `DHSLAB02` file-backed mmap pages via
+    /// `MADV_DONTNEED` (`RssFile` `~4.3 GiB -> ~0`) without evicting warm GPU VQ chunks, prefix
+    /// snapshots, or bounded `DHPLE001` RAM slots.
+    pub fn reclaim_cold_slab_pages(&self) -> Result<BackgroundReclaimReport, BackendError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| BackendError::BackendUnavailable("native engine lock poisoned".to_owned()))?;
+        let dec = ReclaimDecision {
+            release_vram_chunks: false,
+            madvise_slab_dontneed: true,
+            ple_target_mib: None,
+            reason: "idle_slab_reclaim",
+        };
+        match guard.as_mut() {
+            Some(eng) => eng
+                .apply_background_reclaim(&dec)
+                .map_err(|e| BackendError::InferenceFailed(sanitize_backend_internal_err(e))),
+            None => Ok(BackgroundReclaimReport {
+                triggered: false,
+                reason: "unloaded",
+                mem_available_mib: read_host_meminfo_mib().1,
+                ..BackgroundReclaimReport::default()
+            }),
+        }
     }
 
     /// Active KV cache quantization mode (`rht_int8` or `f32`; non-blocking read).
@@ -442,6 +615,10 @@ impl NativeDaehanBackend {
             return Err(BackendError::ModelNotFound(req.model_id.clone()));
         }
 
+        self.active_turns.fetch_add(1, Ordering::AcqRel);
+        self.record_activity_now();
+        let _turn_guard = ActiveTurnActivityGuard { backend: self };
+
         let mut guard = self
             .inner
             .lock()
@@ -460,6 +637,9 @@ impl NativeDaehanBackend {
                     )
                 })?;
             let desired_kv = self.kv_quant_mode();
+            let _ple_cap_guard = self
+                .ple_cache_mib
+                .map(|c| with_scoped_ple_budget_cap_mib(Some(c)));
             let unified = UnifiedComposableEngine::load_with_headroom_and_kv_quant(
                 &reload_dir,
                 self.prefer_sim,
@@ -653,6 +833,9 @@ impl InferenceBackendPort for NativeDaehanBackend {
             .inner
             .lock()
             .map_err(|_| BackendError::BackendUnavailable("native engine lock poisoned".to_owned()))?;
+        let _ple_cap_guard = self
+            .ple_cache_mib
+            .map(|c| with_scoped_ple_budget_cap_mib(Some(c)));
         let path = PathBuf::from(trimmed);
         let new_desc = if let Some(eng) = guard.as_mut() {
             // Unload-before-load hot-swap enforcing 0 B midpoint VRAM leak!
@@ -698,6 +881,8 @@ impl InferenceBackendPort for NativeDaehanBackend {
         if let Ok(mut ldir) = self.last_model_dir.write() {
             *ldir = Some(path);
         }
+        self.record_activity_now();
+        self.turn_epoch.fetch_add(1, Ordering::AcqRel);
         self.is_loaded.store(true, Ordering::Release);
         Ok(new_desc)
     }

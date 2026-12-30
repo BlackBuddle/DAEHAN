@@ -21,7 +21,8 @@
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use daehan_contract::{
@@ -63,11 +64,12 @@ use daehan_cortex_gpu::{
 };
 use daehan_gate::{parse_safe_exec_request, ActionPacket, ActionTier, TaintTag};
 use daehan_slab::{
-    is_cold_expert_q4_ffn_slice, ColdExpertWorkerPool, ColdI8ExpertMmapStore, EpochSlabStore,
-    EpochSleepBankStore, LoadedSleepGeneration, LoadedSuperSlabGeneration, PleDirectStore,
-    SimdLutBackend, SleepBankAbFile, SleepGenerationSlot, Vq165LutDispatcher,
-    DEFAULT_MTP_HOT_FILENAME, DEFAULT_MTP_SLAB_FILENAME, DEFAULT_PLE_FILENAME,
-    DEFAULT_SLEEP_BANK_FILENAME,
+    is_cold_expert_q4_ffn_slice,
+    ple_store::with_scoped_ple_budget_cap_mib,
+    ColdExpertWorkerPool, ColdI8ExpertMmapStore, EpochSlabStore, EpochSleepBankStore,
+    LoadedSleepGeneration, LoadedSuperSlabGeneration, PleDirectStore, SimdLutBackend,
+    SleepBankAbFile, SleepGenerationSlot, Vq165LutDispatcher, DEFAULT_MTP_HOT_FILENAME,
+    DEFAULT_MTP_SLAB_FILENAME, DEFAULT_PLE_FILENAME, DEFAULT_SLEEP_BANK_FILENAME,
 };
 
 use crate::hippocampus::{
@@ -836,6 +838,245 @@ fn masked_logits_argmax_stats_f32(logits: &[f32], valid_mask: &[bool]) -> (u32, 
     (best_idx, top1, norm_ent)
 }
 
+static ACTIVE_PLE_OVERLAP_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of live persistent Layer-0 [`PleOverlapWorker`] background threads across the process
+/// (`0` expected after all [`HeterogeneousInferenceEngine`] instances drop or unload).
+#[must_use]
+pub fn active_ple_overlap_worker_count() -> usize {
+    ACTIVE_PLE_OVERLAP_WORKERS.load(Ordering::Acquire)
+}
+
+#[derive(Clone, Copy)]
+struct PleBatchJob {
+    job_gen: u64,
+    m_width: usize,
+    tokens: [u32; MAX_BATCH_M],
+    eos: u32,
+    p1: u32,
+    p2: u32,
+    seg_pos: usize,
+}
+
+struct PleOverlapShared {
+    shutdown: bool,
+    pending_job: Option<PleBatchJob>,
+    completed_gen: u64,
+    last_result: Result<(u64, u64), String>,
+    out_emb_batch: Box<[[f32; PLE_TOTAL_HEADS * PLE_HEAD_DIM]; MAX_BATCH_M]>,
+    store: Option<PleDirectStore>,
+}
+
+struct PleWorkerAliveGuard;
+
+impl Drop for PleWorkerAliveGuard {
+    fn drop(&mut self) {
+        ACTIVE_PLE_OVERLAP_WORKERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Persistent zero-spawn Layer-0 PLE lookup worker (`0` `unsafe`, `0` per-step OS thread syscalls,
+/// `0 B` hot-loop heap allocation, cleanly joined on `Drop`).
+struct PleOverlapWorker {
+    shared: Arc<(Mutex<PleOverlapShared>, Condvar)>,
+    next_gen: u64,
+    join_handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PleOverlapWorker {
+    fn spawn(store: PleDirectStore) -> Result<Self, String> {
+        let shared = Arc::new((
+            Mutex::new(PleOverlapShared {
+                shutdown: false,
+                pending_job: None,
+                completed_gen: 0,
+                last_result: Ok((0, 0)),
+                out_emb_batch: Box::new([[0.0f32; PLE_TOTAL_HEADS * PLE_HEAD_DIM]; MAX_BATCH_M]),
+                store: Some(store),
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = Arc::clone(&shared);
+        ACTIVE_PLE_OVERLAP_WORKERS.fetch_add(1, Ordering::AcqRel);
+        let handle = match std::thread::Builder::new()
+            .name("daehan-ple-l0".to_owned())
+            .spawn(move || {
+                let _alive = PleWorkerAliveGuard;
+                let mut local_emb =
+                    Box::new([[0.0f32; PLE_TOTAL_HEADS * PLE_HEAD_DIM]; MAX_BATCH_M]);
+                let (lock, cvar) = &*worker_shared;
+                let mut guard = match lock.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                loop {
+                    if guard.shutdown {
+                        break;
+                    }
+                    let Some(job) = guard.pending_job.take() else {
+                        guard = match cvar.wait(guard) {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        continue;
+                    };
+                    let mut store_opt = guard.store.take();
+                    drop(guard);
+
+                    let res = if let Some(ref mut ple_store) = store_opt {
+                        let eos = job.eos;
+                        let mut p1 = job.p1;
+                        let mut p2 = job.p2;
+                        let mut sp = job.seg_pos;
+                        let mut hits = 0u64;
+                        let mut misses = 0u64;
+                        let mut err_opt: Option<String> = None;
+                        for m in 0..job.m_width {
+                            let tok = job.tokens[m];
+                            match ple_store.lookup_token_ple_into(
+                                u64::from(tok),
+                                u64::from(p1),
+                                u64::from(p2),
+                                sp,
+                                &mut local_emb[m],
+                            ) {
+                                Ok(st) => {
+                                    hits = hits.saturating_add(st.cache_hits as u64);
+                                    misses = misses.saturating_add(st.cache_misses as u64);
+                                }
+                                Err(e) => {
+                                    err_opt = Some(format!(
+                                        "PleDirectStore::lookup_token_ple_into failed: {e}"
+                                    ));
+                                    break;
+                                }
+                            }
+                            if tok == eos {
+                                p1 = eos;
+                                p2 = eos;
+                                sp = 0;
+                            } else {
+                                p2 = p1;
+                                p1 = tok;
+                                sp = sp.saturating_add(1);
+                            }
+                        }
+                        match err_opt {
+                            Some(err) => Err(err),
+                            None => Ok((hits, misses)),
+                        }
+                    } else {
+                        Err("PleDirectStore missing from PleOverlapWorker".to_owned())
+                    };
+
+                    guard = match lock.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    guard.store = store_opt;
+                    if res.is_ok() {
+                        guard.out_emb_batch[..job.m_width]
+                            .copy_from_slice(&local_emb[..job.m_width]);
+                    }
+                    guard.last_result = res;
+                    guard.completed_gen = job.job_gen;
+                    cvar.notify_all();
+                }
+            }) {
+            Ok(h) => h,
+            Err(e) => {
+                ACTIVE_PLE_OVERLAP_WORKERS.fetch_sub(1, Ordering::AcqRel);
+                return Err(format!("failed to spawn PleOverlapWorker thread: {e}"));
+            }
+        };
+        Ok(Self {
+            shared,
+            next_gen: 0,
+            join_handle: Some(handle),
+        })
+    }
+
+    #[inline]
+    fn submit_batch(
+        &mut self,
+        m_width: usize,
+        tokens: [u32; MAX_BATCH_M],
+        eos: u32,
+        p1: u32,
+        p2: u32,
+        seg_pos: usize,
+    ) -> Result<u64, String> {
+        let mut g = self
+            .shared
+            .0
+            .lock()
+            .map_err(|_| "PleOverlapWorker mutex poisoned".to_owned())?;
+        self.next_gen = self.next_gen.saturating_add(1);
+        let job_gen = self.next_gen;
+        g.pending_job = Some(PleBatchJob {
+            job_gen,
+            m_width,
+            tokens,
+            eos,
+            p1,
+            p2,
+            seg_pos,
+        });
+        self.shared.1.notify_one();
+        Ok(job_gen)
+    }
+
+    #[inline]
+    fn wait_batch(
+        &self,
+        job_gen: u64,
+        m_width: usize,
+        dst_emb: &mut [[f32; PLE_TOTAL_HEADS * PLE_HEAD_DIM]; MAX_BATCH_M],
+    ) -> Result<(u64, u64), String> {
+        let mut g = self
+            .shared
+            .0
+            .lock()
+            .map_err(|_| "PleOverlapWorker mutex poisoned".to_owned())?;
+        while g.completed_gen < job_gen {
+            g = self
+                .shared
+                .1
+                .wait(g)
+                .map_err(|_| "PleOverlapWorker condvar wait poisoned".to_owned())?;
+        }
+        let res = g.last_result.clone();
+        if res.is_ok() {
+            dst_emb[..m_width].copy_from_slice(&g.out_emb_batch[..m_width]);
+        }
+        res
+    }
+
+    #[inline]
+    fn with_store<R>(&self, f: impl FnOnce(&PleDirectStore) -> R) -> Option<R> {
+        let g = self.shared.0.lock().ok()?;
+        g.store.as_ref().map(f)
+    }
+
+    #[inline]
+    fn with_store_mut<R>(&mut self, f: impl FnOnce(&mut PleDirectStore) -> R) -> Option<R> {
+        let mut g = self.shared.0.lock().ok()?;
+        g.store.as_mut().map(f)
+    }
+}
+
+impl Drop for PleOverlapWorker {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.shared.0.lock() {
+            g.shutdown = true;
+            self.shared.1.notify_all();
+        }
+        if let Some(h) = self.join_handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 /// Unified GPU Hot-Cortex + CPU Cold-Cortex heterogeneous autoregressive inference engine.
 pub struct HeterogeneousInferenceEngine {
     tokenizer: TokenizerCodec,
@@ -921,7 +1162,7 @@ pub struct HeterogeneousInferenceEngine {
     promo_candidates: Vec<(usize, u32, u16)>,
     i8_promo_scratch: Vec<u8>,
     // Qwen4 `DHPLE001` (`O_DIRECT` + `<= 2 GiB` RAM cache) & `1L MTP` (`16K` shortlist) state.
-    ple_store: Option<PleDirectStore>,
+    ple_worker: Option<PleOverlapWorker>,
     ple_eos_id: u32,
     ple_prev_tok1: u32,
     ple_prev_tok2: u32,
@@ -934,12 +1175,17 @@ pub struct HeterogeneousInferenceEngine {
     _mtp_slab_store: Option<Arc<EpochSlabStore>>,
     mtp_cold_pool: Option<Arc<ColdExpertWorkerPool>>,
     mtp_enabled: bool,
+    mtp_batched_kv_prefill_enabled: bool,
+    mtp_total_cold_experts: usize,
     mtp_pos: usize,
+    mtp_kv_only_batches: u64,
+    mtp_full_router_batches: u64,
     hybrid_gate: HybridSamMtpGate,
     turn_mtp_draft_steps: u64,
     turn_mtp_proposed_drafts: u64,
     turn_mtp_accepted_drafts: u64,
     mtp_hidden_scratch: Vec<f32>,
+    mtp_hidden_batch_scratch: [Vec<f32>; MAX_BATCH_M],
     mtp_post_norm_scratch: Vec<f32>,
     mtp_cold_q24_scratch: Vec<i64>,
     mtp_act_i8_scratch: Vec<i8>,
@@ -992,6 +1238,7 @@ pub fn read_host_meminfo_mib() -> (f64, f64) {
 
 impl Drop for HeterogeneousInferenceEngine {
     fn drop(&mut self) {
+        let _ = self.ple_worker.take();
         if let Some(mtp) = self.mtp_gpu.as_mut() {
             let _ = mtp.release(&mut *self.cortex);
         }
@@ -1157,6 +1404,23 @@ impl HeterogeneousInferenceEngine {
         prefer_sim: bool,
         max_seq_len: usize,
         vram_headroom_pct: f64,
+    ) -> Result<Self, String> {
+        Self::load_with_headroom_and_ple_cap(
+            model_dir,
+            prefer_sim,
+            max_seq_len,
+            vram_headroom_pct,
+            None,
+        )
+    }
+
+    /// Load model artifacts with custom `--vram-headroom-pct` and optional `--ple-cache-mib` cap.
+    pub fn load_with_headroom_and_ple_cap(
+        model_dir: &Path,
+        prefer_sim: bool,
+        max_seq_len: usize,
+        vram_headroom_pct: f64,
+        ple_cache_mib: Option<f64>,
     ) -> Result<Self, String> {
         if max_seq_len == 0 {
             return Err("max_seq_len must be >= 1".to_owned());
@@ -1431,7 +1695,8 @@ impl HeterogeneousInferenceEngine {
         // before sizing trunk elastic cache & `DHPLE001` RAM cache so MTP VRAM is accounted cleanly.
         let mtp_hot_path = model_dir.join(DEFAULT_MTP_HOT_FILENAME);
         let mtp_slab_path = model_dir.join(DEFAULT_MTP_SLAB_FILENAME);
-        let (mtp_gpu, mtp_slab_store, mtp_cold_pool, mtp_slab_q4_quant) = if gpu.is_hc4()
+        let (mtp_gpu, mtp_slab_store, mtp_cold_pool, mtp_slab_q4_quant, mtp_total_cold_experts) = if gpu
+            .is_hc4()
             && mtp_hot_path.is_file()
             && mtp_slab_path.is_file()
         {
@@ -1443,6 +1708,10 @@ impl HeterogeneousInferenceEngine {
                         m_warm_budget,
                     )
                     .map_err(|e| format!("invalid MTP DHSLAB02: {e}"))?;
+                    let m_cold_count = m_gen
+                        .layers()
+                        .first()
+                        .map_or(0, |l| l.cold_expert_count as usize);
                     let m_q4_quant = m_gen.detected_q4_quant_kind();
                     let m_store = Arc::new(EpochSlabStore::new(m_gen, 8));
                     let m_pool = Arc::new(
@@ -1456,10 +1725,10 @@ impl HeterogeneousInferenceEngine {
                         .map_err(|e| format!("MTP ColdExpertWorkerPool failed: {e}"))?,
                     );
                     // Give MTP 1 elastic 64 MiB chunk (filled on-demand via empty-slot admission
-                    // during prefill/draft) if VRAM headroom allows.
+                    // during prefill/draft) when MTP has cold experts and VRAM headroom allows.
                     let free_after_mtp_mib =
                         cortex.query_free_vram_bytes() as f64 / (1024.0 * 1024.0);
-                    if free_after_mtp_mib > vram_floor_mib + 128.0 {
+                    if m_cold_count > 0 && free_after_mtp_mib > vram_floor_mib + 128.0 {
                         if let Some(mq) = m_q4_quant {
                             let _ = m_gpu.init_elastic_q4_expert_cache(
                                 &mut *cortex,
@@ -1477,12 +1746,12 @@ impl HeterogeneousInferenceEngine {
                             );
                         }
                     }
-                    (Some(m_gpu), Some(m_store), Some(m_pool), m_q4_quant)
+                    (Some(m_gpu), Some(m_store), Some(m_pool), m_q4_quant, m_cold_count)
                 }
-                Err(_) => (None, None, None, None),
+                Err(_) => (None, None, None, None, 0),
             }
         } else {
-            (None, None, None, None)
+            (None, None, None, None, 0)
         };
 
         let vram_free_mib = cortex.query_free_vram_bytes() as f64 / (1024.0 * 1024.0);
@@ -1584,10 +1853,15 @@ impl HeterogeneousInferenceEngine {
         // Because `DHSLAB02` is now kernel-reclaimable file-backed (`MAP_SHARED`), `fixed_rss_mib`
         // reflects only anonymous runtime overhead (`1024 MiB`), so `ram_total - fixed_rss - used_other == ram_avail`.
         let ple_path = model_dir.join(DEFAULT_PLE_FILENAME);
-        let (ple_store, ple_eos_id) = if gpu.ple_layer_idx().is_some() && ple_path.is_file() {
+        let (ple_worker, ple_eos_id) = if gpu.ple_layer_idx().is_some() && ple_path.is_file() {
             let (ram_total_mib, ram_avail_mib) = read_host_meminfo_mib();
             let fixed_rss_mib = 1024.0;
             let used_other_mib = (ram_total_mib - ram_avail_mib - fixed_rss_mib).max(0.0);
+            let _scoped_cap = if ple_cache_mib.is_some() {
+                Some(with_scoped_ple_budget_cap_mib(ple_cache_mib))
+            } else {
+                None
+            };
             let store = PleDirectStore::open_read_only(
                 &ple_path,
                 cfg!(target_os = "linux"),
@@ -1598,7 +1872,8 @@ impl HeterogeneousInferenceEngine {
             )
             .map_err(|e| format!("PleDirectStore::open_read_only('{}') failed: {e}", ple_path.display()))?;
             let eos = store.header().eos_token_id;
-            (Some(store), eos)
+            let worker = PleOverlapWorker::spawn(store)?;
+            (Some(worker), eos)
         } else {
             (None, tokenizer.endoftext_id().unwrap_or(248_044))
         };
@@ -1693,7 +1968,7 @@ impl HeterogeneousInferenceEngine {
             valid_vocab_mask,
             promo_candidates: Vec::with_capacity(promo_cap),
             i8_promo_scratch: vec![0u8; i8_packed_bytes],
-            ple_store,
+            ple_worker,
             ple_eos_id,
             ple_prev_tok1: ple_eos_id,
             ple_prev_tok2: ple_eos_id,
@@ -1706,12 +1981,17 @@ impl HeterogeneousInferenceEngine {
             _mtp_slab_store: mtp_slab_store,
             mtp_cold_pool,
             mtp_enabled: mtp_available,
+            mtp_batched_kv_prefill_enabled: true,
+            mtp_total_cold_experts,
             mtp_pos: 0,
+            mtp_kv_only_batches: 0,
+            mtp_full_router_batches: 0,
             hybrid_gate,
             turn_mtp_draft_steps: 0,
             turn_mtp_proposed_drafts: 0,
             turn_mtp_accepted_drafts: 0,
             mtp_hidden_scratch: vec![0.0f32; h_dim],
+            mtp_hidden_batch_scratch: core::array::from_fn(|_| vec![0.0f32; h_dim]),
             mtp_post_norm_scratch: vec![0.0f32; h_dim],
             mtp_cold_q24_scratch: vec![0i64; h_dim],
             mtp_act_i8_scratch: vec![0i8; h_dim],
@@ -1850,8 +2130,13 @@ impl HeterogeneousInferenceEngine {
         self.gpu
             .set_kv_quant_mode(&mut *self.cortex, mode)
             .map_err(|e| format!("HotGpuModelRuntime::set_kv_quant_mode({mode:?}) failed: {e}"))?;
+        if let Some(ref mut mtp) = self.mtp_gpu {
+            mtp.set_kv_quant_mode(&mut *self.cortex, mode)
+                .map_err(|e| format!("MTP set_kv_quant_mode({mode:?}) failed: {e}"))?;
+        }
         self.prefix_cache.clear();
         self.pos = 0;
+        self.mtp_pos = 0;
         self.mrope_next_pos = 0;
         Ok(())
     }
@@ -1903,12 +2188,58 @@ impl HeterogeneousInferenceEngine {
 
     #[must_use]
     pub const fn has_ple(&self) -> bool {
-        self.ple_store.is_some()
+        self.ple_worker.is_some()
     }
 
     #[must_use]
     pub const fn has_mtp(&self) -> bool {
         self.mtp_gpu.is_some()
+    }
+
+    #[must_use]
+    pub const fn mtp_batched_kv_prefill_enabled(&self) -> bool {
+        self.mtp_batched_kv_prefill_enabled
+    }
+
+    /// Enable or disable zero-sync batched `1L MTP` KV prefill (`true` by default; `false` forces
+    /// legacy single-token `M=1` attention+router+DtoH steps for parity verification).
+    pub fn set_mtp_batched_kv_prefill_enabled(&mut self, enabled: bool) {
+        self.mtp_batched_kv_prefill_enabled = enabled;
+    }
+
+    /// Cumulative `(kv_only_zero_sync_batches, full_router_warmfill_batches)` executed by MTP KV advance.
+    #[must_use]
+    pub const fn mtp_prefill_batch_stats(&self) -> (u64, u64) {
+        (self.mtp_kv_only_batches, self.mtp_full_router_batches)
+    }
+
+    /// Lookup a single token's `2048`-dim `DHPLE001` embedding directly through the engine's
+    /// persistent `PleOverlapWorker` store (for exact parity testing).
+    pub fn debug_lookup_ple_token(
+        &mut self,
+        w_curr: u32,
+        w_prev1: u32,
+        w_prev2: u32,
+        pos_in_segment: usize,
+        out_2048: &mut [f32; PLE_TOTAL_HEADS * PLE_HEAD_DIM],
+    ) -> Result<bool, String> {
+        let Some(ref mut worker) = self.ple_worker else {
+            return Ok(false);
+        };
+        match worker.with_store_mut(|ple| {
+            ple.lookup_token_ple_into(
+                u64::from(w_curr),
+                u64::from(w_prev1),
+                u64::from(w_prev2),
+                pos_in_segment,
+                out_2048,
+            )
+            .map_err(|e| format!("PleDirectStore::lookup_token_ple_into failed: {e}"))
+        }) {
+            Some(Ok(_)) => Ok(true),
+            Some(Err(e)) => Err(e),
+            None => Err("PleOverlapWorker store lock unavailable".to_owned()),
+        }
     }
 
     /// Attach or detach an orthogonal PEFT `lm_head` LoRA adapter (`0 B` base weight mutation,
@@ -2044,9 +2375,31 @@ impl HeterogeneousInferenceEngine {
 
     #[must_use]
     pub fn ple_cache_allocated_bytes(&self) -> usize {
-        self.ple_store
+        self.ple_worker
             .as_ref()
-            .map_or(0, PleDirectStore::allocated_cache_bytes)
+            .and_then(|w| w.with_store(PleDirectStore::allocated_cache_bytes))
+            .unwrap_or(0)
+    }
+
+    #[must_use]
+    pub fn ple_cache_mib_cap(&self) -> Option<f64> {
+        self.ple_worker
+            .as_ref()
+            .and_then(|w| w.with_store(PleDirectStore::max_budget_mib_cap))
+            .flatten()
+    }
+
+    /// Set or clear an explicit `--ple-cache-mib` budget cap on the underlying `PleDirectStore`.
+    pub fn set_ple_cache_mib_cap(&mut self, cap_mib: Option<f64>) -> Result<(), String> {
+        if let Some(ref mut worker) = self.ple_worker {
+            if let Some(res) = worker.with_store_mut(|ple| {
+                ple.set_max_budget_mib_cap(cap_mib)
+                    .map_err(|e| format!("PleDirectStore::set_max_budget_mib_cap failed: {e}"))
+            }) {
+                let _ = res?;
+            }
+        }
+        Ok(())
     }
 
     #[must_use]
@@ -2074,9 +2427,168 @@ impl HeterogeneousInferenceEngine {
         }
     }
 
+    /// Advance `mtp.layers.0` KV cache by `1..=MAX_BATCH_M` tokens in a single batched GPU pass:
+    /// - When `!mtp_gpu.header().is_deltanet_layer(0) && !mtp_gpu.vq_cache_has_empty_slot()`, runs
+    ///   `populate_mtp_layer0_kv_only_batch_on_device` with **zero `cuMemcpyDtoH` host stalls**
+    ///   and skips unused `Q_proj` / causal scan / `O_proj` / `post_norm` / `router_gate` / `Top-K`.
+    /// - While `mtp_gpu.vq_cache_has_empty_slot()` is `true` (first ~4 tokens warming the 28-slot
+    ///   MTP VQ cache) or on `DeltaNet` Layer 0, executes the full batched `m_width` attention +
+    ///   router + warm-fill path in 1 DtoH instead of `m_width` serial DtoHs.
+    pub fn advance_mtp_kv_batch(
+        &mut self,
+        next_toks: &[u32],
+        src_ms: &[usize],
+    ) -> Result<(), String> {
+        if next_toks.is_empty() {
+            return Ok(());
+        }
+        if next_toks.len() != src_ms.len() || next_toks.len() > MAX_BATCH_M {
+            return Err(format!(
+                "advance_mtp_kv_batch invalid slice lengths (toks={}, src_ms={})",
+                next_toks.len(),
+                src_ms.len()
+            ));
+        }
+        let Some(mut mtp_gpu) = self.mtp_gpu.take() else {
+            return Ok(());
+        };
+        let res = (|| -> Result<(), String> {
+            let Some(_mtp_pool) = self.mtp_cold_pool.as_ref() else {
+                return Ok(());
+            };
+            let max_seq = mtp_gpu.max_seq_len();
+            if self.mtp_pos >= max_seq {
+                return Ok(());
+            }
+            let batch_m = next_toks.len().min(max_seq - self.mtp_pos);
+            if batch_m == 0 {
+                return Ok(());
+            }
+            self.gpu
+                .copy_hc_streams_rows_to_mtp(&mut mtp_gpu, &mut *self.cortex, &src_ms[..batch_m])
+                .map_err(|e| format!("copy_hc_streams_rows_to_mtp(m={batch_m}) failed: {e}"))?;
+            let mut pos_thws = [[0u32; 3]; MAX_BATCH_M];
+            for m in 0..batch_m {
+                self.gpu
+                    .begin_token_hidden(next_toks[m], &mut self.mtp_hidden_batch_scratch[m])
+                    .map_err(|e| format!("MTP begin_token_hidden(batch m={m}) failed: {e}"))?;
+                let p_m = (self.mtp_pos + m) as u32;
+                pos_thws[m] = [p_m, p_m, p_m];
+            }
+            let embed_refs: [&[f32]; MAX_BATCH_M] = [
+                &self.mtp_hidden_batch_scratch[0],
+                &self.mtp_hidden_batch_scratch[1],
+                &self.mtp_hidden_batch_scratch[2],
+                &self.mtp_hidden_batch_scratch[3],
+            ];
+            mtp_gpu
+                .begin_mtp_draft_batch_on_device(
+                    &mut *self.cortex,
+                    &embed_refs[..batch_m],
+                    &pos_thws[..batch_m],
+                    batch_m,
+                )
+                .map_err(|e| format!("begin_mtp_draft_batch_on_device(m={batch_m}) failed: {e}"))?;
+
+            let mtp_needs_warm_fill = mtp_gpu.vq_cache_has_empty_slot()
+                && self.mtp_total_cold_experts > mtp_gpu.vq_cache_occupied_slots();
+            if !mtp_gpu.header().is_deltanet_layer(0) && !mtp_needs_warm_fill {
+                mtp_gpu
+                    .populate_mtp_layer0_kv_only_batch_on_device(
+                        &mut *self.cortex,
+                        self.mtp_pos,
+                        batch_m,
+                    )
+                    .map_err(|e| {
+                        format!("populate_mtp_layer0_kv_only_batch_on_device(m={batch_m}) failed: {e}")
+                    })?;
+                self.mtp_kv_only_batches = self.mtp_kv_only_batches.saturating_add(1);
+            } else {
+                let experts_per_layer = mtp_gpu.header().experts_per_layer as usize;
+                let active_top_k = (mtp_gpu.header().active_top_k as usize)
+                    .clamp(1, experts_per_layer.min(MAX_ROUTER_TOP_K));
+                let mut topk_ids = [[0u32; MAX_ROUTER_TOP_K]; MAX_BATCH_M];
+                let mut topk_weights = [[0.0f32; MAX_ROUTER_TOP_K]; MAX_BATCH_M];
+                let mut disps = [0.0f32; MAX_BATCH_M];
+                mtp_gpu
+                    .run_layer_attn_and_router_topk_batch_on_device(
+                        &mut *self.cortex,
+                        0,
+                        self.mtp_pos,
+                        batch_m,
+                        active_top_k,
+                        &mut topk_ids,
+                        &mut topk_weights,
+                        &mut disps,
+                    )
+                    .map_err(|e| format!("MTP batched prefill attn+router failed: {e}"))?;
+                if mtp_gpu.header().is_deltanet_layer(0) && batch_m > 1 {
+                    mtp_gpu
+                        .commit_speculative_deltanet_step_on_device(
+                            &mut *self.cortex,
+                            batch_m,
+                            batch_m,
+                        )
+                        .map_err(|e| {
+                            format!("MTP commit_speculative_deltanet_step_on_device failed: {e}")
+                        })?;
+                }
+                if mtp_gpu.vq_cache_has_empty_slot() {
+                    if let Some(m_store) = self._mtp_slab_store.as_ref() {
+                        if let Ok(reader) = m_store.acquire_reader() {
+                            if let Some(gen) = reader.generation() {
+                                'warm: for row_topk in topk_ids.iter().take(batch_m) {
+                                    for &eid in row_topk.iter().take(active_top_k) {
+                                        if !mtp_gpu.vq_cache_has_empty_slot() {
+                                            break 'warm;
+                                        }
+                                        if (eid as usize) < experts_per_layer
+                                            && !mtp_gpu.has_cached_vq_expert(0, eid)
+                                        {
+                                            if let Some((_sub, sl)) = gen.layer_expert_slice(0, eid)
+                                            {
+                                                if is_cold_expert_q4_ffn_slice(sl) {
+                                                    let _ = mtp_gpu.evict_or_upload_q4_expert_global(
+                                                        &mut *self.cortex,
+                                                        0,
+                                                        eid,
+                                                        sl,
+                                                        1,
+                                                        None,
+                                                    );
+                                                } else {
+                                                    let _ = mtp_gpu.evict_or_upload_vq_expert_global(
+                                                        &mut *self.cortex,
+                                                        0,
+                                                        eid,
+                                                        sl,
+                                                        1,
+                                                        None,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                self.mtp_full_router_batches = self.mtp_full_router_batches.saturating_add(1);
+            }
+            self.mtp_pos += batch_m;
+            Ok(())
+        })();
+        self.mtp_gpu = Some(mtp_gpu);
+        res
+    }
+
     /// Advance `mtp.layers.0` KV cache by 1 prompt token (no final collapse / no `lm_head`) so
     /// `1L MTP` starts free-prose decode with exact prompt QSA attention context and warm GPU VQ slots.
     fn advance_mtp_kv_step(&mut self, next_tok: u32, src_m: usize) -> Result<(), String> {
+        if self.mtp_batched_kv_prefill_enabled {
+            return self.advance_mtp_kv_batch(&[next_tok], &[src_m]);
+        }
         let Some(mut mtp_gpu) = self.mtp_gpu.take() else {
             return Ok(());
         };
@@ -2546,10 +3058,14 @@ impl HeterogeneousInferenceEngine {
         }
 
         if let Some(target_mib) = dec.ple_target_mib {
-            if let Some(ple) = self.ple_store.as_mut() {
-                let _ = ple
-                    .resize_to_budget_mib(target_mib)
-                    .map_err(|e| format!("PleDirectStore::resize_to_budget_mib({target_mib}) failed: {e}"))?;
+            if let Some(ref mut worker) = self.ple_worker {
+                if let Some(res) = worker.with_store_mut(|ple| {
+                    ple.resize_to_budget_mib(target_mib).map_err(|e| {
+                        format!("PleDirectStore::resize_to_budget_mib({target_mib}) failed: {e}")
+                    })
+                }) {
+                    let _ = res?;
+                }
                 self.ple_needs_wake_expand = true;
             }
         }
@@ -2558,9 +3074,11 @@ impl HeterogeneousInferenceEngine {
         self.last_vram_free_mib = vram_free_mib;
         self.last_vram_floor_mib = floor_mib;
         let (_, mem_available_mib) = read_host_meminfo_mib();
-        let (ple_slots_after, ple_bytes_after) = self.ple_store.as_ref().map_or((0, 0), |p| {
-            (p.active_cache_slots(), p.allocated_cache_bytes())
-        });
+        let (ple_slots_after, ple_bytes_after) = self
+            .ple_worker
+            .as_ref()
+            .and_then(|w| w.with_store(|p| (p.active_cache_slots(), p.allocated_cache_bytes())))
+            .unwrap_or((0, 0));
         let mtp_vq_chunks_after = self
             .mtp_gpu
             .as_ref()
@@ -2598,7 +3116,7 @@ impl HeterogeneousInferenceEngine {
     /// so `Qwen3.6` and `Qwen4` recover full `90+ tok/s` throughput cleanly (`0` OOM).
     pub fn prepare_for_turn_wake(&mut self) -> Result<(), String> {
         if self.ple_needs_wake_expand {
-            if let Some(ple) = self.ple_store.as_mut() {
+            if let Some(ref mut worker) = self.ple_worker {
                 let (ram_total_mib, ram_avail_mib) = read_host_meminfo_mib();
                 let fixed_rss_mib = 1024.0;
                 let used_other_mib = (ram_total_mib - ram_avail_mib - fixed_rss_mib).max(0.0);
@@ -2607,16 +3125,22 @@ impl HeterogeneousInferenceEngine {
                     fixed_rss_mib,
                     used_other_mib,
                 );
-                let _ = ple.resize_to_budget_mib(dec.budget_mib).map_err(|e| {
-                    format!(
-                        "PleDirectStore wake resize_to_budget_mib({:.1}) failed: {e}",
-                        dec.budget_mib
-                    )
-                })?;
+                if let Some(res) = worker.with_store_mut(|ple| {
+                    ple.resize_to_budget_mib(dec.budget_mib).map_err(|e| {
+                        format!(
+                            "PleDirectStore wake resize_to_budget_mib({:.1}) failed: {e}",
+                            dec.budget_mib
+                        )
+                    })
+                }) {
+                    let _ = res?;
+                }
             }
             self.ple_needs_wake_expand = false;
         }
-        if self.mtp_gpu.as_ref().is_some_and(|m| m.vq_cache_active_chunks() == 0) {
+        if self.mtp_total_cold_experts > 0
+            && self.mtp_gpu.as_ref().is_some_and(|m| m.vq_cache_active_chunks() == 0)
+        {
             let (_, free_mib, floor_mib) = self.query_effective_free_vram_mib();
             if free_mib > floor_mib + 128.0 {
                 if let Some(mtp) = self.mtp_gpu.as_mut() {
@@ -3267,7 +3791,7 @@ impl HeterogeneousInferenceEngine {
             self.turn_phase_timings.steps += 1;
         }
 
-        let overlap_ple_l0 = self.gpu.ple_layer_idx() == Some(1) && self.ple_store.is_some();
+        let overlap_ple_l0 = self.gpu.ple_layer_idx() == Some(1) && self.ple_worker.is_some();
         let ple_tokens_copy = self.ple_batch_tokens;
         let ple_eos_copy = self.ple_eos_id;
         let ple_p1_copy = self.ple_prev_tok1;
@@ -3276,35 +3800,48 @@ impl HeterogeneousInferenceEngine {
 
         for l in 0..num_layers {
             if self.gpu.ple_layer_idx() == Some(l) {
-                if let Some(ple_store) = self.ple_store.as_mut() {
+                if self.ple_worker.is_some() {
                     if !overlap_ple_l0 {
                         let eos = ple_eos_copy;
                         let mut p1 = ple_p1_copy;
                         let mut p2 = ple_p2_copy;
                         let mut sp = ple_sp_copy;
-                        for m in 0..m_width {
-                            let tok = ple_tokens_copy[m];
-                            let st = ple_store
-                                .lookup_token_ple_into(
-                                    u64::from(tok),
-                                    u64::from(p1),
-                                    u64::from(p2),
-                                    sp,
-                                    &mut self.ple_emb_batch[m],
-                                )
-                                .map_err(|e| format!("PleDirectStore::lookup_token_ple_into failed: {e}"))?;
-                            self.ple_hits = self.ple_hits.saturating_add(st.cache_hits as u64);
-                            self.ple_misses = self.ple_misses.saturating_add(st.cache_misses as u64);
-                            if tok == eos {
-                                p1 = eos;
-                                p2 = eos;
-                                sp = 0;
-                            } else {
-                                p2 = p1;
-                                p1 = tok;
-                                sp = sp.saturating_add(1);
+                        let mut hits = 0u64;
+                        let mut misses = 0u64;
+                        let emb_batch = &mut self.ple_emb_batch;
+                        let worker = self.ple_worker.as_mut().expect("checked");
+                        if let Some(res) = worker.with_store_mut(|ple_store| -> Result<(), String> {
+                            for m in 0..m_width {
+                                let tok = ple_tokens_copy[m];
+                                let st = ple_store
+                                    .lookup_token_ple_into(
+                                        u64::from(tok),
+                                        u64::from(p1),
+                                        u64::from(p2),
+                                        sp,
+                                        &mut emb_batch[m],
+                                    )
+                                    .map_err(|e| {
+                                        format!("PleDirectStore::lookup_token_ple_into failed: {e}")
+                                    })?;
+                                hits = hits.saturating_add(st.cache_hits as u64);
+                                misses = misses.saturating_add(st.cache_misses as u64);
+                                if tok == eos {
+                                    p1 = eos;
+                                    p2 = eos;
+                                    sp = 0;
+                                } else {
+                                    p2 = p1;
+                                    p1 = tok;
+                                    sp = sp.saturating_add(1);
+                                }
                             }
+                            Ok(())
+                        }) {
+                            res?;
                         }
+                        self.ple_hits = self.ple_hits.saturating_add(hits);
+                        self.ple_misses = self.ple_misses.saturating_add(misses);
                     }
                     let ple_refs: [&[f32]; MAX_BATCH_M] = [
                         &self.ple_emb_batch[0][..h_dim],
@@ -3326,72 +3863,43 @@ impl HeterogeneousInferenceEngine {
             // 1. Batched attention + residual + post-norm + i8 quant + router + GPU Top-K
             //    (`<= 144 B/tok` compact DtoH; `0` `8 KiB` `post_norm` DtoH on all-GPU layers!).
             //    On Layer 0 of PLE models (`ple_layer_idx == Some(1)`), overlap `DHPLE001`
-            //    `O_DIRECT` + W-TinyLFU lookup concurrently with Layer 0 GPU attention+router!
+            //    `O_DIRECT` + W-TinyLFU lookup concurrently on the persistent `PleOverlapWorker`
+            //    thread (`0` per-step OS thread creation syscalls)!
             if l == 0 && overlap_ple_l0 {
-                let ple_store_ref = self.ple_store.as_mut().expect("overlap_ple_l0 checked");
-                let ple_emb_ref = &mut self.ple_emb_batch;
-                let gpu_ref = &mut self.gpu;
-                let cortex_ref = &mut *self.cortex;
-                let pos_cur = self.pos;
-                let topk_ids_ref = &mut self.topk_ids_batch;
-                let topk_w_ref = &mut self.topk_weights_batch;
-                let disps_ref = &mut self.dispersions_batch;
-                let (ple_res, attn_res) = std::thread::scope(|s| {
-                    let ple_handle = s.spawn(move || -> Result<(u64, u64), String> {
-                        let eos = ple_eos_copy;
-                        let mut p1 = ple_p1_copy;
-                        let mut p2 = ple_p2_copy;
-                        let mut sp = ple_sp_copy;
-                        let mut hits = 0u64;
-                        let mut misses = 0u64;
-                        for m in 0..m_width {
-                            let tok = ple_tokens_copy[m];
-                            let st = ple_store_ref
-                                .lookup_token_ple_into(
-                                    u64::from(tok),
-                                    u64::from(p1),
-                                    u64::from(p2),
-                                    sp,
-                                    &mut ple_emb_ref[m],
-                                )
-                                .map_err(|e| {
-                                    format!("PleDirectStore::lookup_token_ple_into failed: {e}")
-                                })?;
-                            hits = hits.saturating_add(st.cache_hits as u64);
-                            misses = misses.saturating_add(st.cache_misses as u64);
-                            if tok == eos {
-                                p1 = eos;
-                                p2 = eos;
-                                sp = 0;
-                            } else {
-                                p2 = p1;
-                                p1 = tok;
-                                sp = sp.saturating_add(1);
-                            }
-                        }
-                        Ok((hits, misses))
-                    });
-                    let attn_r = gpu_ref
-                        .run_layer_attn_and_router_topk_batch_on_device(
-                            cortex_ref,
-                            l,
-                            pos_cur,
-                            m_width,
-                            active_top_k,
-                            topk_ids_ref,
-                            topk_w_ref,
-                            disps_ref,
+                let job_gen = self
+                    .ple_worker
+                    .as_mut()
+                    .expect("overlap_ple_l0 checked")
+                    .submit_batch(
+                        m_width,
+                        ple_tokens_copy,
+                        ple_eos_copy,
+                        ple_p1_copy,
+                        ple_p2_copy,
+                        ple_sp_copy,
+                    )?;
+                let attn_res = self
+                    .gpu
+                    .run_layer_attn_and_router_topk_batch_on_device(
+                        &mut *self.cortex,
+                        l,
+                        self.pos,
+                        m_width,
+                        active_top_k,
+                        &mut self.topk_ids_batch,
+                        &mut self.topk_weights_batch,
+                        &mut self.dispersions_batch,
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "run_layer_attn_and_router_topk_batch_on_device(l={l}, m={m_width}) failed: {e}"
                         )
-                        .map_err(|e| {
-                            format!(
-                                "run_layer_attn_and_router_topk_batch_on_device(l={l}, m={m_width}) failed: {e}"
-                            )
-                        });
-                    let ple_r = ple_handle
-                        .join()
-                        .unwrap_or_else(|_| Err("PLE overlap worker panicked".to_owned()));
-                    (ple_r, attn_r)
-                });
+                    });
+                let ple_res = self
+                    .ple_worker
+                    .as_ref()
+                    .expect("overlap_ple_l0 checked")
+                    .wait_batch(job_gen, m_width, &mut self.ple_emb_batch);
                 let (h_add, m_add) = ple_res?;
                 self.ple_hits = self.ple_hits.saturating_add(h_add);
                 self.ple_misses = self.ple_misses.saturating_add(m_add);
@@ -4279,9 +4787,18 @@ impl HeterogeneousInferenceEngine {
                         })?;
                 }
                 if self.mtp_enabled && self.mtp_gpu.is_some() {
-                    for m in 0..batch_len {
-                        if idx + m + 1 < tokens.len() {
-                            self.advance_mtp_kv_step(tokens[idx + m + 1], m)?;
+                    let avail_next = tokens.len().saturating_sub(idx + 1).min(batch_len);
+                    if avail_next > 0 {
+                        if self.mtp_batched_kv_prefill_enabled {
+                            let src_ms: [usize; MAX_BATCH_M] = [0, 1, 2, 3];
+                            self.advance_mtp_kv_batch(
+                                &tokens[idx + 1..idx + 1 + avail_next],
+                                &src_ms[..avail_next],
+                            )?;
+                        } else {
+                            for m in 0..avail_next {
+                                self.advance_mtp_kv_step(tokens[idx + m + 1], m)?;
+                            }
                         }
                     }
                 }
@@ -5116,8 +5633,19 @@ impl HeterogeneousInferenceEngine {
                                 }
                             } else {
                                 if self.mtp_enabled && self.mtp_gpu.is_some() {
-                                    for m in 0..accepted_tau.saturating_sub(1) {
-                                        self.advance_mtp_kv_step(draft_buf[m], m)?;
+                                    let n_adv = accepted_tau.saturating_sub(1);
+                                    if n_adv > 0 {
+                                        if self.mtp_batched_kv_prefill_enabled {
+                                            let src_ms: [usize; MAX_BATCH_M] = [0, 1, 2, 3];
+                                            self.advance_mtp_kv_batch(
+                                                &draft_buf[..n_adv],
+                                                &src_ms[..n_adv],
+                                            )?;
+                                        } else {
+                                            for m in 0..n_adv {
+                                                self.advance_mtp_kv_step(draft_buf[m], m)?;
+                                            }
+                                        }
                                     }
                                 }
                                 match m_width {
@@ -5507,8 +6035,19 @@ impl HeterogeneousInferenceEngine {
                                 next_step_top_k = final_next_top_k;
 
                                 if self.mtp_enabled && self.mtp_gpu.is_some() {
-                                    for m in 0..accepted_tau.saturating_sub(1) {
-                                        self.advance_mtp_kv_step(draft_buf[m], m)?;
+                                    let n_adv = accepted_tau.saturating_sub(1);
+                                    if n_adv > 0 {
+                                        if self.mtp_batched_kv_prefill_enabled {
+                                            let src_ms: [usize; MAX_BATCH_M] = [0, 1, 2, 3];
+                                            self.advance_mtp_kv_batch(
+                                                &draft_buf[..n_adv],
+                                                &src_ms[..n_adv],
+                                            )?;
+                                        } else {
+                                            for m in 0..n_adv {
+                                                self.advance_mtp_kv_step(draft_buf[m], m)?;
+                                            }
+                                        }
                                     }
                                 }
                                 let prop_drafts = m_width - 1;
@@ -5790,9 +6329,16 @@ impl HeterogeneousInferenceEngine {
                     })?;
             }
             if self.mtp_enabled && self.mtp_gpu.is_some() {
-                for m in 0..batch_len {
-                    if idx + m + 1 < total_patches {
-                        self.advance_mtp_kv_step(safe_image_pad_id, m)?;
+                let avail_next = total_patches.saturating_sub(idx + 1).min(batch_len);
+                if avail_next > 0 {
+                    if self.mtp_batched_kv_prefill_enabled {
+                        let next_toks = [safe_image_pad_id; MAX_BATCH_M];
+                        let src_ms: [usize; MAX_BATCH_M] = [0, 1, 2, 3];
+                        self.advance_mtp_kv_batch(&next_toks[..avail_next], &src_ms[..avail_next])?;
+                    } else {
+                        for m in 0..avail_next {
+                            self.advance_mtp_kv_step(safe_image_pad_id, m)?;
+                        }
                     }
                 }
             }

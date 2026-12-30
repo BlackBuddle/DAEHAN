@@ -126,7 +126,7 @@ fn print_usage() {
            daehanctl convert-checkpoint [--safetensors-dir <DIR> | --emit-fixture-4l <DIR>] --out-dir <DIR> [--hot-ratio <FLOAT>] [--weight-quant iq4_xs|q4_k|i8] [--trunk-quant iq4_xs|q4_k|i8|mixed_q4k]\n  \
            daehanctl convert-vision [--safetensors-dir <DIR> | --emit-fixture-vis <DIR>] --out-dir <DIR>\n  \
            daehanctl import --input <HF_DIR> --output <OUT_DIR> [--hot-ratio <FLOAT>] [--ple-quant nf4|i8] [--weight-quant iq4_xs|q4_k|i8] [--trunk-quant iq4_xs|q4_k|i8|mixed_q4k] [--emit-fixture-dense-llama <DIR> | --emit-fixture-dense-gemma <DIR> | --emit-fixture-qwen4 <DIR>]\n  \
-           daehanctl serve-openai [--bind 127.0.0.1:8088] [--model-dir <DIR> | --ipc-ring <PATH> | --backend openai --openai-endpoint <URL> --openai-model <NAME>] [--gate-sock <PATH>] [--hmac-key-file <PATH>] [--sim] [--max-seq-len <N>] [--max-requests <N>] [--kv-quant rht_int8|f32] [--queue-timeout <SECS>]\n  \
+           daehanctl serve-openai [--bind 127.0.0.1:8088] [--model-dir <DIR> | --ipc-ring <PATH> | --backend openai --openai-endpoint <URL> --openai-model <NAME>] [--gate-sock <PATH>] [--hmac-key-file <PATH>] [--sim] [--max-seq-len <N>] [--max-requests <N>] [--kv-quant rht_int8|f32] [--queue-timeout <SECS>] [--ple-cache-mib <MIB>] [--idle-reclaim-secs <SECS>]\n  \
            daehanctl mcp-serve [--bridge-url http://127.0.0.1:8080]\n  \
            daehanctl connect <antigravity|claude-code|codex|all> [--dry-run | --apply] [--endpoint http://127.0.0.1:8080] [--model qwen4-35b-a3b] [--daehanctl-bin <PATH>] [--ssh-host <HOST>] [--home-dir <DIR>]\n  \
            daehanctl infer [--model-dir <DIR> | --ipc-ring <PATH>] --prompt \"<TEXT>\" [--image <PATH>] [--use-sensory-ring] [--max-tokens <N>] [--temp <FLOAT>] [--sim] [--tainted] [--json-out <FILE>]\n  \
@@ -2866,126 +2866,7 @@ fn cmd_import(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_serve_openai(args: &[String]) -> Result<(), String> {
-    let mut cfg = openai_server::OpenAiServerConfig::default();
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--bind" => {
-                i += 1;
-                cfg.bind_addr = args
-                    .get(i)
-                    .ok_or("--bind requires HOST:PORT")?
-                    .clone();
-            }
-            "--model-dir" => {
-                i += 1;
-                cfg.model_dir = Some(PathBuf::from(
-                    args.get(i).ok_or("--model-dir requires a directory path")?,
-                ));
-            }
-            "--ipc-ring" => {
-                i += 1;
-                cfg.ipc_ring_path = Some(PathBuf::from(
-                    args.get(i).ok_or("--ipc-ring requires a file path")?,
-                ));
-            }
-            "--sensory-ring" => {
-                i += 1;
-                cfg.sensory_ring_path = Some(PathBuf::from(
-                    args.get(i).ok_or("--sensory-ring requires a file path")?,
-                ));
-            }
-            "--backend" => {
-                i += 1;
-                let v = args.get(i).ok_or("--backend requires 'native' or 'openai'")?;
-                cfg.backend_mode = openai_server::OpenAiServerBackendMode::parse_str(v)?;
-            }
-            "--openai-endpoint" => {
-                i += 1;
-                cfg.openai_endpoint = Some(
-                    args.get(i)
-                        .ok_or("--openai-endpoint requires an http:// URL")?
-                        .clone(),
-                );
-            }
-            "--openai-model" => {
-                i += 1;
-                cfg.openai_model = Some(
-                    args.get(i)
-                        .ok_or("--openai-model requires a model name")?
-                        .clone(),
-                );
-            }
-            "--openai-api-key-env" => {
-                i += 1;
-                cfg.openai_api_key_env = args
-                    .get(i)
-                    .ok_or("--openai-api-key-env requires an env var name")?
-                    .clone();
-            }
-            "--sim" => {
-                cfg.prefer_sim = true;
-            }
-            "--max-seq-len" => {
-                i += 1;
-                let v = args.get(i).ok_or("--max-seq-len requires an integer")?;
-                cfg.max_seq_len = v
-                    .parse::<usize>()
-                    .map_err(|e| format!("invalid --max-seq-len '{v}': {e}"))?;
-            }
-            "--max-requests" => {
-                i += 1;
-                let v = args.get(i).ok_or("--max-requests requires an integer")?;
-                cfg.max_requests = Some(
-                    v.parse::<u64>()
-                        .map_err(|e| format!("invalid --max-requests '{v}': {e}"))?,
-                );
-            }
-            "--gate-sock" => {
-                i += 1;
-                cfg.gate_agent_sock = Some(PathBuf::from(
-                    args.get(i).ok_or("--gate-sock requires a socket path")?,
-                ));
-            }
-            "--hmac-key-file" => {
-                i += 1;
-                cfg.hmac_key_file = Some(PathBuf::from(
-                    args.get(i).ok_or("--hmac-key-file requires a key file path")?,
-                ));
-            }
-            "--route-mode" => {
-                i += 1;
-                let v = args.get(i).ok_or("--route-mode requires a CascadeRouteMode")?;
-                cfg.cascade_policy.default_mode = daehan_contract::CascadeRouteMode::parse_str(v)
-                    .ok_or_else(|| format!("invalid --route-mode '{v}'"))?;
-            }
-            "--workspace-root" => {
-                i += 1;
-                cfg.workspace_root = Some(PathBuf::from(
-                    args.get(i).ok_or("--workspace-root requires a directory path")?,
-                ));
-            }
-            "--kv-quant" => {
-                i += 1;
-                let v = args
-                    .get(i)
-                    .ok_or("--kv-quant requires 'rht_int8' or 'f32'")?;
-                cfg.kv_quant_mode = daehan_contract::KvQuantMode::parse_str(v)?;
-            }
-            "--queue-timeout" => {
-                i += 1;
-                let v = args
-                    .get(i)
-                    .ok_or("--queue-timeout requires a u64 seconds value")?;
-                cfg.queue_timeout_secs = v
-                    .parse::<u64>()
-                    .map_err(|e| format!("invalid --queue-timeout '{v}': {e}"))?;
-            }
-            other => return Err(format!("unknown serve-openai option '{other}'")),
-        }
-        i += 1;
-    }
-
+    let cfg = openai_server::parse_serve_openai_args(args)?;
     let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (addr, served) = openai_server::run_openai_server(&cfg, shutdown)?;
     println!("daehanctl serve-openai clean shutdown (addr={addr}, requests_served={served})");

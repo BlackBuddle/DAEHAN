@@ -39,7 +39,9 @@ use daehanctl::apps::vlm::{
     parse_qwen_vl_grounding_boxes, parse_qwen_vl_grounding_points, smart_resize_grid, PixelBbox,
     PixelPoint, DEFAULT_VLM_MIN_PIXELS, VIT_GRID_FACTOR,
 };
-use daehanctl::openai_server::{handle_http_connection_v36, IpcRingOpenAiBackend};
+use daehanctl::openai_server::{
+    handle_http_connection_v36, parse_serve_openai_args, run_openai_server, IpcRingOpenAiBackend,
+};
 use daehanctl::openai_wire::GatewayAdmissionControl;
 use daehanctl::providers::CascadeRouter;
 
@@ -474,4 +476,300 @@ fn v36_anthropic_and_responses_multimodal_parsers_enforce_vision_and_tool_choice
     assert!(parse_openai_responses_request_v36(&resp_body, "def", false, None).is_err());
     let bad_resp_remote = r#"{"input":[{"role":"user","content":[{"type":"input_image","image_url":"https://example.com/a.png"}]}]}"#;
     assert!(parse_openai_responses_request_v36(bad_resp_remote, "def", true, None).is_err());
+}
+
+#[test]
+fn v36_serve_openai_reclaim_endpoint_idle_reclaim_secs_and_ple_cache_mib_multimodal_e2e() {
+    use daehan_contract::{
+        compute_hot_tensor_payload_crc32c, HotTensorDescriptor, HotTensorDtype, HotTensorRole,
+        HotTensorRoleExt, HotWeightsHeader, ModelTopologySpec, PleQuantKind, HOT_LAYER_GLOBAL,
+        HOT_TENSOR_DESCRIPTOR_SIZE, HOT_WEIGHTS_HEADER_SIZE, PLE_HEAD_DIM, PLE_TOTAL_HEADS,
+    };
+    use daehan_core::build_ple_layer_multipliers;
+    use daehan_slab::{
+        convert_safetensors_vision_to_daehan, emit_deterministic_vision_fixture,
+        serialize_dhslab02_with_topology, write_dhple001_file, LayerSuperSlabBuildEntry,
+        DEFAULT_MTP_HOT_FILENAME, DEFAULT_MTP_SLAB_FILENAME, DEFAULT_PLE_FILENAME,
+    };
+    use daehand::NativeDaehanBackend;
+
+    let root = workspace_tmp_dir("reclaim_ple_cap_e2e");
+    let _guard = TempDirGuard(root.clone());
+    let hf_vis = root.join("hf_vis");
+    let model_dir = root.join("daehan_mm_ple_reclaim");
+    fs::create_dir_all(&hf_vis).unwrap();
+    fs::create_dir_all(&model_dir).unwrap();
+
+    // Build compact HC4 + 4096-row DHPLE001 (~311 KiB uncapped) + 1L MTP + 2L ViT model in .tmp/
+    let (vocab_size, h_dim, i_dim) = (64usize, 64usize, 64usize);
+    let (num_heads, num_kv_heads, head_dim, rotary_dim) = (2usize, 1usize, 32usize, 16usize);
+    let (gqa_attn_dim, gqa_kv_dim) = (num_heads * head_dim, num_kv_heads * head_dim);
+    let (experts_per_layer, hc_count, hc_lowrank) = (4usize, 4usize, 16usize);
+    let hc_flat = hc_count * h_dim;
+    let align64 = |v: usize| (v + 63) & !63;
+    let fill_f32 = |n: usize, seed: usize| -> Vec<u8> {
+        let mut out = Vec::with_capacity(n * 4);
+        let mut st = (seed as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A;
+        for _ in 0..n {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            out.extend_from_slice(
+                &((((st & 0xFFFF) as f32) / 32768.0 - 1.0) * 0.08).to_le_bytes(),
+            );
+        }
+        out
+    };
+    let build_hot = |num_layers: usize, is_mtp: bool, seed_base: usize| -> Vec<u8> {
+        let mut entries = Vec::new();
+        let mut push = |l: u16, b: Option<HotTensorRole>, e: Option<HotTensorRoleExt>, eid: u32, r: usize, c: usize, sd: usize| {
+            entries.push((l, b, e, eid, r, c, fill_f32(r * c, sd)));
+        };
+        if !is_mtp {
+            push(HOT_LAYER_GLOBAL, Some(HotTensorRole::TokenEmbed), None, 0, vocab_size, h_dim, seed_base + 1);
+            push(HOT_LAYER_GLOBAL, Some(HotTensorRole::LmHead), None, 0, vocab_size, h_dim, seed_base + 2);
+        } else {
+            push(HOT_LAYER_GLOBAL, None, Some(HotTensorRoleExt::MtpPreNormEmbed), 0, h_dim, 1, seed_base + 6);
+            push(HOT_LAYER_GLOBAL, None, Some(HotTensorRoleExt::MtpPreNormHidden), 0, hc_flat, 1, seed_base + 7);
+            push(HOT_LAYER_GLOBAL, None, Some(HotTensorRoleExt::MtpFcEmbed), 0, h_dim, h_dim, seed_base + 8);
+            push(HOT_LAYER_GLOBAL, None, Some(HotTensorRoleExt::MtpFcHidden), 0, h_dim, h_dim, seed_base + 9);
+        }
+        push(HOT_LAYER_GLOBAL, None, Some(HotTensorRoleExt::HcFinalNorm), 0, hc_flat, 1, seed_base + 3);
+        push(HOT_LAYER_GLOBAL, None, Some(HotTensorRoleExt::HcFinalMixDown), 0, hc_lowrank, hc_flat, seed_base + 4);
+        push(HOT_LAYER_GLOBAL, None, Some(HotTensorRoleExt::HcFinalMixUp), 0, hc_flat, hc_lowrank, seed_base + 5);
+        for l in 0..num_layers as u16 {
+            let s = seed_base + (l as usize + 1) * 100;
+            for sub in 0..2u32 {
+                let off = (sub as usize) * 4;
+                push(l, None, Some(HotTensorRoleExt::HcNorm), sub, hc_flat, 1, s + off);
+                push(l, None, Some(HotTensorRoleExt::HcMixDown), sub, hc_lowrank, hc_flat, s + off + 1);
+                push(l, None, Some(HotTensorRoleExt::HcMixUp), sub, hc_flat, hc_lowrank, s + off + 2);
+                push(l, None, Some(HotTensorRoleExt::HcBlockInject), sub, hc_count, hc_flat, s + off + 3);
+            }
+            if !is_mtp && l == 1 {
+                push(l, None, Some(HotTensorRoleExt::PleKeyProj), 0, hc_flat, h_dim, s + 8);
+                push(l, None, Some(HotTensorRoleExt::PleValueProj), 0, h_dim, h_dim, s + 9);
+                push(l, None, Some(HotTensorRoleExt::PleConv1d), 0, hc_flat, 4, s + 10);
+                push(l, None, Some(HotTensorRoleExt::PleNormConv), 0, hc_flat, 1, s + 11);
+                push(l, None, Some(HotTensorRoleExt::PleNormKey), 0, hc_flat, 1, s + 12);
+                push(l, None, Some(HotTensorRoleExt::PleNormQuery), 0, hc_flat, 1, s + 13);
+            }
+            push(l, Some(HotTensorRole::GqaQProj), None, 0, gqa_attn_dim, h_dim, s + 14);
+            push(l, Some(HotTensorRole::GqaQGateProj), None, 0, gqa_attn_dim, h_dim, s + 15);
+            push(l, Some(HotTensorRole::GqaKProj), None, 0, gqa_kv_dim, h_dim, s + 16);
+            push(l, Some(HotTensorRole::GqaVProj), None, 0, gqa_kv_dim, h_dim, s + 17);
+            push(l, Some(HotTensorRole::GqaQNorm), None, 0, head_dim, 1, s + 18);
+            push(l, Some(HotTensorRole::GqaKNorm), None, 0, head_dim, 1, s + 19);
+            push(l, Some(HotTensorRole::GqaOProj), None, 0, h_dim, gqa_attn_dim, s + 20);
+            push(l, Some(HotTensorRole::MoeRouterGate), None, 0, experts_per_layer, h_dim, s + 21);
+            for eid in 0..experts_per_layer as u32 {
+                push(l, Some(HotTensorRole::HotExpertGate), None, eid, i_dim, h_dim, s + 30 + eid as usize);
+                push(l, Some(HotTensorRole::HotExpertUp), None, eid, i_dim, h_dim, s + 40 + eid as usize);
+                push(l, Some(HotTensorRole::HotExpertDown), None, eid, h_dim, i_dim, s + 50 + eid as usize);
+            }
+        }
+        let tc = entries.len();
+        let hdr = HotWeightsHeader::new(
+            vocab_size as u32, num_layers as u16, 1, h_dim as u32, i_dim as u32,
+            num_heads as u16, num_kv_heads as u16, head_dim as u16, rotary_dim as u16,
+            1, 2, 16, 4, experts_per_layer as u16, 2, 10_000.0, 1, tc as u32,
+        )
+        .with_abi_version_v3();
+        let mut cursor = align64(HOT_WEIGHTS_HEADER_SIZE + tc * HOT_TENSOR_DESCRIPTOR_SIZE);
+        let mut descs = Vec::with_capacity(tc);
+        let mut spans = Vec::with_capacity(tc);
+        for (l, b, e, eid, r, c, data) in entries {
+            let off = cursor;
+            cursor = align64(cursor + data.len());
+            let crc = compute_hot_tensor_payload_crc32c(&data, &[]);
+            let d = match (b, e) {
+                (Some(role), None) => HotTensorDescriptor::new(l, role, HotTensorDtype::F32, eid, r as u32, c as u32, off as u64, data.len() as u64, 0, 0, crc),
+                (None, Some(role)) => HotTensorDescriptor::new_ext(l, role, HotTensorDtype::F32, eid, r as u32, c as u32, off as u64, data.len() as u64, 0, 0, crc),
+                _ => unreachable!(),
+            };
+            descs.push(d);
+            spans.push((off, data));
+        }
+        let mut img = vec![0u8; cursor];
+        img[..HOT_WEIGHTS_HEADER_SIZE].copy_from_slice(&hdr.to_le_bytes());
+        for (idx, d) in descs.iter().enumerate() {
+            let o = HOT_WEIGHTS_HEADER_SIZE + idx * HOT_TENSOR_DESCRIPTOR_SIZE;
+            img[o..o + HOT_TENSOR_DESCRIPTOR_SIZE].copy_from_slice(&d.to_le_bytes());
+        }
+        for (off, data) in spans {
+            img[off..off + data.len()].copy_from_slice(&data);
+        }
+        img
+    };
+
+    fs::write(model_dir.join("model.daehan-hot"), build_hot(2, false, 10)).unwrap();
+    fs::write(model_dir.join(DEFAULT_MTP_HOT_FILENAME), build_hot(1, true, 5000)).unwrap();
+    let topo = ModelTopologySpec {
+        hidden_dim: h_dim as u32,
+        intermediate_dim: i_dim as u32,
+        ..ModelTopologySpec::default_for_experts(experts_per_layer as u32)
+    };
+    let trunk_slab = serialize_dhslab02_with_topology(
+        &[LayerSuperSlabBuildEntry::new(false, &[]), LayerSuperSlabBuildEntry::new(false, &[])],
+        experts_per_layer as u32, 0, 0.5, 0, topo,
+    )
+    .unwrap();
+    fs::write(model_dir.join("model.daehan-slab"), trunk_slab.as_slice()).unwrap();
+    let mtp_slab = serialize_dhslab02_with_topology(
+        &[LayerSuperSlabBuildEntry::new(false, &[])],
+        experts_per_layer as u32, 0, 0.5, 0, topo,
+    )
+    .unwrap();
+    fs::write(model_dir.join(DEFAULT_MTP_SLAB_FILENAME), mtp_slab.as_slice()).unwrap();
+
+    // 16 heads * 256 rows = 4096 rows (~311 KiB uncapped NF4_G32 W-TinyLFU cache)
+    let mut head_sizes = [256u64; PLE_TOTAL_HEADS];
+    let mut head_offsets = [0u64; PLE_TOTAL_HEADS];
+    let mut acc = 0u64;
+    for h in 0..PLE_TOTAL_HEADS {
+        head_offsets[h] = acc;
+        head_sizes[h] = 256;
+        acc += 256;
+    }
+    let ple_rows = vec![[0.01f32; PLE_HEAD_DIM]; acc as usize];
+    write_dhple001_file(
+        &model_dir.join(DEFAULT_PLE_FILENAME), PleQuantKind::Nf4G32, 1, 16, 256, 0,
+        vocab_size as u32, build_ple_layer_multipliers(1, 2), head_sizes, head_offsets, &ple_rows,
+    )
+    .unwrap();
+
+    let mut vocab = vec![
+        "\"<|endoftext|>\":0".to_owned(), "\"<|im_start|>\":1".to_owned(),
+        "\"<|im_end|>\":2".to_owned(), "\"<think>\":3".to_owned(),
+        "\"</think>\":4".to_owned(), "\"<|vision_start|>\":5".to_owned(),
+        "\"<|vision_end|>\":6".to_owned(), "\"<|image_pad|>\":7".to_owned(),
+    ];
+    let chars = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .";
+    for (idx, &ch) in chars.iter().take(vocab_size - 8).enumerate() {
+        vocab.push(format!("\"{}\":{}", ch as char, idx + 8));
+    }
+    let tok_json = format!(
+        "{{\"added_tokens\":[{{\"id\":0,\"content\":\"<|endoftext|>\",\"special\":true}},{{\"id\":1,\"content\":\"<|im_start|>\",\"special\":true}},{{\"id\":2,\"content\":\"<|im_end|>\",\"special\":true}},{{\"id\":3,\"content\":\"<think>\",\"special\":true}},{{\"id\":4,\"content\":\"</think>\",\"special\":true}},{{\"id\":5,\"content\":\"<|vision_start|>\",\"special\":true}},{{\"id\":6,\"content\":\"<|vision_end|>\",\"special\":true}},{{\"id\":7,\"content\":\"<|image_pad|>\",\"special\":true}}],\"model\":{{\"vocab\":{{{}}},\"merges\":[]}}}}",
+        vocab.join(",")
+    );
+    fs::write(model_dir.join("tokenizer.json"), tok_json).unwrap();
+    emit_deterministic_vision_fixture(&hf_vis, 2, h_dim).unwrap();
+    convert_safetensors_vision_to_daehan(&hf_vis, &model_dir).unwrap();
+
+    // 1. Direct NativeDaehanBackend verify: uncapped ~311 KiB vs `--ple-cache-mib 0.01` (<= 16 KiB)
+    //    plus lightweight `reclaim_cold_slab_pages()` and full `reclaim_memory()`
+    {
+        let uncapped = NativeDaehanBackend::load_with_runtime_options(
+            &model_dir, true, 512, 12.0, KvQuantMode::RhtInt8, None,
+        )
+        .expect("load uncapped");
+        assert!(uncapped.ple_cache_allocated_bytes() >= 250 * 1024);
+
+        let capped = NativeDaehanBackend::load_with_runtime_options(
+            &model_dir, true, 512, 12.0, KvQuantMode::RhtInt8, Some(0.01),
+        )
+        .expect("load capped");
+        assert_eq!(capped.ple_cache_mib(), Some(0.01));
+        let capped_boot_bytes = capped.ple_cache_allocated_bytes();
+        assert!(
+            capped_boot_bytes > 0 && capped_boot_bytes <= 16 * 1024,
+            "expected capped PLE cache <= 16 KiB, got {capped_boot_bytes} B"
+        );
+        let cold_rep = capped.reclaim_cold_slab_pages().expect("reclaim_cold_slab_pages");
+        assert!(cold_rep.slab_reclaimed);
+        assert_eq!(cold_rep.ple_bytes_after, capped_boot_bytes, "idle slab reclaim keeps warm PLE");
+        let full_rep = capped.reclaim_memory().expect("reclaim_memory");
+        assert!(full_rep.slab_reclaimed);
+        assert_eq!(full_rep.ple_bytes_after, 0);
+    }
+
+    // 2. CLI parser & real `run_openai_server` end-to-end test with `--ple-cache-mib 0.01` and
+    //    `--idle-reclaim-secs 1` + `POST /v1/reclaim` + multimodal turns before and after reclaim!
+    assert!(parse_serve_openai_args(&["--ple-cache-mib".to_owned(), "-1".to_owned()]).is_err());
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind_addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    let cli_args = vec![
+        "--bind".to_owned(),
+        bind_addr.to_string(),
+        "--model-dir".to_owned(),
+        model_dir.to_string_lossy().into_owned(),
+        "--sim".to_owned(),
+        "--max-seq-len".to_owned(),
+        "512".to_owned(),
+        "--ple-cache-mib".to_owned(),
+        "0.01".to_owned(),
+        "--idle-reclaim-secs".to_owned(),
+        "1".to_owned(),
+    ];
+    let cfg = parse_serve_openai_args(&cli_args).expect("parse serve-openai args");
+    assert_eq!(cfg.ple_cache_mib, Some(0.01));
+    assert_eq!(cfg.idle_reclaim_secs, 1);
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let sd_srv = Arc::clone(&shutdown);
+    let srv_thread = thread::spawn(move || run_openai_server(&cfg, sd_srv));
+
+    // Wait for /v1/health ready
+    for _ in 0..100 {
+        if let Ok(mut s) = TcpStream::connect(bind_addr) {
+            let _ = s.write_all(b"GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            let mut r = String::new();
+            let _ = s.read_to_string(&mut r);
+            if r.contains("200 OK") {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let img = RgbImage::deterministic_test_pattern(32, 32, 23);
+    let png_uri = format!("data:image/png;base64,{}", encode_base64(&img.to_png_rgb8_bytes()));
+    let mm_body = format!(
+        r#"{{"model":"default","max_tokens":4,"temperature":0.0,"messages":[{{"role":"user","content":[
+            {{"type":"image_url","image_url":{{"url":"{png_uri}"}}}},
+            {{"type":"text","text":"Check frame."}}
+        ]}}]}}"#
+    );
+
+    // Multimodal turn 1 (before reclaim)
+    let (c1, b1) = http_req(bind_addr, "POST", "/v1/chat/completions", &mm_body);
+    assert_eq!(c1, 200, "mm turn 1 failed: {b1}");
+    let out1 = parse_json(&b1).unwrap()
+        .get("choices").unwrap().as_array().unwrap()[0]
+        .get("message").unwrap().get("content").and_then(JsonValue::as_str).unwrap().to_owned();
+
+    // Explicit `POST /v1/reclaim` -> 200 OK JSON with slab_reclaimed=true & ple_bytes_after=0
+    let (cr, br) = http_req(bind_addr, "POST", "/v1/reclaim", "{}");
+    assert_eq!(cr, 200, "POST /v1/reclaim failed: {br}");
+    let rv = parse_json(&br).expect("valid reclaim JSON");
+    assert_eq!(rv.get("status").and_then(JsonValue::as_str), Some("ok"));
+    assert_eq!(rv.get("reclaimed"), Some(&JsonValue::Bool(true)));
+    assert_eq!(rv.get("slab_reclaimed"), Some(&JsonValue::Bool(true)));
+    assert!(rv.get("vq_chunks_freed").and_then(JsonValue::as_u64).is_some());
+    assert_eq!(rv.get("ple_bytes_after").and_then(JsonValue::as_u64), Some(0));
+
+    // Multimodal turn 2 (immediately after POST /v1/reclaim -> wake re-expands capped PLE & matches!)
+    let (c2, b2) = http_req(bind_addr, "POST", "/v1/chat/completions", &mm_body);
+    assert_eq!(c2, 200, "mm turn 2 after reclaim failed: {b2}");
+    let out2 = parse_json(&b2).unwrap()
+        .get("choices").unwrap().as_array().unwrap()[0]
+        .get("message").unwrap().get("content").and_then(JsonValue::as_str).unwrap().to_owned();
+    assert_eq!(out1, out2, "deterministic multimodal output must be invariant across /v1/reclaim");
+
+    // Wait > 1.0s idle so `--idle-reclaim-secs 1` background thread reclaims cold DHSLAB02 pages,
+    // then run Multimodal turn 3 to verify post-idle-reclaim multimodal inference!
+    thread::sleep(Duration::from_millis(1200));
+    let (c3, b3) = http_req(bind_addr, "POST", "/v1/chat/completions", &mm_body);
+    assert_eq!(c3, 200, "mm turn 3 after idle auto-reclaim failed: {b3}");
+    let out3 = parse_json(&b3).unwrap()
+        .get("choices").unwrap().as_array().unwrap()[0]
+        .get("message").unwrap().get("content").and_then(JsonValue::as_str).unwrap().to_owned();
+    assert_eq!(out1, out3, "deterministic multimodal output must be invariant across idle reclaim");
+
+    let (cs, _) = http_req(bind_addr, "POST", "/v1/shutdown", "{}");
+    assert_eq!(cs, 200);
+    let (_addr, served) = srv_thread.join().expect("join server").expect("server clean exit");
+    assert!(served >= 4);
 }

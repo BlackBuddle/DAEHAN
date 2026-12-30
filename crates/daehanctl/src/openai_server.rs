@@ -114,6 +114,10 @@ pub struct OpenAiServerConfig {
     pub kv_quant_mode: KvQuantMode,
     /// Maximum concurrent active inference slots guarded by the FIFO admission queue.
     pub max_infer_slots: u32,
+    /// Optional explicit ceiling (`MiB`) on `DHPLE001` host RAM cache (`--ple-cache-mib <MIB>`).
+    pub ple_cache_mib: Option<f64>,
+    /// Idle background cold-slab page-cache auto-reclaim threshold in seconds (`0` = disabled).
+    pub idle_reclaim_secs: u64,
 }
 
 impl Default for OpenAiServerConfig {
@@ -137,8 +141,155 @@ impl Default for OpenAiServerConfig {
             queue_timeout_secs: DEFAULT_QUEUE_TIMEOUT_SECS,
             kv_quant_mode: KvQuantMode::RhtInt8,
             max_infer_slots: 1,
+            ple_cache_mib: None,
+            idle_reclaim_secs: 0,
         }
     }
+}
+
+/// Parse `daehanctl serve-openai` CLI arguments into [`OpenAiServerConfig`].
+pub fn parse_serve_openai_args(args: &[String]) -> Result<OpenAiServerConfig, String> {
+    let mut cfg = OpenAiServerConfig::default();
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--bind" => {
+                i += 1;
+                cfg.bind_addr = args.get(i).ok_or("--bind requires HOST:PORT")?.clone();
+            }
+            "--model-dir" => {
+                i += 1;
+                cfg.model_dir = Some(PathBuf::from(
+                    args.get(i).ok_or("--model-dir requires a directory path")?,
+                ));
+            }
+            "--ipc-ring" => {
+                i += 1;
+                cfg.ipc_ring_path = Some(PathBuf::from(
+                    args.get(i).ok_or("--ipc-ring requires a file path")?,
+                ));
+            }
+            "--sensory-ring" => {
+                i += 1;
+                cfg.sensory_ring_path = Some(PathBuf::from(
+                    args.get(i).ok_or("--sensory-ring requires a file path")?,
+                ));
+            }
+            "--backend" => {
+                i += 1;
+                let v = args.get(i).ok_or("--backend requires 'native' or 'openai'")?;
+                cfg.backend_mode = OpenAiServerBackendMode::parse_str(v)?;
+            }
+            "--openai-endpoint" => {
+                i += 1;
+                cfg.openai_endpoint = Some(
+                    args.get(i)
+                        .ok_or("--openai-endpoint requires an http:// URL")?
+                        .clone(),
+                );
+            }
+            "--openai-model" => {
+                i += 1;
+                cfg.openai_model = Some(
+                    args.get(i)
+                        .ok_or("--openai-model requires a model name")?
+                        .clone(),
+                );
+            }
+            "--openai-api-key-env" => {
+                i += 1;
+                cfg.openai_api_key_env = args
+                    .get(i)
+                    .ok_or("--openai-api-key-env requires an env var name")?
+                    .clone();
+            }
+            "--sim" => {
+                cfg.prefer_sim = true;
+            }
+            "--max-seq-len" => {
+                i += 1;
+                let v = args.get(i).ok_or("--max-seq-len requires an integer")?;
+                cfg.max_seq_len = v
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --max-seq-len '{v}': {e}"))?;
+            }
+            "--max-requests" => {
+                i += 1;
+                let v = args.get(i).ok_or("--max-requests requires an integer")?;
+                cfg.max_requests = Some(
+                    v.parse::<u64>()
+                        .map_err(|e| format!("invalid --max-requests '{v}': {e}"))?,
+                );
+            }
+            "--gate-sock" => {
+                i += 1;
+                cfg.gate_agent_sock = Some(PathBuf::from(
+                    args.get(i).ok_or("--gate-sock requires a socket path")?,
+                ));
+            }
+            "--hmac-key-file" => {
+                i += 1;
+                cfg.hmac_key_file = Some(PathBuf::from(
+                    args.get(i).ok_or("--hmac-key-file requires a key file path")?,
+                ));
+            }
+            "--route-mode" => {
+                i += 1;
+                let v = args.get(i).ok_or("--route-mode requires a CascadeRouteMode")?;
+                cfg.cascade_policy.default_mode = daehan_contract::CascadeRouteMode::parse_str(v)
+                    .ok_or_else(|| format!("invalid --route-mode '{v}'"))?;
+            }
+            "--workspace-root" => {
+                i += 1;
+                cfg.workspace_root = Some(PathBuf::from(
+                    args.get(i).ok_or("--workspace-root requires a directory path")?,
+                ));
+            }
+            "--kv-quant" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--kv-quant requires 'rht_int8' or 'f32'")?;
+                cfg.kv_quant_mode = KvQuantMode::parse_str(v)?;
+            }
+            "--queue-timeout" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--queue-timeout requires a u64 seconds value")?;
+                cfg.queue_timeout_secs = v
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --queue-timeout '{v}': {e}"))?;
+            }
+            "--ple-cache-mib" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--ple-cache-mib requires a non-negative MiB value")?;
+                let parsed = v
+                    .parse::<f64>()
+                    .map_err(|e| format!("invalid --ple-cache-mib '{v}': {e}"))?;
+                if !parsed.is_finite() || parsed < 0.0 {
+                    return Err(format!(
+                        "invalid --ple-cache-mib '{v}': must be finite and >= 0"
+                    ));
+                }
+                cfg.ple_cache_mib = Some(parsed);
+            }
+            "--idle-reclaim-secs" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--idle-reclaim-secs requires a u64 seconds value")?;
+                cfg.idle_reclaim_secs = v
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --idle-reclaim-secs '{v}': {e}"))?;
+            }
+            other => return Err(format!("unknown serve-openai option '{other}'")),
+        }
+        i += 1;
+    }
+    Ok(cfg)
 }
 
 /// Enforce `U3-5` zero-escape `ExternalUntrusted` tool-call confinement inside `daehan-gated`:
@@ -596,6 +747,40 @@ impl InferenceBackendPort for IpcRingOpenAiBackend {
     }
 }
 
+impl IpcRingOpenAiBackend {
+    /// Forward `ReclaimMemoryNow` over the shared IPC ring to resident `daehand`.
+    pub fn reclaim_memory_json(&self) -> Result<String, BackendError> {
+        let pkt = IpcControlPacket {
+            op: IpcControlOp::ReclaimMemoryNow,
+            request_id: self.req_seq.fetch_add(1, Ordering::Relaxed),
+            max_new_tokens: 0,
+            temperature_milli: 0,
+            tainted: false,
+            use_sensory_ring: false,
+            prompt_utf8: String::new(),
+            image_path_utf8: String::new(),
+        };
+        let (resp, _) =
+            send_control_over_shared_ipc(&self.ipc_ring_path, &pkt, Duration::from_secs(30))
+                .map_err(BackendError::BackendUnavailable)?;
+        if resp.text_utf8.starts_with("ERROR:") {
+            return Err(BackendError::InferenceFailed(resp.text_utf8));
+        }
+        if let Ok(v) = parse_json(&resp.text_utf8) {
+            let before = v.get("vq_chunks_before").and_then(JsonValue::as_u64).unwrap_or(0);
+            let after = v.get("vq_chunks_after").and_then(JsonValue::as_u64).unwrap_or(0);
+            let freed = before.saturating_sub(after);
+            if v.get("vq_chunks_freed").is_none() && resp.text_utf8.ends_with('}') {
+                let mut s = resp.text_utf8;
+                s.pop();
+                s.push_str(&format!(",\"vq_chunks_freed\":{freed}}}"));
+                return Ok(s);
+            }
+        }
+        Ok(resp.text_utf8)
+    }
+}
+
 fn build_backend_with_native(
     cfg: &OpenAiServerConfig,
 ) -> Result<
@@ -626,12 +811,13 @@ fn build_backend_with_native(
     }
 
     if let Some(ref model_dir) = cfg.model_dir {
-        let backend = Arc::new(NativeDaehanBackend::load_with_options(
+        let backend = Arc::new(NativeDaehanBackend::load_with_runtime_options(
             model_dir,
             cfg.prefer_sim,
             cfg.max_seq_len,
             daehan_core::MIN_VRAM_HEADROOM_PCT,
             cfg.kv_quant_mode,
+            cfg.ple_cache_mib,
         )?);
         let default_id = backend.model_id();
         let dyn_port: Arc<dyn InferenceBackendPort> = backend.clone();
@@ -1359,6 +1545,57 @@ pub fn handle_http_connection_v36(
             }
             shutdown_flag.store(true, Ordering::Release);
             let _ = write_http_json(&mut stream, 200, "OK", "{\"shutdown\":true}");
+        }
+        ("POST", "/v1/reclaim") | ("POST", "/reclaim") => {
+            // GATE-12: Restrict memory reclamation control endpoint strictly to loopback peers!
+            if !is_loopback_peer {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    "{\"error\":{\"message\":\"/v1/reclaim restricted to loopback peers (127.0.0.1 / ::1)\"}}",
+                );
+                return Ok(());
+            }
+            if let Some(nb) = native_backend {
+                match nb.reclaim_memory() {
+                    Ok(rep) => {
+                        let vq_freed = rep.vq_chunks_before.saturating_sub(rep.vq_chunks_after);
+                        let json = format!(
+                            "{{\"status\":\"ok\",\"reclaimed\":{},\"reason\":{},\"slab_reclaimed\":{},\"vq_chunks_freed\":{},\"vq_chunks_before\":{},\"vq_chunks_after\":{},\"mtp_vq_chunks_after\":{},\"ple_slots_after\":{},\"ple_bytes_after\":{},\"vram_free_mib\":{:.1},\"mem_available_mib\":{:.1}}}",
+                            rep.triggered,
+                            json_escape_str(rep.reason),
+                            rep.slab_reclaimed,
+                            vq_freed,
+                            rep.vq_chunks_before,
+                            rep.vq_chunks_after,
+                            rep.mtp_vq_chunks_after,
+                            rep.ple_slots_after,
+                            rep.ple_bytes_after,
+                            rep.vram_free_mib,
+                            rep.mem_available_mib,
+                        );
+                        let _ = write_http_json(&mut stream, 200, "OK", &json);
+                    }
+                    Err(err) => {
+                        let (_, code, text, json) = map_backend_error_to_wire(&err);
+                        let _ = write_http_json(&mut stream, code, text, &json);
+                    }
+                }
+            } else if let Some(ib) = ipc_backend {
+                match ib.reclaim_memory_json() {
+                    Ok(json) => {
+                        let _ = write_http_json(&mut stream, 200, "OK", &json);
+                    }
+                    Err(err) => {
+                        let (_, code, text, json) = map_backend_error_to_wire(&err);
+                        let _ = write_http_json(&mut stream, code, text, &json);
+                    }
+                }
+            } else {
+                let json = "{\"status\":\"ok\",\"reclaimed\":false,\"reason\":\"backend_has_no_local_slab\",\"slab_reclaimed\":false,\"vq_chunks_freed\":0,\"vq_chunks_before\":0,\"vq_chunks_after\":0,\"mtp_vq_chunks_after\":0,\"ple_slots_after\":0,\"ple_bytes_after\":0}";
+                let _ = write_http_json(&mut stream, 200, "OK", json);
+            }
         }
         ("GET", "/v1/models") => match backend.list_models() {
             Ok(models) => {
@@ -2105,6 +2342,50 @@ pub fn run_openai_server(
         queue_timeout: Duration::from_secs(cfg.queue_timeout_secs),
     });
 
+    let idle_reclaim_stop = Arc::new(AtomicBool::new(false));
+    let idle_reclaim_handle = if cfg.idle_reclaim_secs > 0 && state.native_backend.is_some() {
+        let idle_threshold = Duration::from_secs(cfg.idle_reclaim_secs);
+        let st_bg = Arc::clone(&state);
+        let sd_bg = Arc::clone(&shutdown_flag);
+        let stop_bg = Arc::clone(&idle_reclaim_stop);
+        std::thread::Builder::new()
+            .name("daehan-idle-reclaim".to_owned())
+            .spawn(move || {
+                let mut last_reclaimed_epoch = u64::MAX;
+                while !sd_bg.load(Ordering::Acquire) && !stop_bg.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(50));
+                    if sd_bg.load(Ordering::Acquire) || stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Some(ref nb) = st_bg.native_backend else {
+                        break;
+                    };
+                    if !nb.is_model_loaded() || nb.active_turns() > 0 {
+                        continue;
+                    }
+                    let snap = st_bg.admission.health_snapshot(true);
+                    if snap.draining || snap.free_slots < snap.total_slots || snap.queued_requests > 0
+                    {
+                        continue;
+                    }
+                    let cur_epoch = nb.turn_epoch();
+                    if cur_epoch == last_reclaimed_epoch {
+                        continue;
+                    }
+                    if nb.elapsed_since_last_activity() < idle_threshold {
+                        continue;
+                    }
+                    if nb.reclaim_cold_slab_pages().is_ok() {
+                        let _ = nb.record_idle_reclaim_event();
+                        last_reclaimed_epoch = cur_epoch;
+                    }
+                }
+            })
+            .ok()
+    } else {
+        None
+    };
+
     let mut served = 0u64;
 
     while !shutdown_flag.load(Ordering::Acquire) {
@@ -2175,12 +2456,16 @@ pub fn run_openai_server(
     // Graceful Drain: stop accepting new inference (`ready = false`, `503 capacity_exhausted`)
     // and let all active in-flight prefill/decode turns finish cleanly before exiting.
     // Keep `draining = true` permanently even if shutdown drain times out.
+    idle_reclaim_stop.store(true, Ordering::Release);
     let drain_guard = state.admission.begin_drain_and_wait(Duration::from_secs(5));
     let drain_deadline = Instant::now() + Duration::from_secs(5);
     while state.active_workers.load(Ordering::Acquire) > 0 && Instant::now() < drain_deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
     drain_guard.finish_permanent_shutdown();
+    if let Some(h) = idle_reclaim_handle {
+        let _ = h.join();
+    }
 
     Ok((local_addr, served))
 }

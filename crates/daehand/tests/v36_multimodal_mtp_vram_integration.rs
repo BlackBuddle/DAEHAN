@@ -16,13 +16,14 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use daehan_contract::{
     compute_hot_tensor_payload_crc32c, ChatTemplateKind, HotTensorDescriptor, HotTensorDtype,
     HotTensorRole, HotTensorRoleExt, HotWeightsHeader, IpcControlOp, IpcControlPacket,
-    IpcLargePromptPayload, ModelTopologySpec, PleQuantKind, HOT_LAYER_GLOBAL,
+    IpcLargePromptPayload, KvQuantMode, ModelTopologySpec, PleQuantKind, HOT_LAYER_GLOBAL,
     HOT_TENSOR_DESCRIPTOR_SIZE, HOT_WEIGHTS_HEADER_SIZE, PLE_HEAD_DIM, PLE_TOTAL_HEADS,
 };
 use daehan_core::{
@@ -33,17 +34,21 @@ use daehan_core::{
 use daehan_slab::{
     convert_safetensors_to_daehan, convert_safetensors_vision_to_daehan,
     emit_deterministic_4l_fixture, emit_deterministic_vision_fixture,
-    emit_synthetic_dense_hf_fixture, import_huggingface_model, serialize_dhslab02_with_topology,
-    write_dhple001_file, LayerSuperSlabBuildEntry, UniversalImportOptions,
-    DEFAULT_MTP_HOT_FILENAME, DEFAULT_MTP_SLAB_FILENAME, DEFAULT_PLE_FILENAME,
+    emit_synthetic_dense_hf_fixture, import_huggingface_model, pack_cold_expert_vq_ffn,
+    serialize_dhslab02_with_topology, slab_store::ColdExpertBuildEntry, write_dhple001_file,
+    LayerSuperSlabBuildEntry, PleDirectStore, UniversalImportOptions, DEFAULT_MTP_HOT_FILENAME,
+    DEFAULT_MTP_SLAB_FILENAME, DEFAULT_PLE_FILENAME,
 };
 use daehand::{
     build_tools_system_prompt, derive_multi_sensory_ring_path, format_messages_for_template,
-    resolve_sensory_slot_name, run_resident_daemon, send_control_over_shared_ipc,
-    send_large_prompt_over_shared_ipc, send_large_prompt_stream_over_shared_ipc, ComposableV3Engine,
-    HeterogeneousInferenceEngine, MultiSlotSensoryRing, NativeDaehanBackend, PromptTurnOptions,
-    ResidentDaemonConfig, SensoryRingError,
+    inference::active_ple_overlap_worker_count, resolve_sensory_slot_name, run_resident_daemon,
+    send_control_over_shared_ipc, send_large_prompt_over_shared_ipc,
+    send_large_prompt_stream_over_shared_ipc, ComposableV3Engine, HeterogeneousInferenceEngine,
+    MultiSlotSensoryRing, NativeDaehanBackend, PromptTurnOptions, ResidentDaemonConfig,
+    SensoryRingError,
 };
+
+static PLE_WORKER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -291,6 +296,7 @@ fn build_hc4_ple_mtp_vision_fixture(model_dir: &PathBuf, vis_hf_dir: &PathBuf) {
 
 #[test]
 fn test_cold_to_warm_multimodal_ple_and_1l_mtp_invariant() {
+    let _ple_lock = PLE_WORKER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = ProjectTmpDir::new("mm_ple_mtp_warm");
     let hf_vis = tmp.0.join("hf_vis");
     let model_dir = tmp.0.join("daehan_hc4_ple_mtp_vis");
@@ -723,4 +729,385 @@ fn test_multiturn_chatml_tool_choice_and_text_only_vision_fail_closed() {
         .infer(&bad_req)
         .expect_err("text-only backend must fail closed on image inputs");
     assert!(matches!(err, BackendError::InvalidRequest(_)), "got {err:?}");
+}
+
+#[test]
+fn test_batched_zero_sync_mtp_kv_prefill_parity_and_ple_overlap_worker_clean_drop() {
+    let _ple_lock = PLE_WORKER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(
+        active_ple_overlap_worker_count(),
+        0,
+        "0 PLE overlap worker threads before load"
+    );
+
+    let tmp = ProjectTmpDir::new("mm_batched_mtp_kv_and_ple_worker");
+    let hf_vis = tmp.0.join("hf_vis");
+    let model_dir = tmp.0.join("daehan_hc4_ple_mtp_cold_vis");
+    fs::create_dir_all(&hf_vis).unwrap();
+    fs::create_dir_all(&model_dir).unwrap();
+
+    // Build a 256-dim (`VQ165_BLOCK_WEIGHTS = 256`) HC4 + row-distinct DHPLE001 + 1L MTP
+    // (`2` hot + `2` cold VQ experts) + 2L ViT fixture so `advance_mtp_kv_batch` exercises BOTH
+    // the initial warm-fill router batch AND subsequent zero-DtoH KV-only batches!
+    let (vocab_size, h_dim, i_dim, experts_per_layer) = (64usize, 256usize, 256usize, 4usize);
+    let (num_heads, num_kv_heads, head_dim, rotary_dim) = (4usize, 2usize, 64usize, 32usize);
+    let (gqa_attn_dim, gqa_kv_dim) = (num_heads * head_dim, num_kv_heads * head_dim);
+    let (hc_count, hc_lowrank) = (4usize, 16usize);
+    let hc_flat = hc_count * h_dim;
+    let align64 = |v: usize| (v + 63) & !63;
+    let fill_vec = |n: usize, seed: usize| -> Vec<f32> {
+        let mut out = Vec::with_capacity(n);
+        let mut st = (seed as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A;
+        for _ in 0..n {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            out.push((((st & 0xFFFF) as f32) / 32768.0 - 1.0) * 0.04);
+        }
+        out
+    };
+    let to_bytes = |v: &[f32]| -> Vec<u8> {
+        let mut b = Vec::with_capacity(v.len() * 4);
+        for &x in v {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+        b
+    };
+    let build_hot_256 = |num_layers: usize, is_mtp: bool, hot_eids: u32, seed_base: usize| -> Vec<u8> {
+        let mut entries: Vec<(u16, Option<HotTensorRole>, Option<HotTensorRoleExt>, HotTensorDtype, u32, usize, usize, Vec<u8>, Vec<u8>)> = Vec::new();
+        if !is_mtp {
+            let lm_f32 = fill_vec(vocab_size * h_dim, seed_base + 2);
+            let mut lm_i8 = vec![0u8; vocab_size * h_dim];
+            let mut lm_sc = Vec::with_capacity(vocab_size * 4);
+            for r in 0..vocab_size {
+                let mut row_i8 = vec![0i8; h_dim];
+                let sc = daehan_core::quantize_row_symmetric_i8(&lm_f32[r * h_dim..(r + 1) * h_dim], &mut row_i8);
+                for (j, &q) in row_i8.iter().enumerate() {
+                    lm_i8[r * h_dim + j] = q as u8;
+                }
+                lm_sc.extend_from_slice(&sc.to_le_bytes());
+            }
+            entries.push((
+                HOT_LAYER_GLOBAL,
+                Some(HotTensorRole::LmHead),
+                None,
+                HotTensorDtype::I8RowScale,
+                0,
+                vocab_size,
+                h_dim,
+                lm_i8,
+                lm_sc,
+            ));
+        }
+        let mut push = |l: u16, b: Option<HotTensorRole>, e: Option<HotTensorRoleExt>, eid: u32, r: usize, c: usize, sd: usize| {
+            entries.push((l, b, e, HotTensorDtype::F32, eid, r, c, to_bytes(&fill_vec(r * c, sd)), Vec::new()));
+        };
+        if !is_mtp {
+            push(HOT_LAYER_GLOBAL, Some(HotTensorRole::TokenEmbed), None, 0, vocab_size, h_dim, seed_base + 1);
+        } else {
+            push(HOT_LAYER_GLOBAL, None, Some(HotTensorRoleExt::MtpPreNormEmbed), 0, h_dim, 1, seed_base + 6);
+            push(HOT_LAYER_GLOBAL, None, Some(HotTensorRoleExt::MtpPreNormHidden), 0, hc_flat, 1, seed_base + 7);
+            push(HOT_LAYER_GLOBAL, None, Some(HotTensorRoleExt::MtpFcEmbed), 0, h_dim, h_dim, seed_base + 8);
+            push(HOT_LAYER_GLOBAL, None, Some(HotTensorRoleExt::MtpFcHidden), 0, h_dim, h_dim, seed_base + 9);
+        }
+        push(HOT_LAYER_GLOBAL, None, Some(HotTensorRoleExt::HcFinalNorm), 0, hc_flat, 1, seed_base + 3);
+        push(HOT_LAYER_GLOBAL, None, Some(HotTensorRoleExt::HcFinalMixDown), 0, hc_lowrank, hc_flat, seed_base + 4);
+        push(HOT_LAYER_GLOBAL, None, Some(HotTensorRoleExt::HcFinalMixUp), 0, hc_flat, hc_lowrank, seed_base + 5);
+        for l in 0..num_layers as u16 {
+            let s = seed_base + (l as usize + 1) * 100;
+            for sub in 0..2u32 {
+                let off = (sub as usize) * 4;
+                push(l, None, Some(HotTensorRoleExt::HcNorm), sub, hc_flat, 1, s + off);
+                push(l, None, Some(HotTensorRoleExt::HcMixDown), sub, hc_lowrank, hc_flat, s + off + 1);
+                push(l, None, Some(HotTensorRoleExt::HcMixUp), sub, hc_flat, hc_lowrank, s + off + 2);
+                push(l, None, Some(HotTensorRoleExt::HcBlockInject), sub, hc_count, hc_flat, s + off + 3);
+            }
+            if !is_mtp && l == 1 {
+                push(l, None, Some(HotTensorRoleExt::PleKeyProj), 0, hc_flat, h_dim, s + 8);
+                push(l, None, Some(HotTensorRoleExt::PleValueProj), 0, h_dim, h_dim, s + 9);
+                push(l, None, Some(HotTensorRoleExt::PleConv1d), 0, hc_flat, 4, s + 10);
+                push(l, None, Some(HotTensorRoleExt::PleNormConv), 0, hc_flat, 1, s + 11);
+                push(l, None, Some(HotTensorRoleExt::PleNormKey), 0, hc_flat, 1, s + 12);
+                push(l, None, Some(HotTensorRoleExt::PleNormQuery), 0, hc_flat, 1, s + 13);
+            }
+            push(l, Some(HotTensorRole::GqaQProj), None, 0, gqa_attn_dim, h_dim, s + 14);
+            push(l, Some(HotTensorRole::GqaQGateProj), None, 0, gqa_attn_dim, h_dim, s + 15);
+            push(l, Some(HotTensorRole::GqaKProj), None, 0, gqa_kv_dim, h_dim, s + 16);
+            push(l, Some(HotTensorRole::GqaVProj), None, 0, gqa_kv_dim, h_dim, s + 17);
+            push(l, Some(HotTensorRole::GqaQNorm), None, 0, head_dim, 1, s + 18);
+            push(l, Some(HotTensorRole::GqaKNorm), None, 0, head_dim, 1, s + 19);
+            push(l, Some(HotTensorRole::GqaOProj), None, 0, h_dim, gqa_attn_dim, s + 20);
+            push(l, Some(HotTensorRole::MoeRouterGate), None, 0, experts_per_layer, h_dim, s + 21);
+            for eid in 0..hot_eids {
+                push(l, Some(HotTensorRole::HotExpertGate), None, eid, i_dim, h_dim, s + 30 + eid as usize);
+                push(l, Some(HotTensorRole::HotExpertUp), None, eid, i_dim, h_dim, s + 40 + eid as usize);
+                push(l, Some(HotTensorRole::HotExpertDown), None, eid, h_dim, i_dim, s + 50 + eid as usize);
+            }
+        }
+        let tc = entries.len();
+        let hdr = HotWeightsHeader::new(
+            vocab_size as u32, num_layers as u16, 1, h_dim as u32, i_dim as u32,
+            num_heads as u16, num_kv_heads as u16, head_dim as u16, rotary_dim as u16,
+            1, 2, 16, 4, experts_per_layer as u16, 2, 10_000.0, 1, tc as u32,
+        )
+        .with_abi_version_v3();
+        let mut cursor = align64(HOT_WEIGHTS_HEADER_SIZE + tc * HOT_TENSOR_DESCRIPTOR_SIZE);
+        let mut descs = Vec::with_capacity(tc);
+        let mut spans = Vec::with_capacity(tc);
+        for (l, b, e, dt, eid, r, c, data, scales) in entries {
+            let off = cursor;
+            cursor = align64(cursor + data.len());
+            let (sc_off, sc_len) = if scales.is_empty() {
+                (0u64, 0u64)
+            } else {
+                let so = cursor;
+                cursor = align64(cursor + scales.len());
+                (so as u64, scales.len() as u64)
+            };
+            let crc = compute_hot_tensor_payload_crc32c(&data, &scales);
+            let d = match (b, e) {
+                (Some(role), None) => HotTensorDescriptor::new(l, role, dt, eid, r as u32, c as u32, off as u64, data.len() as u64, sc_off, sc_len, crc),
+                (None, Some(role)) => HotTensorDescriptor::new_ext(l, role, dt, eid, r as u32, c as u32, off as u64, data.len() as u64, sc_off, sc_len, crc),
+                _ => unreachable!(),
+            };
+            descs.push(d);
+            spans.push((off, data));
+            if !scales.is_empty() {
+                spans.push((sc_off as usize, scales));
+            }
+        }
+        let mut img = vec![0u8; cursor];
+        img[..HOT_WEIGHTS_HEADER_SIZE].copy_from_slice(&hdr.to_le_bytes());
+        for (idx, d) in descs.iter().enumerate() {
+            let o = HOT_WEIGHTS_HEADER_SIZE + idx * HOT_TENSOR_DESCRIPTOR_SIZE;
+            img[o..o + HOT_TENSOR_DESCRIPTOR_SIZE].copy_from_slice(&d.to_le_bytes());
+        }
+        for (off, data) in spans {
+            img[off..off + data.len()].copy_from_slice(&data);
+        }
+        img
+    };
+
+    fs::write(model_dir.join("model.daehan-hot"), build_hot_256(2, false, 4, 10)).unwrap();
+    fs::write(model_dir.join(DEFAULT_MTP_HOT_FILENAME), build_hot_256(1, true, 2, 5000)).unwrap();
+    let topo = ModelTopologySpec {
+        hidden_dim: h_dim as u32,
+        intermediate_dim: i_dim as u32,
+        ..ModelTopologySpec::default_for_experts(experts_per_layer as u32)
+    };
+    let trunk_slab = serialize_dhslab02_with_topology(
+        &[LayerSuperSlabBuildEntry::new(false, &[]), LayerSuperSlabBuildEntry::new(false, &[])],
+        experts_per_layer as u32, 0, 0.5, 0, topo,
+    )
+    .unwrap();
+    fs::write(model_dir.join("model.daehan-slab"), trunk_slab.as_slice()).unwrap();
+
+    let mut cold_payloads = Vec::new();
+    for eid in 2..4u32 {
+        let s = 5100usize;
+        let gw = fill_vec(i_dim * h_dim, s + 30 + eid as usize);
+        let uw = fill_vec(i_dim * h_dim, s + 40 + eid as usize);
+        let dw = fill_vec(h_dim * i_dim, s + 50 + eid as usize);
+        let (payload, crc) = pack_cold_expert_vq_ffn(h_dim as u32, i_dim as u32, &gw, &uw, &dw, 2)
+            .expect("pack cold mtp expert");
+        cold_payloads.push((eid, crc, payload));
+    }
+    let cold_entries: Vec<ColdExpertBuildEntry<'_>> = cold_payloads
+        .iter()
+        .map(|(eid, crc, p)| {
+            let mut e = ColdExpertBuildEntry::vq165(*eid, h_dim as u32, i_dim as u32, p);
+            e.codebook_crc32c = *crc;
+            e
+        })
+        .collect();
+    let mtp_slab = serialize_dhslab02_with_topology(
+        &[LayerSuperSlabBuildEntry::new(false, &cold_entries)],
+        experts_per_layer as u32, 0, 0.5, 0, topo,
+    )
+    .expect("serialize mtp cold slab");
+    fs::write(model_dir.join(DEFAULT_MTP_SLAB_FILENAME), mtp_slab.as_slice()).unwrap();
+
+    let mut head_sizes = [16u64; PLE_TOTAL_HEADS];
+    let mut head_offsets = [0u64; PLE_TOTAL_HEADS];
+    let mut acc = 0u64;
+    for h in 0..PLE_TOTAL_HEADS {
+        head_offsets[h] = acc;
+        head_sizes[h] = 16;
+        acc += 16;
+    }
+    let ple_rows: Vec<[f32; PLE_HEAD_DIM]> = (0..acc as usize)
+        .map(|row_idx| {
+            core::array::from_fn(|d| (((row_idx * 31 + d * 7) % 97) as f32 - 48.0) * 0.0025)
+        })
+        .collect();
+    let ple_path = model_dir.join(DEFAULT_PLE_FILENAME);
+    write_dhple001_file(
+        &ple_path, PleQuantKind::Nf4G32, 1, 4, 64, 0,
+        vocab_size as u32, build_ple_layer_multipliers(1, 2), head_sizes, head_offsets, &ple_rows,
+    )
+    .expect("write row-distinct DHPLE001");
+
+    let mut vocab = vec![
+        "\"<|endoftext|>\":0".to_owned(), "\"<|im_start|>\":1".to_owned(),
+        "\"<|im_end|>\":2".to_owned(), "\"<think>\":3".to_owned(),
+        "\"</think>\":4".to_owned(), "\"<|vision_start|>\":5".to_owned(),
+        "\"<|vision_end|>\":6".to_owned(), "\"<|image_pad|>\":7".to_owned(),
+    ];
+    let chars = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .";
+    for (idx, &ch) in chars.iter().take(vocab_size - 8).enumerate() {
+        vocab.push(format!("\"{}\":{}", ch as char, idx + 8));
+    }
+    let tok_json = format!(
+        "{{\"added_tokens\":[{{\"id\":0,\"content\":\"<|endoftext|>\",\"special\":true}},{{\"id\":1,\"content\":\"<|im_start|>\",\"special\":true}},{{\"id\":2,\"content\":\"<|im_end|>\",\"special\":true}},{{\"id\":3,\"content\":\"<think>\",\"special\":true}},{{\"id\":4,\"content\":\"</think>\",\"special\":true}},{{\"id\":5,\"content\":\"<|vision_start|>\",\"special\":true}},{{\"id\":6,\"content\":\"<|vision_end|>\",\"special\":true}},{{\"id\":7,\"content\":\"<|image_pad|>\",\"special\":true}}],\"model\":{{\"vocab\":{{{}}},\"merges\":[]}}}}",
+        vocab.join(",")
+    );
+    fs::write(model_dir.join("tokenizer.json"), tok_json).unwrap();
+    emit_deterministic_vision_fixture(&hf_vis, 2, h_dim).unwrap();
+    convert_safetensors_vision_to_daehan(&hf_vis, &model_dir).unwrap();
+
+    // Verify both KvQuantMode::RhtInt8 and KvQuantMode::F32 produce 100% identical greedy tokens,
+    // first_token_logits, and 1L MTP draft stats between batched zero-sync KV-only prefill and
+    // legacy single-step M=1 MTP prefill across multimodal (text + visual_grid + text) turns!
+    let img_a = RgbImage::deterministic_test_pattern(64, 64, 17);
+    let img_b = RgbImage::deterministic_test_pattern(64, 64, 53);
+    let sys_prompt = "Vision robotics controller.";
+
+    for kv_mode in [KvQuantMode::RhtInt8, KvQuantMode::F32] {
+        let mut eng_batched =
+            HeterogeneousInferenceEngine::load_with_headroom_and_ple_cap(&model_dir, true, 512, 12.0, Some(0.02))
+                .expect("load eng_batched");
+        let mut eng_single =
+            HeterogeneousInferenceEngine::load_with_headroom_and_ple_cap(&model_dir, true, 512, 12.0, Some(0.02))
+                .expect("load eng_single");
+        assert_eq!(
+            active_ple_overlap_worker_count(),
+            2,
+            "exactly 2 persistent PleOverlapWorker threads while 2 engines live"
+        );
+        assert!(
+            eng_batched.ple_cache_allocated_bytes() <= 32 * 1024,
+            "ple_cache_mib cap respected at boot ({} B)",
+            eng_batched.ple_cache_allocated_bytes()
+        );
+
+        eng_batched.set_kv_quant_mode(kv_mode).expect("set kv mode batched");
+        eng_single.set_kv_quant_mode(kv_mode).expect("set kv mode single");
+        eng_single.set_mtp_batched_kv_prefill_enabled(false);
+        assert!(eng_batched.mtp_batched_kv_prefill_enabled());
+        assert!(!eng_single.mtp_batched_kv_prefill_enabled());
+
+        // Check 0-ULP PLE lookup parity through PleOverlapWorker vs direct PleDirectStore
+        let mut ref_ple =
+            PleDirectStore::open_read_only(&ple_path, false, 31_744.0, 1024.0, 0.0, None)
+                .expect("open standalone PleDirectStore");
+        for &(tc, p1, p2, sp) in &[(9u32, 8u32, 1u32, 3usize), (7, 7, 7, 12), (22, 7, 7, 25)] {
+            let mut worker_out = [0.0f32; PLE_TOTAL_HEADS * PLE_HEAD_DIM];
+            let mut direct_out = [0.0f32; PLE_TOTAL_HEADS * PLE_HEAD_DIM];
+            assert!(eng_batched
+                .debug_lookup_ple_token(tc, p1, p2, sp, &mut worker_out)
+                .expect("worker PLE lookup"));
+            ref_ple
+                .lookup_token_ple_into(u64::from(tc), u64::from(p1), u64::from(p2), sp, &mut direct_out)
+                .expect("direct PLE lookup");
+            assert_eq!(worker_out, direct_out, "0-ULP PLE lookup parity mismatch");
+        }
+
+        // Turn 1 (Cold multimodal: text + 16 visual grid tokens + text + 8 greedy decode tokens)
+        let rep_b1 = eng_batched
+            .run_prompt_turn_multimodal(
+                Some(sys_prompt),
+                "Inspect <|image_pad|> frame now.",
+                std::slice::from_ref(&img_a),
+                8,
+                0.0,
+                false,
+                &PromptTurnOptions::default(),
+                None,
+            )
+            .expect("batched mm turn 1");
+        let rep_s1 = eng_single
+            .run_prompt_turn_multimodal(
+                Some(sys_prompt),
+                "Inspect <|image_pad|> frame now.",
+                std::slice::from_ref(&img_a),
+                8,
+                0.0,
+                false,
+                &PromptTurnOptions::default(),
+                None,
+            )
+            .expect("single mm turn 1");
+
+        let (kv_only_batches, warm_router_batches) = eng_batched.mtp_prefill_batch_stats();
+        assert!(
+            warm_router_batches >= 1 && kv_only_batches >= 4,
+            "expected warm-fill transition -> zero-sync KV-only batches, got warm={warm_router_batches}, kv_only={kv_only_batches}"
+        );
+        assert_eq!(eng_single.mtp_prefill_batch_stats(), (0, 0));
+        assert_eq!(rep_b1.vision_tokens_injected, rep_s1.vision_tokens_injected);
+        assert!(rep_b1.vision_tokens_injected >= 8);
+        assert_eq!(
+            rep_b1.first_token_logits, rep_s1.first_token_logits,
+            "first_token_logits parity mismatch ({kv_mode:?})"
+        );
+        assert_eq!(
+            rep_b1.generated_ids, rep_s1.generated_ids,
+            "100% greedy token parity mismatch ({kv_mode:?})"
+        );
+        assert_eq!(
+            eng_batched.turn_mtp_stats(),
+            eng_single.turn_mtp_stats(),
+            "100% 1L MTP draft/accept parity mismatch ({kv_mode:?})"
+        );
+        assert!(
+            eng_batched.turn_mtp_stats().1 > 0,
+            "1L MTP must propose >= 1 draft token during decode ({kv_mode:?})"
+        );
+        assert_eq!(eng_batched.mtp_pos(), eng_single.mtp_pos());
+        assert_eq!(eng_batched.mtp_pos() + 1, eng_batched.seq_pos());
+
+        // Turn 2 (Warm system-prefix hit + different image + text + 8 greedy decode tokens)
+        let rep_b2 = eng_batched
+            .run_prompt_turn_multimodal(
+                Some(sys_prompt),
+                "Track second <|image_pad|> target.",
+                std::slice::from_ref(&img_b),
+                8,
+                0.0,
+                false,
+                &PromptTurnOptions::default(),
+                None,
+            )
+            .expect("batched mm turn 2");
+        let rep_s2 = eng_single
+            .run_prompt_turn_multimodal(
+                Some(sys_prompt),
+                "Track second <|image_pad|> target.",
+                std::slice::from_ref(&img_b),
+                8,
+                0.0,
+                false,
+                &PromptTurnOptions::default(),
+                None,
+            )
+            .expect("single mm turn 2");
+        assert!(rep_b2.prefix_cache_hit_tokens > 0);
+        assert_eq!(rep_b2.prefix_cache_hit_tokens, rep_s2.prefix_cache_hit_tokens);
+        assert_eq!(rep_b2.generated_ids, rep_s2.generated_ids);
+        assert_eq!(eng_batched.turn_mtp_stats(), eng_single.turn_mtp_stats());
+        assert_eq!(eng_batched.mtp_pos() + 1, eng_batched.seq_pos());
+
+        drop(eng_single);
+        assert_eq!(
+            active_ple_overlap_worker_count(),
+            1,
+            "dropping 1 engine must cleanly join its PleOverlapWorker"
+        );
+        drop(eng_batched);
+        assert_eq!(
+            active_ple_overlap_worker_count(),
+            0,
+            "dropping all engines must leave 0 leaked PleOverlapWorker threads"
+        );
+    }
 }

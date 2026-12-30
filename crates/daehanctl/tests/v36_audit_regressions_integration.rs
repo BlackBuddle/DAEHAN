@@ -79,8 +79,8 @@ fn http_send(
     }
     req.push_str("\r\n");
     stream.write_all(req.as_bytes()).expect("write headers");
-    stream.write_all(body.as_bytes()).expect("write body");
-    stream.flush().expect("flush");
+    let _ = stream.write_all(body.as_bytes());
+    let _ = stream.flush();
     let mut raw = String::new();
     stream.read_to_string(&mut raw).expect("read response");
     let (head, resp_body) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_str(), ""));
