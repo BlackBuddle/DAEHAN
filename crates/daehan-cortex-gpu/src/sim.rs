@@ -73,7 +73,9 @@ use crate::hot_kernels::{
 use crate::vision_kernels::{LAYERNORM_F32_ENTRY_SYMBOL, VIT_MHA_STEP_F32_ENTRY_SYMBOL};
 use crate::vision_ptx::{
     vis_gelu_erf_reference_f32, vis_gelu_tanh_reference_f32, VIS_BIAS_ADD_2D_F32_ENTRY_SYMBOL,
+    VIS_DP4A_GEMM_BATCHED_DSCALE_F32_ENTRY_SYMBOL, VIS_F32_GEMM_BATCHED_F32_ENTRY_SYMBOL,
     VIS_GELU_ERF_F32_ENTRY_SYMBOL, VIS_GELU_TANH_F32_ENTRY_SYMBOL,
+    VIS_MHA_BATCHED_F32_ENTRY_SYMBOL, VIS_QKV_SPLIT_ROPE_2D_F32_ENTRY_SYMBOL,
 };
 use crate::port::{
     estimate_ptx_jit_attr, validate_builtin_hot_kernel_contract, validate_dp4a_gemv_contract,
@@ -2984,6 +2986,465 @@ impl SimHotCortex {
         )
     }
 
+    fn execute_sim_vis_qkv_split_rope_2d_f32(
+        &mut self,
+        args: &[KernelArg],
+    ) -> Result<(), CortexError> {
+        let seq_len = match args[6] {
+            KernelArg::U32(v) if v > 0 => v as usize,
+            _ => return Err(CortexError::InvalidKernelLaunchConfig),
+        };
+        let num_heads = match args[7] {
+            KernelArg::U32(v) if v > 0 => v as usize,
+            _ => return Err(CortexError::InvalidKernelLaunchConfig),
+        };
+        let head_dim = match args[8] {
+            KernelArg::U32(v) if v >= 2 && v % 2 == 0 => v as usize,
+            _ => return Err(CortexError::InvalidKernelLaunchConfig),
+        };
+        let half = head_dim / 2;
+        let h_dim = num_heads
+            .checked_mul(head_dim)
+            .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+        let seq_h = seq_len
+            .checked_mul(h_dim)
+            .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+        let qkv_elems = seq_h
+            .checked_mul(3)
+            .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+        let rope_elems = seq_len
+            .checked_mul(half)
+            .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+
+        Self::read_f32_arg_into_parts(
+            &self.config,
+            &self.pinned_htod,
+            &self.pinned_dtoh,
+            &self.device_buffers,
+            args[0],
+            qkv_elems,
+            &mut self.scratch.buf_a,
+        )?;
+        Self::read_f32_arg_into_parts(
+            &self.config,
+            &self.pinned_htod,
+            &self.pinned_dtoh,
+            &self.device_buffers,
+            args[1],
+            rope_elems,
+            &mut self.scratch.buf_b,
+        )?;
+        Self::read_f32_arg_into_parts(
+            &self.config,
+            &self.pinned_htod,
+            &self.pinned_dtoh,
+            &self.device_buffers,
+            args[2],
+            rope_elems,
+            &mut self.scratch.buf_c,
+        )?;
+
+        self.scratch.buf_d.resize(seq_h, 0.0);
+        self.scratch.buf_e.resize(seq_h, 0.0);
+        self.scratch.buf_f.resize(seq_h, 0.0);
+
+        for t in 0..seq_len {
+            let qkv_base = t * 3 * h_dim;
+            let dst_base = t * h_dim;
+            let cs_base = t * half;
+            for h_idx in 0..num_heads {
+                let h_off = h_idx * head_dim;
+                for pair in 0..half {
+                    let cos_v = self.scratch.buf_b[cs_base + pair];
+                    let sin_v = self.scratch.buf_c[cs_base + pair];
+
+                    let q0 = self.scratch.buf_a[qkv_base + h_off + pair];
+                    let q1 = self.scratch.buf_a[qkv_base + h_off + pair + half];
+                    self.scratch.buf_d[dst_base + h_off + pair] = q0 * cos_v - q1 * sin_v;
+                    self.scratch.buf_d[dst_base + h_off + pair + half] = q0 * sin_v + q1 * cos_v;
+
+                    let k0 = self.scratch.buf_a[qkv_base + h_dim + h_off + pair];
+                    let k1 = self.scratch.buf_a[qkv_base + h_dim + h_off + pair + half];
+                    self.scratch.buf_e[dst_base + h_off + pair] = k0 * cos_v - k1 * sin_v;
+                    self.scratch.buf_e[dst_base + h_off + pair + half] = k0 * sin_v + k1 * cos_v;
+
+                    self.scratch.buf_f[dst_base + h_off + pair] =
+                        self.scratch.buf_a[qkv_base + 2 * h_dim + h_off + pair];
+                    self.scratch.buf_f[dst_base + h_off + pair + half] =
+                        self.scratch.buf_a[qkv_base + 2 * h_dim + h_off + pair + half];
+                }
+            }
+        }
+
+        Self::write_f32_arg_parts(
+            &self.config,
+            &mut self.pinned_dtoh,
+            &mut self.device_buffers,
+            args[3],
+            &self.scratch.buf_d[..seq_h],
+        )?;
+        Self::write_f32_arg_parts(
+            &self.config,
+            &mut self.pinned_dtoh,
+            &mut self.device_buffers,
+            args[4],
+            &self.scratch.buf_e[..seq_h],
+        )?;
+        Self::write_f32_arg_parts(
+            &self.config,
+            &mut self.pinned_dtoh,
+            &mut self.device_buffers,
+            args[5],
+            &self.scratch.buf_f[..seq_h],
+        )
+    }
+
+    fn execute_sim_vis_mha_batched_f32(
+        &mut self,
+        spec: &KernelLaunchSpec,
+        args: &[KernelArg],
+    ) -> Result<(), CortexError> {
+        if spec.block_dim != [32, 1, 1] {
+            return Err(CortexError::InvalidKernelLaunchConfig);
+        }
+        let seq_len = match args[4] {
+            KernelArg::U32(v) if v > 0 => v as usize,
+            _ => return Err(CortexError::InvalidKernelLaunchConfig),
+        };
+        let num_heads = match args[5] {
+            KernelArg::U32(v) if v > 0 => v as usize,
+            _ => return Err(CortexError::InvalidKernelLaunchConfig),
+        };
+        let head_dim = match args[6] {
+            KernelArg::U32(v) if v > 0 && v <= 128 && v % 2 == 0 => v as usize,
+            _ => return Err(CortexError::InvalidKernelLaunchConfig),
+        };
+        let total_blocks = seq_len
+            .checked_mul(num_heads)
+            .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+        if (spec.grid_dim[0] as usize) < total_blocks {
+            return Err(CortexError::InvalidKernelLaunchConfig);
+        }
+        let h_dim = num_heads
+            .checked_mul(head_dim)
+            .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+        let total_elems = seq_len
+            .checked_mul(h_dim)
+            .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+
+        Self::read_f32_arg_into_parts(
+            &self.config,
+            &self.pinned_htod,
+            &self.pinned_dtoh,
+            &self.device_buffers,
+            args[0],
+            total_elems,
+            &mut self.scratch.buf_a,
+        )?;
+        Self::read_f32_arg_into_parts(
+            &self.config,
+            &self.pinned_htod,
+            &self.pinned_dtoh,
+            &self.device_buffers,
+            args[1],
+            total_elems,
+            &mut self.scratch.buf_b,
+        )?;
+        Self::read_f32_arg_into_parts(
+            &self.config,
+            &self.pinned_htod,
+            &self.pinned_dtoh,
+            &self.device_buffers,
+            args[2],
+            total_elems,
+            &mut self.scratch.buf_c,
+        )?;
+
+        self.scratch.buf_out.resize(total_elems, 0.0);
+        let inv_sqrt_d = 1.0f32 / (head_dim as f32).sqrt();
+        let mut o_acc = [0.0f32; 128];
+        for t in 0..seq_len {
+            for head in 0..num_heads {
+                let q_off = t * h_dim + head * head_dim;
+                let q_head = &self.scratch.buf_a[q_off..q_off + head_dim];
+                o_acc[..head_dim].fill(0.0);
+                let mut m = f32::NEG_INFINITY;
+                let mut l = 0.0f32;
+                for s in 0..seq_len {
+                    let kv_off = s * h_dim + head * head_dim;
+                    let k_head = &self.scratch.buf_b[kv_off..kv_off + head_dim];
+                    let v_head = &self.scratch.buf_c[kv_off..kv_off + head_dim];
+                    let mut dot = 0.0f32;
+                    for d in 0..head_dim {
+                        dot = q_head[d].mul_add(k_head[d], dot);
+                    }
+                    dot *= inv_sqrt_d;
+                    let new_m = m.max(dot);
+                    let alpha = ((m - new_m) * core::f32::consts::LOG2_E)
+                        .clamp(-126.0, 0.0)
+                        .exp2();
+                    let w = ((dot - new_m) * core::f32::consts::LOG2_E)
+                        .clamp(-126.0, 0.0)
+                        .exp2();
+                    l = l.mul_add(alpha, w);
+                    m = new_m;
+                    for d in 0..head_dim {
+                        o_acc[d] = w.mul_add(v_head[d], o_acc[d] * alpha);
+                    }
+                }
+                let inv_l = if l > 0.0 { 1.0 / l } else { 0.0 };
+                let dst = &mut self.scratch.buf_out[q_off..q_off + head_dim];
+                for d in 0..head_dim {
+                    dst[d] = o_acc[d] * inv_l;
+                }
+            }
+        }
+
+        Self::write_f32_arg_parts(
+            &self.config,
+            &mut self.pinned_dtoh,
+            &mut self.device_buffers,
+            args[3],
+            &self.scratch.buf_out[..total_elems],
+        )
+    }
+
+    fn execute_sim_vis_dp4a_gemm_batched_dscale_f32(
+        &mut self,
+        spec: &KernelLaunchSpec,
+        args: &[KernelArg],
+    ) -> Result<(), CortexError> {
+        if spec.block_dim[0] < 32 || spec.block_dim[0] % 32 != 0 {
+            return Err(CortexError::InvalidKernelLaunchConfig);
+        }
+        let rows = match args[5] {
+            KernelArg::U32(v) if v > 0 => v as usize,
+            _ => return Err(CortexError::InvalidKernelLaunchConfig),
+        };
+        let cols = match args[6] {
+            KernelArg::U32(v) if v >= 4 && v % 4 == 0 => v as usize,
+            _ => return Err(CortexError::InvalidKernelLaunchConfig),
+        };
+        let num_rows = match args[7] {
+            KernelArg::U32(v) if v > 0 => v as usize,
+            _ => return Err(CortexError::InvalidKernelLaunchConfig),
+        };
+        let act_stride_bytes = match args[8] {
+            KernelArg::U32(v) if (v as usize) >= cols && v % 4 == 0 => v as usize,
+            _ => return Err(CortexError::InvalidKernelLaunchConfig),
+        };
+        let out_stride_elems = match args[9] {
+            KernelArg::U32(v) if (v as usize) >= rows => v as usize,
+            _ => return Err(CortexError::InvalidKernelLaunchConfig),
+        };
+        let warps_per_block = (spec.block_dim[0] as usize) / 32;
+        let row_blocks = rows.div_ceil(warps_per_block);
+        let num_tiles = num_rows.div_ceil(8);
+        let needed_blocks = num_tiles
+            .checked_mul(row_blocks)
+            .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+        if (spec.grid_dim[0] as usize) < needed_blocks {
+            return Err(CortexError::InvalidKernelLaunchConfig);
+        }
+
+        let w_bytes = rows
+            .checked_mul(cols)
+            .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+        let s_bytes = rows
+            .checked_mul(4)
+            .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+        let act_bytes = (num_rows - 1)
+            .checked_mul(act_stride_bytes)
+            .and_then(|v| v.checked_add(cols))
+            .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+        let scales_bytes = num_rows
+            .checked_mul(4)
+            .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+        let total_out_elems = (num_rows - 1)
+            .checked_mul(out_stride_elems)
+            .and_then(|v| v.checked_add(rows))
+            .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+
+        Self::read_f32_arg_into_parts(
+            &self.config,
+            &self.pinned_htod,
+            &self.pinned_dtoh,
+            &self.device_buffers,
+            args[4],
+            total_out_elems,
+            &mut self.scratch.buf_out,
+        )?;
+        {
+            let w_slice = Self::resolve_read_slice_parts(
+                &self.config,
+                &self.pinned_htod,
+                &self.pinned_dtoh,
+                &self.device_buffers,
+                args[0],
+                w_bytes,
+            )?;
+            let s_slice = Self::resolve_read_slice_parts(
+                &self.config,
+                &self.pinned_htod,
+                &self.pinned_dtoh,
+                &self.device_buffers,
+                args[1],
+                s_bytes,
+            )?;
+            let x_slice = Self::resolve_read_slice_parts(
+                &self.config,
+                &self.pinned_htod,
+                &self.pinned_dtoh,
+                &self.device_buffers,
+                args[2],
+                act_bytes,
+            )?;
+            let as_slice = Self::resolve_read_slice_parts(
+                &self.config,
+                &self.pinned_htod,
+                &self.pinned_dtoh,
+                &self.device_buffers,
+                args[3],
+                scales_bytes,
+            )?;
+
+            for tile_idx in 0..num_tiles {
+                let t_base = tile_idx * 8;
+                let m_tile = (num_rows - t_base).min(8);
+                let mut act_scales = [0.0f32; 8];
+                for (m, dst) in act_scales.iter_mut().take(m_tile).enumerate() {
+                    let off = (t_base + m) * 4;
+                    *dst = f32::from_le_bytes([
+                        as_slice[off],
+                        as_slice[off + 1],
+                        as_slice[off + 2],
+                        as_slice[off + 3],
+                    ]);
+                }
+                for r in 0..rows {
+                    let row_w = &w_slice[r * cols..(r + 1) * cols];
+                    let sb = &s_slice[r * 4..(r + 1) * 4];
+                    let r_scale = f32::from_le_bytes([sb[0], sb[1], sb[2], sb[3]]);
+                    for (m, &a_scale) in act_scales.iter().take(m_tile).enumerate() {
+                        let row_t = t_base + m;
+                        let x_m = &x_slice[row_t * act_stride_bytes..row_t * act_stride_bytes + cols];
+                        let mut acc: i32 = 0;
+                        for c in 0..cols {
+                            acc = acc
+                                .wrapping_add(i32::from(row_w[c] as i8) * i32::from(x_m[c] as i8));
+                        }
+                        self.scratch.buf_out[row_t * out_stride_elems + r] =
+                            (acc as f32) * (r_scale * a_scale);
+                    }
+                }
+            }
+        }
+        Self::write_f32_arg_parts(
+            &self.config,
+            &mut self.pinned_dtoh,
+            &mut self.device_buffers,
+            args[4],
+            &self.scratch.buf_out[..total_out_elems],
+        )
+    }
+
+    fn execute_sim_vis_f32_gemm_batched_f32(
+        &mut self,
+        spec: &KernelLaunchSpec,
+        args: &[KernelArg],
+    ) -> Result<(), CortexError> {
+        if spec.block_dim[0] < 32 || spec.block_dim[0] % 32 != 0 {
+            return Err(CortexError::InvalidKernelLaunchConfig);
+        }
+        let rows = match args[3] {
+            KernelArg::U32(v) if v > 0 => v as usize,
+            _ => return Err(CortexError::InvalidKernelLaunchConfig),
+        };
+        let cols = match args[4] {
+            KernelArg::U32(v) if v > 0 => v as usize,
+            _ => return Err(CortexError::InvalidKernelLaunchConfig),
+        };
+        let num_rows = match args[5] {
+            KernelArg::U32(v) if v > 0 => v as usize,
+            _ => return Err(CortexError::InvalidKernelLaunchConfig),
+        };
+        let x_stride = match args[6] {
+            KernelArg::U32(v) if (v as usize) >= cols => v as usize,
+            _ => return Err(CortexError::InvalidKernelLaunchConfig),
+        };
+        let out_stride = match args[7] {
+            KernelArg::U32(v) if (v as usize) >= rows => v as usize,
+            _ => return Err(CortexError::InvalidKernelLaunchConfig),
+        };
+        let warps_per_block = (spec.block_dim[0] as usize) / 32;
+        let row_blocks = rows.div_ceil(warps_per_block);
+        let num_tiles = num_rows.div_ceil(8);
+        let needed_blocks = num_tiles
+            .checked_mul(row_blocks)
+            .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+        if (spec.grid_dim[0] as usize) < needed_blocks {
+            return Err(CortexError::InvalidKernelLaunchConfig);
+        }
+
+        let w_len = rows
+            .checked_mul(cols)
+            .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+        let x_len = (num_rows - 1)
+            .checked_mul(x_stride)
+            .and_then(|v| v.checked_add(cols))
+            .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+        let o_len = (num_rows - 1)
+            .checked_mul(out_stride)
+            .and_then(|v| v.checked_add(rows))
+            .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+
+        Self::read_f32_arg_into_parts(
+            &self.config,
+            &self.pinned_htod,
+            &self.pinned_dtoh,
+            &self.device_buffers,
+            args[0],
+            w_len,
+            &mut self.scratch.buf_a,
+        )?;
+        Self::read_f32_arg_into_parts(
+            &self.config,
+            &self.pinned_htod,
+            &self.pinned_dtoh,
+            &self.device_buffers,
+            args[1],
+            x_len,
+            &mut self.scratch.buf_b,
+        )?;
+        Self::read_f32_arg_into_parts(
+            &self.config,
+            &self.pinned_htod,
+            &self.pinned_dtoh,
+            &self.device_buffers,
+            args[2],
+            o_len,
+            &mut self.scratch.buf_out,
+        )?;
+        for t in 0..num_rows {
+            let x_row = &self.scratch.buf_b[t * x_stride..t * x_stride + cols];
+            for r in 0..rows {
+                let w_row = &self.scratch.buf_a[r * cols..(r + 1) * cols];
+                let mut acc = 0.0f64;
+                for c in 0..cols {
+                    acc = f64::from(w_row[c]).mul_add(f64::from(x_row[c]), acc);
+                }
+                self.scratch.buf_out[t * out_stride + r] = acc as f32;
+            }
+        }
+        Self::write_f32_arg_parts(
+            &self.config,
+            &mut self.pinned_dtoh,
+            &mut self.device_buffers,
+            args[2],
+            &self.scratch.buf_out[..o_len],
+        )
+    }
+
     fn execute_sim_dense_ffn_gate_up_act_f32(
         &mut self,
         spec: &KernelLaunchSpec,
@@ -5110,6 +5571,10 @@ impl HotCortexPort for SimHotCortex {
             VisGeluTanhInplaceF32,
             VisGeluErfInplaceF32,
             VisBiasAdd2dF32,
+            VisQkvSplitRope2dF32,
+            VisMhaBatchedF32,
+            VisDp4aGemmBatchedDscaleF32,
+            VisF32GemmBatchedF32,
             MoeRouterTopkF32,
             Dp4aGemmM4Dscale,
             BatchQuantizeRowI8F32,
@@ -5190,6 +5655,12 @@ impl HotCortexPort for SimHotCortex {
                 VIS_GELU_TANH_F32_ENTRY_SYMBOL => SimBuiltinOp::VisGeluTanhInplaceF32,
                 VIS_GELU_ERF_F32_ENTRY_SYMBOL => SimBuiltinOp::VisGeluErfInplaceF32,
                 VIS_BIAS_ADD_2D_F32_ENTRY_SYMBOL => SimBuiltinOp::VisBiasAdd2dF32,
+                VIS_QKV_SPLIT_ROPE_2D_F32_ENTRY_SYMBOL => SimBuiltinOp::VisQkvSplitRope2dF32,
+                VIS_MHA_BATCHED_F32_ENTRY_SYMBOL => SimBuiltinOp::VisMhaBatchedF32,
+                VIS_DP4A_GEMM_BATCHED_DSCALE_F32_ENTRY_SYMBOL => {
+                    SimBuiltinOp::VisDp4aGemmBatchedDscaleF32
+                }
+                VIS_F32_GEMM_BATCHED_F32_ENTRY_SYMBOL => SimBuiltinOp::VisF32GemmBatchedF32,
                 MOE_ROUTER_TOPK_F32_ENTRY_SYMBOL => SimBuiltinOp::MoeRouterTopkF32,
                 DP4A_GEMM_M4_DSCALE_ENTRY_SYMBOL => SimBuiltinOp::Dp4aGemmM4Dscale,
                 BATCH_QUANTIZE_ROW_I8_F32_ENTRY_SYMBOL => SimBuiltinOp::BatchQuantizeRowI8F32,
@@ -5304,6 +5775,18 @@ impl HotCortexPort for SimHotCortex {
                 self.execute_sim_vis_gelu_erf_inplace_f32(args)?
             }
             SimBuiltinOp::VisBiasAdd2dF32 => self.execute_sim_vis_bias_add_2d_f32(args)?,
+            SimBuiltinOp::VisQkvSplitRope2dF32 => {
+                self.execute_sim_vis_qkv_split_rope_2d_f32(args)?
+            }
+            SimBuiltinOp::VisMhaBatchedF32 => {
+                self.execute_sim_vis_mha_batched_f32(spec, args)?
+            }
+            SimBuiltinOp::VisDp4aGemmBatchedDscaleF32 => {
+                self.execute_sim_vis_dp4a_gemm_batched_dscale_f32(spec, args)?
+            }
+            SimBuiltinOp::VisF32GemmBatchedF32 => {
+                self.execute_sim_vis_f32_gemm_batched_f32(spec, args)?
+            }
             SimBuiltinOp::MoeRouterTopkF32 => self.execute_sim_moe_router_topk_f32(args)?,
             SimBuiltinOp::Dp4aGemmM4Dscale => self.execute_sim_dp4a_gemm_m4_dscale(spec, args)?,
             SimBuiltinOp::BatchQuantizeRowI8F32 => {

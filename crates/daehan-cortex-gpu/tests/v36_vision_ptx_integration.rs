@@ -4,6 +4,8 @@
 //! 0-spill PTX 7.0 kernels (`daehan_vis_gelu_tanh_inplace_f32`, `daehan_vis_gelu_erf_inplace_f32`,
 //! `daehan_vis_bias_add_2d_f32`) (`0` `unsafe`, `0` external crates).
 
+use std::time::Instant;
+
 use daehan_contract::{
     crc32c, HotTensorDtype, VisionTensorDescriptor, VisionTensorRole, VisionWeightsHeader,
     MAX_HOT_PTX_KERNEL_REGS, QWEN36_IMAGE_TOKEN_ID, QWEN36_VISION_END_TOKEN_ID,
@@ -15,9 +17,15 @@ use daehan_core::vision::{
     forward_vision_oracle_f32, gelu_exact_f32, gelu_pytorch_tanh_f32, preprocess_image_to_patches,
     RgbImage, VisionOracleConfig, VisionOracleWeights,
 };
+use daehan_cortex_gpu::vision_ptx::{
+    BUILTIN_VISION_BATCHED_PTX_MODULES, BUILTIN_VIS_DP4A_GEMM_BATCHED_DSCALE_F32_MODULE_ID,
+    BUILTIN_VIS_F32_GEMM_BATCHED_F32_MODULE_ID, BUILTIN_VIS_MHA_BATCHED_F32_MODULE_ID,
+    BUILTIN_VIS_QKV_SPLIT_ROPE_2D_F32_MODULE_ID,
+};
 use daehan_cortex_gpu::{
-    load_builtin_vision_kernels, CortexError, HotCortexPort, KernelArg, KernelLaunchSpec,
-    SimHotCortex, VisionGpuModelRuntime, BUILTIN_GEGLU_F32_MODULE_ID, BUILTIN_HOT_PTX_MODULES,
+    load_builtin_vision_kernels, CortexBackendKind, CortexError, CortexPipelineConfig,
+    CudaDriverCortex, HotCortexPort, KernelArg, KernelLaunchSpec, SimHotCortex,
+    VisionGpuModelRuntime, BUILTIN_GEGLU_F32_MODULE_ID, BUILTIN_HOT_PTX_MODULES,
     BUILTIN_LAYERNORM_F32_MODULE_ID, BUILTIN_VISION_EXTRA_PTX_MODULES,
     BUILTIN_VIS_BIAS_ADD_2D_F32_MODULE_ID, BUILTIN_VIS_GELU_ERF_F32_MODULE_ID,
     BUILTIN_VIS_GELU_TANH_F32_MODULE_ID, BUILTIN_VIT_MHA_STEP_F32_MODULE_ID,
@@ -575,6 +583,10 @@ fn test_v36_batched_27l_vit_oracle_parity_both_norm_modes_zero_leak_and_zero_spi
         BUILTIN_VIS_GELU_TANH_F32_MODULE_ID,
         BUILTIN_VIS_GELU_ERF_F32_MODULE_ID,
         BUILTIN_VIS_BIAS_ADD_2D_F32_MODULE_ID,
+        BUILTIN_VIS_QKV_SPLIT_ROPE_2D_F32_MODULE_ID,
+        BUILTIN_VIS_MHA_BATCHED_F32_MODULE_ID,
+        BUILTIN_VIS_DP4A_GEMM_BATCHED_DSCALE_F32_MODULE_ID,
+        BUILTIN_VIS_F32_GEMM_BATCHED_F32_MODULE_ID,
     ] {
         let attr = cortex
             .query_kernel_jit_attr(mod_id)
@@ -590,4 +602,566 @@ fn test_v36_batched_27l_vit_oracle_parity_both_norm_modes_zero_leak_and_zero_spi
             "{mod_id} failed passes_zero_spill_gate()"
         );
     }
+
+    // Verify single-launch batched ViT kernels were used across all 4 runs (2 norm modes x {F32, I8}).
+    assert_eq!(
+        cortex.module_launch_count(BUILTIN_VIS_QKV_SPLIT_ROPE_2D_F32_MODULE_ID),
+        27 * 4,
+        "expected exactly 1 QKV-split-RoPE-2D launch per ViT block"
+    );
+    assert_eq!(
+        cortex.module_launch_count(BUILTIN_VIS_MHA_BATCHED_F32_MODULE_ID),
+        27 * 4,
+        "expected exactly 1 batched MHA launch per ViT block"
+    );
+    assert_eq!(
+        cortex.module_launch_count(BUILTIN_VIS_F32_GEMM_BATCHED_F32_MODULE_ID),
+        (1 + 27 * 4 + 2) * 2,
+        "expected exactly 1 batched F32 GEMM launch per linear across both F32 runs"
+    );
+    assert_eq!(
+        cortex.module_launch_count(BUILTIN_VIS_DP4A_GEMM_BATCHED_DSCALE_F32_MODULE_ID),
+        (1 + 27 * 4 + 2) * 2,
+        "expected exactly 1 batched DP4A GEMM launch per linear across both I8 runs"
+    );
+}
+
+fn verify_batched_vit_parity_on_cortex(
+    cortex: &mut dyn HotCortexPort,
+    backend_label: &str,
+    cfg: VisionOracleConfig,
+    img: &RgbImage,
+    seed: u64,
+) {
+    let oracle_w = VisionOracleWeights::new_synthetic(cfg, seed);
+    let oracle_out = forward_vision_oracle_f32(&oracle_w, img).expect("FP32 vision oracle");
+    let prep = preprocess_image_to_patches(
+        img,
+        cfg.patch_size,
+        cfg.temporal_patch_size,
+        cfg.spatial_merge_size,
+    )
+    .expect("preprocess image patches");
+
+    let vis_f32 = build_dhvis001_image(&oracle_w, false);
+    let mut vis_rt =
+        VisionGpuModelRuntime::load_from_bytes(cortex, &vis_f32).expect("load F32 DHVIS");
+    let gpu_out = vis_rt
+        .encode_patches(cortex, &prep)
+        .expect("encode_patches F32");
+    assert_eq!(gpu_out.merged_tokens, oracle_out.merged_tokens);
+    assert_eq!(gpu_out.out_hidden_size, oracle_out.out_hidden_size);
+    let mut max_abs_err = 0.0f32;
+    for (&a, &b) in gpu_out
+        .visual_embeds
+        .iter()
+        .zip(oracle_out.visual_embeds.iter())
+    {
+        assert!(a.is_finite(), "{backend_label}: non-finite output {a}");
+        max_abs_err = max_abs_err.max((a - b).abs());
+    }
+    println!(
+        "[{backend_label}] seq_len={} head_dim={} depth={} F32 max_abs_diff={max_abs_err:.6e}",
+        prep.seq_len,
+        cfg.head_dim(),
+        cfg.depth
+    );
+    assert!(
+        max_abs_err <= 1e-4,
+        "{backend_label} (seq_len={}, head_dim={}): F32 max_abs_err {max_abs_err} > 1e-4",
+        prep.seq_len,
+        cfg.head_dim()
+    );
+    vis_rt.release(cortex).expect("release F32 vis");
+
+    let vis_i8 = build_dhvis001_image(&oracle_w, true);
+    let mut vis_rt_i8 =
+        VisionGpuModelRuntime::load_from_bytes(cortex, &vis_i8).expect("load I8 DHVIS");
+    let gpu_i8_out = vis_rt_i8
+        .encode_patches(cortex, &prep)
+        .expect("encode_patches I8");
+    let cos = cosine_similarity_f32(&gpu_i8_out.visual_embeds, &oracle_out.visual_embeds);
+    println!(
+        "[{backend_label}] seq_len={} head_dim={} depth={} I8 cosine_sim={cos:.6}",
+        prep.seq_len,
+        cfg.head_dim(),
+        cfg.depth
+    );
+    assert!(
+        cos >= 0.995,
+        "{backend_label} (seq_len={}, head_dim={}): I8 cosine_sim {cos:.6} < 0.995",
+        prep.seq_len,
+        cfg.head_dim()
+    );
+    vis_rt_i8.release(cortex).expect("release I8 vis");
+}
+
+#[test]
+fn test_v36_batched_vit_hd72_seq320_non_div8_and_hd_gt_128_fallback_sim_and_live_cuda() {
+    // Case A: Non-power-of-two head_dim = 72 (not a multiple of 32!) + seq_len = 320 (320x256 @ patch=16).
+    let cfg_hd72_seq320 = VisionOracleConfig {
+        depth: 3,
+        hidden_size: 288, // 4 heads * 72 head_dim
+        num_heads: 4,
+        intermediate_size: 576,
+        out_hidden_size: 192,
+        num_position_embeddings: 64,
+        in_channels: 3,
+        patch_size: 16,
+        temporal_patch_size: 2,
+        spatial_merge_size: 2,
+        use_postshuffle_norm: false,
+    };
+    let img_320x256 = RgbImage::deterministic_test_pattern(320, 256, 73);
+
+    // Case B: Non-divisible-by-8 seq_len = 12 (24x16 @ patch=4 -> 6x4 = 24? Wait: 12x16 @ patch=4 -> 3x4? merge=2 requires even grid_h & grid_w:
+    // 24x8 @ patch=4 -> grid_w=6, grid_h=2 -> seq_len = 12 (not divisible by 8!), merged_tokens = 3 (not divisible by 8!)).
+    let cfg_non_div8 = VisionOracleConfig {
+        depth: 4,
+        hidden_size: 216, // 3 heads * 72 head_dim (non-multiple-of-16 cols in F32 & multiple-of-8 in I8!)
+        num_heads: 3,
+        intermediate_size: 304,
+        out_hidden_size: 144,
+        num_position_embeddings: 16,
+        in_channels: 3,
+        patch_size: 4,
+        temporal_patch_size: 2,
+        spatial_merge_size: 2,
+        use_postshuffle_norm: true,
+    };
+    let img_non_div8 = RgbImage::deterministic_test_pattern(24, 8, 41);
+
+    // Case C: Fallback head_dim > 128 (`head_dim = 136`, `num_heads = 2`, `hidden_size = 272`).
+    let cfg_hd136_fallback = VisionOracleConfig {
+        depth: 2,
+        hidden_size: 272,
+        num_heads: 2,
+        intermediate_size: 384,
+        out_hidden_size: 128,
+        num_position_embeddings: 16,
+        in_channels: 3,
+        patch_size: 8,
+        temporal_patch_size: 2,
+        spatial_merge_size: 2,
+        use_postshuffle_norm: false,
+    };
+    let img_hd136 = RgbImage::deterministic_test_pattern(48, 32, 19); // grid 6x4 -> seq_len = 24
+
+    // 1. Verify on SimHotCortex
+    {
+        let mut sim = SimHotCortex::new(4).expect("open SimHotCortex");
+        sim.wake_p0_if_needed().expect("wake sim P0");
+        verify_batched_vit_parity_on_cortex(
+            &mut sim,
+            "SimHotCortex/hd72_seq320",
+            cfg_hd72_seq320,
+            &img_320x256,
+            0x3600_0072,
+        );
+        verify_batched_vit_parity_on_cortex(
+            &mut sim,
+            "SimHotCortex/hd72_seq12_m3",
+            cfg_non_div8,
+            &img_non_div8,
+            0x3600_0012,
+        );
+        let fallback_before = sim.module_launch_count(BUILTIN_VIT_MHA_STEP_F32_MODULE_ID);
+        verify_batched_vit_parity_on_cortex(
+            &mut sim,
+            "SimHotCortex/hd136_fallback",
+            cfg_hd136_fallback,
+            &img_hd136,
+            0x3600_0136,
+        );
+        assert!(
+            sim.module_launch_count(BUILTIN_VIT_MHA_STEP_F32_MODULE_ID) > fallback_before,
+            "head_dim > 128 must exercise fallback daehan_vit_mha_step_f32"
+        );
+        assert_eq!(sim.allocated_device_bytes(), 0);
+    }
+
+    // 2. Verify on live CUDA GPU (`CudaDriverCortex`) when available on host!
+    let cfg_pipe = CortexPipelineConfig::default_for_layers(4).expect("pipeline cfg");
+    if let Ok(mut cuda) = CudaDriverCortex::try_open_with_config(0, cfg_pipe) {
+        assert_eq!(cuda.backend_kind(), CortexBackendKind::CudaDriver);
+        cuda.wake_p0_if_needed().expect("wake CUDA P0");
+        load_builtin_vision_kernels(&mut cuda).expect("load builtin vision kernels on CUDA");
+
+        // Live GPU zero-spill & <= 128-reg hardware gate audit across all vision PTX kernels!
+        let _ = cuda
+            .audit_hot_kernels_zero_spill()
+            .expect("live CUDA audit_hot_kernels_zero_spill must pass");
+        for &(mod_id, _, entry_sym) in BUILTIN_VISION_EXTRA_PTX_MODULES
+            .iter()
+            .chain(BUILTIN_VISION_BATCHED_PTX_MODULES.iter())
+        {
+            let attr = cuda
+                .query_kernel_jit_attr(mod_id)
+                .expect("live CUDA query_kernel_jit_attr");
+            println!(
+                "[LiveCUDA JIT] {entry_sym} ({mod_id}): regs={} local_bytes={} shared_bytes={} max_threads={}",
+                attr.num_regs,
+                attr.local_size_bytes,
+                attr.shared_size_bytes,
+                attr.max_threads_per_block
+            );
+            assert_eq!(
+                attr.local_size_bytes, 0,
+                "live CUDA {mod_id} incurred local memory spill ({} B)",
+                attr.local_size_bytes
+            );
+            assert!(
+                attr.num_regs <= MAX_HOT_PTX_KERNEL_REGS,
+                "live CUDA {mod_id} used {} regs > {MAX_HOT_PTX_KERNEL_REGS}",
+                attr.num_regs
+            );
+            assert!(attr.passes_zero_spill_gate());
+        }
+
+        verify_batched_vit_parity_on_cortex(
+            &mut cuda,
+            "LiveCUDA/hd72_seq320",
+            cfg_hd72_seq320,
+            &img_320x256,
+            0x3600_0072,
+        );
+        verify_batched_vit_parity_on_cortex(
+            &mut cuda,
+            "LiveCUDA/hd72_seq12_m3",
+            cfg_non_div8,
+            &img_non_div8,
+            0x3600_0012,
+        );
+        verify_batched_vit_parity_on_cortex(
+            &mut cuda,
+            "LiveCUDA/hd136_fallback",
+            cfg_hd136_fallback,
+            &img_hd136,
+            0x3600_0136,
+        );
+        assert_eq!(cuda.allocated_device_bytes(), 0);
+    }
+}
+
+#[test]
+fn test_v36_batched_ptx_direct_kernel_edge_cases_sim_and_live_cuda() {
+    fn run_direct_edge_cases(cortex: &mut dyn HotCortexPort, label: &str) {
+        cortex.wake_p0_if_needed().expect("wake P0");
+        load_builtin_vision_kernels(cortex).expect("load builtin vision kernels");
+
+        // 1. Direct F32 batched GEMM with odd cols=37 (scalar branch) and aligned cols=64 (v4 branch),
+        //    and non-divisible-by-8 num_rows = 13 (2 M=8 tiles: 8 + 5).
+        for &(rows, cols, num_rows) in &[(19usize, 37usize, 13usize), (72usize, 64usize, 9usize)] {
+            let w: Vec<f32> = (0..rows * cols)
+                .map(|i| (((i * 17 + 3) % 89) as f32 - 44.0) * 0.05)
+                .collect();
+            let x: Vec<f32> = (0..num_rows * cols)
+                .map(|i| (((i * 13 + 7) % 71) as f32 - 35.0) * 0.05)
+                .collect();
+            let w_buf = cortex.alloc_device_buffer(w.len() * 4).expect("alloc w");
+            let x_buf = cortex.alloc_device_buffer(x.len() * 4).expect("alloc x");
+            let o_buf = cortex
+                .alloc_device_buffer(num_rows * rows * 4)
+                .expect("alloc o");
+            cortex
+                .upload_device_buffer(w_buf, 0, &f32_to_le_bytes(&w))
+                .expect("upload w");
+            cortex
+                .upload_device_buffer(x_buf, 0, &f32_to_le_bytes(&x))
+                .expect("upload x");
+
+            let warps_per_block = 4u32;
+            let row_blocks = (rows as u32).div_ceil(warps_per_block);
+            let num_tiles = (num_rows as u32).div_ceil(8);
+            let spec = KernelLaunchSpec::single_layer_1d(
+                BUILTIN_VIS_F32_GEMM_BATCHED_F32_MODULE_ID,
+                num_tiles * row_blocks,
+                warps_per_block * 32,
+                0,
+            );
+            cortex
+                .launch_kernel_with_args(
+                    &spec,
+                    &[
+                        KernelArg::DeviceBuffer {
+                            buffer_id: w_buf,
+                            byte_offset: 0,
+                        },
+                        KernelArg::DeviceBuffer {
+                            buffer_id: x_buf,
+                            byte_offset: 0,
+                        },
+                        KernelArg::DeviceBuffer {
+                            buffer_id: o_buf,
+                            byte_offset: 0,
+                        },
+                        KernelArg::U32(rows as u32),
+                        KernelArg::U32(cols as u32),
+                        KernelArg::U32(num_rows as u32),
+                        KernelArg::U32(cols as u32),
+                        KernelArg::U32(rows as u32),
+                    ],
+                )
+                .expect("launch vis f32 gemm batched");
+            let mut raw = vec![0u8; num_rows * rows * 4];
+            cortex
+                .download_device_buffer(o_buf, 0, &mut raw)
+                .expect("download o");
+            let got = le_bytes_to_f32(&raw);
+            let mut max_diff = 0.0f32;
+            for t in 0..num_rows {
+                for r in 0..rows {
+                    let mut exp = 0.0f64;
+                    for c in 0..cols {
+                        exp += f64::from(w[r * cols + c]) * f64::from(x[t * cols + c]);
+                    }
+                    max_diff = max_diff.max((got[t * rows + r] - (exp as f32)).abs());
+                }
+            }
+            assert!(
+                max_diff <= 1e-5,
+                "{label} F32 GEMM ({rows}x{cols}, M={num_rows}) max_diff {max_diff} > 1e-5"
+            );
+            cortex.free_device_buffer(w_buf).expect("free w");
+            cortex.free_device_buffer(x_buf).expect("free x");
+            cortex.free_device_buffer(o_buf).expect("free o");
+        }
+
+        // 2. Direct DP4A batched GEMM with cols=36 (non-multiple-of-16 scalar4 branch) & cols=64 (v4 branch),
+        //    and non-divisible-by-8 num_rows = 11 (2 M=8 tiles: 8 + 3) and num_rows = 1.
+        for &(rows, cols, num_rows) in &[(23usize, 36usize, 11usize), (68usize, 64usize, 1usize)] {
+            let w_f32: Vec<f32> = (0..rows * cols)
+                .map(|i| (((i * 29 + 11) % 101) as f32 - 50.0) * 0.04)
+                .collect();
+            let (w_i8, w_scales) = quantize_matrix_symmetric_i8(&w_f32, rows, cols);
+            let x_i8: Vec<i8> = (0..num_rows * cols)
+                .map(|i| (((i * 19 + 5) % 121) as i32 - 60) as i8)
+                .collect();
+            let x_scales: Vec<f32> = (0..num_rows).map(|t| 0.02 + (t as f32) * 0.003).collect();
+
+            let w_bytes: Vec<u8> = w_i8.iter().map(|&v| v as u8).collect();
+            let x_bytes: Vec<u8> = x_i8.iter().map(|&v| v as u8).collect();
+            let w_buf = cortex.alloc_device_buffer(w_bytes.len()).expect("alloc w");
+            let ws_buf = cortex
+                .alloc_device_buffer(w_scales.len() * 4)
+                .expect("alloc ws");
+            let x_buf = cortex.alloc_device_buffer(x_bytes.len()).expect("alloc x");
+            let xs_buf = cortex
+                .alloc_device_buffer(x_scales.len() * 4)
+                .expect("alloc xs");
+            let o_buf = cortex
+                .alloc_device_buffer(num_rows * rows * 4)
+                .expect("alloc o");
+
+            cortex.upload_device_buffer(w_buf, 0, &w_bytes).expect("up w");
+            cortex
+                .upload_device_buffer(ws_buf, 0, &f32_to_le_bytes(&w_scales))
+                .expect("up ws");
+            cortex.upload_device_buffer(x_buf, 0, &x_bytes).expect("up x");
+            cortex
+                .upload_device_buffer(xs_buf, 0, &f32_to_le_bytes(&x_scales))
+                .expect("up xs");
+
+            let warps_per_block = 4u32;
+            let row_blocks = (rows as u32).div_ceil(warps_per_block);
+            let num_tiles = (num_rows as u32).div_ceil(8);
+            let spec = KernelLaunchSpec::single_layer_1d(
+                BUILTIN_VIS_DP4A_GEMM_BATCHED_DSCALE_F32_MODULE_ID,
+                num_tiles * row_blocks,
+                warps_per_block * 32,
+                0,
+            );
+            cortex
+                .launch_kernel_with_args(
+                    &spec,
+                    &[
+                        KernelArg::DeviceBuffer {
+                            buffer_id: w_buf,
+                            byte_offset: 0,
+                        },
+                        KernelArg::DeviceBuffer {
+                            buffer_id: ws_buf,
+                            byte_offset: 0,
+                        },
+                        KernelArg::DeviceBuffer {
+                            buffer_id: x_buf,
+                            byte_offset: 0,
+                        },
+                        KernelArg::DeviceBuffer {
+                            buffer_id: xs_buf,
+                            byte_offset: 0,
+                        },
+                        KernelArg::DeviceBuffer {
+                            buffer_id: o_buf,
+                            byte_offset: 0,
+                        },
+                        KernelArg::U32(rows as u32),
+                        KernelArg::U32(cols as u32),
+                        KernelArg::U32(num_rows as u32),
+                        KernelArg::U32(cols as u32),
+                        KernelArg::U32(rows as u32),
+                    ],
+                )
+                .expect("launch vis dp4a gemm batched");
+            let mut raw = vec![0u8; num_rows * rows * 4];
+            cortex
+                .download_device_buffer(o_buf, 0, &mut raw)
+                .expect("download o");
+            let got = le_bytes_to_f32(&raw);
+            let mut max_diff = 0.0f32;
+            for t in 0..num_rows {
+                for r in 0..rows {
+                    let mut acc: i32 = 0;
+                    for c in 0..cols {
+                        acc += i32::from(w_i8[r * cols + c]) * i32::from(x_i8[t * cols + c]);
+                    }
+                    let exp = (acc as f32) * (w_scales[r] * x_scales[t]);
+                    max_diff = max_diff.max((got[t * rows + r] - exp).abs());
+                }
+            }
+            assert!(
+                max_diff <= 1e-5,
+                "{label} DP4A GEMM ({rows}x{cols}, M={num_rows}) max_diff {max_diff} > 1e-5"
+            );
+            cortex.free_device_buffer(w_buf).expect("free w");
+            cortex.free_device_buffer(ws_buf).expect("free ws");
+            cortex.free_device_buffer(x_buf).expect("free x");
+            cortex.free_device_buffer(xs_buf).expect("free xs");
+            cortex.free_device_buffer(o_buf).expect("free o");
+        }
+        assert_eq!(cortex.allocated_device_bytes(), 0);
+    }
+
+    let mut sim = SimHotCortex::new(4).expect("open sim");
+    run_direct_edge_cases(&mut sim, "SimHotCortex");
+
+    let cfg_pipe = CortexPipelineConfig::default_for_layers(4).expect("pipeline cfg");
+    if let Ok(mut cuda) = CudaDriverCortex::try_open_with_config(0, cfg_pipe) {
+        run_direct_edge_cases(&mut cuda, "LiveCUDA");
+    }
+}
+
+/// Fast `27L` `DHVIS001` builder that synthesizes 1 full-dimension Qwen3.6 block (`H=1152`,
+/// `heads=16`, `head_dim=72`, `inter=4304`) and replicates its serialized payload across all `depth`
+/// layers so realistic `27L` GPU benchmarks build in `< 0.5s` instead of `> 60s` on CPU.
+fn build_fast_repeated_dhvis001_image(
+    cfg: VisionOracleConfig,
+    seed: u64,
+    quantize_i8: bool,
+) -> Vec<u8> {
+    let mut cfg_1l = cfg;
+    cfg_1l.depth = 1;
+    let w1 = VisionOracleWeights::new_synthetic(cfg_1l, seed);
+    let blk0 = w1.blocks[0].clone();
+    let full_w = VisionOracleWeights {
+        config: cfg,
+        patch_embed_proj_weight: w1.patch_embed_proj_weight,
+        patch_embed_proj_bias: w1.patch_embed_proj_bias,
+        pos_embed_weight: w1.pos_embed_weight,
+        blocks: (0..cfg.depth).map(|_| blk0.clone()).collect(),
+        merger_norm_weight: w1.merger_norm_weight,
+        merger_norm_bias: w1.merger_norm_bias,
+        merger_fc1_weight: w1.merger_fc1_weight,
+        merger_fc1_bias: w1.merger_fc1_bias,
+        merger_fc2_weight: w1.merger_fc2_weight,
+        merger_fc2_bias: w1.merger_fc2_bias,
+    };
+    build_dhvis001_image(&full_w, quantize_i8)
+}
+
+#[test]
+fn test_v36_live_cuda_27l_qwen36_vit_320x256_benchmark_and_parity() {
+    let mut cfg_2l = VisionOracleConfig::qwen36_27l();
+    cfg_2l.depth = 2;
+    let img = RgbImage::deterministic_test_pattern(320, 256, 2026);
+
+    // 1. Full Qwen3.6 geometry (H=1152, heads=16, head_dim=72, inter=4304, out_h=2048, seq_len=320)
+    //    exact CPU reference oracle parity (`<= 1e-4`) on SimHotCortex (and LiveCUDA below).
+    {
+        let mut sim = SimHotCortex::new(4).expect("open sim");
+        sim.wake_p0_if_needed().expect("wake sim P0");
+        verify_batched_vit_parity_on_cortex(
+            &mut sim,
+            "SimHotCortex/qwen36_full_dim_seq320_2l",
+            cfg_2l,
+            &img,
+            0x2026_1152,
+        );
+        assert_eq!(sim.allocated_device_bytes(), 0);
+    }
+
+    let cfg_pipe = CortexPipelineConfig::default_for_layers(4).expect("pipeline cfg");
+    let Ok(mut cuda) = CudaDriverCortex::try_open_with_config(0, cfg_pipe) else {
+        println!("[Skip] Live CUDA driver not present on this host; skipping 27L GPU benchmark.");
+        return;
+    };
+    cuda.wake_p0_if_needed().expect("wake CUDA P0");
+
+    verify_batched_vit_parity_on_cortex(
+        &mut cuda,
+        "LiveCUDA/qwen36_full_dim_seq320_2l",
+        cfg_2l,
+        &img,
+        0x2026_1152,
+    );
+
+    // 2. Realistic full 27L Qwen3.6 ViT (`seq_len = 320`, `H = 1152`, `heads = 16`, `head_dim = 72`,
+    //    `inter = 4304`, `out_h = 2048`) live GPU benchmark for both FP32 and I8RowScale (`dp4a`).
+    let cfg_27l = VisionOracleConfig::qwen36_27l();
+    assert_eq!(cfg_27l.depth, 27);
+    let prep = preprocess_image_to_patches(
+        &img,
+        cfg_27l.patch_size,
+        cfg_27l.temporal_patch_size,
+        cfg_27l.spatial_merge_size,
+    )
+    .expect("preprocess 320x256 patches");
+    assert_eq!(prep.seq_len, 320);
+
+    let vis_f32 = build_fast_repeated_dhvis001_image(cfg_27l, 0x2026_0027, false);
+    let mut vis_rt_f32 =
+        VisionGpuModelRuntime::load_from_bytes(&mut cuda, &vis_f32).expect("load 27L F32");
+    let ref_27l_f32 = vis_rt_f32
+        .encode_patches(&mut cuda, &prep)
+        .expect("warmup 27L F32");
+    let iters_f32 = 5usize;
+    let t0_f32 = Instant::now();
+    for _ in 0..iters_f32 {
+        let out = vis_rt_f32
+            .encode_patches(&mut cuda, &prep)
+            .expect("bench 27L F32");
+        assert_eq!(out.merged_tokens, 80);
+    }
+    let avg_f32_ms = t0_f32.elapsed().as_secs_f64() * 1000.0 / (iters_f32 as f64);
+    println!(
+        "[LiveCUDA 27L ViT 320x256 FP32] seq_len=320 merged=80 avg_latency_ms={avg_f32_ms:.3}"
+    );
+    vis_rt_f32.release(&mut cuda).expect("release 27L F32");
+    assert_eq!(cuda.allocated_device_bytes(), 0);
+
+    let vis_i8 = build_fast_repeated_dhvis001_image(cfg_27l, 0x2026_0027, true);
+    let mut vis_rt_i8 =
+        VisionGpuModelRuntime::load_from_bytes(&mut cuda, &vis_i8).expect("load 27L I8");
+    let warm_i8 = vis_rt_i8
+        .encode_patches(&mut cuda, &prep)
+        .expect("warmup 27L I8");
+    let cos_27l = cosine_similarity_f32(&warm_i8.visual_embeds, &ref_27l_f32.visual_embeds);
+    let iters_i8 = 10usize;
+    let t0_i8 = Instant::now();
+    for _ in 0..iters_i8 {
+        let out = vis_rt_i8
+            .encode_patches(&mut cuda, &prep)
+            .expect("bench 27L I8");
+        assert_eq!(out.merged_tokens, 80);
+    }
+    let avg_i8_ms = t0_i8.elapsed().as_secs_f64() * 1000.0 / (iters_i8 as f64);
+    println!(
+        "[LiveCUDA 27L ViT 320x256 I8RowScale] seq_len=320 merged=80 avg_latency_ms={avg_i8_ms:.3} cosine_vs_f32={cos_27l:.6}"
+    );
+    assert!(
+        cos_27l >= 0.995,
+        "27L I8RowScale live CUDA cosine_vs_f32 {cos_27l:.6} < 0.995"
+    );
+    vis_rt_i8.release(&mut cuda).expect("release 27L I8");
+    assert_eq!(cuda.allocated_device_bytes(), 0);
 }

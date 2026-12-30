@@ -22,14 +22,15 @@ use daehan_core::vision::{
 
 use crate::hot_kernels::{
     load_builtin_hot_kernels, BUILTIN_BATCH_QUANTIZE_ROW_I8_F32_MODULE_ID,
-    BUILTIN_COPY_F32_MODULE_ID, BUILTIN_DP4A_GEMM_M4_DSCALE_MODULE_ID,
-    BUILTIN_DP4A_GEMV_DSCALE_MODULE_ID, BUILTIN_HOT_GEMM_F32_M4_MODULE_ID,
-    BUILTIN_RESIDUAL_SCALE_ADD_F32_MODULE_ID, BUILTIN_ROPE_INPLACE_F32_MODULE_ID,
+    BUILTIN_HOT_GEMM_F32_M4_MODULE_ID, BUILTIN_RESIDUAL_SCALE_ADD_F32_MODULE_ID,
 };
 use crate::port::{CortexError, DeviceBufferId, HotCortexPort, KernelArg, KernelLaunchSpec};
 use crate::vision_ptx::{
-    BUILTIN_VISION_EXTRA_PTX_MODULES, BUILTIN_VIS_BIAS_ADD_2D_F32_MODULE_ID,
-    BUILTIN_VIS_GELU_ERF_F32_MODULE_ID, BUILTIN_VIS_GELU_TANH_F32_MODULE_ID,
+    BUILTIN_VISION_BATCHED_PTX_MODULES, BUILTIN_VISION_EXTRA_PTX_MODULES,
+    BUILTIN_VIS_BIAS_ADD_2D_F32_MODULE_ID, BUILTIN_VIS_DP4A_GEMM_BATCHED_DSCALE_F32_MODULE_ID,
+    BUILTIN_VIS_F32_GEMM_BATCHED_F32_MODULE_ID, BUILTIN_VIS_GELU_ERF_F32_MODULE_ID,
+    BUILTIN_VIS_GELU_TANH_F32_MODULE_ID, BUILTIN_VIS_MHA_BATCHED_F32_MODULE_ID,
+    BUILTIN_VIS_QKV_SPLIT_ROPE_2D_F32_MODULE_ID,
 };
 
 const VIS_STREAM_CHUNK_BYTES: usize = 16 * 1024 * 1024;
@@ -410,6 +411,7 @@ L_done:\n\
 
 /// Register built-in vision PTX 7.0 kernels onto `cortex` (also ensures shared text kernels are loaded).
 pub fn load_builtin_vision_kernels(cortex: &mut dyn HotCortexPort) -> Result<(), CortexError> {
+    let _ = BUILTIN_HOT_GEMM_F32_M4_MODULE_ID;
     load_builtin_hot_kernels(cortex)?;
     cortex.load_module_image(
         BUILTIN_LAYERNORM_F32_MODULE_ID,
@@ -422,6 +424,11 @@ pub fn load_builtin_vision_kernels(cortex: &mut dyn HotCortexPort) -> Result<(),
         VIT_MHA_STEP_F32_ENTRY_SYMBOL,
     )?;
     for &(module_id, ptx, entry) in BUILTIN_VISION_EXTRA_PTX_MODULES {
+        if cortex.query_kernel_jit_attr(module_id).is_err() {
+            cortex.load_module_image(module_id, ptx, entry)?;
+        }
+    }
+    for &(module_id, ptx, entry) in BUILTIN_VISION_BATCHED_PTX_MODULES {
         if cortex.query_kernel_jit_attr(module_id).is_err() {
             cortex.load_module_image(module_id, ptx, entry)?;
         }
@@ -932,37 +939,6 @@ impl VisionGpuModelRuntime {
         cortex.launch_kernel_with_args(&spec, &args)
     }
 
-    fn launch_copy_f32(
-        cortex: &mut dyn HotCortexPort,
-        dst_buf: DeviceBufferId,
-        dst_off: usize,
-        src_buf: DeviceBufferId,
-        src_off: usize,
-        len: usize,
-    ) -> Result<(), CortexError> {
-        let len_u32 = u32::try_from(len).map_err(|_| CortexError::InvalidKernelLaunchConfig)?;
-        let threads = 256u32;
-        let blocks = if len_u32 >= 1024 && (len_u32 & 3) == 0 && ((dst_off | src_off) & 15) == 0 {
-            (len_u32 / 4).div_ceil(threads)
-        } else {
-            len_u32.max(1).div_ceil(threads)
-        };
-        let spec =
-            KernelLaunchSpec::single_layer_1d(BUILTIN_COPY_F32_MODULE_ID, blocks, threads, 0);
-        let args = [
-            KernelArg::DeviceBuffer {
-                buffer_id: dst_buf,
-                byte_offset: dst_off,
-            },
-            KernelArg::DeviceBuffer {
-                buffer_id: src_buf,
-                byte_offset: src_off,
-            },
-            KernelArg::U32(len_u32),
-        ];
-        cortex.launch_kernel_with_args(&spec, &args)
-    }
-
     fn launch_vis_gelu_tanh_inplace(
         cortex: &mut dyn HotCortexPort,
         scratch_buf: DeviceBufferId,
@@ -1097,6 +1073,126 @@ impl VisionGpuModelRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn launch_vis_qkv_split_rope_2d(
+        cortex: &mut dyn HotCortexPort,
+        scratch_buf: DeviceBufferId,
+        qkv_off: usize,
+        rope_cos_off: usize,
+        rope_sin_off: usize,
+        q_all_off: usize,
+        k_all_off: usize,
+        v_all_off: usize,
+        seq_len: usize,
+        num_heads: usize,
+        head_dim: usize,
+    ) -> Result<(), CortexError> {
+        if head_dim < 2 || head_dim % 2 != 0 {
+            return Err(CortexError::InvalidKernelLaunchConfig);
+        }
+        let seq_u32 = u32::try_from(seq_len).map_err(|_| CortexError::InvalidKernelLaunchConfig)?;
+        let heads_u32 =
+            u32::try_from(num_heads).map_err(|_| CortexError::InvalidKernelLaunchConfig)?;
+        let hd_u32 =
+            u32::try_from(head_dim).map_err(|_| CortexError::InvalidKernelLaunchConfig)?;
+        let half_u32 = hd_u32 / 2;
+        let total_pairs = seq_u32
+            .checked_mul(heads_u32)
+            .and_then(|v| v.checked_mul(half_u32))
+            .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+        let threads = 256u32;
+        let blocks = total_pairs.max(1).div_ceil(threads);
+        let spec = KernelLaunchSpec::single_layer_1d(
+            BUILTIN_VIS_QKV_SPLIT_ROPE_2D_F32_MODULE_ID,
+            blocks,
+            threads,
+            0,
+        );
+        let args = [
+            KernelArg::DeviceBuffer {
+                buffer_id: scratch_buf,
+                byte_offset: qkv_off,
+            },
+            KernelArg::DeviceBuffer {
+                buffer_id: scratch_buf,
+                byte_offset: rope_cos_off,
+            },
+            KernelArg::DeviceBuffer {
+                buffer_id: scratch_buf,
+                byte_offset: rope_sin_off,
+            },
+            KernelArg::DeviceBuffer {
+                buffer_id: scratch_buf,
+                byte_offset: q_all_off,
+            },
+            KernelArg::DeviceBuffer {
+                buffer_id: scratch_buf,
+                byte_offset: k_all_off,
+            },
+            KernelArg::DeviceBuffer {
+                buffer_id: scratch_buf,
+                byte_offset: v_all_off,
+            },
+            KernelArg::U32(seq_u32),
+            KernelArg::U32(heads_u32),
+            KernelArg::U32(hd_u32),
+        ];
+        cortex.launch_kernel_with_args(&spec, &args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_vis_mha_batched(
+        cortex: &mut dyn HotCortexPort,
+        scratch_buf: DeviceBufferId,
+        q_all_off: usize,
+        k_all_off: usize,
+        v_all_off: usize,
+        attn_inner_off: usize,
+        seq_len: usize,
+        num_heads: usize,
+        head_dim: usize,
+    ) -> Result<(), CortexError> {
+        if head_dim == 0 || head_dim > 128 || head_dim % 2 != 0 {
+            return Err(CortexError::InvalidKernelLaunchConfig);
+        }
+        let seq_u32 = u32::try_from(seq_len).map_err(|_| CortexError::InvalidKernelLaunchConfig)?;
+        let heads_u32 =
+            u32::try_from(num_heads).map_err(|_| CortexError::InvalidKernelLaunchConfig)?;
+        let hd_u32 =
+            u32::try_from(head_dim).map_err(|_| CortexError::InvalidKernelLaunchConfig)?;
+        let num_blocks = seq_u32
+            .checked_mul(heads_u32)
+            .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+        let spec = KernelLaunchSpec::single_layer_1d(
+            BUILTIN_VIS_MHA_BATCHED_F32_MODULE_ID,
+            num_blocks.max(1),
+            32,
+            0,
+        );
+        let args = [
+            KernelArg::DeviceBuffer {
+                buffer_id: scratch_buf,
+                byte_offset: q_all_off,
+            },
+            KernelArg::DeviceBuffer {
+                buffer_id: scratch_buf,
+                byte_offset: k_all_off,
+            },
+            KernelArg::DeviceBuffer {
+                buffer_id: scratch_buf,
+                byte_offset: v_all_off,
+            },
+            KernelArg::DeviceBuffer {
+                buffer_id: scratch_buf,
+                byte_offset: attn_inner_off,
+            },
+            KernelArg::U32(seq_u32),
+            KernelArg::U32(heads_u32),
+            KernelArg::U32(hd_u32),
+        ];
+        cortex.launch_kernel_with_args(&spec, &args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn launch_vis_linear_batched(
         &self,
         cortex: &mut dyn HotCortexPort,
@@ -1111,12 +1207,20 @@ impl VisionGpuModelRuntime {
     ) -> Result<(), CortexError> {
         let rows = tref.rows as usize;
         let cols = tref.cols as usize;
+        let num_rows_u32 =
+            u32::try_from(num_rows).map_err(|_| CortexError::InvalidKernelLaunchConfig)?;
+        if num_rows_u32 == 0 {
+            return Err(CortexError::InvalidKernelLaunchConfig);
+        }
+        let num_tiles = num_rows_u32.div_ceil(8);
         match tref.dtype {
             HotTensorDtype::I8RowScale => {
                 let act_i8_stride_bytes = (cols + 3) & !3;
+                let act_stride_u32 = u32::try_from(act_i8_stride_bytes)
+                    .map_err(|_| CortexError::InvalidKernelLaunchConfig)?;
                 let quant_spec = KernelLaunchSpec::single_layer_1d(
                     BUILTIN_BATCH_QUANTIZE_ROW_I8_F32_MODULE_ID,
-                    u32::try_from(num_rows).map_err(|_| CortexError::InvalidKernelLaunchConfig)?,
+                    num_rows_u32,
                     256,
                     0,
                 );
@@ -1134,138 +1238,90 @@ impl VisionGpuModelRuntime {
                         byte_offset: act_scales_off,
                     },
                     KernelArg::U32(tref.cols),
-                    KernelArg::U32(num_rows as u32),
+                    KernelArg::U32(num_rows_u32),
                     KernelArg::U32(tref.cols),
-                    KernelArg::U32(act_i8_stride_bytes as u32),
+                    KernelArg::U32(act_stride_u32),
                 ];
                 cortex.launch_kernel_with_args(&quant_spec, &quant_args)?;
 
                 let warps_per_block = if tref.rows <= 256 { 4u32 } else { 8u32 };
-                let blocks = tref.rows.max(1).div_ceil(warps_per_block);
-                let mut t = 0usize;
-                while t < num_rows {
-                    let m = (num_rows - t).min(4);
-                    let x_row_i8_off = act_i8_off + t * act_i8_stride_bytes;
-                    let scale_row_off = act_scales_off + t * 4;
-                    let out_row_off = out_off + t * rows * 4;
-                    if m == 1 {
-                        let spec = KernelLaunchSpec::single_layer_1d(
-                            BUILTIN_DP4A_GEMV_DSCALE_MODULE_ID,
-                            blocks,
-                            warps_per_block * 32,
-                            0,
-                        );
-                        let args = [
-                            KernelArg::DeviceBuffer {
-                                buffer_id: self.weights_buf,
-                                byte_offset: tref.data_offset,
-                            },
-                            KernelArg::DeviceBuffer {
-                                buffer_id: self.weights_buf,
-                                byte_offset: tref.scale_offset,
-                            },
-                            KernelArg::DeviceBuffer {
-                                buffer_id: scratch_buf,
-                                byte_offset: x_row_i8_off,
-                            },
-                            KernelArg::DeviceBuffer {
-                                buffer_id: scratch_buf,
-                                byte_offset: out_row_off,
-                            },
-                            KernelArg::U32(tref.rows),
-                            KernelArg::U32(tref.cols),
-                            KernelArg::DeviceBuffer {
-                                buffer_id: scratch_buf,
-                                byte_offset: scale_row_off,
-                            },
-                        ];
-                        cortex.launch_kernel_with_args(&spec, &args)?;
-                    } else {
-                        let spec = KernelLaunchSpec::single_layer_1d(
-                            BUILTIN_DP4A_GEMM_M4_DSCALE_MODULE_ID,
-                            blocks,
-                            warps_per_block * 32,
-                            0,
-                        );
-                        let args = [
-                            KernelArg::DeviceBuffer {
-                                buffer_id: self.weights_buf,
-                                byte_offset: tref.data_offset,
-                            },
-                            KernelArg::DeviceBuffer {
-                                buffer_id: self.weights_buf,
-                                byte_offset: tref.scale_offset,
-                            },
-                            KernelArg::DeviceBuffer {
-                                buffer_id: scratch_buf,
-                                byte_offset: x_row_i8_off,
-                            },
-                            KernelArg::DeviceBuffer {
-                                buffer_id: scratch_buf,
-                                byte_offset: scale_row_off,
-                            },
-                            KernelArg::DeviceBuffer {
-                                buffer_id: scratch_buf,
-                                byte_offset: out_row_off,
-                            },
-                            KernelArg::U32(tref.rows),
-                            KernelArg::U32(tref.cols),
-                            KernelArg::U32(m as u32),
-                            KernelArg::U32(act_i8_stride_bytes as u32),
-                            KernelArg::U32(tref.rows),
-                        ];
-                        cortex.launch_kernel_with_args(&spec, &args)?;
-                    }
-                    t += m;
-                }
+                let row_blocks = tref.rows.max(1).div_ceil(warps_per_block);
+                let grid_blocks = num_tiles
+                    .checked_mul(row_blocks)
+                    .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+                let spec = KernelLaunchSpec::single_layer_1d(
+                    BUILTIN_VIS_DP4A_GEMM_BATCHED_DSCALE_F32_MODULE_ID,
+                    grid_blocks,
+                    warps_per_block * 32,
+                    0,
+                );
+                let args = [
+                    KernelArg::DeviceBuffer {
+                        buffer_id: self.weights_buf,
+                        byte_offset: tref.data_offset,
+                    },
+                    KernelArg::DeviceBuffer {
+                        buffer_id: self.weights_buf,
+                        byte_offset: tref.scale_offset,
+                    },
+                    KernelArg::DeviceBuffer {
+                        buffer_id: scratch_buf,
+                        byte_offset: act_i8_off,
+                    },
+                    KernelArg::DeviceBuffer {
+                        buffer_id: scratch_buf,
+                        byte_offset: act_scales_off,
+                    },
+                    KernelArg::DeviceBuffer {
+                        buffer_id: scratch_buf,
+                        byte_offset: out_off,
+                    },
+                    KernelArg::U32(tref.rows),
+                    KernelArg::U32(tref.cols),
+                    KernelArg::U32(num_rows_u32),
+                    KernelArg::U32(act_stride_u32),
+                    KernelArg::U32(tref.rows),
+                ];
+                cortex.launch_kernel_with_args(&spec, &args)?;
             }
             HotTensorDtype::F32 => {
-                let mut t = 0usize;
-                while t < num_rows {
-                    let m = (num_rows - t).min(4);
-                    let (blocks, threads) = if tref.rows <= 32 && tref.cols >= 512 {
-                        (tref.rows.max(1) * (m as u32), 256u32)
-                    } else {
-                        let warps_per_block = if tref.rows > 256 {
-                            8u32
-                        } else if tref.rows >= 64 {
-                            4u32
-                        } else {
-                            1u32
-                        };
-                        (
-                            tref.rows.max(1).div_ceil(warps_per_block),
-                            warps_per_block * 32,
-                        )
-                    };
-                    let spec = KernelLaunchSpec::single_layer_1d(
-                        BUILTIN_HOT_GEMM_F32_M4_MODULE_ID,
-                        blocks,
-                        threads,
-                        0,
-                    );
-                    let args = [
-                        KernelArg::DeviceBuffer {
-                            buffer_id: self.weights_buf,
-                            byte_offset: tref.data_offset,
-                        },
-                        KernelArg::DeviceBuffer {
-                            buffer_id: scratch_buf,
-                            byte_offset: x_f32_off + t * cols * 4,
-                        },
-                        KernelArg::DeviceBuffer {
-                            buffer_id: scratch_buf,
-                            byte_offset: out_off + t * rows * 4,
-                        },
-                        KernelArg::U32(tref.rows),
-                        KernelArg::U32(tref.cols),
-                        KernelArg::U32(m as u32),
-                        KernelArg::U32(tref.cols),
-                        KernelArg::U32(tref.rows),
-                    ];
-                    cortex.launch_kernel_with_args(&spec, &args)?;
-                    t += m;
-                }
+                let warps_per_block = if tref.rows > 256 {
+                    8u32
+                } else if tref.rows >= 64 {
+                    4u32
+                } else {
+                    1u32
+                };
+                let row_blocks = tref.rows.max(1).div_ceil(warps_per_block);
+                let grid_blocks = num_tiles
+                    .checked_mul(row_blocks)
+                    .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+                let spec = KernelLaunchSpec::single_layer_1d(
+                    BUILTIN_VIS_F32_GEMM_BATCHED_F32_MODULE_ID,
+                    grid_blocks,
+                    warps_per_block * 32,
+                    0,
+                );
+                let args = [
+                    KernelArg::DeviceBuffer {
+                        buffer_id: self.weights_buf,
+                        byte_offset: tref.data_offset,
+                    },
+                    KernelArg::DeviceBuffer {
+                        buffer_id: scratch_buf,
+                        byte_offset: x_f32_off,
+                    },
+                    KernelArg::DeviceBuffer {
+                        buffer_id: scratch_buf,
+                        byte_offset: out_off,
+                    },
+                    KernelArg::U32(tref.rows),
+                    KernelArg::U32(tref.cols),
+                    KernelArg::U32(num_rows_u32),
+                    KernelArg::U32(tref.cols),
+                    KernelArg::U32(tref.rows),
+                ];
+                cortex.launch_kernel_with_args(&spec, &args)?;
             }
             HotTensorDtype::BF16 => return Err(vis_err("BF16 unsupported in vision linear")),
         }
@@ -1355,7 +1411,12 @@ impl VisionGpuModelRuntime {
         let act_scales_off = alloc_span(seq_len.max(merged_tokens) * 4)?;
         let rope_cos_off = alloc_span(seq_len * half * 4)?;
         let rope_sin_off = alloc_span(seq_len * half * 4)?;
-        let mha_scores_off = alloc_span(num_heads * seq_len * 4)?;
+        let use_batched_mha = head_dim <= 128 && head_dim % 2 == 0;
+        let mha_scores_off = if use_batched_mha {
+            0
+        } else {
+            alloc_span(num_heads * seq_len * 4)?
+        };
         let scratch_buf = cortex.alloc_device_buffer(cursor)?;
 
         let result = (|| -> Result<VisionEncodedOutput, CortexError> {
@@ -1433,17 +1494,7 @@ impl VisionGpuModelRuntime {
             )?;
 
             let h_bytes = h * 4;
-            let half_bytes = half * 4;
-            let rope_pairs = (num_heads * half) as u32;
-            let rope_threads = 64u32;
-            let rope_blocks = rope_pairs.max(1).div_ceil(rope_threads);
-            let rope_spec = KernelLaunchSpec::single_layer_1d(
-                BUILTIN_ROPE_INPLACE_F32_MODULE_ID,
-                rope_blocks,
-                rope_threads,
-                0,
-            );
-            let mha_spec = KernelLaunchSpec::single_layer_1d(
+            let mha_fallback_spec = KernelLaunchSpec::single_layer_1d(
                 BUILTIN_VIT_MHA_STEP_F32_MODULE_ID,
                 num_heads as u32,
                 32,
@@ -1477,105 +1528,65 @@ impl VisionGpuModelRuntime {
                     seq_len,
                 )?;
 
-                // 3c. GPU-only QKV split + 2D axial RoPE on Q and K
-                for t in 0..seq_len {
-                    let tok_off = t * h_bytes;
-                    let qkv_tok_off = qkv_off + t * 3 * h_bytes;
-                    Self::launch_copy_f32(
+                // 3c. Single-launch fused QKV split + 2D axial RoPE across all `seq_len` patches
+                Self::launch_vis_qkv_split_rope_2d(
+                    cortex,
+                    scratch_buf,
+                    qkv_off,
+                    rope_cos_off,
+                    rope_sin_off,
+                    q_all_off,
+                    k_all_off,
+                    v_all_off,
+                    seq_len,
+                    num_heads,
+                    head_dim,
+                )?;
+
+                // 3d. Single-launch parallel online-softmax bidirectional MHA (`head_dim <= 128`),
+                // keeping fallback to `daehan_vit_mha_step_f32` loop ONLY if `head_dim > 128`.
+                if use_batched_mha {
+                    Self::launch_vis_mha_batched(
                         cortex,
                         scratch_buf,
-                        q_all_off + tok_off,
-                        scratch_buf,
-                        qkv_tok_off,
-                        h,
+                        q_all_off,
+                        k_all_off,
+                        v_all_off,
+                        attn_inner_off,
+                        seq_len,
+                        num_heads,
+                        head_dim,
                     )?;
-                    Self::launch_copy_f32(
-                        cortex,
-                        scratch_buf,
-                        k_all_off + tok_off,
-                        scratch_buf,
-                        qkv_tok_off + h_bytes,
-                        h,
-                    )?;
-                    Self::launch_copy_f32(
-                        cortex,
-                        scratch_buf,
-                        v_all_off + tok_off,
-                        scratch_buf,
-                        qkv_tok_off + 2 * h_bytes,
-                        h,
-                    )?;
-
-                    let cos_tok_off = rope_cos_off + t * half_bytes;
-                    let sin_tok_off = rope_sin_off + t * half_bytes;
-                    let q_rope_args = [
-                        KernelArg::DeviceBuffer {
-                            buffer_id: scratch_buf,
-                            byte_offset: q_all_off + tok_off,
-                        },
-                        KernelArg::DeviceBuffer {
-                            buffer_id: scratch_buf,
-                            byte_offset: cos_tok_off,
-                        },
-                        KernelArg::DeviceBuffer {
-                            buffer_id: scratch_buf,
-                            byte_offset: sin_tok_off,
-                        },
-                        KernelArg::U32(num_heads as u32),
-                        KernelArg::U32(head_dim as u32),
-                        KernelArg::U32(head_dim as u32),
-                    ];
-                    cortex.launch_kernel_with_args(&rope_spec, &q_rope_args)?;
-
-                    let k_rope_args = [
-                        KernelArg::DeviceBuffer {
-                            buffer_id: scratch_buf,
-                            byte_offset: k_all_off + tok_off,
-                        },
-                        KernelArg::DeviceBuffer {
-                            buffer_id: scratch_buf,
-                            byte_offset: cos_tok_off,
-                        },
-                        KernelArg::DeviceBuffer {
-                            buffer_id: scratch_buf,
-                            byte_offset: sin_tok_off,
-                        },
-                        KernelArg::U32(num_heads as u32),
-                        KernelArg::U32(head_dim as u32),
-                        KernelArg::U32(head_dim as u32),
-                    ];
-                    cortex.launch_kernel_with_args(&rope_spec, &k_rope_args)?;
-                }
-
-                // 3d. GPU-only bidirectional MHA (`q_all, k_all, v_all -> attn_inner`)
-                for t in 0..seq_len {
-                    let tok_off = t * h_bytes;
-                    let mha_args = [
-                        KernelArg::DeviceBuffer {
-                            buffer_id: scratch_buf,
-                            byte_offset: q_all_off + tok_off,
-                        },
-                        KernelArg::DeviceBuffer {
-                            buffer_id: scratch_buf,
-                            byte_offset: k_all_off,
-                        },
-                        KernelArg::DeviceBuffer {
-                            buffer_id: scratch_buf,
-                            byte_offset: v_all_off,
-                        },
-                        KernelArg::DeviceBuffer {
-                            buffer_id: scratch_buf,
-                            byte_offset: attn_inner_off + tok_off,
-                        },
-                        KernelArg::DeviceBuffer {
-                            buffer_id: scratch_buf,
-                            byte_offset: mha_scores_off,
-                        },
-                        KernelArg::U32(seq_len as u32),
-                        KernelArg::U32(num_heads as u32),
-                        KernelArg::U32(head_dim as u32),
-                    ];
-                    cortex.launch_kernel_with_args(&mha_spec, &mha_args)?;
+                } else {
+                    for t in 0..seq_len {
+                        let tok_off = t * h_bytes;
+                        let mha_args = [
+                            KernelArg::DeviceBuffer {
+                                buffer_id: scratch_buf,
+                                byte_offset: q_all_off + tok_off,
+                            },
+                            KernelArg::DeviceBuffer {
+                                buffer_id: scratch_buf,
+                                byte_offset: k_all_off,
+                            },
+                            KernelArg::DeviceBuffer {
+                                buffer_id: scratch_buf,
+                                byte_offset: v_all_off,
+                            },
+                            KernelArg::DeviceBuffer {
+                                buffer_id: scratch_buf,
+                                byte_offset: attn_inner_off + tok_off,
+                            },
+                            KernelArg::DeviceBuffer {
+                                buffer_id: scratch_buf,
+                                byte_offset: mha_scores_off,
+                            },
+                            KernelArg::U32(seq_len as u32),
+                            KernelArg::U32(num_heads as u32),
+                            KernelArg::U32(head_dim as u32),
+                        ];
+                        cortex.launch_kernel_with_args(&mha_fallback_spec, &mha_args)?;
+                    }
                 }
 
                 // 3e. Batched Attn Proj + Residual (`x += proj(attn_inner)`)
