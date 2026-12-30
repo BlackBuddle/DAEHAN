@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import atexit
 from dataclasses import dataclass
+import importlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -36,6 +38,26 @@ from .audio_dsp import PCM_SAMPLE_RATE, pcm16_to_floats
 PCM_CHANNELS: int = 1
 PCM_SAMPLE_WIDTH: int = 2
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?。！？\n])\s+")
+_ARABIC_INT_RE = re.compile(r"\d+")
+_SINO_DIGITS: tuple[str, ...] = ("", "일", "이", "삼", "사", "오", "육", "칠", "팔", "구")
+_SINO_UNITS: tuple[tuple[int, str], ...] = ((1000, "천"), (100, "백"), (10, "십"))
+_KO_NUM_CHARS: frozenset[str] = frozenset("영일이삼사오육칠팔구십백천")
+_KO_CHOSUNG: tuple[str, ...] = (
+    "ㄱ", "ㄲ", "ㄴ", "ㄷ", "ㄸ", "ㄹ", "ㅁ", "ㅂ", "ㅃ", "ㅅ",
+    "ㅆ", "ㅇ", "ㅈ", "ㅉ", "ㅊ", "ㅋ", "ㅌ", "ㅍ", "ㅎ",
+)
+_KO_JUNGSUNG: tuple[str, ...] = (
+    "ㅏ", "ㅐ", "ㅑ", "ㅒ", "ㅓ", "ㅔ", "ㅕ", "ㅖ", "ㅗ", "ㅘ", "ㅙ",
+    "ㅚ", "ㅛ", "ㅜ", "ㅝ", "ㅞ", "ㅟ", "ㅠ", "ㅡ", "ㅢ", "ㅣ",
+)
+_KO_JONGSUNG: tuple[str, ...] = (
+    "", "ㄱ", "ㄲ", "ㄳ", "ㄴ", "ㄵ", "ㄶ", "ㄷ", "ㄹ", "ㄺ", "ㄻ", "ㄼ", "ㄽ", "ㄾ",
+    "ㄿ", "ㅀ", "ㅁ", "ㅂ", "ㅄ", "ㅅ", "ㅆ", "ㅇ", "ㅈ", "ㅊ", "ㅋ", "ㅌ", "ㅍ", "ㅎ",
+)
+_LIAISON_JONG_TO_CHO: dict[int, int] = {
+    1: 0, 2: 1, 4: 2, 7: 3, 8: 5, 16: 6, 17: 7, 19: 9,
+    20: 10, 22: 12, 23: 14, 24: 15, 25: 16, 26: 17, 27: 18,
+}
 
 
 def cpu_only_env() -> dict[str, str]:
@@ -103,7 +125,7 @@ class ResidentSttAdapter:
         if not model_dir or not os.path.isdir(model_dir):
             return None
         try:
-            import sherpa_onnx  # type: ignore[import-not-found]
+            sherpa_onnx = importlib.import_module("sherpa_onnx")
         except ImportError:
             return None
         sense_model = Path(model_dir) / "model.int8.onnx"
@@ -213,8 +235,174 @@ class ResidentSttAdapter:
         return self._transcribe_whisper_cli(pcm_s16le, sample_rate)
 
 
+def _int_to_sino_ko(n: int) -> str:
+    if n == 0:
+        return "영"
+    out: list[str] = []
+    rem = n
+    for unit_val, unit_ch in _SINO_UNITS:
+        d, rem = divmod(rem, unit_val)
+        if d > 0:
+            out.append(("" if d == 1 else _SINO_DIGITS[d]) + unit_ch)
+    if rem > 0:
+        out.append(_SINO_DIGITS[rem])
+    return "".join(out)
+
+
+def _apply_ko_liaison(word: str) -> str:
+    chars = list(word)
+    for i in range(len(chars) - 1):
+        c1, c2 = ord(chars[i]), ord(chars[i + 1])
+        if not (0xAC00 <= c1 <= 0xD7A3 and 0xAC00 <= c2 <= 0xD7A3):
+            continue
+        o1, o2 = c1 - 0xAC00, c2 - 0xAC00
+        jong1 = o1 % 28
+        cho2 = o2 // 588
+        new_cho2 = _LIAISON_JONG_TO_CHO.get(jong1)
+        if new_cho2 is not None and cho2 == 11:
+            chars[i] = chr(0xAC00 + (o1 - jong1))
+            chars[i + 1] = chr(0xAC00 + (new_cho2 * 588) + (o2 % 588))
+    return "".join(chars)
+
+
+def encode_snap_korean_tokens(text: str, tok_map: dict[str, Any]) -> tuple[list[int], list[int]]:
+    """Offline Korean prosody/phoneme + POS encoder for `has_pos_input: true` 22.05 kHz ONNX voices."""
+    normalized = _ARABIC_INT_RE.sub(
+        lambda m: _int_to_sino_ko(int(m.group(0))) if int(m.group(0)) <= 9999 else m.group(0),
+        text.strip(),
+    )
+    token_stream: list[tuple[str, int]] = [("^", 1)]
+    words = normalized.split()
+    for idx, raw_word in enumerate(words):
+        pause_tok: tuple[str, int] | None = None
+        trimmed = raw_word
+        while trimmed and trimmed[-1] in ".,?!~":
+            ch = trimmed[-1]
+            if pause_tok is None:
+                pause_tok = (".", 6) if ch in ".?!" else (",", 5)
+            trimmed = trimmed[:-1]
+        if trimmed:
+            if all(c in _KO_NUM_CHARS for c in trimmed):
+                pos_id = 11
+            elif any(("a" <= c <= "z") or ("A" <= c <= "Z") for c in trimmed):
+                pos_id = 9
+            elif trimmed.endswith(("다", "요", "죠", "까")):
+                pos_id = 32
+            else:
+                pos_id = 8
+            for ch in _apply_ko_liaison(trimmed):
+                cp = ord(ch)
+                if 0xAC00 <= cp <= 0xD7A3:
+                    off = cp - 0xAC00
+                    cho, rem = divmod(off, 588)
+                    jung, jong = divmod(rem, 28)
+                    token_stream.append((_KO_CHOSUNG[cho], pos_id))
+                    token_stream.append((_KO_JUNGSUNG[jung], pos_id))
+                    if jong > 0:
+                        token_stream.append((_KO_JONGSUNG[jong], pos_id))
+                elif ch in tok_map:
+                    token_stream.append((ch, pos_id))
+        if pause_tok is not None:
+            token_stream.append(pause_tok)
+        if idx + 1 < len(words):
+            token_stream.append((" ", 3))
+    token_stream.append(("$", 2))
+    inter_tokens: list[int] = [0]
+    inter_pos: list[int] = [0]
+    for sym, pid in token_stream:
+        val = tok_map.get(sym)
+        if val is None:
+            continue
+        tids = val if isinstance(val, (list, tuple)) else (val,)
+        for tid in tids:
+            inter_tokens.extend((int(tid), 0))
+            inter_pos.extend((pid, 0))
+    return inter_tokens, inter_pos
+
+
+def _flatten_audio_to_s16le(audio: Any) -> bytes:
+    if hasattr(audio, "dtype") and hasattr(audio, "reshape") and hasattr(audio, "tobytes"):
+        np = importlib.import_module("numpy")
+        clipped = np.clip(np.nan_to_num(audio.astype(np.float32).reshape(-1)), -1.0, 1.0)
+        return (clipped * 32767.0).astype("<i2").tobytes()
+    flat: list[int] = []
+
+    def _walk(item: Any) -> None:
+        if isinstance(item, (list, tuple)):
+            for sub in item:
+                _walk(sub)
+        else:
+            v = float(item)
+            if not math.isfinite(v):
+                v = 0.0
+            flat.append(int(max(-1.0, min(1.0, v)) * 32767.0))
+
+    _walk(audio)
+    return struct.pack(f"<{len(flat)}h", *flat) if flat else b""
+
+
+class SnapKoreanOnnxVoice:
+    """100% offline CPU-only resident ONNX runner for `has_pos_input: true` 22.05 kHz Korean voices."""
+
+    def __init__(self, session: Any, config: dict[str, Any], speaker_id: int | None = None) -> None:
+        self._session = session
+        self._tok_map: dict[str, Any] = dict(config.get("phoneme_id_map") or {})
+        audio_cfg = config.get("audio") or {}
+        self.sample_rate: int = int(audio_cfg.get("sample_rate", 22_050) or 22_050)
+        self.config = type("_Cfg", (), {"sample_rate": self.sample_rate})()
+        inf_cfg = config.get("inference") or {}
+        self._scales: tuple[float, float, float] = (
+            float(inf_cfg.get("noise_scale", 0.20)),
+            float(inf_cfg.get("length_scale", 1.0)),
+            float(inf_cfg.get("noise_w", 0.40)),
+        )
+        num_speakers = max(1, int(config.get("num_speakers", 1) or 1))
+        if speaker_id is None:
+            try:
+                speaker_id = int(os.environ.get("DAEHAN_PIPER_SPEAKER_ID", "3").strip() or "3")
+            except ValueError:
+                speaker_id = 3
+        self.speaker_id: int = max(0, min(num_speakers - 1, int(speaker_id)))
+
+    @classmethod
+    def load(cls, model_path: str, config_path: str) -> SnapKoreanOnnxVoice:
+        os.environ["CUDA_VISIBLE_DEVICES"] = ""
+        os.environ["HIP_VISIBLE_DEVICES"] = ""
+        os.environ["ORT_DISABLE_CUDA"] = "1"
+        cfg = json.loads(Path(config_path).read_text(encoding="utf-8"))
+        ort = importlib.import_module("onnxruntime")
+        session = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
+        return cls(session, cfg)
+
+    def synthesize_pcm(self, clause: str) -> tuple[bytes, int]:
+        inter_tokens, inter_pos = encode_snap_korean_tokens(clause, self._tok_map)
+        if len(inter_tokens) <= 3:
+            return b"", self.sample_rate
+        try:
+            np = importlib.import_module("numpy")
+            feeds: dict[str, Any] = {
+                "input": np.asarray([inter_tokens], dtype=np.int64),
+                "pos": np.asarray([inter_pos], dtype=np.int64),
+                "input_lengths": np.asarray([len(inter_tokens)], dtype=np.int64),
+                "scales": np.asarray(self._scales, dtype=np.float32),
+                "sid": np.asarray([self.speaker_id], dtype=np.int64),
+            }
+        except ImportError:
+            feeds = {
+                "input": [inter_tokens],
+                "pos": [inter_pos],
+                "input_lengths": [len(inter_tokens)],
+                "scales": list(self._scales),
+                "sid": [self.speaker_id],
+            }
+        outputs = self._session.run(None, feeds)
+        return (_flatten_audio_to_s16le(outputs[0]) if outputs else b""), self.sample_rate
+
+
 def _synthesize_piper_pcm(voice: Any, clause: str) -> tuple[bytes, int]:
-    """Synthesize a single clause into raw mono s16le PCM via piper-tts 1.2/1.3/1.4+ APIs."""
+    """Synthesize a single clause into raw mono s16le PCM via SnapKorean or piper-tts 1.2/1.3/1.4+."""
+    if hasattr(voice, "synthesize_pcm"):
+        return voice.synthesize_pcm(clause)
     sample_rate = int(getattr(getattr(voice, "config", None), "sample_rate", 22_050) or 22_050)
     if hasattr(voice, "synthesize_stream_raw"):
         return b"".join(bytes(c) for c in voice.synthesize_stream_raw(clause)), sample_rate
@@ -322,9 +510,13 @@ class StreamingTtsAdapter:
         else:
             config_path = None
         try:
-            from piper.voice import PiperVoice  # type: ignore[import-not-found]
-
-            self._piper_voice = PiperVoice.load(model_path, config_path=config_path, use_cuda=False)
+            if config_path is not None:
+                cfg = json.loads(Path(config_path).read_text(encoding="utf-8"))
+                if isinstance(cfg, dict) and cfg.get("has_pos_input") is True:
+                    self._piper_voice = SnapKoreanOnnxVoice.load(model_path, config_path)
+                    return self._piper_voice
+            piper_voice_cls = importlib.import_module("piper.voice").PiperVoice
+            self._piper_voice = piper_voice_cls.load(model_path, config_path=config_path, use_cuda=False)
         except Exception:
             self._piper_voice = None
         return self._piper_voice
@@ -339,7 +531,7 @@ class StreamingTtsAdapter:
         if not (model_path and os.path.isfile(model_path) and tokens_path and os.path.isfile(tokens_path)):
             return None
         try:
-            import sherpa_onnx  # type: ignore[import-not-found]
+            sherpa_onnx = importlib.import_module("sherpa_onnx")
             espeak_dir = Path(model_path).parent / "espeak-ng-data"
             data_dir = str(espeak_dir) if espeak_dir.is_dir() else ""
             cfg = sherpa_onnx.OfflineTtsConfig(

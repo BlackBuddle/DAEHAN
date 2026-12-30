@@ -56,7 +56,9 @@ from desktop.daehan_solace.sensory_ring_writer import (
 )
 from desktop.daehan_solace.turn_detector import ScreenPrewarmGate, endpoint_wait_ms
 from desktop.daehan_solace.vision_capture import prepare_vlm_screen_attachment
-from desktop.daehan_solace.voice_onnx_adapter import ResidentSttAdapter, StreamingTtsAdapter, cpu_only_env
+from desktop.daehan_solace.voice_onnx_adapter import (
+    ResidentSttAdapter, SnapKoreanOnnxVoice, StreamingTtsAdapter, cpu_only_env, encode_snap_korean_tokens,
+)
 from desktop.daehan_solace.wayland_portal import (
     DEVICE_KEYBOARD, DEVICE_REQUIRED_MASK, PortalStartResult, WaylandPortalBackend, load_restore_token,
 )
@@ -464,11 +466,14 @@ class TestImeGuardAndResidentPiperTts(unittest.TestCase):
 
     def test_ascii_ime_guard_switches_and_restores_hangul_and_exception(self) -> None:
         calls: list[list[str]] = []
+        active = ["hangul"]
 
         def _fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
             calls.append(cmd)
             if cmd == ["/usr/bin/ibus", "engine"]:
-                return subprocess.CompletedProcess(cmd, 0, stdout="hangul\n", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout=f"{active[0]}\n", stderr="")
+            if len(cmd) == 3 and cmd[:2] == ["/usr/bin/ibus", "engine"]:
+                active[0] = cmd[2]
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         typed: list[str] = []
@@ -478,11 +483,9 @@ class TestImeGuardAndResidentPiperTts(unittest.TestCase):
              mock.patch("desktop.daehan_solace.x11_backend.time.sleep"):
             self.assertTrue(backend.type_text("hello", password_field=False))
         self.assertEqual("".join(typed), "hello")
-        self.assertEqual(calls, [
-            ["/usr/bin/ibus", "engine"],
-            ["/usr/bin/ibus", "engine", "xkb:us::eng"],
-            ["/usr/bin/ibus", "engine", "hangul"],
-        ])
+        self.assertEqual(calls[:2], [["/usr/bin/ibus", "engine"], ["/usr/bin/ibus", "engine", "xkb:us::eng"]])
+        self.assertEqual(calls[-1], ["/usr/bin/ibus", "engine", "hangul"])
+        self.assertEqual(active[0], "hangul")
 
         calls.clear()
         typed.clear()
@@ -492,8 +495,77 @@ class TestImeGuardAndResidentPiperTts(unittest.TestCase):
              mock.patch("desktop.daehan_solace.x11_backend.time.sleep"):
             with self.assertRaises(RuntimeError):
                 backend_err.type_text("hello", password_field=False)
+        self.assertEqual(calls[:2], [["/usr/bin/ibus", "engine"], ["/usr/bin/ibus", "engine", "xkb:us::eng"]])
         self.assertEqual(calls[-1], ["/usr/bin/ibus", "engine", "hangul"])
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(active[0], "hangul")
+
+    def test_type_char_shifted_ascii_symbols_and_snap_korean_onnx(self) -> None:
+        key_events: list[tuple[int, int]] = []
+        char_to_kc = {":": 47, "?": 61, "+": 21, "_": 20, "/": 61, ".": 60, "-": 20, "a": 38}
+        kc_to_pair = {
+            47: (ord(";"), ord(":")), 61: (ord("/"), ord("?")),
+            21: (ord("="), ord("+")), 20: (ord("-"), ord("_")),
+            60: (ord("."), ord(">")), 38: (ord("a"), ord("A")),
+        }
+
+        class _FakeX11:
+            def XStringToKeysym(self, sym: bytes) -> int:
+                return int(sym[1:].decode("ascii"), 16)
+            def XKeysymToKeycode(self, _dpy: int, ks: int) -> int:
+                return char_to_kc.get(chr(ks), 0)
+            def XKeycodeToKeysym(self, _dpy: int, kc: int, idx: int) -> int:
+                return kc_to_pair.get(kc, (0, 0))[idx]
+            def XSync(self, _dpy: int, _discard: int) -> int:
+                return 1
+
+        class _FakeXtst:
+            def XTestFakeKeyEvent(self, _dpy: int, kc: int, is_press: int, _delay: int) -> int:
+                key_events.append((kc, is_press))
+                return 1
+
+        b = X11Backend.__new__(X11Backend)
+        b._x11, b._xtst, b._dpy, b._lock = _FakeX11(), _FakeXtst(), 1, threading.Lock()
+        with mock.patch("desktop.daehan_solace.x11_backend.time.sleep"):
+            for ch in (":", "?", "+", "_"):
+                key_events.clear()
+                self.assertTrue(b.type_char(ch))
+                self.assertEqual((key_events[0], key_events[-1]), ((50, 1), (50, 0)), ch)
+            for ch in ("/", ".", "-", "a"):
+                key_events.clear()
+                self.assertTrue(b.type_char(ch))
+                self.assertFalse(any(kc == 50 for kc, _ in key_events), ch)
+
+        tok_map = {"^": 1, "$": 2, " ": 3, ".": 6, ",": 5}
+        next_id = 10
+        for ch in "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎㅏㅐㅑㅒㅓㅔㅕㅖㅗㅘㅙㅚㅛㅜㅝㅞㅟㅠㅡㅢㅣㄳㄵㄶㄺㄻㄼㄽㄾㄿㅀㅄ":
+            if ch not in tok_map:
+                tok_map[ch] = next_id
+                next_id += 1
+        t_num, p_num = encode_snap_korean_tokens("47", tok_map)
+        t_sino, p_sino = encode_snap_korean_tokens("사십칠", tok_map)
+        self.assertEqual((t_num, p_num), (t_sino, p_sino))
+        self.assertEqual(encode_snap_korean_tokens("번을", tok_map), encode_snap_korean_tokens("버늘", tok_map))
+        self.assertEqual(len(t_num), len(p_num))
+        self.assertEqual(t_num[::2], [0] * (len(t_num[::2])))
+        self.assertEqual(p_num[::2], [0] * (len(p_num[::2])))
+
+        seen_feeds: dict[str, object] = {}
+
+        class _FakeSession:
+            def run(self, _outs: object, feeds: dict[str, object]) -> list[object]:
+                seen_feeds.update(feeds)
+                return [[0.5, -0.5, 1.5, -1.5]]
+
+        cfg = {"phoneme_id_map": tok_map, "audio": {"sample_rate": 22_050}, "num_speakers": 5, "inference": {"noise_scale": 0.2, "length_scale": 1.0, "noise_w": 0.4}}
+        voice = SnapKoreanOnnxVoice(_FakeSession(), cfg, speaker_id=3)
+        pcm, sr = voice.synthesize_pcm("승인 코드 47번.")
+        self.assertEqual(sr, 22_050)
+        self.assertEqual(struct.unpack("<4h", pcm), (16383, -16383, 32767, -32767))
+        self.assertTrue({"input", "pos", "input_lengths", "scales", "sid"}.issubset(seen_feeds.keys()))
+        played: list[tuple[bytes, int]] = []
+        tts = StreamingTtsAdapter(piper_voice=voice, pcm_sink=lambda p, r: (played.append((p, r)), True)[1])
+        self.assertTrue(tts.speak_streaming("승인 코드 47번."))
+        self.assertEqual((tts.last_tier, played), ("piper_onnx_resident", [(pcm, 22_050)]))
 
     def test_ascii_ime_guard_skips_english_and_password_fields(self) -> None:
         calls: list[list[str]] = []

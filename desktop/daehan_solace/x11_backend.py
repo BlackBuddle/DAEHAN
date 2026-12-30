@@ -16,6 +16,7 @@ from .models import ALLOWED_MODIFIER_KEYCODES, is_valid_keycode
 
 X11_EVDEV_KEYCODE_OFFSET: int = 8
 X11_ESC_KEYCODE: int = 9  # Linux KEY_ESC (1) + 8
+_SHIFTED_ASCII_SYMBOLS: frozenset[str] = frozenset('~!@#$%^&*()_+{}|:"<>?')
 
 
 def probe_x11_libraries() -> dict[str, Any]:
@@ -58,6 +59,7 @@ class X11Backend:
         x11.XQueryKeymap.argtypes = [ctypes.c_void_p, ctypes.c_char * 32]
         x11.XStringToKeysym.argtypes, x11.XStringToKeysym.restype = [ctypes.c_char_p], ctypes.c_ulong
         x11.XKeysymToKeycode.argtypes, x11.XKeysymToKeycode.restype = [ctypes.c_void_p, ctypes.c_ulong], ctypes.c_ubyte
+        x11.XKeycodeToKeysym.argtypes, x11.XKeycodeToKeysym.restype = [ctypes.c_void_p, ctypes.c_ubyte, ctypes.c_int], ctypes.c_ulong
         x11.XQueryPointer.argtypes = [
             ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
             ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
@@ -142,16 +144,25 @@ class X11Backend:
             if kc == 0:
                 return False
             shift_kc = 42 + X11_EVDEV_KEYCODE_OFFSET
-            need_shift = ch.isupper()
+            if hasattr(self._x11, "XKeycodeToKeysym"):
+                unshifted_ks = int(self._x11.XKeycodeToKeysym(self._dpy, kc, 0))
+                shifted_ks = int(self._x11.XKeycodeToKeysym(self._dpy, kc, 1))
+                need_shift = (keysym != unshifted_ks and keysym == shifted_ks) or ch.isupper() or (ch in _SHIFTED_ASCII_SYMBOLS)
+            else:
+                need_shift = ch.isupper() or (ch in _SHIFTED_ASCII_SYMBOLS)
             try:
                 if need_shift:
                     self._xtst.XTestFakeKeyEvent(self._dpy, shift_kc, 1, 0)
+                    self._x11.XSync(self._dpy, 0)
                 self._xtst.XTestFakeKeyEvent(self._dpy, kc, 1, 0)
+                self._x11.XSync(self._dpy, 0)
+                time.sleep(0.004)
                 self._xtst.XTestFakeKeyEvent(self._dpy, kc, 0, 0)
             finally:
                 if need_shift:
                     self._xtst.XTestFakeKeyEvent(self._dpy, shift_kc, 0, 0)
                 self._x11.XSync(self._dpy, 0)
+            time.sleep(0.006)
             return True
 
     def _paste_utf8_via_clipboard(self, text: str) -> bool:
@@ -228,13 +239,23 @@ class X11Backend:
             )
             switched = sw.returncode == 0
             if switched:
-                time.sleep(0.02)
+                deadline = time.monotonic() + 0.2
+                while time.monotonic() < deadline:
+                    try:
+                        chk = subprocess.run([ibus_bin, "engine"], capture_output=True, text=True, timeout=0.4, check=False)
+                        if chk.returncode == 0 and "eng" in chk.stdout.strip().lower():
+                            break
+                    except (OSError, subprocess.SubprocessError):
+                        break
+                    time.sleep(0.02)
+                time.sleep(0.10)
         except (OSError, subprocess.SubprocessError):
             switched = False
         try:
             yield
         finally:
             if switched:
+                time.sleep(0.08)
                 try:
                     subprocess.run(
                         [ibus_bin, "engine", prev_engine],
@@ -243,7 +264,7 @@ class X11Backend:
                         timeout=0.8,
                         check=False,
                     )
-                    time.sleep(0.01)
+                    time.sleep(0.03)
                 except (OSError, subprocess.SubprocessError):
                     pass
 
