@@ -285,9 +285,13 @@ class StreamingTtsAdapter:
             return None
         try:
             import sherpa_onnx  # type: ignore[import-not-found]
+            espeak_dir = Path(model_path).parent / "espeak-ng-data"
+            data_dir = str(espeak_dir) if espeak_dir.is_dir() else ""
             cfg = sherpa_onnx.OfflineTtsConfig(
                 model=sherpa_onnx.OfflineTtsModelConfig(
-                    vits=sherpa_onnx.OfflineTtsVitsModelConfig(model=model_path, tokens=tokens_path),
+                    vits=sherpa_onnx.OfflineTtsVitsModelConfig(
+                        model=model_path, tokens=tokens_path, data_dir=data_dir
+                    ),
                     provider="cpu",
                     num_threads=2,
                 )

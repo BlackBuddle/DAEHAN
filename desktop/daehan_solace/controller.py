@@ -207,7 +207,7 @@ class SolaceAppController:
 
     def _live_cursor_pos(self) -> tuple[int, int] | None:
         try:
-            return self.actuator.backend.query_pointer() if self.sim else None
+            return self.actuator.backend.query_pointer()
         except Exception:
             return None
 
