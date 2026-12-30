@@ -610,34 +610,11 @@ const CALLER_SPIN_BUDGET: u32 = 16_384;
 const WORKER_PSI_YIELD_SPIN_BUDGET: u32 = 64;
 const CALLER_PSI_YIELD_SPIN_BUDGET: u32 = 64;
 
-/// Compute default idle `ColdExpertWorkerPool` thread count capped to `physical_cores.clamp(1, 8)`
-/// (`8` on an 8C/16T CPU when `CPU PSI < 20%` for full AVX-512 + DDR4 bandwidth).
-///
-/// Under host contention (`CPU PSI >= 20%` or non-finite), [`ColdExpertWorkerPool::set_cpu_psi_pct`]
-/// dynamically throttles active dispatched workers down to
-/// [`psi_throttled_cold_pool_workers_for_logical_cpus`] (`max(1, physical_cores - 2)`).
+/// Compute default `ColdExpertWorkerPool` thread count capped to `max(1, physical_cores - 2)`
+/// (`6` on an 8C/16T CPU, `<= 8`) so OS / desktop foreground apps retain at least 2 physical cores
+/// and avoid AVX-512 / DDR4 contention stalls.
 #[must_use]
 pub const fn default_cold_pool_workers_for_logical_cpus(logical_cpus: usize) -> usize {
-    let physical_cores = if logical_cpus >= 4 {
-        logical_cpus / 2
-    } else if logical_cpus == 0 {
-        1
-    } else {
-        logical_cpus
-    };
-    if physical_cores < 1 {
-        1
-    } else if physical_cores > 8 {
-        8
-    } else {
-        physical_cores
-    }
-}
-
-/// Compute PSI-contended `ColdExpertWorkerPool` active worker cap `max(1, physical_cores - 2)`
-/// (`<= 8`) so OS / desktop foreground apps retain at least 2 physical cores whenever `CPU PSI >= 20%`.
-#[must_use]
-pub const fn psi_throttled_cold_pool_workers_for_logical_cpus(logical_cpus: usize) -> usize {
     let physical_cores = if logical_cpus >= 4 {
         logical_cpus / 2
     } else if logical_cpus == 0 {
@@ -839,16 +816,9 @@ struct ColdPoolShared {
     sleeping_workers: AtomicUsize,
     /// Whether the caller thread is parked (or about to park) on `done_cv`.
     caller_parked: AtomicBool,
-    /// When `true` (`CPU PSI >= 20%` or non-finite), spin loops call `thread::yield_now()`,
-    /// shorten spin budgets, and throttle active workers down to `psi_throttled_workers`.
+    /// When `true` (`CPU PSI >= 20%` or non-finite), spin loops call `thread::yield_now()`
+    /// and shorten spin budgets so foreground tasks are never starved.
     psi_yield_spin: AtomicBool,
-    /// Total worker capacity (caller + spawned background threads).
-    max_workers: usize,
-    /// Active worker cap enforced while `CPU PSI >= 20%` (`max(1, physical_cores - 2)`).
-    psi_throttled_workers: usize,
-    /// Live active worker concurrency (`1..=max_workers`): `max_workers` at idle,
-    /// `psi_throttled_workers` under `CPU PSI >= 20%`.
-    active_worker_limit: AtomicUsize,
     /// Monotonic counter of spin-yield invocations executed under `CPU PSI >= 20%`.
     psi_spin_yield_events: AtomicU64,
     /// Disjoint per-slot scratch storage (`len == MAX_COLD_POOL_BATCH`).
@@ -1739,12 +1709,8 @@ fn worker_loop(shared: Arc<ColdPoolShared>, worker_idx: usize, expected_workers:
 
     loop {
         let mut spun_epoch: Option<u64> = None;
-        let worker_rank = worker_idx + 1;
 
-        if signaled_ready
-            && shared.active_turns.load(Ordering::Acquire) > 0
-            && worker_rank < shared.active_worker_limit.load(Ordering::Acquire)
-        {
+        if signaled_ready && shared.active_turns.load(Ordering::Acquire) > 0 {
             let yield_mode = shared.psi_yield_spin.load(Ordering::Acquire);
             let spin_limit = if yield_mode {
                 WORKER_PSI_YIELD_SPIN_BUDGET
@@ -1754,9 +1720,6 @@ fn worker_loop(shared: Arc<ColdPoolShared>, worker_idx: usize, expected_workers:
             for _ in 0..spin_limit {
                 if shared.atomic_shutdown.load(Ordering::Acquire) {
                     return;
-                }
-                if worker_rank >= shared.active_worker_limit.load(Ordering::Acquire) {
-                    break;
                 }
                 let observed = shared.atomic_job_epoch.load(Ordering::Acquire);
                 if observed != last_epoch {
@@ -1809,9 +1772,7 @@ fn worker_loop(shared: Arc<ColdPoolShared>, worker_idx: usize, expected_workers:
             last_epoch
         };
 
-        if worker_rank < shared.active_worker_limit.load(Ordering::Acquire) {
-            execute_claimed_slots(&shared, target_epoch);
-        }
+        execute_claimed_slots(&shared, target_epoch);
     }
 }
 
@@ -1869,20 +1830,14 @@ impl ColdExpertWorkerPool {
             ));
         }
 
-        let host_logical = thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1);
         let raw_workers = if requested_workers == 0 {
-            default_cold_pool_workers_for_logical_cpus(host_logical)
+            thread::available_parallelism()
+                .map(|n| default_cold_pool_workers_for_logical_cpus(n.get()))
+                .unwrap_or(1)
         } else {
             requested_workers
         };
         let num_workers = raw_workers.clamp(1, MAX_COLD_POOL_BATCH);
-        let psi_throttled_workers = if requested_workers == 0 {
-            psi_throttled_cold_pool_workers_for_logical_cpus(host_logical).min(num_workers)
-        } else {
-            num_workers.saturating_sub(2).max(1).min(num_workers)
-        };
 
         let mut slots = Vec::with_capacity(MAX_COLD_POOL_BATCH);
         for _ in 0..MAX_COLD_POOL_BATCH {
@@ -1937,9 +1892,6 @@ impl ColdExpertWorkerPool {
             sleeping_workers: AtomicUsize::new(0),
             caller_parked: AtomicBool::new(false),
             psi_yield_spin: AtomicBool::new(false),
-            max_workers: num_workers,
-            psi_throttled_workers,
-            active_worker_limit: AtomicUsize::new(num_workers),
             psi_spin_yield_events: AtomicU64::new(0),
             slots,
             wake_mu: Mutex::new(WakeState {
@@ -2024,35 +1976,19 @@ impl ColdExpertWorkerPool {
         self.num_workers
     }
 
-    /// Live active worker concurrency (`num_workers` when `CPU PSI < 20%`, dynamically throttled
-    /// down to `max(1, physical_cores - 2)` when `CPU PSI >= 20%` or non-finite).
-    #[must_use]
-    pub fn active_workers(&self) -> usize {
-        self.shared.active_worker_limit.load(Ordering::Acquire)
-    }
-
     /// Update the live CPU PSI `some` percentage (`>= 20.0%` or non-finite enables spin-wait
-    /// yielding via `std::thread::yield_now()` AND throttles active workers down to
-    /// `max(1, physical_cores - 2)` fail-closed).
+    /// yielding via `std::thread::yield_now()` fail-closed).
     pub fn set_cpu_psi_pct(&self, cpu_some_pct: f64) {
         let should_yield =
             !cpu_some_pct.is_finite() || cpu_some_pct >= CPU_PSI_SPIN_YIELD_THRESHOLD_PCT;
         self.set_psi_yield_spin(should_yield);
     }
 
-    /// Explicitly toggle PSI spin-wait yield + worker-throttling mode.
+    /// Explicitly toggle PSI spin-wait yield mode.
     pub fn set_psi_yield_spin(&self, yield_spin: bool) {
         self.shared
             .psi_yield_spin
             .store(yield_spin, Ordering::Release);
-        let limit = if yield_spin {
-            self.shared.psi_throttled_workers
-        } else {
-            self.shared.max_workers
-        };
-        self.shared
-            .active_worker_limit
-            .store(limit.max(1), Ordering::Release);
     }
 
     /// True iff `CPU PSI >= 20%` spin-wait yield guard is currently active.
@@ -2196,10 +2132,9 @@ impl ColdExpertWorkerPool {
         let num_experts = selected_cold.len();
         debug_assert!((1..=2).contains(&num_experts));
 
-        // --- Phase 1: gate + up row stripes across active workers in 1 spin barrier ---
-        let active_workers = self.active_workers();
+        // --- Phase 1: gate + up row stripes across all workers in 1 spin barrier ---
         let num_matrices = num_experts * 2;
-        let target_p1 = active_workers.max(num_matrices).min(MAX_COLD_POOL_BATCH);
+        let target_p1 = self.num_workers.max(num_matrices).min(MAX_COLD_POOL_BATCH);
         let base_p1 = target_p1 / num_matrices;
         let rem_p1 = target_p1 % num_matrices;
 
@@ -2309,8 +2244,8 @@ impl ColdExpertWorkerPool {
             }
         }
 
-        // --- Phase 2: down [0..hidden_dim] row stripes across active workers in 1 spin barrier ---
-        let target_p2 = active_workers.max(num_experts).min(MAX_COLD_POOL_BATCH);
+        // --- Phase 2: down [0..hidden_dim] row stripes across all workers in 1 spin barrier ---
+        let target_p2 = self.num_workers.max(num_experts).min(MAX_COLD_POOL_BATCH);
         let base_p2 = target_p2 / num_experts;
         let rem_p2 = target_p2 % num_experts;
 
@@ -2590,10 +2525,9 @@ impl ColdExpertWorkerPool {
         let num_experts = union_specs.len();
         debug_assert!((1..=MAX_ROW_STRIPE_EXPERTS).contains(&num_experts));
 
-        // --- Phase 1: gate + up 4-row-aligned stripes across active workers in 1 spin barrier ---
-        let active_workers = self.active_workers();
+        // --- Phase 1: gate + up 4-row-aligned stripes across all workers in 1 spin barrier ---
         let num_matrices = num_experts * 2;
-        let target_p1 = active_workers.max(num_matrices).min(MAX_COLD_POOL_BATCH);
+        let target_p1 = self.num_workers.max(num_matrices).min(MAX_COLD_POOL_BATCH);
         let base_p1 = target_p1 / num_matrices;
         let rem_p1 = target_p1 % num_matrices;
 
@@ -2722,8 +2656,8 @@ impl ColdExpertWorkerPool {
             }
         }
 
-        // --- Phase 2: down [0..hidden_dim] 4-row-aligned stripes across active workers ---
-        let target_p2 = active_workers.max(num_experts).min(MAX_COLD_POOL_BATCH);
+        // --- Phase 2: down [0..hidden_dim] 4-row-aligned stripes across all workers ---
+        let target_p2 = self.num_workers.max(num_experts).min(MAX_COLD_POOL_BATCH);
         let base_p2 = target_p2 / num_experts;
         let rem_p2 = target_p2 % num_experts;
 
@@ -3109,11 +3043,10 @@ impl ColdExpertWorkerPool {
         // Mode A: 4-row-aligned multi-core row-striping across all `num_workers` for `U <= 6`
         // (eliminating single-thread straggler tails when multi-token shared experts run at `M = 4`
         // while keeping all physical+SMT AVX-512 cores saturated).
-        let active_workers = self.active_workers();
         let mode_a_cap = MAX_ROW_STRIPE_EXPERTS;
-        if active_workers >= 2
+        if self.num_workers >= 2
             && unique_count <= mode_a_cap
-            && (unique_count <= 2 || unique_count < active_workers)
+            && (unique_count <= 2 || unique_count < self.num_workers)
             && self.shared.intermediate_dim >= 16
             && hidden_dim >= 16
         {

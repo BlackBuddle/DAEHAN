@@ -45,10 +45,9 @@ pub use checkpoint_stream::{
     TrunkQuantPolicy, MIXED_Q4K_MIN_ELEMS, STREAM_READ_CHUNK_BYTES,
 };
 pub use cold_pool::{
-    default_cold_pool_workers_for_logical_cpus, psi_throttled_cold_pool_workers_for_logical_cpus,
-    ColdExpertWorkerPool, ColdI8ExpertMmapStore, ColdTurnSpinGuard,
-    CPU_PSI_SPIN_YIELD_THRESHOLD_PCT, MAX_COLD_POOL_BATCH, MAX_SPEC_BATCH_TOKENS,
-    MAX_SPEC_BATCH_TOKENS_EXTENDED,
+    default_cold_pool_workers_for_logical_cpus, ColdExpertWorkerPool, ColdI8ExpertMmapStore,
+    ColdTurnSpinGuard, CPU_PSI_SPIN_YIELD_THRESHOLD_PCT, MAX_COLD_POOL_BATCH,
+    MAX_SPEC_BATCH_TOKENS, MAX_SPEC_BATCH_TOKENS_EXTENDED,
 };
 pub use embed_cache::{
     plan_elastic_ram_budget, ElasticRamBudgetDecision, TokenEmbedCache, TokenEmbedCacheStats,

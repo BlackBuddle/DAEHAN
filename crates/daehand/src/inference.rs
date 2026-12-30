@@ -1498,28 +1498,18 @@ impl HeterogeneousInferenceEngine {
                         )
                         .map_err(|e| format!("MTP ColdExpertWorkerPool failed: {e}"))?,
                     );
-                    // Give `1L MTP` up to 4 elastic 64 MiB chunks (112/256 experts = 44% -> ~84%
-                    // Zipf hit rate) when VRAM headroom <= 20% and >= 512 MiB buffer above floor
-                    // remains; compact 50% headroom mode stays at 1 chunk (strict >= floor guard).
+                    // Give `1L MTP` strictly `1` elastic `64 MiB` chunk when VRAM headroom allows
+                    // so trunk retains all `107` elastic chunks (`2,996` global VQ slots) with
+                    // maximum trunk GPU hit rate (`+1.95%p` vs 4-chunk MTP steal).
                     let free_after_mtp_mib =
                         cortex.query_free_vram_bytes() as f64 / (1024.0 * 1024.0);
                     if free_after_mtp_mib > vram_floor_mib + 128.0 {
-                        let mtp_chunks = if cortex.backend_kind() == CortexBackendKind::CudaDriver
-                            && vram_headroom_pct <= 20.0
-                            && free_after_mtp_mib > vram_floor_mib + 512.0
-                        {
-                            ((free_after_mtp_mib - vram_floor_mib - 512.0) / 64.0)
-                                .floor()
-                                .clamp(1.0, 4.0) as usize
-                        } else {
-                            1usize
-                        };
                         if let Some(mq) = m_q4_quant {
                             let _ = m_gpu.init_elastic_q4_expert_cache(
                                 &mut *cortex,
                                 mq,
                                 chunk_bytes,
-                                mtp_chunks,
+                                1,
                             );
                         } else {
                             let _ = m_gpu.init_elastic_mixed_expert_cache(
@@ -1527,7 +1517,7 @@ impl HeterogeneousInferenceEngine {
                                 expert_slice_bytes,
                                 0,
                                 chunk_bytes,
-                                mtp_chunks,
+                                1,
                             );
                         }
                     }
@@ -1702,7 +1692,9 @@ impl HeterogeneousInferenceEngine {
             token_step_idx: 0,
             sam: CausalSuffixAutomatonDrafter::new(),
             ridge_gate: CausalOnlineRidgeGate::default(),
-            online_spec_gate: OnlineCostRatioSpecGate::with_max_batch_m(MAX_BATCH_M),
+            online_spec_gate: OnlineCostRatioSpecGate::with_max_batch_m(
+                if slab_q4_quant.is_some() { MAX_BATCH_M } else { 4 },
+            ),
             prompt_lookup_ring: PromptLookupRing::new(),
             gpu_sampler,
             pending_extended_sampling: None,
@@ -1940,7 +1932,19 @@ impl HeterogeneousInferenceEngine {
         self.last_kv_free_pct
     }
 
-    /// Borrow the online cost-ratio EMA speculation width controller (`M in {1, 2, 4}`).
+    /// Runtime maximum speculative verification width (`12` for grouped-dedup `Q4FF` slabs;
+    /// `4` for legacy `VQFF` slabs where `M > 4` tiles `cold_pool` into multiple `<= 4`-token
+    /// passes and duplicates `VQ165` weight reads without cross-token deduplication).
+    #[must_use]
+    pub const fn runtime_max_spec_width(&self) -> usize {
+        if self.slab_q4_quant.is_some() {
+            MAX_BATCH_M
+        } else {
+            4
+        }
+    }
+
+    /// Borrow the online cost-ratio EMA speculation width controller (`M in {1, 2, 4[, 8, 12]}`).
     #[must_use]
     pub const fn online_spec_gate(&self) -> &OnlineCostRatioSpecGate {
         &self.online_spec_gate
@@ -3149,7 +3153,8 @@ impl HeterogeneousInferenceEngine {
         self.thinking_budget.reset(false);
         self.uncertainty_top_k.reset();
         self.online_spec_gate.reset();
-        self.online_spec_gate.set_max_batch_m(MAX_BATCH_M);
+        self.online_spec_gate
+            .set_max_batch_m(self.runtime_max_spec_width());
         self.turn_phase_timings = TurnPhaseTimings::default();
         self.last_routing_dispersion = 0.0;
         self.last_final_post_norm.fill(0.0);
@@ -5125,7 +5130,9 @@ impl HeterogeneousInferenceEngine {
 
                             let remaining = gen_limit - generated_ids.len();
                             let pos_avail = max_seq - self.pos;
-                            let max_batch_here = remaining.min(pos_avail).min(MAX_BATCH_M);
+                            let max_batch_here = remaining
+                                .min(pos_avail)
+                                .min(self.runtime_max_spec_width());
 
                             // B0 + Cycle 2 (Upgrade 2D): Query 0-ms SAM/PromptLookup first; when
                             // only 1L MTP is available, cap OnlineCostRatioSpecGate to M4
@@ -5469,7 +5476,9 @@ impl HeterogeneousInferenceEngine {
 
                             let remaining = gen_limit - generated_ids.len();
                             let pos_avail = max_seq - self.pos;
-                            let max_batch_here = remaining.min(pos_avail).min(MAX_BATCH_M);
+                            let max_batch_here = remaining
+                                .min(pos_avail)
+                                .min(self.runtime_max_spec_width());
 
                             let allow_spec_here = self.speculative_enabled
                                 && next_step_top_k.is_none()

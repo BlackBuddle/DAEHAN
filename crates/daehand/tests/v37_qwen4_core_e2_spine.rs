@@ -49,8 +49,7 @@ use daehan_slab::{
     default_cold_pool_workers_for_logical_cpus, emit_deterministic_4l_fixture,
     emit_deterministic_vision_fixture, emit_synthetic_qwen4_hf_fixture, import_huggingface_model,
     plan_elastic_ram_budget, prefetch_slice_l2, prefetch_slice_l2_avx512, prefetch_slice_l3,
-    prefetch_slice_l3_avx512, psi_throttled_cold_pool_workers_for_logical_cpus,
-    ColdExpertWorkerPool, EpochSlabStore, LoadedSuperSlabGeneration,
+    prefetch_slice_l3_avx512, ColdExpertWorkerPool, EpochSlabStore, LoadedSuperSlabGeneration,
     TokenEmbedCache, TrunkQuantPolicy, UniversalImportOptions, CPU_PSI_SPIN_YIELD_THRESHOLD_PCT,
     DEFAULT_EMBED_HOT_CACHE_MAX_BYTES, DEFAULT_EMBED_HOT_CACHE_TOKENS,
     TARGET_NVME_MISS_RATE_CEILING,
@@ -396,17 +395,11 @@ fn e2_cold_pool_worker_cap_psi_spin_yield_and_l3_prefetch() {
         (16, 8),
         (32, 16),
     ] {
-        let w_idle = default_cold_pool_workers_for_logical_cpus(logical);
-        let max_idle = expected_phys.clamp(1, 8);
+        let w = default_cold_pool_workers_for_logical_cpus(logical);
+        let max_allowed = expected_phys.saturating_sub(2).clamp(1, 8);
         assert_eq!(
-            w_idle, max_idle,
-            "logical={logical} phys={expected_phys}: idle workers={w_idle} != {max_idle}"
-        );
-        let w_psi = psi_throttled_cold_pool_workers_for_logical_cpus(logical);
-        let max_psi = expected_phys.saturating_sub(2).clamp(1, 8);
-        assert!(
-            w_psi >= 1 && w_psi <= max_psi,
-            "logical={logical} phys={expected_phys}: psi workers={w_psi} > max(1, phys-2)={max_psi}"
+            w, max_allowed,
+            "logical={logical} phys={expected_phys}: workers={w} != max(1, phys-2)={max_allowed}"
         );
     }
 
@@ -441,15 +434,6 @@ fn e2_cold_pool_worker_cap_psi_spin_yield_and_l3_prefetch() {
         pool_default.num_workers(),
         default_cold_pool_workers_for_logical_cpus(host_logical)
     );
-    assert_eq!(pool_default.active_workers(), pool_default.num_workers());
-    pool_default.set_cpu_psi_pct(CPU_PSI_SPIN_YIELD_THRESHOLD_PCT);
-    assert_eq!(
-        pool_default.active_workers(),
-        psi_throttled_cold_pool_workers_for_logical_cpus(host_logical)
-            .min(pool_default.num_workers())
-    );
-    pool_default.set_cpu_psi_pct(5.0);
-    assert_eq!(pool_default.active_workers(), pool_default.num_workers());
 
     // Next-layer L3 prefetch returns actual prefetched expert count.
     let prefetched = pool_default.prefetch_next_layer_cold_experts_l3(1, &[0, 1, 2, 9999], 65_536);
@@ -904,4 +888,272 @@ fn e2_builtin_default_compact_sampler_t07_think_close_injection_and_residency_fa
             "T={temp}: scheduler must exit_think() after injecting </think>"
         );
     }
+}
+
+#[test]
+fn e2_m8_and_m12_batch_greedy_parity_zero_token0_corruption() {
+    use daehan_cortex_gpu::LOGITS_ARGMAX_STATS_F32_PTX;
+
+    // 1. Static PTX contract guard: `daehan_logits_argmax_stats_f32` MUST accept all
+    //    `%ctaid.x < MAX_BATCH_M` (12), never early-exiting at 4 (which caused token-0 '!'
+    //    corruption on `M > 4` speculative steps).
+    let ptx_str = core::str::from_utf8(LOGITS_ARGMAX_STATS_F32_PTX)
+        .expect("LOGITS_ARGMAX_STATS_F32_PTX must be valid UTF-8");
+    assert!(
+        ptx_str.contains("setp.ge.u32 %p0, %r0, 12;"),
+        "LOGITS_ARGMAX_STATS_F32_PTX must guard %ctaid.x against MAX_BATCH_M (12)"
+    );
+    assert!(
+        !ptx_str.contains("setp.ge.u32 %p0, %r0, 4;"),
+        "stale %ctaid.x >= 4 early-exit regressed into LOGITS_ARGMAX_STATS_F32_PTX"
+    );
+
+    // 2. Unmocked E2-Spine parity on 4L fixture (VQFF) AND Qwen4 Q4FF fixture:
+    //    verify `m_width = 8` and `m_width = 12` against sequential `M = 1` with 0 token
+    //    divergence and 0 spurious token-0 corruption, plus runtime_max_spec_width().
+    let tmp = ProjectTmpDir::new("c3_m8_m12_parity");
+    let raw_dir = tmp.0.join("hf_4l");
+    let model_dir = tmp.0.join("daehan_4l");
+    emit_deterministic_4l_fixture(&raw_dir).expect("emit 4l");
+    convert_safetensors_to_daehan(&raw_dir, &model_dir, 1.0).expect("convert 4l all-hot");
+
+    // 2a. HotGpuModelRuntime direct `run_final_lm_head_greedy_stats_batch_on_device` parity
+    //     for `m_width = 8` and `m_width = 12` vs sequential `M = 1`.
+    let hot_path = model_dir.join("model.daehan-hot");
+    let seq_tokens: [u32; MAX_BATCH_M] = [5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43];
+    for &batch_m in &[8usize, MAX_BATCH_M] {
+        let mut cortex_seq = SimHotCortex::new(4).expect("sim seq");
+        cortex_seq.wake_p0_if_needed().expect("wake seq");
+        let mut rt_seq = HotGpuModelRuntime::load_from_file_with_options(
+            &mut cortex_seq,
+            &hot_path,
+            64,
+            false,
+            DeltaNetSlotBStorageMode::F32,
+        )
+        .expect("load seq rt");
+        let vocab = rt_seq.header().vocab_size as usize;
+        let h_dim = rt_seq.header().hidden_dim as usize;
+        let num_layers = rt_seq.header().num_layers as usize;
+        let top_k = rt_seq.header().active_top_k as usize;
+        // Mask out token ID 0 so any uninitialized 0-write is immediately caught as illegal!
+        let mut valid_mask = vec![true; vocab];
+        valid_mask[0] = false;
+        rt_seq
+            .upload_valid_vocab_mask(&mut cortex_seq, &valid_mask)
+            .expect("mask seq");
+
+        let mut ref_ids = vec![0u32; batch_m];
+        let mut ref_probs = vec![0.0f32; batch_m];
+        let mut h_buf = vec![0.0f32; h_dim];
+        let mut topk_ids = [[0u32; 16]; MAX_BATCH_M];
+        let mut topk_w = [[0.0f32; 16]; MAX_BATCH_M];
+        let mut disp = [0.0f32; MAX_BATCH_M];
+        for (pos, &tok) in seq_tokens[..batch_m].iter().enumerate() {
+            rt_seq.begin_token_hidden(tok, &mut h_buf).expect("hid seq");
+            rt_seq
+                .begin_token_batch_on_device(
+                    &mut cortex_seq,
+                    &[&h_buf[..]],
+                    &[[pos as u32, pos as u32, pos as u32]],
+                    1,
+                )
+                .expect("begin seq");
+            for l in 0..num_layers {
+                rt_seq
+                    .run_layer_attn_and_router_topk_batch_on_device(
+                        &mut cortex_seq,
+                        l,
+                        pos,
+                        1,
+                        top_k,
+                        &mut topk_ids,
+                        &mut topk_w,
+                        &mut disp,
+                    )
+                    .expect("attn seq");
+                let gpu_pairs: Vec<(u32, f32)> = (0..top_k)
+                    .map(|k| (topk_ids[0][k], topk_w[0][k]))
+                    .collect();
+                rt_seq
+                    .enqueue_layer_gpu_experts_2d_q24_40_on_device(
+                        &mut cortex_seq,
+                        l,
+                        1,
+                        &[&gpu_pairs[..]],
+                        true,
+                    )
+                    .expect("exp seq");
+                rt_seq
+                    .enqueue_commit_layer_q24_40_on_device(&mut cortex_seq, l, 1, None, 0)
+                    .expect("commit seq");
+            }
+            let mut id_out = [0u32; 1];
+            let mut p_out = [0.0f32; 1];
+            let mut e_out = [0.0f32; 1];
+            rt_seq
+                .run_final_lm_head_greedy_stats_batch_on_device(
+                    &mut cortex_seq,
+                    1,
+                    &mut id_out,
+                    &mut p_out,
+                    &mut e_out,
+                )
+                .expect("lm_head seq");
+            assert_ne!(id_out[0], 0, "seq M=1 emitted masked token 0 at pos={pos}");
+            ref_ids[pos] = id_out[0];
+            ref_probs[pos] = p_out[0];
+        }
+
+        // Now run single batched pass `m_width = batch_m` (`8` or `12`) and verify 0 divergence!
+        let mut cortex_bat = SimHotCortex::new(4).expect("sim bat");
+        cortex_bat.wake_p0_if_needed().expect("wake bat");
+        let mut rt_bat = HotGpuModelRuntime::load_from_file_with_options(
+            &mut cortex_bat,
+            &hot_path,
+            64,
+            false,
+            DeltaNetSlotBStorageMode::F32,
+        )
+        .expect("load bat rt");
+        rt_bat
+            .upload_valid_vocab_mask(&mut cortex_bat, &valid_mask)
+            .expect("mask bat");
+
+        let mut h_batch: Vec<Vec<f32>> = vec![vec![0.0f32; h_dim]; batch_m];
+        let mut pos_thws = [[0u32; 3]; MAX_BATCH_M];
+        for m in 0..batch_m {
+            rt_bat
+                .begin_token_hidden(seq_tokens[m], &mut h_batch[m])
+                .expect("hid bat");
+            pos_thws[m] = [m as u32, m as u32, m as u32];
+        }
+        let h_refs: Vec<&[f32]> = h_batch.iter().map(Vec::as_slice).collect();
+        rt_bat
+            .begin_token_batch_on_device(&mut cortex_bat, &h_refs, &pos_thws[..batch_m], batch_m)
+            .expect("begin bat");
+        for l in 0..num_layers {
+            rt_bat
+                .run_layer_attn_and_router_topk_batch_on_device(
+                    &mut cortex_bat,
+                    l,
+                    0,
+                    batch_m,
+                    top_k,
+                    &mut topk_ids,
+                    &mut topk_w,
+                    &mut disp,
+                )
+                .expect("attn bat");
+            let gpu_vecs: Vec<Vec<(u32, f32)>> = (0..batch_m)
+                .map(|m| (0..top_k).map(|k| (topk_ids[m][k], topk_w[m][k])).collect())
+                .collect();
+            let gpu_refs: Vec<&[(u32, f32)]> = gpu_vecs.iter().map(Vec::as_slice).collect();
+            rt_bat
+                .enqueue_layer_gpu_experts_2d_q24_40_on_device(
+                    &mut cortex_bat,
+                    l,
+                    batch_m,
+                    &gpu_refs,
+                    true,
+                )
+                .expect("exp bat");
+            rt_bat
+                .enqueue_commit_layer_q24_40_on_device(&mut cortex_bat, l, batch_m, None, 0)
+                .expect("commit bat");
+        }
+        let mut bat_ids = [0u32; MAX_BATCH_M];
+        let mut bat_probs = [0.0f32; MAX_BATCH_M];
+        let mut bat_ents = [0.0f32; MAX_BATCH_M];
+        rt_bat
+            .run_final_lm_head_greedy_stats_batch_on_device(
+                &mut cortex_bat,
+                batch_m,
+                &mut bat_ids,
+                &mut bat_probs,
+                &mut bat_ents,
+            )
+            .expect("lm_head bat");
+
+        for m in 0..batch_m {
+            assert_ne!(
+                bat_ids[m], 0,
+                "m_width={batch_m} pos={m} emitted corrupted token ID 0 ('!')"
+            );
+            assert_eq!(
+                bat_ids[m], ref_ids[m],
+                "m_width={batch_m} pos={m} diverged from sequential M=1: bat={} seq={}",
+                bat_ids[m], ref_ids[m]
+            );
+            assert!(
+                (bat_probs[m] - ref_probs[m]).abs() < 1e-4,
+                "m_width={batch_m} pos={m} top1_prob diverged: bat={} seq={}",
+                bat_probs[m],
+                ref_probs[m]
+            );
+        }
+        rt_seq.release(&mut cortex_seq).expect("rel seq");
+        rt_bat.release(&mut cortex_bat).expect("rel bat");
+    }
+
+    // 2b. Full HeterogeneousInferenceEngine batch vs sequential parity at M=8 & M=12,
+    //     plus runtime_max_spec_width() cap verification (VQFF -> 4, Q4FF -> 12).
+    let mut eng_seq = HeterogeneousInferenceEngine::load(&model_dir, true, 64).expect("eng seq");
+    let mut eng_bat = HeterogeneousInferenceEngine::load(&model_dir, true, 64).expect("eng bat");
+    assert_eq!(
+        eng_seq.runtime_max_spec_width(),
+        4,
+        "VQFF slab must cap online speculation at M<=4"
+    );
+    assert_eq!(eng_seq.online_spec_gate().max_batch_m(), 4);
+
+    let vocab = eng_seq.header().vocab_size as usize;
+    let mut seq_argmax = Vec::with_capacity(MAX_BATCH_M);
+    for &tok in &seq_tokens {
+        let logits = eng_seq.forward_token_logits(tok).expect("eng seq fwd");
+        let best = logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i as u32)
+            .unwrap();
+        seq_argmax.push(best);
+    }
+    let bat_logits = eng_bat
+        .forward_token_batch_logits(&seq_tokens)
+        .expect("eng bat M=12 fwd");
+    assert_eq!(bat_logits.len(), MAX_BATCH_M * vocab);
+    for m in 0..MAX_BATCH_M {
+        let row = &bat_logits[m * vocab..(m + 1) * vocab];
+        let best = row
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i as u32)
+            .unwrap();
+        assert_eq!(
+            best, seq_argmax[m],
+            "HeterogeneousInferenceEngine M=12 batch diverged from M=1 at pos={m}"
+        );
+    }
+
+    // Q4FF slab unlocks full M=12 grouped-dedup speculation width.
+    let q4_out = tmp.0.join("daehan_4l_q4ff");
+    daehan_slab::convert_safetensors_to_daehan_with_options(
+        &raw_dir,
+        &q4_out,
+        0.0,
+        daehan_slab::ConvertQuantOptions {
+            weight_quant: Some(WeightQuantKind::Iq4Xs),
+            trunk_quant: Some(TrunkQuantPolicy::Uniform(WeightQuantKind::I8RowScale)),
+        },
+    )
+    .expect("convert 4L I8 trunk + IQ4_XS Q4FF MoE");
+    let eng_q4 = HeterogeneousInferenceEngine::load(&q4_out, true, 64).expect("eng q4ff");
+    assert_eq!(
+        eng_q4.runtime_max_spec_width(),
+        MAX_BATCH_M,
+        "Q4FF grouped-dedup slab must unlock full MAX_BATCH_M (12) speculation width"
+    );
+    assert_eq!(eng_q4.online_spec_gate().max_batch_m(), MAX_BATCH_M);
 }

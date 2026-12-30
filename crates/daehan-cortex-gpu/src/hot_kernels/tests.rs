@@ -7409,3 +7409,101 @@ fn test_c1_multi_cta_gpu_parallel_sampler_parity_and_zero_post_alloc() {
     cortex.free_device_buffer(buf_l).unwrap();
     assert_eq!(cortex.allocated_device_bytes(), 0);
 }
+
+#[test]
+fn logits_argmax_stats_m8_and_m12_ptx_contract_and_batch_parity() {
+    let ptx_str = core::str::from_utf8(LOGITS_ARGMAX_STATS_F32_PTX)
+        .expect("LOGITS_ARGMAX_STATS_F32_PTX UTF-8");
+    assert!(
+        ptx_str.contains("setp.ge.u32 %p0, %r0, 12;"),
+        "daehan_logits_argmax_stats_f32 must allow %ctaid.x < MAX_BATCH_M (12)"
+    );
+    assert!(
+        !ptx_str.contains("setp.ge.u32 %p0, %r0, 4;"),
+        "stale %ctaid.x >= 4 early-exit in daehan_logits_argmax_stats_f32"
+    );
+
+    let mut cortex = crate::open_hot_cortex_auto(false, 4).expect("open cortex");
+    cortex.wake_p0_if_needed().expect("wake");
+    load_builtin_hot_kernels(cortex.as_mut()).expect("load builtin hot kernels");
+
+    let vocab = 300usize;
+    let mut mask = vec![1u8; vocab];
+    mask[0] = 0; // Explicitly mask token 0 ('!') to catch uninitialized 0-slot reads!
+    let buf_m = cortex.alloc_device_buffer(vocab).unwrap();
+    cortex.upload_device_buffer(buf_m, 0, &mask).unwrap();
+
+    for &batch_m in &[8usize, crate::MAX_BATCH_M] {
+        let mut logits = vec![0.0f32; batch_m * vocab];
+        let mut expected_winners = vec![0u32; batch_m];
+        for m in 0..batch_m {
+            let winner = 17 + m * 21;
+            expected_winners[m] = winner as u32;
+            for v in 0..vocab {
+                logits[m * vocab + v] = (((v * 13 + m * 7) % 53) as f32 - 26.0) * 0.05;
+            }
+            logits[m * vocab] = 999.0; // masked token 0 must NEVER win
+            logits[m * vocab + winner] = 9.5;
+        }
+        let mut logits_raw = vec![0u8; batch_m * vocab * 4];
+        write_f32_slice_le(&logits, &mut logits_raw);
+        let buf_l = cortex.alloc_device_buffer(logits_raw.len()).unwrap();
+        let buf_o = cortex.alloc_device_buffer(batch_m * 16).unwrap();
+        cortex.upload_device_buffer(buf_l, 0, &logits_raw).unwrap();
+
+        let spec = KernelLaunchSpec::single_layer_1d(
+            BUILTIN_LOGITS_ARGMAX_STATS_F32_MODULE_ID,
+            batch_m as u32,
+            256,
+            0,
+        );
+        let args = [
+            KernelArg::DeviceBuffer {
+                buffer_id: buf_l,
+                byte_offset: 0,
+            },
+            KernelArg::DeviceBuffer {
+                buffer_id: buf_m,
+                byte_offset: 0,
+            },
+            KernelArg::DeviceBuffer {
+                buffer_id: buf_o,
+                byte_offset: 0,
+            },
+            KernelArg::U32(vocab as u32),
+        ];
+        cortex.launch_kernel_with_args(&spec, &args).unwrap();
+
+        let mut out_raw = vec![0u8; batch_m * 16];
+        cortex.download_device_buffer(buf_o, 0, &mut out_raw).unwrap();
+        for m in 0..batch_m {
+            let base = m * 16;
+            let got_id = u32::from_le_bytes([
+                out_raw[base],
+                out_raw[base + 1],
+                out_raw[base + 2],
+                out_raw[base + 3],
+            ]);
+            let got_prob = f32::from_le_bytes([
+                out_raw[base + 4],
+                out_raw[base + 5],
+                out_raw[base + 6],
+                out_raw[base + 7],
+            ]);
+            let got_cnt = u32::from_le_bytes([
+                out_raw[base + 12],
+                out_raw[base + 13],
+                out_raw[base + 14],
+                out_raw[base + 15],
+            ]);
+            assert_ne!(got_id, 0, "batch_m={batch_m} m={m} emitted token 0");
+            assert_eq!(got_id, expected_winners[m], "batch_m={batch_m} m={m} winner mismatch");
+            assert!(got_prob.is_finite() && got_prob > 0.5);
+            assert_eq!(got_cnt, (vocab - 1) as u32);
+        }
+        cortex.free_device_buffer(buf_l).unwrap();
+        cortex.free_device_buffer(buf_o).unwrap();
+    }
+    cortex.free_device_buffer(buf_m).unwrap();
+    assert_eq!(cortex.allocated_device_bytes(), 0);
+}

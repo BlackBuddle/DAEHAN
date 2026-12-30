@@ -3043,10 +3043,10 @@ L_done:\n\
     ret;\n\
 }\n\0";
 
-/// Null-terminated PTX 7.0 (`sm_80+`) single-block (`grid=[1,1,1]`, `block=[256,1,1]`) masked
-/// greedy `Argmax + Softmax Uncertainty Stats` kernel (`16 B` output `[argmax_idx, top1_prob,
-/// norm_entropy, finite_count]`, strict lowest-index tie-breaking, eliminating `~1 MiB` full
-/// vocab logits DtoH on greedy decoding).
+/// Null-terminated PTX 7.0 (`sm_80+`) batched (`grid=[m_width,1,1]`, `m_width in 1..=12`,
+/// `block=[256,1,1]`) masked greedy `Argmax + Softmax Uncertainty Stats` kernel (`16 B/token`
+/// output `[argmax_idx, top1_prob, norm_entropy, finite_count]`, strict lowest-index tie-breaking,
+/// eliminating `~1 MiB` full vocab logits DtoH on greedy decoding).
 pub const LOGITS_ARGMAX_STATS_F32_PTX: &[u8] = b"\
 .version 7.0\n\
 .target sm_80\n\
@@ -3068,7 +3068,7 @@ pub const LOGITS_ARGMAX_STATS_F32_PTX: &[u8] = b"\
     setp.ne.u32 %p0, %r0, 256;\n\
     @%p0 bra L_done;\n\
     mov.u32 %r0, %ctaid.x;\n\
-    setp.ge.u32 %p0, %r0, 4;\n\
+    setp.ge.u32 %p0, %r0, 12;\n\
     @%p0 bra L_done;\n\
     ld.param.u32 %r1, [param_vocab_size];\n\
     setp.eq.u32 %p0, %r1, 0;\n\

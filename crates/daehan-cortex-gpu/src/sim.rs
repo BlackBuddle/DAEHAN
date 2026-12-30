@@ -880,6 +880,9 @@ impl SimHotCortex {
         batch_m: usize,
         args: &[KernelArg],
     ) -> Result<(), CortexError> {
+        if batch_m == 0 || batch_m > MAX_BATCH_M {
+            return Err(CortexError::InvalidKernelLaunchConfig);
+        }
         let vocab_size = match args[3] {
             KernelArg::U32(v) if v > 0 => v as usize,
             _ => return Err(CortexError::InvalidKernelLaunchConfig),
