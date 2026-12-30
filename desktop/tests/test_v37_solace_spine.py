@@ -15,9 +15,13 @@ import os
 from pathlib import Path
 import random
 import struct
+import subprocess
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
+from unittest import mock
+import wave
 
 from desktop.daehan_solace import __version__
 from desktop.daehan_solace.actuator import SimBackend, SolaceActuator
@@ -57,6 +61,7 @@ from desktop.daehan_solace.wayland_portal import (
     DEVICE_KEYBOARD, DEVICE_REQUIRED_MASK, PortalStartResult, WaylandPortalBackend, load_restore_token,
 )
 from desktop.daehan_solace.workflow_slots import CompactContextFolder, WorkflowLessonStore
+from desktop.daehan_solace.x11_backend import X11Backend
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 TF_DIR = REPO_ROOT / ".tmp" / "tf_20261230_solace_v37"
@@ -440,6 +445,134 @@ class TestActuatorAtspiWaylandWorkflowAndVerifier(unittest.TestCase):
         self.assertEqual((__version__, SOLACE_VERSION), ("3.7.0", "3.7.0"))
         rc, report = run_self_check(sim=True)
         self.assertEqual((rc, report["dhsens02_crc32c_ok"], solace_cli_main(["--voice-duplex", "--sim"])), (0, True, 0))
+
+
+class TestImeGuardAndResidentPiperTts(unittest.TestCase):
+    """Side-effect-free Korean IME guard and resident CPU-only 22.05 kHz piper-tts adapter tests."""
+
+    def _make_stub_x11(self, typed: list[str], fail_on: str | None = None) -> X11Backend:
+        backend = X11Backend.__new__(X11Backend)
+
+        def _fake_type_char(ch: str) -> bool:
+            if fail_on is not None and ch == fail_on:
+                raise RuntimeError("injected typing failure")
+            typed.append(ch)
+            return True
+
+        backend.type_char = _fake_type_char  # type: ignore[method-assign]
+        return backend
+
+    def test_ascii_ime_guard_switches_and_restores_hangul_and_exception(self) -> None:
+        calls: list[list[str]] = []
+
+        def _fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            calls.append(cmd)
+            if cmd == ["/usr/bin/ibus", "engine"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="hangul\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        typed: list[str] = []
+        backend = self._make_stub_x11(typed)
+        with mock.patch("desktop.daehan_solace.x11_backend.shutil.which", return_value="/usr/bin/ibus"), \
+             mock.patch("desktop.daehan_solace.x11_backend.subprocess.run", side_effect=_fake_run), \
+             mock.patch("desktop.daehan_solace.x11_backend.time.sleep"):
+            self.assertTrue(backend.type_text("hello", password_field=False))
+        self.assertEqual("".join(typed), "hello")
+        self.assertEqual(calls, [
+            ["/usr/bin/ibus", "engine"],
+            ["/usr/bin/ibus", "engine", "xkb:us::eng"],
+            ["/usr/bin/ibus", "engine", "hangul"],
+        ])
+
+        calls.clear()
+        typed.clear()
+        backend_err = self._make_stub_x11(typed, fail_on="l")
+        with mock.patch("desktop.daehan_solace.x11_backend.shutil.which", return_value="/usr/bin/ibus"), \
+             mock.patch("desktop.daehan_solace.x11_backend.subprocess.run", side_effect=_fake_run), \
+             mock.patch("desktop.daehan_solace.x11_backend.time.sleep"):
+            with self.assertRaises(RuntimeError):
+                backend_err.type_text("hello", password_field=False)
+        self.assertEqual(calls[-1], ["/usr/bin/ibus", "engine", "hangul"])
+        self.assertEqual(len(calls), 3)
+
+    def test_ascii_ime_guard_skips_english_and_password_fields(self) -> None:
+        calls: list[list[str]] = []
+
+        def _fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="xkb:us::eng\n", stderr="")
+
+        typed: list[str] = []
+        backend = self._make_stub_x11(typed)
+        with mock.patch("desktop.daehan_solace.x11_backend.shutil.which", return_value="/usr/bin/ibus"), \
+             mock.patch("desktop.daehan_solace.x11_backend.subprocess.run", side_effect=_fake_run), \
+             mock.patch("desktop.daehan_solace.x11_backend.time.sleep"):
+            self.assertTrue(backend.type_text("abc", password_field=False))
+        self.assertEqual(calls, [["/usr/bin/ibus", "engine"]])
+        self.assertEqual("".join(typed), "abc")
+
+        calls.clear()
+        typed.clear()
+        with mock.patch("desktop.daehan_solace.x11_backend.shutil.which", return_value="/usr/bin/ibus"), \
+             mock.patch("desktop.daehan_solace.x11_backend.subprocess.run", side_effect=_fake_run):
+            self.assertTrue(backend.type_text("secret123", password_field=True))
+        self.assertEqual(calls, [])
+        self.assertEqual("".join(typed), "secret123")
+
+    def test_piper_onnx_resident_variants_barge_in_and_cpu_env(self) -> None:
+        env = cpu_only_env()
+        self.assertEqual(
+            (env["CUDA_VISIBLE_DEVICES"], env["HIP_VISIBLE_DEVICES"], env["ORT_DISABLE_CUDA"]),
+            ("", "", "1"),
+        )
+        raw_pcm = struct.pack("<4h", 100, -200, 300, -400)
+
+        class _PiperStreamRaw:
+            config = SimpleNamespace(sample_rate=22_050)
+            def synthesize_stream_raw(self, _text: str) -> list[bytes]:
+                return [raw_pcm[:4], raw_pcm[4:]]
+
+        class _PiperSynthesize:
+            config = SimpleNamespace(sample_rate=22_050)
+            def synthesize(self, _text: str) -> list[object]:
+                return [SimpleNamespace(audio_int16_bytes=raw_pcm[:4]), raw_pcm[4:]]
+
+        class _PiperWav:
+            config = SimpleNamespace(sample_rate=22_050)
+            def synthesize_wav(self, _text: str, wf: wave.Wave_write) -> None:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(22_050)
+                wf.writeframes(raw_pcm)
+
+        for voice in (_PiperStreamRaw(), _PiperSynthesize(), _PiperWav()):
+            played: list[tuple[bytes, int]] = []
+            tts = StreamingTtsAdapter(piper_voice=voice, pcm_sink=lambda p, sr: (played.append((p, sr)), True)[1])
+            self.assertTrue(tts.speak_streaming("안녕하세요."))
+            self.assertEqual(tts.last_tier, "piper_onnx_resident")
+            self.assertEqual(played, [(raw_pcm, 22_050)])
+
+        synth_calls: list[str] = []
+
+        class _PiperTwoClause:
+            config = SimpleNamespace(sample_rate=22_050)
+            def synthesize_stream_raw(self, text: str) -> list[bytes]:
+                synth_calls.append(text)
+                return [raw_pcm]
+
+        tts_abort: StreamingTtsAdapter
+        played_abort: list[tuple[bytes, int]] = []
+
+        def _abort_sink(p: bytes, sr: int) -> bool:
+            played_abort.append((p, sr))
+            tts_abort.bump_epoch()
+            return True
+
+        tts_abort = StreamingTtsAdapter(piper_voice=_PiperTwoClause(), pcm_sink=_abort_sink)
+        self.assertFalse(tts_abort.speak_streaming("첫 번째 문장. 두 번째 문장."))
+        self.assertEqual(len(synth_calls), 1)
+        self.assertEqual(len(played_abort), 1)
+        self.assertFalse(tts_abort.diagnostics_snapshot()["speaking"])
 
 
 class TestV37StructuralInvariants(unittest.TestCase):

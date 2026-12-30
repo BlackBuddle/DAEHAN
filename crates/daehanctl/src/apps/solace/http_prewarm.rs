@@ -30,7 +30,7 @@ use super::decide_1tok::{
 };
 use super::fast_lane::try_match_fast_lane;
 use super::plan_compile::compile_solace_action_plan_with_tier;
-use super::prompt_plan::build_solace_system_prompt;
+use super::prompt_plan::{build_solace_system_prompt, build_solace_tool_defs};
 use super::vlm_bridge::{
     attach_vlm_image_to_infer_req, prepare_solace_vlm_image, SolaceRuntimeContext,
 };
@@ -131,8 +131,8 @@ pub(crate) fn handle_prewarm(
         temperature: 0.0,
         top_p: 1.0,
         stop_sequences: Vec::new(),
-        tools: Vec::new(),
-        tool_choice: ToolChoicePolicy::None,
+        tools: build_solace_tool_defs(),
+        tool_choice: ToolChoicePolicy::Auto,
         seed: Some(42),
         enable_thinking: false,
         top_logprobs: 0,

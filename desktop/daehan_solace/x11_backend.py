@@ -3,13 +3,14 @@
 """L4-Adapter: ctypes libX11.so.6 + libXtst.so.6 input backend (Linux X11 only)."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import ctypes
 import os
 import shutil
 import subprocess
 import threading
 import time
-from typing import Any
+from typing import Any, Iterator
 
 from .models import ALLOWED_MODIFIER_KEYCODES, is_valid_keycode
 
@@ -196,12 +197,63 @@ class X11Backend:
                 except (OSError, subprocess.SubprocessError):
                     pass
 
+    @contextmanager
+    def _ascii_ime_guard(self, text: str, password_field: bool) -> Iterator[None]:
+        if password_field or len(text) < 2 or not all(ord(ch) <= 0x7E for ch in text):
+            yield
+            return
+        ibus_bin = shutil.which("ibus")
+        if not ibus_bin:
+            yield
+            return
+        prev_engine = ""
+        try:
+            res = subprocess.run([ibus_bin, "engine"], capture_output=True, text=True, timeout=0.8, check=False)
+            if res.returncode == 0:
+                prev_engine = res.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            yield
+            return
+        if "hangul" not in prev_engine.lower():
+            yield
+            return
+        switched = False
+        try:
+            sw = subprocess.run(
+                [ibus_bin, "engine", "xkb:us::eng"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=0.8,
+                check=False,
+            )
+            switched = sw.returncode == 0
+            if switched:
+                time.sleep(0.02)
+        except (OSError, subprocess.SubprocessError):
+            switched = False
+        try:
+            yield
+        finally:
+            if switched:
+                try:
+                    subprocess.run(
+                        [ibus_bin, "engine", prev_engine],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=0.8,
+                        check=False,
+                    )
+                    time.sleep(0.01)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+
     def type_text(self, text: str, password_field: bool = False) -> bool:
         if not text:
             return True
         if any(ord(ch) > 0x7E for ch in text) and not password_field and self._paste_utf8_via_clipboard(text):
             return True
-        return all(self.type_char(ch) for ch in text)
+        with self._ascii_ime_guard(text, password_field):
+            return all(self.type_char(ch) for ch in text)
 
     def release_all(self) -> None:
         with self._lock:

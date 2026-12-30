@@ -25,7 +25,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use daehan_contract::{
-    compute_hot_tensor_payload_crc32c, compute_sol_pct, validate_hot_weights_metadata,
+    compute_hot_tensor_payload_crc32c, compute_sol_pct, crc32c_update,
+    validate_hot_weights_metadata,
     ColdExpertQ4FfnHeader, ColdExpertVqFfnHeader, GpuPowerState, HotTensorDescriptor,
     HotTensorDtype, HotTensorRole, HotTensorRoleExt, HotTensorRoleV3, HotWeightsHeader,
     IpcPromptPacket, IpcResponsePacket, KvQuantMode, ProviderOrigin, SpecWidthBucket, TaintLevel,
@@ -157,6 +158,29 @@ const MAX_PREFIX_CACHE_ENTRIES: usize = 3;
 #[derive(Debug, Clone)]
 struct CachedPrefixEntry {
     tainted: bool,
+    last_batch_len: usize,
+    snapshot: PrefixStateSnapshot,
+}
+
+fn compute_rgb_image_crc32c(img: &RgbImage) -> u32 {
+    let mut crc = crc32c_update(0, &(img.width as u32).to_le_bytes());
+    crc = crc32c_update(crc, &(img.height as u32).to_le_bytes());
+    crc = crc32c_update(crc, &img.data);
+    crc.max(1)
+}
+
+struct CachedVisionEmbedEntry {
+    img_crc: u32,
+    vis_hdr: VisionWeightsHeader,
+    output: daehan_core::VisionEncodedOutput,
+}
+
+struct CachedMultimodalPrefixEntry {
+    tainted: bool,
+    img_crcs: Vec<u32>,
+    prefix_tokens: Vec<u32>,
+    sam_text_tokens: Vec<u32>,
+    mrope_next_pos: u32,
     last_batch_len: usize,
     snapshot: PrefixStateSnapshot,
 }
@@ -873,6 +897,8 @@ pub struct HeterogeneousInferenceEngine {
     was_idle_reclaimed: bool,
     ple_needs_wake_expand: bool,
     prefix_cache: Vec<CachedPrefixEntry>,
+    cached_vision_embed: Option<CachedVisionEmbedEntry>,
+    cached_multimodal_prefix: Option<CachedMultimodalPrefixEntry>,
     simulated_external_vram_bytes: u64,
     last_vram_free_mib: f64,
     last_vram_floor_mib: f64,
@@ -1686,6 +1712,8 @@ impl HeterogeneousInferenceEngine {
             was_idle_reclaimed: false,
             ple_needs_wake_expand: false,
             prefix_cache: Vec::new(),
+            cached_vision_embed: None,
+            cached_multimodal_prefix: None,
             simulated_external_vram_bytes: 0,
             last_vram_free_mib: post_init_free_mib,
             last_vram_floor_mib: vram_floor_mib,
@@ -1831,6 +1859,8 @@ impl HeterogeneousInferenceEngine {
             let _ = vis.release(&mut *self.cortex);
         }
         let _ = self.gpu.clear_lm_head_lora(&mut *self.cortex);
+        self.cached_vision_embed = None;
+        self.cached_multimodal_prefix = None;
         self.gpu
             .release(&mut *self.cortex)
             .map_err(|e| format!("HotGpuModelRuntime::release failed: {e}"))?;
@@ -1914,6 +1944,7 @@ impl HeterogeneousInferenceEngine {
             .set_kv_quant_mode(&mut *self.cortex, mode)
             .map_err(|e| format!("HotGpuModelRuntime::set_kv_quant_mode({mode:?}) failed: {e}"))?;
         self.prefix_cache.clear();
+        self.cached_multimodal_prefix = None;
         self.pos = 0;
         self.mrope_next_pos = 0;
         Ok(())
@@ -2589,6 +2620,8 @@ impl HeterogeneousInferenceEngine {
     /// Clear cached multi-turn [`PrefixStateSnapshot`] entries.
     pub fn clear_prefix_cache(&mut self) {
         self.prefix_cache.clear();
+        self.cached_vision_embed = None;
+        self.cached_multimodal_prefix = None;
     }
 
     /// Number of currently cached multi-turn [`PrefixStateSnapshot`] entries.
@@ -4218,17 +4251,12 @@ impl HeterogeneousInferenceEngine {
             && (0..hdr.num_layers).all(|l| !hdr.is_deltanet_layer(l))
     }
 
-    fn capture_prefix_snapshot(
+    fn build_prefix_snapshot_with_mtp(
         &mut self,
         prefix_tokens: &[u32],
-        tainted: bool,
-        last_batch_len: usize,
-    ) -> Result<(), String> {
-        if prefix_tokens.is_empty() || prefix_tokens.len() > self.gpu.max_seq_len() {
-            return Ok(());
-        }
+        src_m: usize,
+    ) -> Result<PrefixStateSnapshot, String> {
         let h_dim = self.gpu.header().hidden_dim as usize;
-        let src_m = last_batch_len.saturating_sub(1).min(MAX_BATCH_M - 1);
         let last_hidden_f32 = if self.gpu.is_hc4() {
             let mut hc_buf = vec![0.0f32; (DEFAULT_HC4_COUNT as usize) * h_dim];
             self.gpu
@@ -4263,6 +4291,20 @@ impl HeterogeneousInferenceEngine {
                 });
             }
         }
+        Ok(snap)
+    }
+
+    fn capture_prefix_snapshot(
+        &mut self,
+        prefix_tokens: &[u32],
+        tainted: bool,
+        last_batch_len: usize,
+    ) -> Result<(), String> {
+        if prefix_tokens.is_empty() || prefix_tokens.len() > self.gpu.max_seq_len() {
+            return Ok(());
+        }
+        let src_m = last_batch_len.saturating_sub(1).min(MAX_BATCH_M - 1);
+        let snap = self.build_prefix_snapshot_with_mtp(prefix_tokens, src_m)?;
 
         // Replace existing entry with identical token_ids or evict oldest beyond cap.
         let saved_batch_len = last_batch_len.max(1);
@@ -4629,13 +4671,23 @@ impl HeterogeneousInferenceEngine {
         let max_experts = self.gpu.header().experts_per_layer as usize;
 
         // Encode optional images via GPU-resident `VisionGpuModelRuntime` (`model.daehan-vis`),
-        // then immediately unload `27L ViT` VRAM before LLM prefill/decode (`0 B` ViT VRAM
-        // retained during text generation, even if encoding fails).
+        // with a 1-slot CRC32C vision-embed cache (`0 B` ViT VRAM retained during text generation,
+        // even on miss or failure).
+        let img_crcs: Vec<u32> = images.iter().map(compute_rgb_image_crc32c).collect();
         let mut encoded_visions: Vec<daehan_core::VisionEncodedOutput> =
             Vec::with_capacity(images.len());
         let mut vis_image_pad_id: u32 = daehan_contract::QWEN36_IMAGE_TOKEN_ID;
         let mut vis_hdr_opt: Option<VisionWeightsHeader> = None;
-        if !images.is_empty() {
+        if images.len() == 1 {
+            if let Some(ref hit) = self.cached_vision_embed {
+                if hit.img_crc == img_crcs[0] {
+                    vis_image_pad_id = hit.vis_hdr.image_token_id;
+                    vis_hdr_opt = Some(hit.vis_hdr);
+                    encoded_visions.push(hit.output.clone());
+                }
+            }
+        }
+        if !images.is_empty() && encoded_visions.is_empty() {
             self.ensure_vision_loaded()?;
             if let Err(e) = self.cortex.wake_p0_if_needed() {
                 let _ = self.release_vision_if_loaded();
@@ -4668,6 +4720,15 @@ impl HeterogeneousInferenceEngine {
             let release_res = self.release_vision_if_loaded();
             encode_res?;
             let _ = release_res?;
+            if images.len() == 1 && encoded_visions.len() == 1 {
+                if let Some(vis_hdr) = vis_hdr_opt {
+                    self.cached_vision_embed = Some(CachedVisionEmbedEntry {
+                        img_crc: img_crcs[0],
+                        vis_hdr,
+                        output: encoded_visions[0].clone(),
+                    });
+                }
+            }
         }
 
         let mut sys_boundary_len: Option<usize> = None;
@@ -4829,85 +4890,212 @@ impl HeterogeneousInferenceEngine {
             let mut prev_last_batch_len = 0usize;
             let mut prev_from_snapshot = false;
 
-            // System-prompt-only prefix-cache restore & capture on multimodal turns
-            // (strictly before `<|im_start|>user\n` / `<|vision_start|>`, so 0 visual KV ever enters
-            // the system-only snapshot). Aligned on `&text_segments[0][..sb]` on both capture and
-            // restore; on warm hit (`restored > 0 && restored == sb`), restores `last_batch_len >= 1`
-            // so `1L MTP` boundary bridging executes against restored `hc_streams[0]` (`mtp_pos + 1 == pos`).
-            if let Some(sb) = sys_boundary_len {
-                let (restored, restored_batch_len) =
-                    self.try_restore_prefix_cache_exact(&text_segments[0][..sb], tainted)?;
-                prefix_cache_hit_tokens = restored;
-                prefill_step = restored;
-                seg0_cursor = restored;
+            let mut mm_prefix_tokens: Vec<u32> = Vec::with_capacity(
+                text_segments
+                    .iter()
+                    .take(encoded_visions.len())
+                    .map(Vec::len)
+                    .sum::<usize>()
+                    + vision_tokens_injected,
+            );
+            let mut mm_sam_text_tokens: Vec<u32> = Vec::new();
+            for idx_img in 0..encoded_visions.len() {
+                if let Some(seg) = text_segments.get(idx_img) {
+                    mm_prefix_tokens.extend_from_slice(seg);
+                    mm_sam_text_tokens.extend_from_slice(seg);
+                }
+                let patch_count = encoded_visions[idx_img]
+                    .merged_h
+                    .saturating_mul(encoded_visions[idx_img].merged_w);
+                mm_prefix_tokens.resize(mm_prefix_tokens.len() + patch_count, safe_image_pad_id);
+            }
+            let tail_non_empty = text_segments.last().is_some_and(|s| !s.is_empty());
 
-                if restored < sb {
-                    let last_b = self.prefill_text_slice(
-                        &text_segments[0][restored..sb],
-                        &mut prefill_step,
-                        total_prefill_tokens,
-                    )?;
-                    let _ = self.capture_prefix_snapshot(
-                        &text_segments[0][..sb],
-                        tainted,
-                        last_b,
-                    );
-                    prev_last_batch_len = last_b;
-                    prev_from_snapshot = false;
-                    seg0_cursor = sb;
-                } else if restored > 0 && restored == sb {
-                    prev_last_batch_len = restored_batch_len.max(1);
-                    prev_from_snapshot = true;
+            // 1-slot multimodal prefix snapshot restore (`system + tools + <|vision_start|> + ViT patches`).
+            let mut mm_restored = false;
+            if tail_non_empty && !mm_prefix_tokens.is_empty() {
+                let fp = self.gpu.model_fingerprint_crc32c();
+                let cached_opt = self.cached_multimodal_prefix.as_ref().and_then(|entry| {
+                    if entry.tainted == tainted
+                        && entry.snapshot.model_fingerprint_crc32c == fp
+                        && entry.img_crcs == img_crcs
+                        && entry.prefix_tokens == mm_prefix_tokens
+                    {
+                        Some((
+                            entry.prefix_tokens.clone(),
+                            entry.sam_text_tokens.clone(),
+                            entry.mrope_next_pos,
+                            entry.last_batch_len.max(1),
+                            entry.snapshot.clone(),
+                        ))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((prefix_toks, sam_toks, mrope_pos, saved_b, snap)) = cached_opt {
+                    let lcp = prefix_toks.len();
+                    if self
+                        .gpu
+                        .restore_prefix_state(&mut *self.cortex, &snap)
+                        .is_ok()
+                    {
+                        let mut mtp_ok = true;
+                        if self.mtp_enabled && self.mtp_gpu.is_some() {
+                            mtp_ok = false;
+                            let has_hc_hidden =
+                                !self.gpu.is_hc4() || !snap.last_hidden_bytes.is_empty();
+                            if let Some(ref comp) = snap.mtp_companion {
+                                if lcp == 1 && comp.mtp_seq_pos == 0 && has_hc_hidden {
+                                    if let Some(mtp_gpu) = self.mtp_gpu.as_mut() {
+                                        if mtp_gpu.reset_state(&mut *self.cortex).is_ok() {
+                                            self.mtp_pos = 0;
+                                            mtp_ok = true;
+                                        }
+                                    }
+                                } else if lcp >= 2
+                                    && comp.mtp_seq_pos == lcp - 1
+                                    && has_hc_hidden
+                                {
+                                    if let Some(ref ms) = comp.mtp_snapshot {
+                                        if let Some(mtp_gpu) = self.mtp_gpu.as_mut() {
+                                            if mtp_gpu
+                                                .restore_prefix_state(&mut *self.cortex, ms)
+                                                .is_ok()
+                                            {
+                                                self.mtp_pos = comp.mtp_seq_pos;
+                                                mtp_ok = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if mtp_ok {
+                            self.advance_ple_context(&prefix_toks);
+                            for &tid in &sam_toks {
+                                self.sam.insert_token(tid);
+                            }
+                            self.pos = lcp;
+                            self.mrope_next_pos = mrope_pos;
+                            prefix_cache_hit_tokens = lcp;
+                            prefill_step = lcp;
+                            prev_last_batch_len = saved_b;
+                            prev_from_snapshot = true;
+                            mm_restored = true;
+                        } else {
+                            self.reset_turn_state()?;
+                        }
+                    } else {
+                        self.reset_turn_state()?;
+                    }
                 }
             }
 
-            for (idx_img, vis_out) in encoded_visions.iter().enumerate() {
-                let seg_slice = if idx_img == 0 {
-                    &text_segments[0][seg0_cursor..]
-                } else {
-                    &text_segments[idx_img][..]
-                };
-                if !seg_slice.is_empty() {
-                    if prev_last_batch_len > 0
-                        && self.mtp_enabled
-                        && self.mtp_gpu.is_some()
-                        && self.mtp_pos < self.pos
-                    {
-                        let src_m = if prev_from_snapshot {
-                            0
-                        } else {
-                            prev_last_batch_len.saturating_sub(1).min(MAX_BATCH_M - 1)
-                        };
-                        self.advance_mtp_kv_step(seg_slice[0], src_m)?;
+            if !mm_restored {
+                // System-prompt-only prefix-cache restore & capture on multimodal turns
+                // (strictly before `<|im_start|>user\n` / `<|vision_start|>`, so 0 visual KV ever enters
+                // the system-only snapshot). Aligned on `&text_segments[0][..sb]` on both capture and
+                // restore; on warm hit (`restored > 0 && restored == sb`), restores `last_batch_len >= 1`
+                // so `1L MTP` boundary bridging executes against restored `hc_streams[0]` (`mtp_pos + 1 == pos`).
+                if let Some(sb) = sys_boundary_len {
+                    let (restored, restored_batch_len) =
+                        self.try_restore_prefix_cache_exact(&text_segments[0][..sb], tainted)?;
+                    prefix_cache_hit_tokens = restored;
+                    prefill_step = restored;
+                    seg0_cursor = restored;
+
+                    if restored < sb {
+                        let last_b = self.prefill_text_slice(
+                            &text_segments[0][restored..sb],
+                            &mut prefill_step,
+                            total_prefill_tokens,
+                        )?;
+                        let _ = self.capture_prefix_snapshot(
+                            &text_segments[0][..sb],
+                            tainted,
+                            last_b,
+                        );
+                        prev_last_batch_len = last_b;
+                        prev_from_snapshot = false;
+                        seg0_cursor = sb;
+                    } else if restored > 0 && restored == sb {
+                        prev_last_batch_len = restored_batch_len.max(1);
+                        prev_from_snapshot = true;
                     }
-                    prev_last_batch_len = self.prefill_text_slice(
-                        seg_slice,
-                        &mut prefill_step,
-                        total_prefill_tokens,
-                    )?;
-                    prev_from_snapshot = false;
                 }
-                if vis_out.merged_h.saturating_mul(vis_out.merged_w) > 0 {
-                    if prev_last_batch_len > 0
-                        && self.mtp_enabled
-                        && self.mtp_gpu.is_some()
-                        && self.mtp_pos < self.pos
-                    {
-                        let src_m = if prev_from_snapshot {
-                            0
-                        } else {
-                            prev_last_batch_len.saturating_sub(1).min(MAX_BATCH_M - 1)
-                        };
-                        self.advance_mtp_kv_step(safe_image_pad_id, src_m)?;
+
+                for (idx_img, vis_out) in encoded_visions.iter().enumerate() {
+                    let seg_slice = if idx_img == 0 {
+                        &text_segments[0][seg0_cursor..]
+                    } else {
+                        &text_segments[idx_img][..]
+                    };
+                    if !seg_slice.is_empty() {
+                        if prev_last_batch_len > 0
+                            && self.mtp_enabled
+                            && self.mtp_gpu.is_some()
+                            && self.mtp_pos < self.pos
+                        {
+                            let src_m = if prev_from_snapshot {
+                                0
+                            } else {
+                                prev_last_batch_len.saturating_sub(1).min(MAX_BATCH_M - 1)
+                            };
+                            self.advance_mtp_kv_step(seg_slice[0], src_m)?;
+                        }
+                        prev_last_batch_len = self.prefill_text_slice(
+                            seg_slice,
+                            &mut prefill_step,
+                            total_prefill_tokens,
+                        )?;
+                        prev_from_snapshot = false;
                     }
-                    prev_last_batch_len = self.inject_visual_grid(
-                        vis_out,
-                        vis_image_pad_id,
-                        h_dim,
-                        &mut prefill_step,
-                        total_prefill_tokens,
-                    )?;
-                    prev_from_snapshot = false;
+                    if vis_out.merged_h.saturating_mul(vis_out.merged_w) > 0 {
+                        if prev_last_batch_len > 0
+                            && self.mtp_enabled
+                            && self.mtp_gpu.is_some()
+                            && self.mtp_pos < self.pos
+                        {
+                            let src_m = if prev_from_snapshot {
+                                0
+                            } else {
+                                prev_last_batch_len.saturating_sub(1).min(MAX_BATCH_M - 1)
+                            };
+                            self.advance_mtp_kv_step(safe_image_pad_id, src_m)?;
+                        }
+                        prev_last_batch_len = self.inject_visual_grid(
+                            vis_out,
+                            vis_image_pad_id,
+                            h_dim,
+                            &mut prefill_step,
+                            total_prefill_tokens,
+                        )?;
+                        prev_from_snapshot = false;
+                    }
+                }
+
+                if tail_non_empty
+                    && !mm_prefix_tokens.is_empty()
+                    && self.pos == mm_prefix_tokens.len()
+                {
+                    let src_m = if prev_from_snapshot {
+                        0
+                    } else {
+                        prev_last_batch_len.saturating_sub(1).min(MAX_BATCH_M - 1)
+                    };
+                    if let Ok(snap) =
+                        self.build_prefix_snapshot_with_mtp(&mm_prefix_tokens, src_m)
+                    {
+                        self.cached_multimodal_prefix = Some(CachedMultimodalPrefixEntry {
+                            tainted,
+                            img_crcs: img_crcs.clone(),
+                            prefix_tokens: mm_prefix_tokens,
+                            sam_text_tokens: mm_sam_text_tokens,
+                            mrope_next_pos: self.mrope_next_pos,
+                            last_batch_len: prev_last_batch_len.max(1),
+                            snapshot: snap,
+                        });
+                    }
                 }
             }
             if let Some(tail_seg) = text_segments.last() {
@@ -6757,5 +6945,130 @@ mod tests {
             assert_eq!(full_decoded, "안녕");
             assert_eq!(streamed, "안녕");
         }
+    }
+
+    #[test]
+    fn multimodal_prewarm_survives_l1_text_turn_with_exact_logits() {
+        use daehan_slab::{
+            convert_safetensors_to_daehan, convert_safetensors_vision_to_daehan,
+            emit_deterministic_4l_fixture, emit_deterministic_vision_fixture,
+        };
+
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root")
+            .join("target")
+            .join("test_tmp")
+            .join(format!("mm_prewarm_cache_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let fix_text = base.join("fix_text");
+        let fix_vis = base.join("fix_vis");
+        let model_dir = base.join("model");
+        fs::create_dir_all(&model_dir).expect("create model dir");
+
+        let _ = emit_deterministic_4l_fixture(&fix_text).expect("emit 4L text");
+        let _ = convert_safetensors_to_daehan(&fix_text, &model_dir, 0.5).expect("convert text");
+        let _ = emit_deterministic_vision_fixture(&fix_vis, 2, 256).expect("emit vis");
+        let _ = convert_safetensors_vision_to_daehan(&fix_vis, &model_dir).expect("convert vis");
+
+        let img = RgbImage::deterministic_test_pattern(16, 16, 7);
+        let system = "You are Solace planner.";
+        let prewarm_prompt = "prewarm";
+        let plan_prompt = "click the save button";
+        let opts = PromptTurnOptions {
+            enable_thinking: false,
+            ..PromptTurnOptions::default()
+        };
+
+        // 1. Cold baseline multimodal plan.
+        let mut cold_eng =
+            HeterogeneousInferenceEngine::load(&model_dir, true, 128).expect("load cold");
+        let cold_rep = cold_eng
+            .run_prompt_turn_multimodal(
+                Some(system),
+                plan_prompt,
+                std::slice::from_ref(&img),
+                1,
+                0.0,
+                false,
+                &opts,
+                None,
+            )
+            .expect("cold multimodal plan");
+        assert_eq!(cold_rep.prefix_cache_hit_tokens, 0);
+        assert!(cold_rep.vision_tokens_injected > 0);
+
+        // 2. Warm engine: prewarm -> 1-tok text turn (L1 Chow decider) -> multimodal plan.
+        let mut warm_eng =
+            HeterogeneousInferenceEngine::load(&model_dir, true, 128).expect("load warm");
+        let prewarm_rep = warm_eng
+            .run_prompt_turn_multimodal(
+                Some(system),
+                prewarm_prompt,
+                std::slice::from_ref(&img),
+                1,
+                0.0,
+                false,
+                &opts,
+                None,
+            )
+            .expect("prewarm turn");
+        assert!(warm_eng.cached_vision_embed.is_some());
+        assert!(warm_eng.cached_multimodal_prefix.is_some());
+        assert_eq!(prewarm_rep.vision_tokens_injected, cold_rep.vision_tokens_injected);
+
+        let _l1_rep = warm_eng
+            .run_prompt_turn_multimodal(
+                Some("Decide A or B."),
+                "pick",
+                &[],
+                1,
+                0.0,
+                false,
+                &opts,
+                None,
+            )
+            .expect("L1 text turn");
+        assert!(
+            warm_eng.cached_vision_embed.is_some() && warm_eng.cached_multimodal_prefix.is_some(),
+            "text-only L1 turn must preserve multimodal prewarm cache"
+        );
+
+        let warm_rep = warm_eng
+            .run_prompt_turn_multimodal(
+                Some(system),
+                plan_prompt,
+                std::slice::from_ref(&img),
+                1,
+                0.0,
+                false,
+                &opts,
+                None,
+            )
+            .expect("warm multimodal plan");
+        assert!(
+            warm_rep.prefix_cache_hit_tokens > cold_rep.vision_tokens_injected,
+            "expected multimodal prefix hit > vision tokens, got {}",
+            warm_rep.prefix_cache_hit_tokens
+        );
+        assert_eq!(warm_rep.first_token_logits.len(), cold_rep.first_token_logits.len());
+        let mut max_abs_delta = 0.0f32;
+        for (&a, &b) in warm_rep
+            .first_token_logits
+            .iter()
+            .zip(cold_rep.first_token_logits.iter())
+        {
+            max_abs_delta = max_abs_delta.max((a - b).abs());
+        }
+        assert!(
+            max_abs_delta <= 1e-4,
+            "warm multimodal plan first_token_logits max_abs_delta {max_abs_delta} > 1e-4"
+        );
+
+        let _ = warm_eng.clear_prefix_cache();
+        assert!(warm_eng.cached_vision_embed.is_none());
+        assert!(warm_eng.cached_multimodal_prefix.is_none());
+        let _ = fs::remove_dir_all(&base);
     }
 }

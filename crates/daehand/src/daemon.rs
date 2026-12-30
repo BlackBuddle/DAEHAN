@@ -2127,13 +2127,13 @@ pub fn run_resident_daemon(
                                         engine, model_id, ..
                                     } => {
                                         if let Some(hetero) = engine.as_heterogeneous_mut() {
-                                            let (_, vram_free_mib, _) =
+                                            let (vram_total_mib, vram_free_mib, _) =
                                                 hetero.query_effective_free_vram_mib();
                                             let timings = hetero.last_turn_timings();
                                             let kv_free_pct = hetero.last_kv_free_pct();
                                             let kv_q = hetero.kv_quant_mode().as_str();
                                             format!(
-                                                "{{\"status\":\"ok\",\"daemon_pid\":{},\"uptime_ms\":{},\"backend\":{},\"model\":{},\"loaded\":true,\"lm_head_lora_active\":{},\"vq_active_chunks\":{},\"vram_free_mib\":{:.1},\"mem_available_mib\":{:.1},\"vram_headroom_pct\":{:.1},\"idle_reclaim_secs\":{},\"reclaim_events\":{},\"vision_loaded\":{},\"vision_vram_bytes\":{},\"resident_vram_bytes\":{},\"power_state\":{},\"requests_served\":{},\"hot_expert_evals\":{},\"cold_expert_evals\":{},\"sentinel_suppressed\":{},\"sentinel_wakeups\":{},\"sensory_killed\":{},\"gate_connected\":{},\"gate_agent_sock\":{},\"kv_quant\":{},\"kv_free_pct\":{:.2},\"cached_prompt_tokens\":{},\"ttft_ms\":{:.3},\"decode_tok_s\":{:.2},\"spec_proposed\":{},\"spec_accepted\":{},\"gpu_hit_pct\":{:.2},\"sol_pct\":{:.2}}}",
+                                                "{{\"status\":\"ok\",\"daemon_pid\":{},\"uptime_ms\":{},\"backend\":{},\"model\":{},\"loaded\":true,\"lm_head_lora_active\":{},\"vq_active_chunks\":{},\"vram_free_mib\":{:.1},\"vram_total_mib\":{:.1},\"mem_available_mib\":{:.1},\"vram_headroom_pct\":{:.1},\"idle_reclaim_secs\":{},\"reclaim_events\":{},\"vision_loaded\":{},\"vision_vram_bytes\":{},\"resident_vram_bytes\":{},\"power_state\":{},\"requests_served\":{},\"hot_expert_evals\":{},\"cold_expert_evals\":{},\"sentinel_suppressed\":{},\"sentinel_wakeups\":{},\"sensory_killed\":{},\"gate_connected\":{},\"gate_agent_sock\":{},\"kv_quant\":{},\"kv_free_pct\":{:.2},\"cached_prompt_tokens\":{},\"ttft_ms\":{:.3},\"decode_tok_s\":{:.2},\"spec_proposed\":{},\"spec_accepted\":{},\"gpu_hit_pct\":{:.2},\"sol_pct\":{:.2}}}",
                                                 std::process::id(),
                                                 uptime_ms,
                                                 json_escape_str(&format!("{:?}", hetero.backend_kind())),
@@ -2141,6 +2141,7 @@ pub fn run_resident_daemon(
                                                 hetero.has_lm_head_lora(),
                                                 hetero.vq_cache_active_chunks(),
                                                 vram_free_mib,
+                                                vram_total_mib,
                                                 mem_avail_mib,
                                                 hetero.vram_headroom_pct(),
                                                 config.idle_reclaim_secs,
@@ -2171,15 +2172,19 @@ pub fn run_resident_daemon(
                                                 timings.sol_pct,
                                             )
                                         } else {
+                                            let (vram_free_mib, vram_total_mib) =
+                                                engine.query_vram_free_and_total_mib();
                                             let timings = engine.last_turn_timings();
                                             let kv_free_pct = engine.last_kv_free_pct();
                                             let kv_q = engine.kv_quant_mode().as_str();
                                             format!(
-                                                "{{\"status\":\"ok\",\"daemon_pid\":{},\"uptime_ms\":{},\"backend\":\"UnifiedComposable\",\"model\":{},\"loaded\":true,\"lm_head_lora_active\":{},\"vq_active_chunks\":0,\"mem_available_mib\":{:.1},\"vram_headroom_pct\":{:.1},\"idle_reclaim_secs\":{},\"reclaim_events\":{},\"requests_served\":{},\"sensory_killed\":{},\"gate_connected\":{},\"gate_agent_sock\":{},\"kv_quant\":{},\"kv_free_pct\":{:.2},\"cached_prompt_tokens\":{},\"ttft_ms\":{:.3},\"decode_tok_s\":{:.2},\"spec_proposed\":{},\"spec_accepted\":{},\"gpu_hit_pct\":{:.2},\"sol_pct\":{:.2}}}",
+                                                "{{\"status\":\"ok\",\"daemon_pid\":{},\"uptime_ms\":{},\"backend\":\"UnifiedComposable\",\"model\":{},\"loaded\":true,\"lm_head_lora_active\":{},\"vq_active_chunks\":0,\"vram_free_mib\":{:.1},\"vram_total_mib\":{:.1},\"mem_available_mib\":{:.1},\"vram_headroom_pct\":{:.1},\"idle_reclaim_secs\":{},\"reclaim_events\":{},\"requests_served\":{},\"sensory_killed\":{},\"gate_connected\":{},\"gate_agent_sock\":{},\"kv_quant\":{},\"kv_free_pct\":{:.2},\"cached_prompt_tokens\":{},\"ttft_ms\":{:.3},\"decode_tok_s\":{:.2},\"spec_proposed\":{},\"spec_accepted\":{},\"gpu_hit_pct\":{:.2},\"sol_pct\":{:.2}}}",
                                                 std::process::id(),
                                                 uptime_ms,
                                                 json_escape_str(model_id),
                                                 engine.has_lm_head_lora(),
+                                                vram_free_mib,
+                                                vram_total_mib,
                                                 mem_avail_mib,
                                                 headroom_pct,
                                                 config.idle_reclaim_secs,

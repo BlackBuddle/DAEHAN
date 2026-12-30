@@ -21,7 +21,8 @@ use daehan_contract::{
     validate_hot_weights_metadata, AttentionKind, ChatTemplateKind, FfnKind, GpuPowerState,
     HotTensorDescriptor, HotTensorDtype, HotTensorRole, HotTensorRoleExt, HotTensorRoleV3,
     HotWeightsHeader, KvQuantMode, ModelArchSpec, ResidualKind, SpecWidthBucket,
-    TurnTimingsReport, DAEHAN_HOT_ABI_VERSION, DAEHAN_HOT_ABI_VERSION_V3, DAEHAN_HOT_MAGIC,
+    TurnTimingsReport, VisionWeightsHeader, DAEHAN_HOT_ABI_VERSION, DAEHAN_HOT_ABI_VERSION_V3,
+    DAEHAN_HOT_MAGIC,
     HOT_LAYER_GLOBAL, HOT_TENSOR_DESCRIPTOR_SIZE, HOT_WEIGHTS_HEADER_SIZE, PLE_HEAD_DIM,
     PLE_TOTAL_HEADS,
 };
@@ -267,6 +268,14 @@ struct LayerRuntimeState {
     recurrent_state: Vec<f32>,
 }
 
+struct CompactVisionPrefixSnapshot {
+    tokens: Vec<u32>,
+    vis_tags: Vec<u64>,
+    states: Vec<LayerRuntimeState>,
+    ple: (u64, u64, usize),
+    tainted: bool,
+}
+
 /// Internal compact composable `DHHOT002` v3 sub-backend (Dense GQA & compact synthetic fixtures)
 /// owned exclusively inside [`UnifiedComposableEngine`].
 struct CompactComposableBackend {
@@ -320,6 +329,8 @@ struct CompactComposableBackend {
     cached_prefix_ple: (u64, u64, usize),
     cached_prefix_tainted: bool,
     cached_prefix_vis_tags: Vec<u64>,
+    cached_vision_embed: Option<(u32, VisionWeightsHeader, daehan_core::VisionEncodedOutput)>,
+    cached_vision_prefix: Option<CompactVisionPrefixSnapshot>,
 }
 
 impl Drop for CompactComposableBackend {
@@ -1083,6 +1094,8 @@ impl CompactComposableBackend {
             cached_prefix_ple: (0, 0, 0),
             cached_prefix_tainted: false,
             cached_prefix_vis_tags: Vec::new(),
+            cached_vision_embed: None,
+            cached_vision_prefix: None,
         })
     }
 
@@ -1099,6 +1112,8 @@ impl CompactComposableBackend {
     /// Explicitly free ALL tracked GPU device buffers (including `vision_runtime`) before
     /// unloading or cross-family hot-swap (`0 B` VRAM leak invariant).
     pub fn release_gpu_resources(&mut self) -> Result<u64, String> {
+        self.cached_vision_embed = None;
+        self.cached_vision_prefix = None;
         let mut first_err: Option<String> = None;
         if let Some(mut vis) = self.vision_runtime.take() {
             if let Err(e) = vis.release(&mut *self.cortex) {
@@ -1157,6 +1172,7 @@ impl CompactComposableBackend {
                 self.cached_prefix_logits.clear();
                 self.cached_prefix_tainted = false;
                 self.cached_prefix_vis_tags.clear();
+                self.cached_vision_prefix = None;
             }
         }
         if let Some(target_mib) = dec.ple_target_mib {
@@ -1203,6 +1219,8 @@ impl CompactComposableBackend {
         self.cached_prefix_states = None;
         self.cached_prefix_logits.clear();
         self.cached_prefix_vis_tags.clear();
+        self.cached_vision_embed = None;
+        self.cached_vision_prefix = None;
     }
 
     #[must_use]
@@ -2487,7 +2505,17 @@ impl CompactComposableBackend {
         let mut vis_start_id = daehan_contract::QWEN36_VISION_START_TOKEN_ID;
         let mut vis_end_id = daehan_contract::QWEN36_VISION_END_TOKEN_ID;
         let mut image_pad_id = daehan_contract::QWEN36_IMAGE_TOKEN_ID;
-        if !images.is_empty() {
+        if images.len() == 1 {
+            if let Some((cached_crc, cached_hdr, ref cached_enc)) = self.cached_vision_embed {
+                if cached_crc == img_crcs[0] {
+                    vis_start_id = cached_hdr.vision_start_token_id;
+                    vis_end_id = cached_hdr.vision_end_token_id;
+                    image_pad_id = cached_hdr.image_token_id;
+                    encoded_visions.push(cached_enc.clone());
+                }
+            }
+        }
+        if !images.is_empty() && encoded_visions.is_empty() {
             self.ensure_vision_loaded()?;
             let hdr = *self.vision_runtime.as_ref().expect("vision loaded").header();
             vis_start_id = hdr.vision_start_token_id;
@@ -2541,6 +2569,9 @@ impl CompactComposableBackend {
             };
             encode_res?;
             release_res?;
+            if images.len() == 1 && encoded_visions.len() == 1 {
+                self.cached_vision_embed = Some((img_crcs[0], hdr, encoded_visions[0].clone()));
+            }
         }
 
         let mut prompt_ids: Vec<u32> = Vec::new();
@@ -2774,6 +2805,17 @@ impl CompactComposableBackend {
         }
 
         let prompt_tokens = prompt_ids.len();
+        let vision_prefix_end_idx: Option<usize> = vis_slots
+            .iter()
+            .rposition(Option::is_some)
+            .map(|last_idx| {
+                if prompt_ids.get(last_idx + 1) == Some(&vis_end_id) {
+                    last_idx + 2
+                } else {
+                    last_idx + 1
+                }
+            })
+            .filter(|&end_idx| end_idx > 0 && end_idx < prompt_tokens);
         let ext_sampling = self.pending_extended_sampling.take();
         let allowed_ids_turn = std::mem::take(&mut self.pending_allowed_token_ids);
         let has_ext_penalties = ext_sampling.is_some_and(|p| {
@@ -2875,6 +2917,32 @@ impl CompactComposableBackend {
                 }
             }
         }
+        if lcp == 0 {
+            if let Some(ref snap) = self.cached_vision_prefix {
+                if snap.tainted == tainted
+                    && !snap.tokens.is_empty()
+                    && snap.tokens.len() < prompt_tokens
+                    && prompt_ids.starts_with(&snap.tokens)
+                    && prompt_vis_tags.starts_with(&snap.vis_tags)
+                {
+                    self.states = snap.states.clone();
+                    (self.prev_tok1, self.prev_tok2, self.seg_pos) = snap.ple;
+                    for k in 0..snap.tokens.len() {
+                        if prompt_vis_tags[k] == 0 {
+                            self.sam.insert_token(prompt_ids[k]);
+                        }
+                    }
+                    lcp = snap.tokens.len();
+                    self.pos = lcp;
+                    self.telemetry.prefix_cache_hits =
+                        self.telemetry.prefix_cache_hits.saturating_add(1);
+                    self.telemetry.prefix_cache_reused_tokens = self
+                        .telemetry
+                        .prefix_cache_reused_tokens
+                        .saturating_add(lcp as u64);
+                }
+            }
+        }
 
         // ENG-06: Reuse `cached_prefix_logits` ONLY on exact full-prompt match (`exact_match && lcp == prompt_tokens`).
         let mut last_logits =
@@ -2899,6 +2967,15 @@ impl CompactComposableBackend {
             self.advance_ple_history(tid);
             self.sam.insert_token(tid);
             self.pos += 1;
+            if Some(self.pos) == vision_prefix_end_idx {
+                self.cached_vision_prefix = Some(CompactVisionPrefixSnapshot {
+                    tokens: prompt_ids[..self.pos].to_vec(),
+                    vis_tags: prompt_vis_tags[..self.pos].to_vec(),
+                    states: self.states.clone(),
+                    ple: (self.prev_tok1, self.prev_tok2, self.seg_pos),
+                    tainted,
+                });
+            }
         }
         // Save updated prefix snapshot covering `[0..prompt_tokens]` tagged with `tainted` + `vis_tags`.
         if prompt_tokens > 0 && !last_logits.is_empty() {
@@ -3818,6 +3895,22 @@ impl UnifiedComposableEngine {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.has_vision_encoder(),
             UnifiedEngineCore::CompactComposable(eng) => eng.has_vision_encoder(),
             UnifiedEngineCore::Unloaded => false,
+        }
+    }
+
+    /// Query live `(vram_free_mib, vram_total_mib)` for daemon telemetry (`(0.0, 0.0)` when unloaded).
+    #[must_use]
+    pub fn query_vram_free_and_total_mib(&mut self) -> (f64, f64) {
+        match &mut self.core {
+            UnifiedEngineCore::HeterogeneousGpu(eng) => {
+                let (tot, free, _) = eng.query_effective_free_vram_mib();
+                (free, tot)
+            }
+            UnifiedEngineCore::CompactComposable(eng) => (
+                eng.cortex.query_free_vram_bytes() as f64 / 1_048_576.0,
+                eng.cortex.device_caps().total_vram_bytes as f64 / 1_048_576.0,
+            ),
+            UnifiedEngineCore::Unloaded => (0.0, 0.0),
         }
     }
 

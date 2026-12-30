@@ -4,8 +4,11 @@
 //! `smart_resize_grid` + `sensory://<slot>` bridge, and `click_visual_point` `[0..1000]` grounding
 //! (`#![forbid(unsafe_code)]`, `0` external crates).
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use daehan_core::{BackendChatRole, BackendInferRequest, JsonValue, RgbImage};
 
@@ -90,7 +93,95 @@ pub fn parse_sysfs_vram_free_pct(total_raw: &str, used_raw: &str) -> Option<f32>
     (total > 0).then(|| ((total.saturating_sub(used) as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32)
 }
 
-/// Query real non-blocking free VRAM % when exposed by Linux DRM sysfs, or honest `-1.0`.
+/// Parse free VRAM % from `nvidia-smi --query-gpu=memory.free,memory.total --format=csv,noheader,nounits`.
+#[must_use]
+pub fn parse_nvidia_smi_vram_free_pct(csv_raw: &str) -> Option<f32> {
+    for line in csv_raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let mut parts = line.split(',').map(str::trim);
+        if let (Some(free_s), Some(total_s)) = (parts.next(), parts.next()) {
+            if let (Ok(free), Ok(total)) = (free_s.parse::<f64>(), total_s.parse::<f64>()) {
+                if free.is_finite() && total.is_finite() && total > 0.0 {
+                    return Some(((free / total) * 100.0).clamp(0.0, 100.0) as f32);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn query_nvidia_smi_vram_free_pct_cached() -> f32 {
+    static NVIDIA_SMI_VRAM_CACHE: OnceLock<Mutex<Option<(Instant, f32)>>> = OnceLock::new();
+    const NVIDIA_SMI_TTL: Duration = Duration::from_secs(2);
+    const NVIDIA_SMI_TIMEOUT: Duration = Duration::from_millis(250);
+
+    let cache = NVIDIA_SMI_VRAM_CACHE.get_or_init(|| Mutex::new(None));
+    let now = Instant::now();
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, pct)) = *guard {
+            if now.saturating_duration_since(ts) < NVIDIA_SMI_TTL {
+                return pct;
+            }
+        }
+    }
+
+    let pct = (|| -> f32 {
+        let mut child = match Command::new("nvidia-smi")
+            .args([
+                "--query-gpu=memory.free,memory.total",
+                "--format=csv,noheader,nounits",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => return -1.0,
+        };
+        let deadline = Instant::now() + NVIDIA_SMI_TIMEOUT;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+        let Some(st) = status else {
+            return -1.0;
+        };
+        if !st.success() {
+            return -1.0;
+        }
+        let Some(stdout) = child.stdout.take() else {
+            return -1.0;
+        };
+        let mut buf = Vec::with_capacity(256);
+        if stdout.take(4096).read_to_end(&mut buf).is_err() {
+            return -1.0;
+        }
+        let raw = String::from_utf8_lossy(&buf);
+        parse_nvidia_smi_vram_free_pct(&raw).unwrap_or(-1.0)
+    })();
+
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), pct));
+    }
+    pct
+}
+
+/// Query real non-blocking free VRAM % when exposed by Linux DRM sysfs or cached `nvidia-smi`,
+/// or honest `-1.0`.
 #[must_use]
 pub fn query_live_vram_free_pct() -> f32 {
     #[cfg(target_os = "linux")]
@@ -108,7 +199,7 @@ pub fn query_live_vram_free_pct() -> f32 {
             }
         }
     }
-    -1.0
+    query_nvidia_smi_vram_free_pct_cached()
 }
 
 /// Returns `true` if an AT-SPI2 element represents a password or sensitive entry field.
@@ -397,6 +488,20 @@ mod tests {
             srv_stream, backend, None, None, None, &model, &counter, &shutdown, solace, &router, admission, timeout,
         ).expect("handle_http_connection_v36");
         client.join().expect("client join")
+    }
+
+    #[test]
+    fn test_parse_nvidia_smi_vram_free_pct() {
+        assert_eq!(parse_nvidia_smi_vram_free_pct("9216, 12288\n"), Some(75.0));
+        assert_eq!(
+            parse_nvidia_smi_vram_free_pct("\nwarning line\n3072, 12288\n6144, 12288\n"),
+            Some(25.0)
+        );
+        assert_eq!(parse_nvidia_smi_vram_free_pct("15000, 12288\n"), Some(100.0));
+        assert_eq!(parse_nvidia_smi_vram_free_pct("-5, 12288\n"), Some(0.0));
+        assert_eq!(parse_nvidia_smi_vram_free_pct("0, 0\n"), None);
+        assert_eq!(parse_nvidia_smi_vram_free_pct("N/A, N/A\n"), None);
+        assert_eq!(parse_nvidia_smi_vram_free_pct("   \n\n"), None);
     }
 
     #[test]

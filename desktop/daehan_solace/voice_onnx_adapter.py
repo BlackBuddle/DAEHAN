@@ -8,8 +8,9 @@ GPU VRAM INVARIANT:
 - STT ladder: (1) in-process `sherpa_onnx.OfflineRecognizer` (raw float32 PCM, 0 disk .wav),
   (2) persistent loopback `whisper-server` HTTP in-memory WAV,
   (3) bounded `whisper-cli` fallback (temp inside `<repo>/.tmp/` with guaranteed cleanup).
-- TTS ladder: (1) in-process `sherpa_onnx.OfflineTts` (sentence-split, epoch abort < 20 ms,
-  stdin PCM pipe to `pw-play`/`paplay`), (2) streaming `piper`/`espeak-ng --stdout` pipe.
+- TTS ladder: (1) in-process `piper.voice.PiperVoice` (CPU ONNX, 22.05 kHz, 0 disk .wav),
+  (2) in-process `sherpa_onnx.OfflineTts` (sentence-split, epoch abort < 20 ms,
+  stdin PCM pipe to `pw-play`/`paplay`), (3) streaming `piper`/`espeak-ng --stdout` pipe.
 """
 from __future__ import annotations
 
@@ -212,15 +213,44 @@ class ResidentSttAdapter:
         return self._transcribe_whisper_cli(pcm_s16le, sample_rate)
 
 
+def _synthesize_piper_pcm(voice: Any, clause: str) -> tuple[bytes, int]:
+    """Synthesize a single clause into raw mono s16le PCM via piper-tts 1.2/1.3/1.4+ APIs."""
+    sample_rate = int(getattr(getattr(voice, "config", None), "sample_rate", 22_050) or 22_050)
+    if hasattr(voice, "synthesize_stream_raw"):
+        return b"".join(bytes(c) for c in voice.synthesize_stream_raw(clause)), sample_rate
+    if hasattr(voice, "synthesize"):
+        parts: list[bytes] = []
+        for chunk in voice.synthesize(clause):
+            if isinstance(chunk, (bytes, bytearray)):
+                parts.append(bytes(chunk))
+            else:
+                raw = getattr(chunk, "audio_int16_bytes", b"")
+                if raw:
+                    parts.append(bytes(raw))
+        return b"".join(parts), sample_rate
+    if hasattr(voice, "synthesize_wav"):
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            voice.synthesize_wav(clause, wf)
+        buf.seek(0)
+        with wave.open(buf, "rb") as rf:
+            sr = int(rf.getframerate() or sample_rate)
+            return rf.readframes(rf.getnframes()), sr
+    return b"", sample_rate
+
+
 class StreamingTtsAdapter:
-    """2-tier CPU-only streaming sentence TTS with epoch abort (< 20 ms) and 0 temp .wav files."""
+    """3-tier CPU-only streaming sentence TTS with epoch abort (< 20 ms) and 0 temp .wav files."""
 
     def __init__(
         self,
         *,
+        piper_voice: Any | None = None,
         sherpa_tts: Any | None = None,
         pcm_sink: Callable[[bytes, int], bool] | None = None,
     ) -> None:
+        self._piper_voice = piper_voice
+        self._piper_checked = piper_voice is not None
         self._tts = sherpa_tts
         self._sherpa_checked = sherpa_tts is not None
         self._pcm_sink = pcm_sink
@@ -273,6 +303,31 @@ class StreamingTtsAdapter:
                     proc.kill()
         except OSError:
             pass
+
+    def _ensure_piper_voice(self) -> Any | None:
+        if self._piper_checked:
+            return self._piper_voice
+        self._piper_checked = True
+        os.environ["CUDA_VISIBLE_DEVICES"] = ""
+        os.environ["HIP_VISIBLE_DEVICES"] = ""
+        os.environ["ORT_DISABLE_CUDA"] = "1"
+        model_path = os.environ.get("DAEHAN_PIPER_MODEL", "").strip()
+        if not model_path or not os.path.isfile(model_path):
+            return None
+        env_cfg = os.environ.get("DAEHAN_PIPER_CONFIG", "").strip()
+        if env_cfg and os.path.isfile(env_cfg):
+            config_path: str | None = env_cfg
+        elif os.path.isfile(f"{model_path}.json"):
+            config_path = f"{model_path}.json"
+        else:
+            config_path = None
+        try:
+            from piper.voice import PiperVoice  # type: ignore[import-not-found]
+
+            self._piper_voice = PiperVoice.load(model_path, config_path=config_path, use_cuda=False)
+        except Exception:
+            self._piper_voice = None
+        return self._piper_voice
 
     def _ensure_sherpa_tts(self) -> Any | None:
         if self._sherpa_checked:
@@ -350,6 +405,19 @@ class StreamingTtsAdapter:
             self._active_text = text.strip()
         ok_any = False
         try:
+            piper_voice = self._ensure_piper_voice()
+            if piper_voice is not None:
+                for clause in clauses:
+                    if self.epoch != my_epoch:
+                        return False
+                    pcm, sr = _synthesize_piper_pcm(piper_voice, clause)
+                    if not pcm:
+                        return False
+                    self.last_tier = "piper_onnx_resident"
+                    if not self._play_pcm_stream(pcm, sr, my_epoch):
+                        return False
+                    ok_any = True
+                return ok_any
             tts = self._ensure_sherpa_tts()
             for clause in clauses:
                 if self.epoch != my_epoch:
