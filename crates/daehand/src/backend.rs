@@ -360,11 +360,7 @@ impl NativeDaehanBackend {
         self.inner
             .lock()
             .ok()
-            .and_then(|g| {
-                g.as_ref()
-                    .and_then(UnifiedComposableEngine::as_heterogeneous)
-                    .map(HeterogeneousInferenceEngine::ple_cache_allocated_bytes)
-            })
+            .and_then(|g| g.as_ref().map(UnifiedComposableEngine::ple_cache_allocated_bytes))
             .unwrap_or(0)
     }
 

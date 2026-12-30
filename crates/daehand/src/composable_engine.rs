@@ -1074,6 +1074,14 @@ impl CompactComposableBackend {
         self.cortex.allocated_device_bytes()
     }
 
+    #[must_use]
+    pub fn ple_cache_allocated_bytes(&self) -> usize {
+        self.ple_store
+            .as_ref()
+            .map(PleDirectStore::allocated_cache_bytes)
+            .unwrap_or(0)
+    }
+
     /// Explicitly free ALL tracked GPU device buffers (including `vision_runtime`) before
     /// unloading or cross-family hot-swap (`0 B` VRAM leak invariant).
     pub fn release_gpu_resources(&mut self) -> Result<u64, String> {
@@ -3720,6 +3728,15 @@ impl UnifiedComposableEngine {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.has_vision_encoder(),
             UnifiedEngineCore::CompactComposable(eng) => eng.has_vision_encoder(),
             UnifiedEngineCore::Unloaded => false,
+        }
+    }
+
+    #[must_use]
+    pub fn ple_cache_allocated_bytes(&self) -> usize {
+        match &self.core {
+            UnifiedEngineCore::HeterogeneousGpu(eng) => eng.ple_cache_allocated_bytes(),
+            UnifiedEngineCore::CompactComposable(eng) => eng.ple_cache_allocated_bytes(),
+            UnifiedEngineCore::Unloaded => 0,
         }
     }
 

@@ -46,6 +46,7 @@ impl Drop for TempDirGuard {
 
 #[test]
 fn ipc_ring_timeout_250ms_and_dead_client_never_deadlock() {
+    let _fd_guard = FS_FD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut ring = IpcRing::new(16);
     assert_eq!(ring.max_slots_per_client(), 4);
 
@@ -267,6 +268,7 @@ fn raw_hippocampus_guard_lookahead_and_heterogeneous_40x8kb_step() {
 
 #[test]
 fn phase2_dynamic_topology_adaptive_lookahead_and_2mib_coalescing() {
+    let _fd_guard = FS_FD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use daehan_contract::{EndocrineControlAction, ModelTopologySpec};
     use daehan_core::{vq165_pack_row_into, vq165_packed_row_bytes, LyapunovDeficitQueues};
     use daehan_cortex_gpu::open_hot_cortex_from_header;
@@ -2244,6 +2246,7 @@ fn phase5_dual_daemon_live_closed_loop_rollback_sleep_and_taint_approval() {
 
 #[test]
 fn b2_gpu_vq_cache_greedy_argmax_parity_and_prefill_skip() {
+    let _fd_guard = FS_FD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use daehan_slab::{convert_safetensors_to_daehan, emit_deterministic_4l_fixture};
     use daehand::HeterogeneousInferenceEngine;
 
@@ -2283,6 +2286,7 @@ fn b2_gpu_vq_cache_greedy_argmax_parity_and_prefill_skip() {
 
 #[test]
 fn p2_clause9_q24_40_zero_chunk_vs_full_chunk_bit_exact_parity() {
+    let _fd_guard = FS_FD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use daehan_slab::{convert_safetensors_to_daehan, emit_deterministic_4l_fixture};
     use daehand::HeterogeneousInferenceEngine;
 
@@ -2377,6 +2381,7 @@ fn p2_clause9_q24_40_zero_chunk_vs_full_chunk_bit_exact_parity() {
 
 #[test]
 fn p2_clause10_speculative_m1_vs_m1_4_bit_exact_parity_with_partial_rejections() {
+    let _fd_guard = FS_FD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use daehan_slab::{convert_safetensors_to_daehan, emit_deterministic_4l_fixture};
     use daehand::HeterogeneousInferenceEngine;
 
@@ -2460,6 +2465,7 @@ fn p2_clause10_speculative_m1_vs_m1_4_bit_exact_parity_with_partial_rejections()
 
 #[test]
 fn p2_clause8_external_vram_spike_1turn_shrink_and_recovery_zero_oom() {
+    let _fd_guard = FS_FD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use daehan_slab::{convert_safetensors_to_daehan, emit_deterministic_4l_fixture};
     use daehand::HeterogeneousInferenceEngine;
 
@@ -2536,6 +2542,7 @@ fn p2_clause8_external_vram_spike_1turn_shrink_and_recovery_zero_oom() {
 
 #[test]
 fn v34_hippocampus_3tier_fail_closed_and_untrusted_provider_write_block() {
+    let _fd_guard = FS_FD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use daehan_contract::{
         FailureEpisodeRecord, HippocampusTier, ProviderOrigin, TaintLevel,
         HIPPOCAMPUS_ARENA_ALIGN_BYTES,

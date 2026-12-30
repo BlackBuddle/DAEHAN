@@ -860,6 +860,7 @@ struct PleBatchJob {
 
 struct PleOverlapShared {
     shutdown: bool,
+    worker_exited: bool,
     pending_job: Option<PleBatchJob>,
     completed_gen: u64,
     last_result: Result<(u64, u64), String>,
@@ -867,10 +868,16 @@ struct PleOverlapShared {
     store: Option<PleDirectStore>,
 }
 
-struct PleWorkerAliveGuard;
+struct PleWorkerAliveGuard {
+    shared: Arc<(Mutex<PleOverlapShared>, Condvar)>,
+}
 
 impl Drop for PleWorkerAliveGuard {
     fn drop(&mut self) {
+        let mut g = self.shared.0.lock().unwrap_or_else(|p| p.into_inner());
+        g.worker_exited = true;
+        self.shared.1.notify_all();
+        drop(g);
         ACTIVE_PLE_OVERLAP_WORKERS.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -888,6 +895,7 @@ impl PleOverlapWorker {
         let shared = Arc::new((
             Mutex::new(PleOverlapShared {
                 shutdown: false,
+                worker_exited: false,
                 pending_job: None,
                 completed_gen: 0,
                 last_result: Ok((0, 0)),
@@ -901,7 +909,9 @@ impl PleOverlapWorker {
         let handle = match std::thread::Builder::new()
             .name("daehan-ple-l0".to_owned())
             .spawn(move || {
-                let _alive = PleWorkerAliveGuard;
+                let _alive = PleWorkerAliveGuard {
+                    shared: Arc::clone(&worker_shared),
+                };
                 let mut local_emb =
                     Box::new([[0.0f32; PLE_TOTAL_HEADS * PLE_HEAD_DIM]; MAX_BATCH_M]);
                 let (lock, cvar) = &*worker_shared;
@@ -1011,6 +1021,9 @@ impl PleOverlapWorker {
             .0
             .lock()
             .map_err(|_| "PleOverlapWorker mutex poisoned".to_owned())?;
+        if g.worker_exited {
+            return Err("PleOverlapWorker thread exited unexpectedly".to_owned());
+        }
         self.next_gen = self.next_gen.saturating_add(1);
         let job_gen = self.next_gen;
         g.pending_job = Some(PleBatchJob {
@@ -1039,6 +1052,9 @@ impl PleOverlapWorker {
             .lock()
             .map_err(|_| "PleOverlapWorker mutex poisoned".to_owned())?;
         while g.completed_gen < job_gen {
+            if g.worker_exited {
+                return Err("PleOverlapWorker thread exited during batch lookup".to_owned());
+            }
             g = self
                 .shared
                 .1
@@ -1067,7 +1083,8 @@ impl PleOverlapWorker {
 
 impl Drop for PleOverlapWorker {
     fn drop(&mut self) {
-        if let Ok(mut g) = self.shared.0.lock() {
+        {
+            let mut g = self.shared.0.lock().unwrap_or_else(|p| p.into_inner());
             g.shutdown = true;
             self.shared.1.notify_all();
         }
