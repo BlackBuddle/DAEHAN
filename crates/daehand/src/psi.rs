@@ -94,8 +94,9 @@ impl ElasticHugePagePolicy {
     }
 }
 
-/// CPU PSI `some` percentage threshold (`>= 20.0%`) that yields cold-pool spin-waits.
-pub const CPU_PSI_SPIN_YIELD_THRESHOLD_PCT: f64 = 20.0;
+/// CPU PSI `some` percentage threshold (`>= 50.0%`) that yields cold-pool spin-waits
+/// (single source of truth re-exported from `daehan_slab`).
+pub use daehan_slab::CPU_PSI_SPIN_YIELD_THRESHOLD_PCT;
 
 /// Single control decision produced by the `PSI` closed-loop scheduler (`<= 50 ms` SLO).
 #[derive(Debug, Clone, Copy, PartialEq)]

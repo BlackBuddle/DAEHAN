@@ -4062,9 +4062,10 @@ impl HeterogeneousInferenceEngine {
                 b.2.cmp(&a.2).then_with(|| da.cmp(&db)).then_with(|| a.1.cmp(&b.1))
             });
             let has_any_empty = self.gpu.vq_cache_has_empty_slot();
-            // Cycle 2 (Upgrade 2B): Fast empty-slot warmup fill (`8*M` decode / `32*M` prefill),
-            // then bounded steady-state sync promo (`<= 2` independent of `m_width`, eliminating
-            // `4*M` PCIe stalls on `M4` and W-TinyLFU thrash churn with `+2` doorkeeper margin).
+            // Cycle 4 (Fix 4B): Fast empty-slot warmup fill (`8*M` decode / `32*M` prefill),
+            // then bounded steady-state sync promo (`<= 4` independent of `m_width` when
+            // `h_gpu_ema < 0.78`, avoiding `4*M = 16` stalls on `M4` while adapting 2x faster
+            // on topic shifts, then `(1, 3, 1)` every 2 steps and `(1, 3, 2)` every 4 steps).
             let (max_promos, min_cand_freq, admit_margin): (usize, u16, u16) = match head_mode {
                 FinalHeadMode::SkipLmHead => {
                     if has_any_empty {
@@ -4081,10 +4082,11 @@ impl HeterogeneousInferenceEngine {
                 | FinalHeadMode::DeviceLogitsCompact => {
                     if has_any_empty {
                         (8 * m_width, 1, 1)
-                    } else if self.h_gpu_ema < 0.75 {
-                        // Bounded steady-state topic adaptation: <= 2 uploads/step independent of
-                        // `m_width` so `W3 Code`/`W4 Math` never burn `2.8 ms/step` or stall `M4`.
-                        (2, 2, 1)
+                    } else if self.h_gpu_ema < 0.78 {
+                        // Bounded steady-state topic adaptation: 4 uploads/step independent of
+                        // `m_width` (never `4*M = 16` on `M4`), adapting 2x faster on `W3 Code` /
+                        // `W4 Math` / `W4 Py` topic shifts.
+                        (4, 2, 1)
                     } else if self.h_gpu_ema < 0.85 {
                         if (self.token_step_idx & 1) == 0 {
                             (1, 3, 1)

@@ -12,9 +12,10 @@
 //! 3. `TokenEmbedCache` (`embed_cache.rs`): real file-backed `ReadOnlyFileMmap` parity against
 //!    full `BF16` table, strict `<= 64 MiB` cache memory bound, eviction/hit-rate accounting, and
 //!    elastic RAM budget targeting `NVMe miss <= 3%`.
-//! 4. `ColdExpertWorkerPool`: default worker cap `<= max(1, physical_cores - 2)`, `CPU PSI >= 20%`
-//!    spin-wait yield behavior, `prefetch_slice_l3` safe execution on empty/unaligned/arbitrary
-//!    slices, and `M = 1..=12` extended union-batch cold evaluation parity.
+//! 4. `ColdExpertWorkerPool`: default worker cap `<= max(1, physical_cores - 2)`, `CPU PSI >= 50%`
+//!    (`CPU_PSI_SPIN_YIELD_THRESHOLD_PCT`) spin-wait yield behavior, `prefetch_slice_l3` safe
+//!    execution on empty/unaligned/arbitrary slices, and `M = 1..=12` extended union-batch cold
+//!    evaluation parity.
 //! 5. Elastic `<= 50%` default VRAM policy & `15%` external-contention pressure retreat, lazy
 //!    `27L ViT` release on text turns, `Q1` mixed-precision trunk protection (`router_gate = FP16`,
 //!    `lm_head`/`HC4`/attention `Q6_K`/`Q8_0`), and `Q2` `thinking_budget.rs` bounds, hysteresis,
@@ -439,10 +440,18 @@ fn e2_cold_pool_worker_cap_psi_spin_yield_and_l3_prefetch() {
     let prefetched = pool_default.prefetch_next_layer_cold_experts_l3(1, &[0, 1, 2, 9999], 65_536);
     assert_eq!(prefetched, 3);
 
-    // PSI >= 20% enables spin-yield mode (both ColdExpertWorkerPool & PsiScheduler agree).
+    // PSI >= CPU_PSI_SPIN_YIELD_THRESHOLD_PCT (50%) enables spin-yield mode (both
+    // ColdExpertWorkerPool & PsiScheduler share the same threshold; self-induced ~25% bursts stay active).
+    assert_eq!(
+        daehand::CPU_PSI_SPIN_YIELD_THRESHOLD_PCT,
+        CPU_PSI_SPIN_YIELD_THRESHOLD_PCT
+    );
+    assert!((CPU_PSI_SPIN_YIELD_THRESHOLD_PCT - 50.0).abs() < 1e-9);
     let pool_mt = ColdExpertWorkerPool::new(Arc::clone(&store), h_dim, i_dim, 2).expect("pool mt");
     assert!(!pool_mt.is_psi_yield_spin());
-    pool_mt.set_cpu_psi_pct(15.0);
+    pool_mt.set_cpu_psi_pct(25.0);
+    assert!(!pool_mt.is_psi_yield_spin());
+    pool_mt.set_cpu_psi_pct(CPU_PSI_SPIN_YIELD_THRESHOLD_PCT - 0.1);
     assert!(!pool_mt.is_psi_yield_spin());
     pool_mt.set_cpu_psi_pct(CPU_PSI_SPIN_YIELD_THRESHOLD_PCT);
     assert!(pool_mt.is_psi_yield_spin());
@@ -450,12 +459,12 @@ fn e2_cold_pool_worker_cap_psi_spin_yield_and_l3_prefetch() {
     assert!(pool_mt.is_psi_yield_spin(), "NaN CPU PSI must fail-closed to yield");
 
     let mut psi_sched = PsiScheduler::new(6, 32, 10);
-    let d_low = psi_sched.step_from_pct(12.0, 1.0, 16_000, 10);
+    let d_low = psi_sched.step_from_pct(CPU_PSI_SPIN_YIELD_THRESHOLD_PCT - 10.0, 1.0, 16_000, 10);
     assert!(!d_low.yield_cold_pool_spin);
-    let d_high = psi_sched.step_from_pct(22.0, 1.0, 16_000, 20);
+    let d_high = psi_sched.step_from_pct(CPU_PSI_SPIN_YIELD_THRESHOLD_PCT + 2.0, 1.0, 16_000, 20);
     assert!(d_high.yield_cold_pool_spin);
 
-    // Run active-turn dispatch under PSI >= 20% and verify M=8 extended batch parity with M=1.
+    // Run active-turn dispatch under PSI >= CPU_PSI_SPIN_YIELD_THRESHOLD_PCT and verify M=8 extended batch parity with M=1.
     let _guard = pool_mt.enter_active_turn();
     let act_f32: Vec<Vec<f32>> = (0..8)
         .map(|m| (0..h_dim).map(|i| (((m * 31 + i) as f32) * 0.05).sin()).collect())

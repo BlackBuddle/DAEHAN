@@ -599,8 +599,10 @@ pub const MAX_COLD_POOL_BATCH: usize = 24;
 pub const MAX_SPEC_BATCH_TOKENS: usize = 4;
 /// Extended speculative verification batch width (`M in 1..=12`, tiled in `<= 4`-token passes).
 pub const MAX_SPEC_BATCH_TOKENS_EXTENDED: usize = 12;
-/// CPU PSI `some` percentage threshold (`>= 20%`) triggering spin-wait yield backoff.
-pub const CPU_PSI_SPIN_YIELD_THRESHOLD_PCT: f64 = 20.0;
+/// CPU PSI `some` percentage threshold (`>= 50%`) triggering spin-wait yield backoff.
+/// Only heavy external OS contention (`>= 50%` `some_avg10`) drops the worker spin budget;
+/// self-induced 6-core `AVX-512` inference bursts (`~20-35%`) must not trigger futex thrashing.
+pub const CPU_PSI_SPIN_YIELD_THRESHOLD_PCT: f64 = 50.0;
 /// Maximum unique cold experts deduplicated across a single `M=1..4` speculative layer (`4 * Top-8 = 32`).
 const MAX_UNION_EXPERTS: usize = 32;
 
@@ -1976,8 +1978,8 @@ impl ColdExpertWorkerPool {
         self.num_workers
     }
 
-    /// Update the live CPU PSI `some` percentage (`>= 20.0%` or non-finite enables spin-wait
-    /// yielding via `std::thread::yield_now()` fail-closed).
+    /// Update the live CPU PSI `some` percentage (`>= CPU_PSI_SPIN_YIELD_THRESHOLD_PCT` = `50.0%`
+    /// or non-finite enables spin-wait yielding via `std::thread::yield_now()` fail-closed).
     pub fn set_cpu_psi_pct(&self, cpu_some_pct: f64) {
         let should_yield =
             !cpu_some_pct.is_finite() || cpu_some_pct >= CPU_PSI_SPIN_YIELD_THRESHOLD_PCT;
@@ -1991,13 +1993,13 @@ impl ColdExpertWorkerPool {
             .store(yield_spin, Ordering::Release);
     }
 
-    /// True iff `CPU PSI >= 20%` spin-wait yield guard is currently active.
+    /// True iff `CPU PSI >= 50%` (`CPU_PSI_SPIN_YIELD_THRESHOLD_PCT`) spin-wait yield guard is active.
     #[must_use]
     pub fn is_psi_yield_spin(&self) -> bool {
         self.shared.psi_yield_spin.load(Ordering::Acquire)
     }
 
-    /// Cumulative spin-yield invocations executed while `CPU PSI >= 20%`.
+    /// Cumulative spin-yield invocations executed while `CPU PSI >= 50%`.
     #[must_use]
     pub fn psi_spin_yield_events(&self) -> u64 {
         self.shared.psi_spin_yield_events.load(Ordering::Relaxed)
