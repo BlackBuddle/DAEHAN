@@ -15,6 +15,7 @@
   <img src="https://img.shields.io/badge/KV%20Cache-32K%20Planar%20RHT__INT8-C9B27C?style=flat-square&labelColor=10151B" alt="32K Planar RHT_INT8 KV" />
   <img src="https://img.shields.io/badge/Compute%20Plane-Air--Gapped%200%20std%3A%3Anet-3EC9B0?style=flat-square&labelColor=10151B" alt="Air-Gapped 0 std::net" />
   <img src="https://img.shields.io/badge/License-PolyForm--Noncommercial--1.0.0-1B2430?style=flat-square&labelColor=10151B" alt="PolyForm-Noncommercial-1.0.0" />
+  <a href="paper/DAEHAN_Paper.pdf"><img src="https://img.shields.io/badge/Paper-IEEE%209--Page%20PDF-C9B27C?style=flat-square&logo=adobeacrobatreader&logoColor=0B0E11&labelColor=10151B" alt="IEEE Systems Architecture Paper PDF" /></a>
 </p>
 
 <img src="branding/svg/daehan-readme-banner.svg" alt="DAEHAN v3.6.0 Architectural Banner" width="100%" />
@@ -27,7 +28,7 @@
 
 **DAEHAN (`HPE-BrainOS v3.6.0`)** is a pure-Rust (`0` third-party crates), air-gapped AI-Native Linux runtime for Ubuntu 24.04.5+ designed to coexist cleanly with unmodified desktop applications (browsers, IDEs, containers, games, and CLIs) under strict memory and safety envelopes.
 
-- **Dual-Regime Execution**: Operates across **Regime A (`VRAM = 0` CPU-Only HugePage Native)** using `AVX-512`/`AVX2` bit-exact `Q24.40` 4-bit kernels and **Regime B (`12 GiB` Bounded-VRAM Hybrid GPU+CPU)** using runtime-loaded `libcuda.so.1` `0-Spill` (`<= 128`-reg) PTX kernels, `32K` Planar `RHT_INT8` KV (`-74.6%` KV footprint), `64 MiB` elastic chunks, and `ReadOnlyFileMmap` `DHSLAB02` with `500 ms` PSI/VRAM reclaim.
+- **Single-Engine Heterogeneous Execution**: Runs a unified `4-bit` (`IQ4_XS`/`Q4_K`) `W4` compute graph via `DHHOT002` v3, `DHSLAB02` `ReadOnlyFileMmap`, runtime-loaded `libcuda.so.1` `0-Spill` (`<= 128`-reg) PTX kernels, `32K` Planar `RHT_INT8` KV (`-74.6%` KV footprint), `64 MiB` elastic VRAM chunks, and `500 ms` PSI/VRAM reclaim — falling back cleanly to `NativeCpuSimd` (`AVX-512`/`AVX2`/`Scalar` bit-exact `Q24.40`) when no GPU is present.
 - **3-Plane Air-Gapped Separation**: Isolates **Control & Agent Harness (`daehanctl`)** from the **Air-Gapped Compute Engine (`daehand`, `0 std::net`, `AF_UNIX` only)** and the **Spinal Security Gate (`daehan-gated`, `#![forbid(unsafe_code)]`, Landlock + `HMAC-SHA256` + 2-Phase `TxJournal` WAL + `< 10 ms` `evdev` preemption)**.
 - **Multimodal & Agent-Ready**: Integrates native pure-Rust `PNG`/`BMP`/`sensory://` 16-slot shared-memory vision (`DHSENS02`), GPU-batched `27L ViT`, OCP `F8_E4M3` streaming, `DHSLEEP1` orthogonal sleep consolidation (`0.0` KV/DeltaNet drift), 5-agent fleet connectors, `DAEHAN Solace` desktop companion, and the `DAEHAN-Najeon` Ubuntu theme.
 
@@ -99,23 +100,24 @@ Layer 1 · Pure Deterministic Core & Wire Contracts (0 OS I/O, forbid(unsafe))
 
 All measurements below are captured on equal consumer hardware (`Ubuntu 24.04.5 LTS`, `0 B` swap) with **no** hidden cloud offload.
 
-### Regime B · Bounded `12 GiB` VRAM Hybrid (`RTX 4070 SUPER 12 GiB` + `i7-11700K` + `31 GiB DDR4`)
+### Equal-Hardware Coexistence (`RTX 4070 SUPER 12 GiB` + `i7-11700K` + `31 GiB DDR4`)
 
-| Runtime / Configuration | Decode Throughput | Warm `32K` TTFT | Idle VRAM Usage (`Free %`) | Peak Host RSS | Memory Coexistence Delta |
+| Runtime / Configuration | Decode Throughput (`M=1` / `SPEC`) | TTFT (Cold / Warm `32K`) | Idle / Min Free VRAM | Peak Host RSS | Memory Coexistence Delta |
 |---|---|---|---|---|---|
-| **DAEHAN v3.6.0 (`32K RHT_INT8`)** | **`44.50 tok/s`** (`M=1`) · **`106.61–124.86 tok/s`** (`SPEC`) | **`682.4 ms`** (**`8.33x`**) | **`3,718 MiB`** (**`66.4%` free**) | **`15,667.4 MiB`** | **Baseline (`>= 12%` VRAM floor preserved)** |
-| `llama.cpp Fit` (bounded baseline) | Reference bounded | Reference | Bounded fit | `21,474.8 MiB` | **`-27.0%` Peak Host RSS** by DAEHAN |
-| `llama.cpp Max` (aggressive offload) | Reference max | Reference | `3.35%` free (VRAM starvation) | `25,524.0 MiB` | **`-38.6%` Peak Host RSS** by DAEHAN |
+| **DAEHAN v3.6.0 (`32K RHT_INT8`)** | **`44.50`** (`M=1`, max `47.74`) · **`106.61–124.86 tok/s`** (`SPEC`) | **`1,058.7 ms`** / **`682.4 ms`** (**`8.33x`**) | **`3,718 MiB`** (**`66.4%` free** · `12.16%` min) | **`15,667.4 MiB`** | **Baseline (`>= 12%` VRAM floor preserved)** |
+| `DAEHAN v3.4` (`4K F32 KV`) | `45.24 tok/s` (`M=1`, max `50.34`) | `2,085.2 ms` (cold) | `3,221 MiB` (`70.4%` free · `12.56%` min) | `22,018.1 MiB` | `1.97x` slower cold TTFT vs `v3.6.0` |
+| `llama.cpp b13356` (`-ot Fit`, `4K`) | `48.57 tok/s` (`M=1`) | `742.1 ms` (cold) | `10,298 MiB` (`12.8%` free, static 24/7) | `21,474.8 MiB` | **`-27.0%` Peak Host RSS** by DAEHAN |
+| `llama.cpp b13356` (`-ot Max`, `4K`) | `50.52 tok/s` (`M=1`) | `626.1 ms` (cold) | `11,432 MiB` (**`3.35%` min free · starvation**) | `25,524.0 MiB` | **`-38.6%` Peak Host RSS** by DAEHAN |
 
-### Regime A (`VRAM = 0` CPU-Only) & End-to-End OS Safety Envelope
+### End-to-End Architectural & Spinal Safety Envelope
 
 | Subsystem / Invariant | Verified Measurement | Hard Contract / SLA |
 |---|---|---|
-| **Regime A (`Ryzen 9 6900HX`, `VRAM = 0`)** | **`70.44 tok/s`** · **`163.54 GOPS`** · **`23.16 ms`** PSI `p99` | Pure CPU HugePage + `Q24.40` bit-exact kernel |
+| **PTX JIT & Cross-Tier Determinism** | `LOCAL_SIZE_BYTES == 0` · `<= 128` regs · `Q24.40` `0`-ULP | Associative GPU/CPU parity & `SOL%` gate |
 | **Physical Hardware Preemption (`evdev`)** | **`0.190 ms`** physical preemption (`0` stuck keys) | `< 10.0 ms` human override SLA |
 | **2-Phase `TxJournal` WAL Atomic Rollback** | **`20.6–31.0 ms`** (command + file SHA-256 + child teardown) | `< 240.0 ms` SLA · `100%` state restoration |
 | **Orthogonal Sleep Consolidation (`DHSLEEP1`)** | **`0.0`** KV/`DeltaNet` drift · `0.000000` anchor interference | Base checkpoint `0 B` mutation · Gen A/B flip |
-| **Air-Gap & Zero-Leak Static Gate** | `0` `std::net` in `daehand` · `0` shell calls · `5/7` `forbid(unsafe)` | Verified by `python scripts/check_architecture.py` |
+| **Zero-Shell Redteam & Air-Gap Gate** | `100/100` blocked · `0` `std::net` in `daehand` · `5/7` `forbid(unsafe)` | Verified by `python scripts/check_architecture.py` |
 
 ---
 
@@ -177,6 +179,14 @@ cargo test --workspace --release
 
 ---
 
+## Visual Identity — `DAEHAN-Najeon` (`16:9` & `9:16` Edition)
+
+| Master Emblem (`Obsidian & Celadon S-Ribbon`) | Landscape (`16:9` · `1920x1080` / `2560x1440`) | Portrait (`9:16` · `1080x1920` / `1440x2560`) |
+| :---: | :---: | :---: |
+| <img src="branding/png/daehan-logo-256.png" alt="DAEHAN Master Emblem" width="160" /> | <img src="theme/wallpapers/daehan-najeon-dark-1920x1080.png" alt="DAEHAN-Najeon Landscape Wallpaper" width="380" /> | <img src="theme/wallpapers/daehan-najeon-dark-portrait-1080x1920.png" alt="DAEHAN-Najeon Portrait Wallpaper" width="128" /> |
+
+---
+
 ## Repository Layout
 
 ```text
@@ -192,7 +202,7 @@ DAEHAN/
 ├── desktop/                     # DAEHAN Solace v3.6.0 GTK4 HUD (AT-SPI2 + 27L ViT) + 60 Hz Cairo overlay
 ├── theme/                       # DAEHAN-Najeon GTK4/GTK3/GNOME 46/GDM3/Plymouth + 16:9 & 9:16 wallpapers
 ├── branding/                    # Master sculptural emblem (PNG/SVG), symbolic mark & README banner
-├── paper/                       # Technical paper manuscript (paper/DAEHAN_Paper.md)
+├── paper/                       # Systems architecture paper (DAEHAN_Paper.pdf & DAEHAN_Paper.md)
 ├── docs/                        # Invariant contracts (INVARIANTS.md), architecture & deep design docs
 ├── probes/                      # Kernel Landlock, sensory, motor & first-principles roofline probes
 ├── scripts/                     # Build, deployment, architecture check & visual theme verification gates
@@ -205,7 +215,7 @@ DAEHAN/
 
 <div align="center">
   <sub>
-    <strong>HPE-BrainOS · DAEHAN v3.6.0</strong> — Technical Paper: <a href="paper/DAEHAN_Paper.md">paper/DAEHAN_Paper.md</a> · Design Spec: <a href="DESIGN.md">DESIGN.md</a> · License: <a href="LICENSE">PolyForm-Noncommercial-1.0.0</a><br/>
+    <strong>HPE-BrainOS · DAEHAN v3.6.0</strong> — Architecture Paper: <a href="paper/DAEHAN_Paper.pdf">PDF</a> · <a href="paper/DAEHAN_Paper.md">Markdown</a> · Design Spec: <a href="DESIGN.md">DESIGN.md</a> · License: <a href="LICENSE">PolyForm-Noncommercial-1.0.0</a><br/>
     Copyright &copy; 2026 BlackBuddle. Strictly non-commercial; commercial use and AI/ML model training ingestion are prohibited (<a href="NOTICE">NOTICE</a>).
   </sub>
 </div>
