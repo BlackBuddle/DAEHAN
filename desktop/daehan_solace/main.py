@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 from pathlib import Path
+import struct
 import sys
 import time
 from typing import Any
@@ -26,6 +28,7 @@ from .models import (
     ACCENT_FG,
     ACCENT_JADE,
     DesktopExecOp,
+    ElementRef,
     MonitorRect,
     MotionProfile,
     SolaceMode,
@@ -33,6 +36,7 @@ from .models import (
 )
 from .overlay import OverlayController
 from .pointer_motion import HumanPointerGuard, PacerStatus, PointerMotionPacer
+from .vision_capture import encode_rgb24_to_bmp_data_uri, prepare_vlm_screen_attachment
 from .voice import PipeWireVoicePipeline
 
 
@@ -126,6 +130,38 @@ def run_self_check(
     except Exception as exc:
         overlay_info = {"error": str(exc)}
 
+    # v3.6.0 Pure-Python BMP VLM codec & fail-closed password-screen suppression checks
+    vlm_bmp_codec_ok = False
+    try:
+        sample_rgb = bytes([0x3E, 0xC9, 0xB0, 0xC9, 0xB2, 0x7C, 0x0B, 0x0E, 0x11]) * 4  # 4x3 RGB24
+        bmp_uri = encode_rgb24_to_bmp_data_uri(4, 3, sample_rgb, max_width=1280, max_height=720)
+        if bmp_uri.startswith("data:image/bmp;base64,"):
+            bmp_raw = base64.b64decode(bmp_uri.split(",", 1)[1])
+            if len(bmp_raw) == 54 + 12 * 3 and bmp_raw[:2] == b"BM":
+                _magic, _fsz, _res, pix_off = struct.unpack_from("<2sIII", bmp_raw, 0)
+                _dib, bw, bh, planes, bpp = struct.unpack_from("<IiiHH", bmp_raw, 14)
+                ds_uri = encode_rgb24_to_bmp_data_uri(32, 18, bytes([0x10, 0x15, 0x1B]) * (32 * 18), max_width=16, max_height=9)
+                ds_raw = base64.b64decode(ds_uri.split(",", 1)[1])
+                _dib2, dw, dh, _p2, _b2 = struct.unpack_from("<IiiHH", ds_raw, 14)
+                vlm_bmp_codec_ok = (pix_off == 54 and bw == 4 and bh == 3 and planes == 1 and bpp == 24 and dw <= 16 and dh <= 9)
+    except Exception:
+        vlm_bmp_codec_ok = False
+
+    pw_elem = ElementRef(1, "org.gnome.Settings", "password text", "secret", (1400, 300, 200, 36), is_password=True)
+    safe_elem = ElementRef(1, "org.gnome.Nautilus", "push button", "문서 열기", (1400, 300, 180, 36), is_password=False)
+    ref_mons = MonitorRect.reference_dual(sim=True)
+    pw_img, pw_mon, pw_status = prepare_vlm_screen_attachment(ref_mons, [pw_elem], enabled=True, sim=True)
+    ok_img, ok_mon, ok_status = prepare_vlm_screen_attachment(ref_mons, [safe_elem], enabled=True, sim=True)
+    password_vision_suppression_ok = (
+        pw_img is None
+        and pw_mon is None
+        and pw_status == "suppressed_sensitive"
+        and isinstance(ok_img, str)
+        and ok_img.startswith("data:image/bmp;base64,")
+        and ok_mon == 1
+        and ok_status == "attached_bmp_data_uri"
+    )
+
     # GTK4 CSS check (when GTK4 installed; static token audit always runs)
     gtk4_css_ok, gtk4_css_errs = validate_gtk4_css()
     css_token_ok = (ACCENT_JADE in NAJEON_GTK4_CSS) and (ACCENT_FG in NAJEON_GTK4_CSS) and ("GTK_THEME" not in NAJEON_GTK4_CSS)
@@ -151,6 +187,8 @@ def run_self_check(
         "guide_only_hard_block_ok": guide_block_ok,
         "overlay_worker_ok": overlay_ok,
         "overlay_worker": overlay_info,
+        "vlm_bmp_codec_ok": vlm_bmp_codec_ok,
+        "password_vision_suppression_ok": password_vision_suppression_ok,
         "gtk4_css_runtime_ok": gtk4_css_ok,
         "gtk4_css_errors": gtk4_css_errs,
         "najeon_css_tokens_ok": css_token_ok,
@@ -177,6 +215,8 @@ def run_self_check(
         and pacer_ok
         and guide_block_ok
         and overlay_ok
+        and vlm_bmp_codec_ok
+        and password_vision_suppression_ok
         and css_token_ok
         and bool(svg_audit.get("valid_xml"))
         and bool(svg_audit.get("under_12kb"))

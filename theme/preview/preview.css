@@ -153,7 +153,8 @@ main {
 .btn-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 
 .studio-btn {
-  padding: 7px 13px;
+  min-height: 32px;
+  padding: 6px 13px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-interactive);
   background: var(--bg-2);
@@ -167,16 +168,8 @@ main {
 }
 .studio-btn:hover { background: var(--bg-3); border-color: var(--accent-jade); }
 .studio-btn:focus-visible { outline: 2px solid var(--accent-jade); outline-offset: 2px; }
-.studio-btn.is-active {
-  background: var(--accent-jade);
-  border-color: var(--accent-jade);
-  color: var(--accent-fg);
-}
-.studio-btn.is-gold {
-  background: var(--accent-gold);
-  border-color: var(--accent-gold);
-  color: var(--accent-fg);
-}
+.studio-btn.is-active { background: var(--accent-jade); border-color: var(--accent-jade); color: var(--accent-fg); }
+.studio-btn.is-gold { background: var(--accent-gold); border-color: var(--accent-gold); color: var(--accent-fg); }
 
 /* Section 1: Desktop Monitor Studio */
 .monitor-stage {
@@ -623,6 +616,99 @@ main {
 .icon-name { font-size: 11.5px; color: var(--fg-1); text-align: center; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .icon-cat { font-size: 11px; color: var(--fg-2); }
 
+/* Section 6: DAEHAN Solace v3.6.0 Companion & 60 Hz Optical Reticle Studio */
+.solace-studio-grid { display: grid; grid-template-columns: minmax(340px, 430px) minmax(0, 1fr); gap: 18px; align-items: start; }
+.solace-pill { padding: 4px 10px; border-radius: 99px; border: 1px solid var(--border-hairline); background: var(--bg-2); font-size: 11.5px; font-weight: 700; }
+.solace-pill.sev-ok { border-color: var(--status-ok); color: var(--status-ok); }
+.solace-pill.sev-warn { border-color: var(--status-warn); color: var(--status-warn); }
+.solace-pill.sev-err { border-color: var(--status-err); color: var(--status-err); }
+
+.solace-mockup {
+  background: var(--bg-1);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--specular-rim), 0 14px 36px rgba(0, 0, 0, 0.45);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.solace-win-header {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 8px 10px; background: var(--bg-2); border: 1px solid rgba(62, 201, 176, 0.24);
+  border-radius: var(--radius-md); box-shadow: var(--specular-rim);
+}
+.solace-win-brand { display: flex; align-items: center; gap: 7px; }
+.solace-win-title { font-size: 13.5px; font-weight: 700; }
+.solace-hanja { font-size: 11px; font-weight: 700; color: var(--accent-gold); background: var(--bg-1); border: 1px solid var(--accent-gold); border-radius: 5px; padding: 1px 6px; }
+.solace-win-model { font-size: 11px; color: var(--fg-2); }
+
+.solace-deck { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.solace-gauge {
+  background: var(--bg-2); border-radius: var(--radius-sm);
+  box-shadow: var(--specular-rim); padding: 8px 9px; display: flex; flex-direction: column; gap: 5px;
+}
+.solace-gauge-head { display: flex; align-items: center; justify-content: space-between; gap: 4px; font-size: 11px; color: var(--fg-2); }
+.solace-gauge-val { color: var(--fg-1); font-weight: 700; font-size: 11.5px; }
+.solace-segs { display: grid; grid-template-columns: repeat(12, 1fr); gap: 2px; height: 7px; }
+.solace-seg-cell { border-radius: 2px; background: rgba(38, 50, 61, 0.85); }
+.solace-seg-cell.lit-ok { background: var(--status-ok); }
+.solace-seg-cell.lit-gold { background: var(--accent-gold); }
+.solace-seg-cell.lit-warn { background: var(--status-warn); }
+.solace-seg-cell.lit-err { background: var(--status-err); }
+.solace-spark { width: 100%; height: 22px; display: block; }
+
+.solace-mode-row { display: grid; grid-template-columns: 1fr 1.28fr 1fr; gap: 6px; }
+.solace-seg-btn, .solace-vlm-btn, .solace-act-primary, .solace-act-secondary, .solace-estop-btn {
+  min-height: 32px; padding: 6px 8px; border-radius: var(--radius-sm); font-family: var(--font-sans);
+  font-size: 11px; font-weight: 700; white-space: nowrap; cursor: pointer; box-shadow: var(--specular-rim);
+  transition: background-color 120ms ease-out, border-color 120ms ease-out, color 120ms ease-out;
+}
+.solace-seg-btn { background: var(--bg-2); color: var(--fg-1); border: 1px solid var(--border-interactive); }
+.solace-seg-btn:hover, .solace-act-secondary:hover { background: var(--bg-3); border-color: var(--accent-jade); }
+.solace-seg-btn.is-active, .solace-vlm-btn.is-active, .solace-act-primary { background: var(--accent-jade); color: var(--accent-fg); border: 1px solid var(--accent-jade); }
+.solace-act-primary:hover { background: var(--accent-jade-deep); border-color: var(--accent-jade-deep); }
+.solace-act-secondary { background: var(--bg-3); color: var(--fg-1); border: 1px solid var(--border-interactive); }
+.solace-estop-btn { background: var(--status-err); color: var(--accent-fg); border: 1px solid var(--status-err); }
+.solace-seg-btn:focus-visible, .solace-vlm-btn:focus-visible, .solace-act-primary:focus-visible, .solace-act-secondary:focus-visible, .solace-estop-btn:focus-visible { outline: 2px solid var(--accent-jade); outline-offset: 2px; }
+
+.solace-vlm-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.solace-vlm-btn { background: var(--bg-2); color: var(--fg-2); border: 1px solid var(--border-interactive); border-radius: 99px; padding: 5px 12px; }
+.solace-vlm-btn.is-blocked { background: var(--bg-1); color: var(--status-warn); border-color: var(--status-warn); }
+.solace-vlm-note { font-size: 11px; color: var(--fg-2); }
+
+.solace-hmac-card {
+  background: var(--bg-2); border-radius: var(--radius-md);
+  box-shadow: var(--specular-rim); padding: 10px; display: flex; flex-direction: column; gap: 8px;
+}
+.solace-hmac-card.is-warn { box-shadow: inset 0 0 0 1px var(--status-warn); }
+.solace-hmac-card.is-err { box-shadow: inset 0 0 0 1px var(--status-err); }
+.solace-hmac-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+.solace-badge-warn { background: var(--status-warn); color: var(--accent-fg); border-radius: 5px; padding: 2px 7px; font-size: 11px; font-weight: 700; }
+.solace-hmac-key { font-size: 11px; color: var(--fg-2); }
+.solace-think-box {
+  background: var(--bg-1); border-left: 2px solid var(--accent-gold);
+  border-radius: 4px; padding: 7px 9px; font-size: 11.5px; color: var(--fg-2);
+}
+.solace-hmac-actions, .solace-safety-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.solace-feedback { font-size: 11.5px; color: var(--fg-1); }
+
+.reticle-panel {
+  background: var(--bg-1); border: 1px solid var(--border-hairline); border-radius: var(--radius-lg);
+  box-shadow: var(--specular-rim); padding: 14px; display: flex; flex-direction: column; gap: 10px;
+}
+.reticle-hud-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.reticle-coord-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.reticle-chip { background: var(--bg-2); border-radius: 6px; padding: 3px 8px; font-size: 11.5px; color: var(--fg-1); }
+.reticle-chip.is-gold { color: var(--accent-gold); }
+.reticle-hz { font-size: 11.5px; color: var(--accent-jade); font-weight: 700; }
+.reticle-stage {
+  position: relative; width: 100%; aspect-ratio: 16 / 9; background: var(--bg-0);
+  border-radius: var(--radius-md); overflow: hidden; cursor: crosshair;
+}
+.reticle-stage canvas { position: relative; z-index: 2; width: 100%; height: 100%; display: block; }
+.reticle-controls { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+
 .studio-footer {
   max-width: 1320px;
   margin: 0 auto;
@@ -637,12 +723,12 @@ main {
 }
 
 @media (max-width: 1024px) {
-  .emblem-grid { grid-template-columns: 1fr; }
+  .emblem-grid, .solace-studio-grid { grid-template-columns: 1fr; }
   .widget-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .monitor-stage[data-layout="dual"] { flex-direction: column; }
   .monitor-stage[data-layout="dual"] .desktop-frame.portrait-screen { width: 260px; margin: 0 auto; }
 }
 @media (max-width: 720px) {
-  .widget-grid { grid-template-columns: 1fr; }
+  .widget-grid, .solace-mode-row { grid-template-columns: 1fr; }
   .quick-settings { width: 100%; }
 }

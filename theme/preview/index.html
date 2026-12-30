@@ -23,6 +23,7 @@
         <a href="#sec-boot">3. GDM3·Plymouth</a>
         <a href="#sec-gtk4">4. GTK4 5-State</a>
         <a href="#sec-icons">5. 아이콘 48종</a>
+        <a href="#sec-solace">6. Solace v3.6</a>
       </nav>
     </div>
   </header>
@@ -95,7 +96,7 @@
               <div class="toast-title" id="toast-title">DAEHAN Solace · Guard Active</div>
               <div class="toast-body tnum" id="toast-body">10 ms PSI 1.4% · Idle VRAM 66.4% free</div>
             </div>
-            <button type="button" class="studio-btn" id="toast-dismiss-btn" style="padding:4px 8px;font-size:11px;">닫기</button>
+            <button type="button" class="studio-btn" id="toast-dismiss-btn" style="padding:5px 11px;min-height:28px;font-size:12px;">닫기</button>
           </div>
 
           <div class="calendar-popover" id="calendar-popover" hidden>
@@ -405,6 +406,122 @@
         <div class="icon-tile" data-cat="symbolic"><div class="icon-box"><img class="symbolic-img" src="../icons/Daehan-Najeon/symbolic/status/system-shutdown-symbolic.svg" alt="shutdown"></div><div class="icon-name">system-shutdown</div><div class="icon-cat">symbolic/status</div></div>
       </div>
     </section>
+
+    <!-- Section 6: DAEHAN Solace v3.6.0 Companion & 60 Hz Optical Reticle Studio -->
+    <section id="sec-solace">
+      <div class="section-head">
+        <div>
+          <div class="section-kicker">Section 06 · DAEHAN Solace v3.6.0 Companion &amp; 60 Hz Optical Reticle Studio</div>
+          <h2 class="section-title">DAEHAN Solace v3.6.0 컴패니언 &amp; 60 Hz 광학 리티클 스튜디오</h2>
+        </div>
+        <div class="section-meta tnum" id="solace-studio-meta">v3.6.0 · Qwen3.6-35B-A3B · 27L ViT + AT-SPI2 Hybrid · 0600 HMAC</div>
+      </div>
+
+      <div class="toolbar">
+        <div class="btn-group" role="group" aria-label="Solace 실시간 텔레메트리 시나리오">
+          <button type="button" class="studio-btn is-active" data-solace-scenario="idle" aria-pressed="true">유휴 공존</button>
+          <button type="button" class="studio-btn" data-solace-scenario="spec" aria-pressed="false">SPEC 추론</button>
+          <button type="button" class="studio-btn" data-solace-scenario="psi" aria-pressed="false">PSI 10ms 양보</button>
+          <button type="button" class="studio-btn" data-solace-scenario="sensitive" aria-pressed="false">비밀번호 화면 차단</button>
+        </div>
+        <div class="btn-group">
+          <span class="solace-pill tnum sev-ok" id="solace-live-pill">AIR-GAP OK · v3.6.0</span>
+        </div>
+      </div>
+
+      <div class="solace-studio-grid">
+        <!-- Left Column: Interactive DAEHAN Solace v3.6.0 GTK4 Companion Mockup -->
+        <div class="solace-mockup" aria-label="DAEHAN Solace v3.6.0 GTK4 컴패니언 미리보기">
+          <div class="solace-win-header">
+            <div class="solace-win-brand">
+              <img src="../../desktop/assets/daehan-solace.svg" width="24" height="24" alt="DAEHAN Solace 아이콘">
+              <span class="solace-win-title">DAEHAN Solace</span>
+              <span class="solace-hanja">撫民</span>
+            </div>
+            <span class="solace-win-model tnum" id="solace-model-pill">Qwen3.6-35B-A3B · v3.6.0</span>
+          </div>
+
+          <div class="solace-deck" aria-label="실시간 4-게이지 텔레메트리 덱">
+            <div class="solace-gauge" data-gauge-card="vram">
+              <div class="solace-gauge-head"><span>VRAM Reserve (&ge;12%)</span><span class="solace-gauge-val tnum" id="sg-val-vram">66.4%</span></div>
+              <div class="solace-segs" id="sg-segs-vram" aria-hidden="true"></div>
+              <svg class="solace-spark" id="sg-spark-vram" viewBox="0 0 140 24" preserveAspectRatio="none" aria-hidden="true"></svg>
+            </div>
+            <div class="solace-gauge" data-gauge-card="psi">
+              <div class="solace-gauge-head"><span>10 ms PSI</span><span class="solace-gauge-val tnum" id="sg-val-psi">1.8%</span></div>
+              <div class="solace-segs" id="sg-segs-psi" aria-hidden="true"></div>
+              <svg class="solace-spark" id="sg-spark-psi" viewBox="0 0 140 24" preserveAspectRatio="none" aria-hidden="true"></svg>
+            </div>
+            <div class="solace-gauge" data-gauge-card="kv">
+              <div class="solace-gauge-head"><span>32K RHT_INT8 KV Free</span><span class="solace-gauge-val tnum" id="sg-val-kv">94.2%</span></div>
+              <div class="solace-segs" id="sg-segs-kv" aria-hidden="true"></div>
+              <svg class="solace-spark" id="sg-spark-kv" viewBox="0 0 140 24" preserveAspectRatio="none" aria-hidden="true"></svg>
+            </div>
+            <div class="solace-gauge" data-gauge-card="tps">
+              <div class="solace-gauge-head"><span>SPEC Throughput</span><span class="solace-gauge-val tnum" id="sg-val-tps">124.9 tok/s</span></div>
+              <div class="solace-segs" id="sg-segs-tps" aria-hidden="true"></div>
+              <svg class="solace-spark" id="sg-spark-tps" viewBox="0 0 140 24" preserveAspectRatio="none" aria-hidden="true"></svg>
+            </div>
+          </div>
+
+          <div class="solace-mode-row" role="group" aria-label="Solace 제어 모드">
+            <button type="button" class="solace-seg-btn" data-solace-mode="GuideOnly" aria-pressed="false">보기만 (GuideOnly)</button>
+            <button type="button" class="solace-seg-btn is-active" data-solace-mode="CoPilot" aria-pressed="true">승인 후 실행 (CoPilot)</button>
+            <button type="button" class="solace-seg-btn" data-solace-mode="Autonomous" aria-pressed="false">자율 (Autonomous)</button>
+          </div>
+
+          <div class="solace-vlm-bar">
+            <button type="button" class="solace-vlm-btn is-active" id="solace-vlm-toggle" aria-pressed="true">27L ViT 시각 그라운딩</button>
+            <span class="solace-vlm-note tnum" id="solace-vlm-note">BMP 0-Disk · sensory://screen 대기</span>
+          </div>
+
+          <div class="solace-hmac-card" id="solace-hmac-card">
+            <div class="solace-hmac-head">
+              <span class="solace-badge-warn tnum" id="solace-hmac-digest">0600 HMAC · SHA256 7f4a9c2e</span>
+              <span class="solace-hmac-key tnum">gate_hmac.key (0600)</span>
+            </div>
+            <div class="solace-think-box" id="solace-think-text">&lt;think&gt; Set-of-Mark [1] 디스플레이 해상도 버튼과 27L ViT 좌표 [771, 302] 일치 확인. CoPilot 인간 클릭 승인 대기.</div>
+            <div class="solace-hmac-actions">
+              <button type="button" class="solace-act-primary" id="solace-approve-btn">인간 클릭 승인 실행</button>
+              <button type="button" class="solace-act-secondary" id="solace-reject-btn">거절</button>
+            </div>
+            <div class="solace-feedback tnum" id="solace-feedback" role="status" aria-live="polite">대기 중 · 물리적 인간 클릭으로만 0600 HMAC 서명이 수행됩니다.</div>
+          </div>
+
+          <div class="solace-safety-row">
+            <button type="button" class="solace-estop-btn" id="solace-estop-btn">Esc&times;2 즉시 중단</button>
+            <button type="button" class="solace-act-secondary" id="solace-rollback-btn">20.6 ms 롤백</button>
+          </div>
+        </div>
+
+        <!-- Right Column: Interactive 60 Hz Optical Reticle & Set-of-Mark + VLM [0..1000] Stage -->
+        <div class="reticle-panel">
+          <div class="reticle-hud-bar">
+            <div class="reticle-coord-group tnum">
+              <span class="reticle-chip" id="reticle-vlm-coord">VLM [771, 302]</span>
+              <span class="reticle-chip" id="reticle-px-coord">1480, 326 px</span>
+              <span class="reticle-chip is-gold" id="reticle-target-label">[1] 디스플레이 해상도</span>
+            </div>
+            <span class="reticle-hz tnum" id="reticle-hz-label">60 Hz Optical Reticle</span>
+          </div>
+
+          <div class="reticle-stage" id="reticle-stage">
+            <img class="desktop-wallpaper" src="../wallpapers/daehan-najeon-dark-1920x1080.png" alt="DAEHAN-Najeon 16:9 나전 배경">
+            <canvas id="solace-reticle-canvas" aria-label="60 Hz 광학 리티클 및 Set-of-Mark VLM 0..1000 그라운딩 캔버스"></canvas>
+          </div>
+
+          <div class="reticle-controls">
+            <div class="btn-group" role="group" aria-label="Set-of-Mark 대상 빠른 선택">
+              <button type="button" class="studio-btn is-active" data-som-id="1">[1] 디스플레이 해상도</button>
+              <button type="button" class="studio-btn" data-som-id="2">[2] 문서 폴더 열기</button>
+              <button type="button" class="studio-btn" data-som-id="3">[3] Firefox 주소창</button>
+              <button type="button" class="studio-btn" data-som-id="4">[4] 비밀번호 입력창</button>
+            </div>
+            <span class="section-meta tnum" id="reticle-hint">포인터 이동: 광학 리티클 추적 · 클릭: 이중 스프링 리플 &amp; [0..1000] 매핑</span>
+          </div>
+        </div>
+      </div>
+    </section>
   </main>
 
   <footer class="studio-footer">
@@ -413,5 +530,6 @@
   </footer>
 
   <script src="./preview.js" defer></script>
+  <script src="./solace_studio.js" defer></script>
 </body>
 </html>

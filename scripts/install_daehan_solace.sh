@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # Required Notice: Copyright (c) 2026 BlackBuddle (https://github.com/BlackBuddle/DAEHAN)
-# Idempotent user-space OS launcher & Najeon icon installer for DAEHAN Solace (撫民).
+# Idempotent user-space OS launcher & Najeon icon installer for DAEHAN Solace v3.6.0 (撫民).
 # Zero sudo, zero apt, zero pip, zero GTK_THEME exports.
 set -euo pipefail
+
+SOLACE_VERSION="3.6.0"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -159,7 +161,9 @@ EOF
     gio set "${DESKTOP_SHORTCUT}" metadata::trusted true >/dev/null 2>&1 || true
   fi
 
-  echo "[OK] Installed DAEHAN Solace launcher, Najeon icon, and desktop shortcut."
+  echo "[OK] Installed DAEHAN Solace v${SOLACE_VERSION} launcher, Najeon icon, and desktop shortcut."
+  echo "     Self-check: ${BIN_DST} --self-check --sim"
+  echo "     Live audit: python3 -m desktop.daehan_solace.main --self-check"
 }
 
 do_check() {
@@ -214,7 +218,8 @@ do_check() {
     echo "[CHECK FAIL] ${errors} issue(s) found." >&2
     exit 1
   fi
-  echo "[CHECK PASS] DAEHAN Solace OS launcher & icon installation valid."
+  echo "[CHECK PASS] DAEHAN Solace v${SOLACE_VERSION} OS launcher & icon installation valid."
+  echo "             Verify v3.6.0 runtime & 27L ViT privacy guard via: ${BIN_DST} --self-check --sim"
 }
 
 do_uninstall() {
@@ -242,7 +247,9 @@ case "${1:-}" in
     do_uninstall
     ;;
   -h|--help)
+    echo "DAEHAN Solace v${SOLACE_VERSION} user-space installer"
     echo "Usage: $0 [--check | --uninstall]"
+    echo "Post-install self-check: daehan-solace --self-check --sim"
     ;;
   *)
     echo "[ERROR] Unknown option: $1 (expected --check or --uninstall)" >&2

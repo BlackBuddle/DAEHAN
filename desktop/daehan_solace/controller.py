@@ -19,9 +19,10 @@ import uuid
 from . import DEFAULT_BRIDGE_URL, DEFAULT_HMAC_KEY_PATH
 from .actuator import ActuationReport, SolaceActuator
 from .client import SolaceBridgeClient, sign_approval_challenge_from_key_file
-from .eye import discover_monitors, harvest_atspi_elements
+from .eye import FrameChangeDetector, discover_monitors, harvest_atspi_elements
 from .models import (
     ApprovalChallenge,
+    DEFAULT_MODEL_ID,
     ElementRef,
     MonitorRect,
     MotionProfile,
@@ -36,6 +37,7 @@ from .models import (
 )
 from .overlay import OverlayController
 from .pointer_motion import HumanPointerGuard
+from .vision_capture import prepare_vlm_screen_attachment
 from .voice import PipeWireVoicePipeline
 from .widgets import TelemetryDeckModel
 
@@ -103,6 +105,11 @@ class SolaceAppController:
         self.last_elements: list[ElementRef] = []
         self.marks_visible: bool = False
         self.hybrid_backend_enabled: bool = False
+        self.vlm_grounding_enabled: bool = True
+        self.vision_frame_detector: FrameChangeDetector = FrameChangeDetector()
+        self.sensory_dir: Path | None = None
+        self.last_vlm_capture_status: str = "idle"
+        self.last_reasoning_summary: str = ""
         self._epoch_lock = threading.Lock()
         self._estop_epoch: int = 0
         self.logs: deque[ActivityLogEntry] = deque(maxlen=self.MAX_LOG_ROWS)
@@ -141,6 +148,13 @@ class SolaceAppController:
         self.guard.set_yield_cooldown_ms(cooldown_ms)
         self.append_log(f"사람 입력 양보 대기 시간: {self.guard.yield_cooldown_ms} ms")
 
+    def set_vlm_grounding(self, enabled: bool) -> None:
+        self.vlm_grounding_enabled = bool(enabled)
+        self.vision_frame_detector.reset()
+        self.last_vlm_capture_status = "enabled" if self.vlm_grounding_enabled else "disabled"
+        state_ko = "활성화" if self.vlm_grounding_enabled else "비활성화"
+        self.append_log(f"시각 그라운딩 (27L ViT) {state_ko}")
+
     def refresh_status(self) -> SolaceStatus:
         st = self.client.get_status()
         self.last_status = st
@@ -160,21 +174,25 @@ class SolaceAppController:
         st = self.last_status
         if not st.connected:
             return "브리지 오프라인 · 로컬 대기"
-        parts = [st.model_id or "Qwen4-35B-A3B"]
-        if st.tokens_per_sec is not None:
-            parts.append(f"{st.tokens_per_sec:.1f} tok/s")
+        parts = [st.model_id or DEFAULT_MODEL_ID]
+        eff_tps = st.decode_tok_s if st.decode_tok_s is not None else st.tokens_per_sec
+        if eff_tps is not None:
+            parts.append(f"{eff_tps:.1f} tok/s")
         if st.vram_free_pct is not None:
             parts.append(f"VRAM {st.vram_free_pct:.1f}% 여유")
         else:
             parts.append("VRAM 여유")
+        if st.vlm_capable:
+            parts.append("27L ViT")
         return " · ".join(parts)
 
     def diagnostics_summary(self) -> str:
         plan_id = self.pending_plan_response.plan.plan_id if self.pending_plan_response is not None else "없음"
         hybrid_mode = "하이브리드 활성" if self.hybrid_backend_enabled else "로컬 우선"
+        vlm_tag = f"VLM {'ON' if self.vlm_grounding_enabled else 'OFF'} ({self.last_vlm_capture_status})"
         return (
             f"백엔드: {self.last_status.backend_kind} ({hybrid_mode}) · "
-            f"감지 요소: {len(self.last_elements)}개 · 최근 계획: {plan_id}"
+            f"{vlm_tag} · 감지 요소: {len(self.last_elements)}개 · 최근 계획: {plan_id}"
         )
 
     def human_yield_status_text(self) -> str:
@@ -236,6 +254,18 @@ class SolaceAppController:
         self.last_elements = elems
         self.actuator.set_solace_window_bounds(solace_window_bounds)
 
+        screen_image, screen_monitor, vlm_status = prepare_vlm_screen_attachment(
+            self.monitors,
+            elems,
+            enabled=self.vlm_grounding_enabled,
+            sim=self.sim,
+            detector=self.vision_frame_detector,
+            sensory_dir=self.sensory_dir,
+        )
+        self.last_vlm_capture_status = vlm_status
+        if vlm_status == "suppressed_sensitive":
+            self.append_log("비밀번호/민감 요소 감지 · 27L ViT 화면 캡처 자동 차단")
+
         req = PlanRequest(
             session_id=self.session_id,
             goal=clean_goal,
@@ -244,6 +274,8 @@ class SolaceAppController:
             monitors=self.monitors,
             elements=elems,
             solace_window_bounds=solace_window_bounds,
+            screen_image=screen_image,
+            screen_monitor=screen_monitor,
         )
         try:
             resp = self.client.post_plan(req)
@@ -286,9 +318,11 @@ class SolaceAppController:
             return None
 
         self.pending_plan_response = resp
-        if resp.tokens_per_sec > 0.0:
-            self.telemetry_deck.tps_gauge.update(resp.tokens_per_sec)
-            self.telemetry_deck.tps_spark.push(resp.tokens_per_sec)
+        self.last_reasoning_summary = resp.reasoning_summary
+        live_tps = resp.decode_tok_s if (resp.decode_tok_s is not None and resp.decode_tok_s > 0.0) else resp.tokens_per_sec
+        if live_tps > 0.0:
+            self.telemetry_deck.tps_gauge.update(live_tps)
+            self.telemetry_deck.tps_spark.push(live_tps)
         if resp.plan.overlay_ops:
             self.overlay.set_hud(self.mode.hud_tag(), visible=True)
             self.overlay.apply_overlay_ops(resp.plan.overlay_ops)

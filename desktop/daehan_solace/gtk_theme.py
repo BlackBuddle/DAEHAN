@@ -21,10 +21,12 @@ from .models import (
     BG_0,
     BG_1,
     BG_2,
+    BG_3,
     BORDER_HAIRLINE,
     BORDER_INTERACTIVE,
     FG_1,
     FG_2,
+    SPECULAR_RIM,
     STATUS_ERR,
     STATUS_OK,
     STATUS_STALE,
@@ -33,9 +35,9 @@ from .models import (
 
 _LOG = logging.getLogger(__name__)
 
-SURFACE_FROST_1 = "#10151B"
-SURFACE_FROST_2 = "#151C24"
-SURFACE_FROST_3 = "#1B2430"
+SURFACE_FROST_1 = BG_1  # #10151B
+SURFACE_FROST_2 = BG_2  # #151C24
+SURFACE_FROST_3 = BG_3  # #1B2430
 
 # ---------------------------------------------------------------------------
 # DESIGN.md Frosted-Obsidian & Celadon Najeon GTK4 Stylesheet
@@ -180,11 +182,38 @@ button.solace-estop {{
 }}
 
 button.solace-secondary {{
-    background-color: {BG_2};
+    background-color: {SURFACE_FROST_3};
     color: {FG_1};
     border: 1px solid {BORDER_INTERACTIVE};
     border-radius: 6px;
+    box-shadow: inset 0 1px 0 {SPECULAR_RIM};
     padding: 6px 10px;
+}}
+
+button.solace-vlm-toggle {{
+    background-color: {SURFACE_FROST_2};
+    color: {FG_2};
+    border: 1px solid {BORDER_INTERACTIVE};
+    border-radius: 99px;
+    box-shadow: inset 0 1px 0 {SPECULAR_RIM};
+    padding: 4px 12px;
+    font-size: 11px;
+    font-weight: 700;
+}}
+button.solace-vlm-toggle.active {{
+    background-color: {ACCENT_JADE};
+    color: {ACCENT_FG};
+    border-color: {ACCENT_JADE};
+}}
+
+.solace-think-summary {{
+    background-color: {SURFACE_FROST_1};
+    color: {FG_2};
+    border: 1px solid {BORDER_HAIRLINE};
+    border-left: 2px solid {ACCENT_GOLD};
+    border-radius: 6px;
+    padding: 6px 8px;
+    font-size: 11px;
 }}
 
 .solace-badge-warn {{ background-color: {STATUS_WARN}; color: {ACCENT_FG}; border-radius: 6px; padding: 2px 8px; font-weight: 700; font-size: 11px; }}

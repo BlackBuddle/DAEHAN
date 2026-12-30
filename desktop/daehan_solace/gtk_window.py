@@ -105,7 +105,7 @@ class DaehanSolaceWindow:
         util_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         btn_estop = Gtk.Button(label="즉시 중단 (Esc×2)")
         btn_estop.add_css_class("solace-estop")
-        btn_rollback = Gtk.Button(label="되돌리기 (25 ms)")
+        btn_rollback = Gtk.Button(label="되돌리기 (20.6 ms)")
         btn_rollback.add_css_class("solace-secondary")
         btn_marks = Gtk.Button(label="번호 표시 [1..N]")
         btn_marks.add_css_class("solace-secondary")
@@ -114,6 +114,18 @@ class DaehanSolaceWindow:
         for b in (btn_estop, btn_rollback, btn_marks, btn_voice):
             util_box.append(b)
         root_box.append(util_box)
+
+        vlm_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_vlm = Gtk.Button(label="시각 그라운딩 (27L ViT)")
+        btn_vlm.add_css_class("solace-vlm-toggle")
+        vlm_status_lbl = Gtk.Label(label="27L ViT 시각 그라운딩 대기 · 비밀번호 화면 자동 차단")
+        vlm_status_lbl.add_css_class("solace-muted")
+        vlm_status_lbl.set_xalign(0.0)
+        vlm_status_lbl.set_hexpand(True)
+        vlm_status_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        vlm_row.append(btn_vlm)
+        vlm_row.append(vlm_status_lbl)
+        root_box.append(vlm_row)
 
         cmd_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         cmd_entry = Gtk.Entry()
@@ -158,7 +170,13 @@ class DaehanSolaceWindow:
             approval_box.append(w)
         approval_box.set_visible(False)
 
-        for w in (status_head, progress, status_scroll, approval_box):
+        think_summary_lbl = Gtk.Label(label="")
+        think_summary_lbl.add_css_class("solace-think-summary")
+        think_summary_lbl.set_xalign(0.0)
+        think_summary_lbl.set_wrap(True)
+        think_summary_lbl.set_visible(False)
+
+        for w in (status_head, progress, think_summary_lbl, status_scroll, approval_box):
             status_card.append(w)
         root_box.append(status_card)
 
@@ -227,11 +245,19 @@ class DaehanSolaceWindow:
                 (b.add_css_class if m is controller.mode else b.remove_css_class)("active")
             for p, b in speed_buttons.items():
                 (b.add_css_class if p is controller.motion_profile else b.remove_css_class)("active")
+            (btn_vlm.add_css_class if controller.vlm_grounding_enabled else btn_vlm.remove_css_class)("active")
+            vlm_status_lbl.set_text(
+                f"시각 그라운딩: {'활성' if controller.vlm_grounding_enabled else '비활성'} ({controller.last_vlm_capture_status})"
+            )
             telemetry_lbl.set_text(controller.telemetry_pill_text())
             refresh_deck()
             hybrid_lbl.set_text(controller.diagnostics_summary())
             status_head.set_text(controller.status_headline_ko)
             status_detail.set_text(controller.status_detail_ko)
+            think_txt = controller.last_reasoning_summary.strip()
+            think_summary_lbl.set_visible(bool(think_txt))
+            if think_txt:
+                think_summary_lbl.set_text(f"<think> {think_txt}")
             progress.set_visible(controller.ui_state is UiState.LOADING)
             if controller.ui_state is UiState.LOADING:
                 progress.pulse()
@@ -326,6 +352,7 @@ class DaehanSolaceWindow:
         btn_rollback.connect("clicked", lambda _b: _run_worker(controller.trigger_rollback, loading_headline="되돌리기 실행 중..."))
         btn_marks.connect("clicked", lambda _b: _run_worker(lambda: controller.toggle_marks(solace_window_bounds=query_gtk4_window_bounds(win))))
         btn_voice.connect("clicked", lambda _b: (controller.append_log(controller.voice.probe_capabilities().status_summary_ko()), _sync_ui()))
+        btn_vlm.connect("clicked", lambda _b: (controller.set_vlm_grounding(not controller.vlm_grounding_enabled), _sync_ui()))
 
         def _on_submit_goal(_w: Any) -> None:
             goal_text = cmd_entry.get_text()
