@@ -300,9 +300,10 @@ class TelemetryDeckModel:
         self.backend_kind = status.backend_kind or ("local" if status.connected else "offline")
 
         vram_val = status.vram_free_pct if status.connected else None
-        tps_val = status.tokens_per_sec if status.connected else None
-        eff_psi = psi_10ms_pct if (psi_10ms_pct is not None and status.connected) else (1.4 if status.connected else None)
-        eff_kv = kv_free_pct if (kv_free_pct is not None and status.connected) else (74.6 if status.connected else None)
+        raw_tps = status.decode_tok_s if status.decode_tok_s is not None else status.tokens_per_sec
+        tps_val = raw_tps if status.connected else None
+        eff_psi = (psi_10ms_pct if psi_10ms_pct is not None else status.psi_10ms_pct) if status.connected else None
+        eff_kv = (kv_free_pct if kv_free_pct is not None else status.kv_free_pct) if status.connected else None
 
         snaps = {
             "vram": self.vram_gauge.update(vram_val),

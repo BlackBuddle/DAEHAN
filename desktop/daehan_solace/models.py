@@ -27,6 +27,7 @@ SOLACE_MAX_ACTOR_ID_LEN: int = 24
 SOLACE_COORD_MAX_PX: int = 16_384
 SOLACE_APPROVAL_TTL_MS: int = 60_000
 SOLACE_REDACTED_MASK: str = REDACTED_MASK
+DEFAULT_MODEL_ID: str = "Qwen3.6-35B-A3B"
 
 # Linux input-event-codes.h keycode invariants
 FORBIDDEN_LINUX_KEYCODES: frozenset[int] = frozenset({99, 116, 142})  # SYSRQ, POWER, SLEEP
@@ -35,15 +36,17 @@ ALLOWED_MODIFIER_KEYCODES: frozenset[int] = frozenset({29, 97, 42, 54, 56, 100, 
 _ACTOR_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,24}$")
 
 # ---------------------------------------------------------------------------
-# Visual SSOT (DESIGN.md — DAEHAN-Najeon Obsidian Lacquer & Jade Najeon)
+# Visual SSOT (DESIGN.md — 시안 A Frosted-Obsidian & Celadon Najeon)
 # ---------------------------------------------------------------------------
 BG_0 = "#0B0E11"
-BG_1 = "#13181E"
-BG_2 = "#1B232C"
+BG_1 = "#10151B"
+BG_2 = "#151C24"
+BG_3 = "#1B2430"
+SPECULAR_RIM = "rgba(230,242,238,0.10)"
 SQUIRCLE_BG = "#141A21"
 SQUIRCLE_RIM = "#2A3B45"
 FG_1 = "#E6F2EE"
-FG_2 = "#9AB0AC"
+FG_2 = "#93A3B1"
 BORDER_HAIRLINE = "#26323D"
 BORDER_INTERACTIVE = "#4A5D6E"
 ACCENT_JADE = "#3EC9B0"
@@ -56,23 +59,12 @@ STATUS_ERR = "#E26D67"
 STATUS_STALE = "#7E919B"
 
 NAJEON_COLORS: dict[str, str] = {
-    "bg-0": BG_0,
-    "bg-1": BG_1,
-    "bg-2": BG_2,
-    "squircle-bg": SQUIRCLE_BG,
-    "squircle-rim": SQUIRCLE_RIM,
-    "fg-1": FG_1,
-    "fg-2": FG_2,
-    "border-hairline": BORDER_HAIRLINE,
-    "border-interactive": BORDER_INTERACTIVE,
-    "accent-jade": ACCENT_JADE,
-    "accent-jade-deep": ACCENT_JADE_DEEP,
-    "accent-fg": ACCENT_FG,
-    "accent-gold": ACCENT_GOLD,
-    "status-ok": STATUS_OK,
-    "status-warn": STATUS_WARN,
-    "status-err": STATUS_ERR,
-    "status-stale": STATUS_STALE,
+    "bg-0": BG_0, "bg-1": BG_1, "bg-2": BG_2, "bg-3": BG_3,
+    "specular-rim": SPECULAR_RIM, "squircle-bg": SQUIRCLE_BG, "squircle-rim": SQUIRCLE_RIM,
+    "fg-1": FG_1, "fg-2": FG_2, "border-hairline": BORDER_HAIRLINE, "border-interactive": BORDER_INTERACTIVE,
+    "accent-jade": ACCENT_JADE, "accent-jade-deep": ACCENT_JADE_DEEP, "accent-fg": ACCENT_FG,
+    "accent-gold": ACCENT_GOLD, "status-ok": STATUS_OK, "status-warn": STATUS_WARN,
+    "status-err": STATUS_ERR, "status-stale": STATUS_STALE,
 }
 
 
@@ -163,18 +155,10 @@ class SolaceMode(str, Enum):
         return cls.GUIDE_ONLY
 
     def label_ko(self) -> str:
-        if self is SolaceMode.GUIDE_ONLY:
-            return "보기만 (안내)"
-        if self is SolaceMode.CO_PILOT:
-            return "승인 후 조작"
-        return "자율 조작 (즉시 선점)"
+        return {SolaceMode.GUIDE_ONLY: "보기만 (안내)", SolaceMode.CO_PILOT: "승인 후 조작"}.get(self, "자율 조작 (즉시 선점)")
 
     def hud_tag(self) -> str:
-        if self is SolaceMode.GUIDE_ONLY:
-            return "GUIDE"
-        if self is SolaceMode.CO_PILOT:
-            return "CO-PILOT"
-        return "AUTO"
+        return {SolaceMode.GUIDE_ONLY: "GUIDE", SolaceMode.CO_PILOT: "CO-PILOT"}.get(self, "AUTO")
 
 
 class MotionProfile(str, Enum):
@@ -184,28 +168,14 @@ class MotionProfile(str, Enum):
 
     @classmethod
     def from_str(cls, raw: str | None) -> "MotionProfile":
-        if not raw:
-            return cls.NATURAL
-        norm = raw.strip().lower()
-        if norm == "fast":
-            return cls.FAST
-        if norm == "instant":
-            return cls.INSTANT
-        return cls.NATURAL
+        norm = (raw or "").strip().lower()
+        return cls.FAST if norm == "fast" else (cls.INSTANT if norm == "instant" else cls.NATURAL)
 
     def wire_rust_name(self) -> str:
-        if self is MotionProfile.FAST:
-            return "Fast"
-        if self is MotionProfile.INSTANT:
-            return "Instant"
-        return "Natural"
+        return "Fast" if self is MotionProfile.FAST else ("Instant" if self is MotionProfile.INSTANT else "Natural")
 
     def label_ko(self) -> str:
-        if self is MotionProfile.FAST:
-            return "빠르게"
-        if self is MotionProfile.INSTANT:
-            return "즉시"
-        return "자연스럽게"
+        return "빠르게" if self is MotionProfile.FAST else ("즉시" if self is MotionProfile.INSTANT else "자연스럽게")
 
 
 class SolaceRiskTier(str, Enum):
@@ -216,18 +186,8 @@ class SolaceRiskTier(str, Enum):
 
     @classmethod
     def from_str(cls, raw: str | None) -> "SolaceRiskTier":
-        if not raw:
-            return cls.BLOCKED
-        norm = raw.strip().lower().replace("_", "").replace("-", "")
-        if norm == "readonly":
-            return cls.READ_ONLY
-        if norm == "lowgui":
-            return cls.LOW_GUI
-        if norm in ("sensitiverequiresapproval", "sensitive"):
-            return cls.SENSITIVE_REQUIRES_APPROVAL
-        if norm == "blocked":
-            return cls.BLOCKED
-        return cls.BLOCKED
+        norm = (raw or "").strip().lower().replace("_", "").replace("-", "")
+        return {"readonly": cls.READ_ONLY, "lowgui": cls.LOW_GUI, "sensitiverequiresapproval": cls.SENSITIVE_REQUIRES_APPROVAL, "sensitive": cls.SENSITIVE_REQUIRES_APPROVAL, "blocked": cls.BLOCKED}.get(norm, cls.BLOCKED)
 
 
 class SolaceSessionState(str, Enum):
@@ -242,20 +202,8 @@ class SolaceSessionState(str, Enum):
 
     @classmethod
     def from_str(cls, raw: str | None) -> "SolaceSessionState":
-        if not raw:
-            return cls.IDLE
-        norm = raw.strip().lower().replace("_", "").replace("-", "")
-        mapping = {
-            "idle": cls.IDLE,
-            "planning": cls.PLANNING,
-            "guiding": cls.GUIDING,
-            "awaitingapproval": cls.AWAITING_APPROVAL,
-            "executing": cls.EXECUTING,
-            "preempted": cls.PREEMPTED,
-            "estop": cls.E_STOP,
-            "error": cls.ERROR,
-        }
-        return mapping.get(norm, cls.IDLE)
+        norm = (raw or "").strip().lower().replace("_", "").replace("-", "")
+        return {"idle": cls.IDLE, "planning": cls.PLANNING, "guiding": cls.GUIDING, "awaitingapproval": cls.AWAITING_APPROVAL, "executing": cls.EXECUTING, "preempted": cls.PREEMPTED, "estop": cls.E_STOP, "error": cls.ERROR}.get(norm, cls.IDLE)
 
 
 class UiState(str, Enum):
@@ -600,6 +548,8 @@ class PlanRequest:
     monitors: list[MonitorRect]
     elements: list[ElementRef]
     solace_window_bounds: tuple[int, int, int, int] | None = None
+    screen_image: str | None = None
+    screen_monitor: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -612,6 +562,10 @@ class PlanRequest:
         }
         if self.solace_window_bounds is not None:
             payload["solace_window_bounds"] = list(self.solace_window_bounds)
+        if self.screen_image is not None:
+            payload["screen_image"] = self.screen_image
+        if self.screen_monitor is not None:
+            payload["screen_monitor"] = int(self.screen_monitor)
         return payload
 
 
@@ -626,6 +580,10 @@ class PlanResponse:
     model_id: str = ""
     elapsed_ms: float = 0.0
     tokens_per_sec: float = 0.0
+    reasoning_summary: str = ""
+    ttft_ms: float | None = None
+    decode_tok_s: float | None = None
+    vlm_used: bool = False
 
     def approval_challenge(self) -> ApprovalChallenge | None:
         if (
@@ -645,9 +603,9 @@ class PlanResponse:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "PlanResponse":
         plan_dict = data.get("plan") if isinstance(data.get("plan"), dict) else data
-        nonce = data.get("approval_nonce_hex")
-        appr_sid = data.get("approval_session_id")
-        digest = data.get("action_digest_hex")
+        nonce, appr_sid, digest = data.get("approval_nonce_hex"), data.get("approval_session_id"), data.get("action_digest_hex")
+        decode_tps = _safe_opt_float(data.get("decode_tok_s"))
+        tps = _safe_float(data.get("tokens_per_sec"), decode_tps if decode_tps is not None else 0.0)
         return cls(
             state=SolaceSessionState.from_str(_safe_str(data.get("state"), "Idle")),
             plan=ActionPlan.from_dict(plan_dict),
@@ -657,7 +615,11 @@ class PlanResponse:
             approval_expires_unix_ms=_safe_opt_int(data.get("approval_expires_unix_ms")),
             model_id=_safe_str(data.get("model_id"), ""),
             elapsed_ms=_safe_float(data.get("elapsed_ms"), 0.0),
-            tokens_per_sec=_safe_float(data.get("tokens_per_sec"), 0.0),
+            tokens_per_sec=tps,
+            reasoning_summary=_safe_str(data.get("reasoning_summary"), ""),
+            ttft_ms=_safe_opt_float(data.get("ttft_ms")),
+            decode_tok_s=decode_tps,
+            vlm_used=bool(data.get("vlm_used", False)),
         )
 
 
@@ -688,17 +650,13 @@ class ApproveResponse:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ApproveResponse":
-        raw_bounded = data.get("bounded_gui_ops")
-        raw_exec = data.get("desktop_exec_ops")
-        raw_overlay = data.get("overlay_ops")
+        raw_bounded, raw_exec, raw_overlay = data.get("bounded_gui_ops"), data.get("desktop_exec_ops"), data.get("overlay_ops")
         return cls(
             state=SolaceSessionState.from_str(_safe_str(data.get("state"), "Error")),
             plan_id=_safe_str(data.get("plan_id"), ""),
             action_digest_hex=_safe_str(data.get("action_digest_hex"), ""),
             bounded_gui_ops=list(raw_bounded) if isinstance(raw_bounded, list) else [],
-            desktop_exec_ops=[
-                DesktopExecOp.from_dict(x) for x in raw_exec if isinstance(x, dict)
-            ] if isinstance(raw_exec, list) else [],
+            desktop_exec_ops=[DesktopExecOp.from_dict(x) for x in raw_exec if isinstance(x, dict)] if isinstance(raw_exec, list) else [],
             overlay_ops=[OverlayOp.from_dict(x) for x in raw_overlay if isinstance(x, dict)] if isinstance(raw_overlay, list) else [],
         )
 
@@ -711,16 +669,27 @@ class SolaceStatus:
     motion_profile: MotionProfile = MotionProfile.NATURAL
     effective_motion_profile: MotionProfile = MotionProfile.NATURAL
     human_yield_remaining_ms: int = 0
-    model_id: str = "Qwen4-35B-A3B"
+    model_id: str = DEFAULT_MODEL_ID
     backend_kind: str = "offline"
     vram_free_pct: float | None = None
     tokens_per_sec: float | None = None
+    ready: bool = False
+    kv_free_pct: float | None = None
+    psi_10ms_pct: float | None = None
+    decode_tok_s: float | None = None
+    free_slots: int = 0
+    queued_requests: int = 0
+    generation_epoch: int = 0
+    vlm_capable: bool = False
+    solace_version: str = ""
     error: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "SolaceStatus":
         mp_raw = _safe_str(data.get("motion_profile"), "natural")
         eff_raw = _safe_str(data.get("effective_motion_profile"), mp_raw)
+        raw_tps = _safe_opt_float(data.get("tokens_per_sec"))
+        raw_decode = _safe_opt_float(data.get("decode_tok_s"))
         return cls(
             connected=True,
             state=SolaceSessionState.from_str(_safe_str(data.get("state"), "Idle")),
@@ -728,8 +697,17 @@ class SolaceStatus:
             motion_profile=MotionProfile.from_str(mp_raw),
             effective_motion_profile=MotionProfile.from_str(eff_raw),
             human_yield_remaining_ms=_safe_int(data.get("human_yield_remaining_ms"), 0),
-            model_id=_safe_str(data.get("model_id"), "Qwen4-35B-A3B"),
+            model_id=_safe_str(data.get("model_id"), DEFAULT_MODEL_ID),
             backend_kind=_safe_str(data.get("backend_kind"), "local"),
             vram_free_pct=_safe_opt_float(data.get("vram_free_pct")),
-            tokens_per_sec=_safe_opt_float(data.get("tokens_per_sec")),
+            tokens_per_sec=raw_tps if raw_tps is not None else raw_decode,
+            ready=True if data.get("ready") is None else bool(data.get("ready")),
+            kv_free_pct=_safe_opt_float(data.get("kv_free_pct")),
+            psi_10ms_pct=_safe_opt_float(data.get("psi_10ms_pct")),
+            decode_tok_s=raw_decode if raw_decode is not None else raw_tps,
+            free_slots=_safe_int(data.get("free_slots"), 0),
+            queued_requests=_safe_int(data.get("queued_requests"), 0),
+            generation_epoch=_safe_int(data.get("generation_epoch"), 0),
+            vlm_capable=bool(data.get("vlm_capable", False)),
+            solace_version=_safe_str(data.get("solace_version"), ""),
         )

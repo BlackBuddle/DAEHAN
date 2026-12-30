@@ -140,19 +140,20 @@ systemctl --user is-active daehan-gated.service daehand.service daehan-openai.se
 ./target/release/daehanctl connect orca        --apply --workspace /path/to/repo --endpoint http://127.0.0.1:8080
 ```
 
-### 2. Multimodal `sensory://` VLM & `Solace` Desktop Companion HUD
+### 2. Multimodal `sensory://` VLM & `DAEHAN Solace v3.6.0` Desktop Companion HUD
 
 ```bash
 # Zero-disk-write sensory:// multimodal VLM query via 16-slot tmpfs DHSENS02 ring
 ./target/release/daehanctl chat --ipc-ring "$XDG_RUNTIME_DIR/daehan/ipc.ring" \
   --image "sensory://0" --prompt "Inspect the active desktop window and summarize telemetry."
 
-# Launch DAEHAN Solace GTK4 telemetry HUD + click-through optical Cairo overlay
+# Launch DAEHAN Solace v3.6.0 (hybrid AT-SPI2 + 27L ViT visual grounding with fail-closed
+# password suppression, live unspoofed 4-gauge telemetry deck, 60 Hz optical Cairo reticle)
 python -m desktop.daehan_solace.main --self-check --sim
 python -m desktop.daehan_solace.main --overlay-demo --duration 2.0 --sim
 ```
 
-### 3. `DAEHAN-Najeon` Ubuntu Theme (Landscape + Portrait) & Interactive Showcase
+### 3. `DAEHAN-Najeon` Ubuntu Theme (Landscape + Portrait) & Interactive Solace Studio
 
 ```bash
 # Install user-space theme (16:9 landscape + 9:16 portrait XMLs; zero sudo required)
@@ -161,8 +162,8 @@ bash theme/install.sh --user-only
 # Activate the 9:16 vertical portrait edition directly (1080x1920 / 1440x2560)
 bash theme/install.sh --user-only --portrait
 
-# Inspect interactive Theme & Dual-Monitor Studio locally in a browser
-# - Theme & Dual-Monitor Studio: theme/preview/index.html
+# Inspect interactive Theme, Dual-Monitor & Section 06 Solace v3.6.0 Reticle Studio locally
+# - Theme & Solace v3.6.0 Studio: theme/preview/index.html#sec-solace
 ```
 
 ### 4. Local Verification Suite
@@ -188,7 +189,7 @@ DAEHAN/
 │   ├── daehan-gate/             # L2 Landlock, HMAC-SHA256, VirtWayland/evdev, TxJournal WAL
 │   ├── daehand/                 # L3 air-gapped AF_UNIX inference & reclaim daemon (0 std::net)
 │   └── daehanctl/               # L4 3-route gateway, 5-agent connect, MCP stdio, apps/{solace,vlm}
-├── desktop/                     # DAEHAN Solace GTK4 telemetry HUD + isolated GTK3/Cairo overlay
+├── desktop/                     # DAEHAN Solace v3.6.0 GTK4 HUD (AT-SPI2 + 27L ViT) + 60 Hz Cairo overlay
 ├── theme/                       # DAEHAN-Najeon GTK4/GTK3/GNOME 46/GDM3/Plymouth + 16:9 & 9:16 wallpapers
 ├── branding/                    # Master sculptural emblem (PNG/SVG), symbolic mark & README banner
 ├── paper/                       # Technical paper manuscript (paper/DAEHAN_Paper.md)

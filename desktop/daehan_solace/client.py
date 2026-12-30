@@ -23,7 +23,7 @@ MAX_RESPONSE_BYTES: int = 4 * 1024 * 1024
 MAX_ERROR_BYTES: int = 4 * 1024
 MAX_HMAC_KEY_FILE_BYTES: int = 4096
 
-from . import DEFAULT_BRIDGE_URL, DEFAULT_HMAC_KEY_PATH
+from . import DEFAULT_BRIDGE_URL, DEFAULT_HMAC_KEY_PATH, __version__
 from .models import (
     ApprovalChallenge,
     ApproveRequest,
@@ -229,7 +229,7 @@ class SolaceBridgeClient:
     ) -> dict[str, Any]:
         url = f"{self._bridge_url}{path}"
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
-        headers = {"Accept": "application/json"}
+        headers = {"Accept": "application/json", "X-Solace-Version": __version__}
         if data is not None:
             headers["Content-Type"] = "application/json"
         req = urlrequest.Request(url, data=data, headers=headers, method=method)
