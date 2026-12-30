@@ -11,10 +11,16 @@ use daehan_contract::{
 };
 use crate::composable_kernels::*;
 use crate::vision_ptx::{
-    BUILTIN_VIS_BIAS_ADD_2D_F32_MODULE_ID, BUILTIN_VIS_GELU_ERF_F32_MODULE_ID,
-    BUILTIN_VIS_GELU_TANH_F32_MODULE_ID, VIS_BIAS_ADD_2D_F32_ENTRY_SYMBOL,
-    VIS_BIAS_ADD_2D_F32_PTX, VIS_GELU_ERF_F32_ENTRY_SYMBOL, VIS_GELU_ERF_F32_PTX,
-    VIS_GELU_TANH_F32_ENTRY_SYMBOL, VIS_GELU_TANH_F32_PTX,
+    BUILTIN_VIS_BIAS_ADD_2D_F32_MODULE_ID, BUILTIN_VIS_DP4A_GEMM_BATCHED_DSCALE_F32_MODULE_ID,
+    BUILTIN_VIS_F32_GEMM_BATCHED_F32_MODULE_ID, BUILTIN_VIS_GELU_ERF_F32_MODULE_ID,
+    BUILTIN_VIS_GELU_TANH_F32_MODULE_ID, BUILTIN_VIS_MHA_BATCHED_F32_MODULE_ID,
+    BUILTIN_VIS_QKV_SPLIT_ROPE_2D_F32_MODULE_ID, VIS_BIAS_ADD_2D_F32_ENTRY_SYMBOL,
+    VIS_BIAS_ADD_2D_F32_PTX, VIS_DP4A_GEMM_BATCHED_DSCALE_F32_ENTRY_SYMBOL,
+    VIS_DP4A_GEMM_BATCHED_DSCALE_F32_PTX, VIS_F32_GEMM_BATCHED_F32_ENTRY_SYMBOL,
+    VIS_F32_GEMM_BATCHED_F32_PTX, VIS_GELU_ERF_F32_ENTRY_SYMBOL, VIS_GELU_ERF_F32_PTX,
+    VIS_GELU_TANH_F32_ENTRY_SYMBOL, VIS_GELU_TANH_F32_PTX, VIS_MHA_BATCHED_F32_ENTRY_SYMBOL,
+    VIS_MHA_BATCHED_F32_PTX, VIS_QKV_SPLIT_ROPE_2D_F32_ENTRY_SYMBOL,
+    VIS_QKV_SPLIT_ROPE_2D_F32_PTX,
 };
 use crate::port::{
     CortexBackendKind, CortexError, HotCortexPort, KernelArg, KernelLaunchSpec,
@@ -866,6 +872,30 @@ fn test_all_builtin_ptx70_kernels_syntax_signatures_and_registers() {
             VIS_BIAS_ADD_2D_F32_PTX,
             VIS_BIAS_ADD_2D_F32_ENTRY_SYMBOL,
             &[8, 8, 4, 4],
+        ),
+        (
+            BUILTIN_VIS_QKV_SPLIT_ROPE_2D_F32_MODULE_ID,
+            VIS_QKV_SPLIT_ROPE_2D_F32_PTX,
+            VIS_QKV_SPLIT_ROPE_2D_F32_ENTRY_SYMBOL,
+            &[8, 8, 8, 8, 8, 8, 4, 4, 4],
+        ),
+        (
+            BUILTIN_VIS_MHA_BATCHED_F32_MODULE_ID,
+            VIS_MHA_BATCHED_F32_PTX,
+            VIS_MHA_BATCHED_F32_ENTRY_SYMBOL,
+            &[8, 8, 8, 8, 4, 4, 4],
+        ),
+        (
+            BUILTIN_VIS_DP4A_GEMM_BATCHED_DSCALE_F32_MODULE_ID,
+            VIS_DP4A_GEMM_BATCHED_DSCALE_F32_PTX,
+            VIS_DP4A_GEMM_BATCHED_DSCALE_F32_ENTRY_SYMBOL,
+            &[8, 8, 8, 8, 8, 4, 4, 4, 4, 4],
+        ),
+        (
+            BUILTIN_VIS_F32_GEMM_BATCHED_F32_MODULE_ID,
+            VIS_F32_GEMM_BATCHED_F32_PTX,
+            VIS_F32_GEMM_BATCHED_F32_ENTRY_SYMBOL,
+            &[8, 8, 8, 4, 4, 4, 4, 4],
         ),
     ];
 
@@ -2001,6 +2031,48 @@ fn test_builtin_hot_kernels_oob_forged_ptr_and_ptx_guards() {
         KernelArg::U32(4),
         KernelArg::U32(16),
     ];
+    let vis_qkv_split_rope_valid_args = [
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::U32(1),
+        KernelArg::U32(1),
+        KernelArg::U32(2),
+    ];
+    let vis_mha_batched_valid_args = [
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::U32(1),
+        KernelArg::U32(2),
+        KernelArg::U32(4),
+    ];
+    let vis_dp4a_gemm_batched_valid_args = [
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::U32(1),
+        KernelArg::U32(4),
+        KernelArg::U32(2),
+        KernelArg::U32(4),
+        KernelArg::U32(1),
+    ];
+    let vis_f32_gemm_batched_valid_args = [
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::U32(1),
+        KernelArg::U32(4),
+        KernelArg::U32(2),
+        KernelArg::U32(4),
+        KernelArg::U32(1),
+    ];
 
     let cases_1d: &[(&str, &[KernelArg])] = &[
         (BUILTIN_RMSNORM_F32_MODULE_ID, &rms_valid_args),
@@ -2105,6 +2177,22 @@ fn test_builtin_hot_kernels_oob_forged_ptr_and_ptx_guards() {
         (
             BUILTIN_VIS_BIAS_ADD_2D_F32_MODULE_ID,
             &vis_bias_add_2d_valid_args,
+        ),
+        (
+            BUILTIN_VIS_QKV_SPLIT_ROPE_2D_F32_MODULE_ID,
+            &vis_qkv_split_rope_valid_args,
+        ),
+        (
+            BUILTIN_VIS_MHA_BATCHED_F32_MODULE_ID,
+            &vis_mha_batched_valid_args,
+        ),
+        (
+            BUILTIN_VIS_DP4A_GEMM_BATCHED_DSCALE_F32_MODULE_ID,
+            &vis_dp4a_gemm_batched_valid_args,
+        ),
+        (
+            BUILTIN_VIS_F32_GEMM_BATCHED_F32_MODULE_ID,
+            &vis_f32_gemm_batched_valid_args,
         ),
     ];
     let cases_2d: &[(&str, &[KernelArg])] = &[
