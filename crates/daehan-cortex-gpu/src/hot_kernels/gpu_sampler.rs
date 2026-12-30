@@ -6,7 +6,9 @@
 //!
 //! Supports `temperature`, `top_p`, `min_p`, `presence_penalty`, `frequency_penalty`,
 //! `repetition_penalty`, deterministic `xorshift64*` sampling, and `T <= 1e-6` exact greedy
-//! lowest-index argmax, downloading ONLY a single `4 B` `u32` token ID from GPU VRAM.
+//! lowest-index argmax, downloading ONLY a compact `16 B` [`GpuSamplerStats16`] record
+//! `(sampled_id, top1_prob, entropy, sampled_prob)` so `T > 0` decode never copies `1 MiB`
+//! `FullLogits` DtoH.
 
 use crate::port::{CortexError, DeviceBufferId, HotCortexPort, KernelArg, KernelLaunchSpec};
 
@@ -21,6 +23,46 @@ pub const GPU_SAMPLER_GREEDY_TEMP_THRESHOLD: f32 = 1e-6;
 /// Number of parallel binary-search iterations for exact nucleus `top_p` threshold resolution.
 pub const GPU_SAMPLER_TOP_P_BISECT_ITERS: usize = 20;
 
+/// Exact byte size of [`GpuSamplerStats16`] (`16 B`).
+pub const GPU_SAMPLER_STATS16_BYTES: usize = 16;
+
+/// Compact `16 B` GPU sampler output written directly into device scratch (`0` `1 MiB` `FullLogits`
+/// DtoH copy on `T > 0` decode).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuSamplerStats16 {
+    pub sampled_id: u32,
+    pub top1_prob: f32,
+    pub entropy: f32,
+    pub sampled_prob: f32,
+}
+
+impl GpuSamplerStats16 {
+    /// Serialize to `16` little-endian bytes matching GPU PTX global store layout.
+    #[inline]
+    #[must_use]
+    pub fn to_le_bytes(self) -> [u8; GPU_SAMPLER_STATS16_BYTES] {
+        let mut out = [0u8; GPU_SAMPLER_STATS16_BYTES];
+        out[0..4].copy_from_slice(&self.sampled_id.to_le_bytes());
+        out[4..8].copy_from_slice(&self.top1_prob.to_le_bytes());
+        out[8..12].copy_from_slice(&self.entropy.to_le_bytes());
+        out[12..16].copy_from_slice(&self.sampled_prob.to_le_bytes());
+        out
+    }
+
+    /// Deserialize from `16` little-endian bytes downloaded from GPU sampler scratch.
+    #[inline]
+    #[must_use]
+    pub fn from_le_bytes(raw: [u8; GPU_SAMPLER_STATS16_BYTES]) -> Self {
+        Self {
+            sampled_id: u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+            top1_prob: f32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
+            entropy: f32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
+            sampled_prob: f32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]),
+        }
+    }
+}
+
 /// Sampling parameters passed to [`GpuParallelSampler::sample_from_device_logits`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GpuSamplerParams {
@@ -31,8 +73,8 @@ pub struct GpuSamplerParams {
     pub frequency_penalty: f32,
     pub repetition_penalty: f32,
     pub seed: u64,
-    /// When `true`, `sample_from_device_logits` automatically records the sampled token ID into
-    /// the GPU penalty history counter (`0` extra allocations).
+    /// When `true`, `sample_from_device_logits` / `sample_with_stats_from_device_logits`
+    /// automatically records the sampled token ID into the GPU penalty history counter.
     pub auto_record_sampled: bool,
 }
 
@@ -133,15 +175,16 @@ pub fn apply_token_penalties_f32(logit: f32, count: u32, params: &GpuSamplerPara
     v - freq * (count as f32) - pres
 }
 
-/// Pure-Rust deterministic reference matching [`GPU_SAMPLE_TOKEN_F32_PTX`] bit-for-bit.
+/// Pure-Rust deterministic reference matching [`GPU_SAMPLE_TOKEN_F32_PTX`] including exact
+/// `16 B` [`GpuSamplerStats16`] `(sampled_id, top1_prob, entropy, sampled_prob)`.
 ///
-/// Writes normalized probabilities into `probs_scratch[0..logits.len()]` (`0` heap allocation).
-pub fn gpu_sample_token_reference_f32(
+/// Writes normalized softmax probabilities into `probs_scratch[0..logits.len()]` (`0` heap alloc).
+pub fn gpu_sample_token_with_stats_reference_f32(
     logits: &[f32],
     token_counts: &[u32],
     probs_scratch: &mut [f32],
     params: &GpuSamplerParams,
-) -> Result<u32, CortexError> {
+) -> Result<GpuSamplerStats16, CortexError> {
     let vocab = logits.len();
     if vocab == 0 || token_counts.len() < vocab || probs_scratch.len() < vocab {
         return Err(CortexError::InvalidKernelLaunchConfig);
@@ -168,15 +211,18 @@ pub fn gpu_sample_token_reference_f32(
         }
     }
     if best_idx == u32::MAX {
-        return Ok(0);
+        return Ok(GpuSamplerStats16 {
+            sampled_id: 0,
+            top1_prob: 1.0,
+            entropy: 0.0,
+            sampled_prob: 1.0,
+        });
     }
 
     let temp = if params.temperature.is_finite() { params.temperature } else { 0.0 };
-    if temp <= GPU_SAMPLER_GREEDY_TEMP_THRESHOLD {
-        return Ok(best_idx);
-    }
+    let is_greedy = temp <= GPU_SAMPLER_GREEDY_TEMP_THRESHOLD;
+    let inv_temp = if is_greedy { 1.0f32 } else { 1.0f32 / temp };
 
-    let inv_temp = 1.0f32 / temp;
     let mut exp_sum = 0.0f32;
     for i in 0..vocab {
         if !logits[i].is_finite() || !probs_scratch[i].is_finite() {
@@ -188,13 +234,34 @@ pub fn gpu_sample_token_reference_f32(
         exp_sum += e;
     }
     if !exp_sum.is_finite() || exp_sum <= 0.0 {
-        return Ok(best_idx);
+        return Ok(GpuSamplerStats16 {
+            sampled_id: best_idx,
+            top1_prob: 1.0,
+            entropy: 0.0,
+            sampled_prob: 1.0,
+        });
     }
     let inv_sum = 1.0f32 / exp_sum;
+    let mut entropy = 0.0f32;
     for p in &mut probs_scratch[..vocab] {
-        *p *= inv_sum;
+        let pv = *p * inv_sum;
+        *p = pv;
+        if pv > 0.0 {
+            entropy -= pv * pv.ln();
+        }
     }
+    let entropy = if entropy.is_finite() { entropy.max(0.0) } else { 0.0 };
     let max_prob = inv_sum;
+
+    if is_greedy {
+        return Ok(GpuSamplerStats16 {
+            sampled_id: best_idx,
+            top1_prob: max_prob,
+            entropy,
+            sampled_prob: probs_scratch[best_idx as usize],
+        });
+    }
+
     let min_p = if params.min_p.is_finite() { params.min_p.clamp(0.0, 1.0) } else { 0.0 };
     let top_p = if params.top_p.is_finite() { params.top_p.clamp(0.0, 1.0) } else { 1.0 };
 
@@ -219,7 +286,12 @@ pub fn gpu_sample_token_reference_f32(
         }
         tau = lo;
     } else if top_p <= 0.0 {
-        return Ok(best_idx);
+        return Ok(GpuSamplerStats16 {
+            sampled_id: best_idx,
+            top1_prob: max_prob,
+            entropy,
+            sampled_prob: probs_scratch[best_idx as usize],
+        });
     }
 
     let mut kept_sum = 0.0f32;
@@ -231,21 +303,44 @@ pub fn gpu_sample_token_reference_f32(
         }
     }
     if !kept_sum.is_finite() || kept_sum <= 0.0 {
-        return Ok(best_idx);
+        return Ok(GpuSamplerStats16 {
+            sampled_id: best_idx,
+            top1_prob: max_prob,
+            entropy,
+            sampled_prob: probs_scratch[best_idx as usize],
+        });
     }
 
     let (_, u) = xorshift64star_uniform_f32(params.seed);
     let target = u * kept_sum;
     let mut cdf = 0.0f32;
+    let mut chosen = last_kept;
     for (i, &p) in probs_scratch[..vocab].iter().enumerate() {
         if p >= tau || (i as u32) == best_idx {
             cdf += p;
             if cdf > target {
-                return Ok(i as u32);
+                chosen = i as u32;
+                break;
             }
         }
     }
-    Ok(last_kept)
+    Ok(GpuSamplerStats16 {
+        sampled_id: chosen,
+        top1_prob: max_prob,
+        entropy,
+        sampled_prob: probs_scratch[chosen as usize],
+    })
+}
+
+/// Pure-Rust deterministic reference returning only the sampled token ID.
+pub fn gpu_sample_token_reference_f32(
+    logits: &[f32],
+    token_counts: &[u32],
+    probs_scratch: &mut [f32],
+    params: &GpuSamplerParams,
+) -> Result<u32, CortexError> {
+    gpu_sample_token_with_stats_reference_f32(logits, token_counts, probs_scratch, params)
+        .map(|s| s.sampled_id)
 }
 
 /// Pre-allocated zero-steady-state-allocation GPU parallel sampler (`post_init_alloc_bytes == 0`).
@@ -254,7 +349,7 @@ pub struct GpuParallelSampler {
     vocab_size: usize,
     probs_buf: DeviceBufferId,
     token_counts_buf: DeviceBufferId,
-    out_token_buf: DeviceBufferId,
+    out_stats_buf: DeviceBufferId,
     init_alloc_bytes: usize,
     post_init_alloc_bytes: usize,
     host_counts: Vec<u32>,
@@ -279,7 +374,7 @@ impl GpuParallelSampler {
                 return Err(e);
             }
         };
-        let out_token_buf = match cortex.alloc_device_buffer(4) {
+        let out_stats_buf = match cortex.alloc_device_buffer(GPU_SAMPLER_STATS16_BYTES) {
             Ok(id) => id,
             Err(e) => {
                 let _ = cortex.free_device_buffer(token_counts_buf);
@@ -288,12 +383,14 @@ impl GpuParallelSampler {
             }
         };
         let zero_chunk = vec![0u8; vec_bytes.min(64 * 1024)];
-        let init_alloc_bytes = vec_bytes.saturating_mul(2).saturating_add(4);
+        let init_alloc_bytes = vec_bytes
+            .saturating_mul(2)
+            .saturating_add(GPU_SAMPLER_STATS16_BYTES);
         let mut sampler = Self {
             vocab_size,
             probs_buf,
             token_counts_buf,
-            out_token_buf,
+            out_stats_buf,
             init_alloc_bytes,
             post_init_alloc_bytes: 0,
             host_counts: vec![0u32; vocab_size],
@@ -363,18 +460,19 @@ impl GpuParallelSampler {
         cortex.upload_device_buffer(self.token_counts_buf, idx * 4, &next.to_le_bytes())
     }
 
-    /// Execute parallel GPU sampling directly on device logits and download ONLY the final `4 B`
-    /// `u32` token ID (`post_init_alloc_bytes == 0`).
-    pub fn sample_from_device_logits(
+    /// Execute parallel GPU sampling directly on device logits and download ONLY the compact
+    /// `16 B` [`GpuSamplerStats16`] `(sampled_id, top1_prob, entropy, sampled_prob)` record
+    /// (`post_init_alloc_bytes == 0`, zero `1 MiB` `FullLogits` DtoH copy).
+    pub fn sample_with_stats_from_device_logits(
         &mut self,
         cortex: &mut dyn HotCortexPort,
         logits_buf: DeviceBufferId,
         logits_byte_offset: usize,
         params: &GpuSamplerParams,
         target_layer: usize,
-    ) -> Result<u32, CortexError> {
+    ) -> Result<GpuSamplerStats16, CortexError> {
         if self.released {
-            return Err(CortexError::InvalidDeviceBuffer(self.out_token_buf));
+            return Err(CortexError::InvalidDeviceBuffer(self.out_stats_buf));
         }
         let spec = KernelLaunchSpec::single_layer_1d(
             BUILTIN_GPU_SAMPLE_TOKEN_F32_MODULE_ID,
@@ -386,7 +484,7 @@ impl GpuParallelSampler {
             KernelArg::DeviceBuffer { buffer_id: logits_buf, byte_offset: logits_byte_offset },
             KernelArg::DeviceBuffer { buffer_id: self.token_counts_buf, byte_offset: 0 },
             KernelArg::DeviceBuffer { buffer_id: self.probs_buf, byte_offset: 0 },
-            KernelArg::DeviceBuffer { buffer_id: self.out_token_buf, byte_offset: 0 },
+            KernelArg::DeviceBuffer { buffer_id: self.out_stats_buf, byte_offset: 0 },
             KernelArg::U32(self.vocab_size as u32),
             KernelArg::F32(params.temperature),
             KernelArg::F32(params.top_p),
@@ -397,22 +495,42 @@ impl GpuParallelSampler {
             KernelArg::U64(params.seed),
         ];
         cortex.launch_kernel_with_args(&spec, &args)?;
-        let mut raw = [0u8; 4];
-        cortex.download_device_buffer(self.out_token_buf, 0, &mut raw)?;
-        let tok = u32::from_le_bytes(raw);
-        if params.auto_record_sampled && (tok as usize) < self.vocab_size {
-            self.record_token(cortex, tok)?;
+        let mut raw = [0u8; GPU_SAMPLER_STATS16_BYTES];
+        cortex.download_device_buffer(self.out_stats_buf, 0, &mut raw)?;
+        let stats = GpuSamplerStats16::from_le_bytes(raw);
+        if params.auto_record_sampled && (stats.sampled_id as usize) < self.vocab_size {
+            self.record_token(cortex, stats.sampled_id)?;
         }
-        Ok(tok)
+        Ok(stats)
     }
 
-    /// Release all pre-allocated GPU scratch buffers cleanly.
+    /// Execute parallel GPU sampling directly on device logits and return the sampled token ID
+    /// (backwards-compatible thin wrapper over [`Self::sample_with_stats_from_device_logits`]).
+    pub fn sample_from_device_logits(
+        &mut self,
+        cortex: &mut dyn HotCortexPort,
+        logits_buf: DeviceBufferId,
+        logits_byte_offset: usize,
+        params: &GpuSamplerParams,
+        target_layer: usize,
+    ) -> Result<u32, CortexError> {
+        self.sample_with_stats_from_device_logits(
+            cortex,
+            logits_buf,
+            logits_byte_offset,
+            params,
+            target_layer,
+        )
+        .map(|s| s.sampled_id)
+    }
+
+    /// Release all pre-allocated GPU scratch buffers cleanly (`0 B` VRAM leak).
     pub fn release(&mut self, cortex: &mut dyn HotCortexPort) -> Result<(), CortexError> {
         if self.released {
             return Ok(());
         }
         self.released = true;
-        let r1 = cortex.free_device_buffer(self.out_token_buf);
+        let r1 = cortex.free_device_buffer(self.out_stats_buf);
         let r2 = cortex.free_device_buffer(self.token_counts_buf);
         let r3 = cortex.free_device_buffer(self.probs_buf);
         r1.and(r2).and(r3)
@@ -420,25 +538,26 @@ impl GpuParallelSampler {
 }
 
 /// Null-terminated PTX 7.0 (`sm_80+`, `0` `.local` spill, `<= 128` regs) single-block (`256`
-/// threads) GPU parallel sampler writing a single `4 B` `u32` token ID.
+/// threads) GPU parallel sampler writing `16 B` [`GpuSamplerStats16`]
+/// `(sampled_id: u32, top1_prob: f32, entropy: f32, sampled_prob: f32)` into `param_out_stats_16b`.
 pub const GPU_SAMPLE_TOKEN_F32_PTX: &[u8] = b"\
 .version 7.0\n.target sm_80\n.address_size 64\n\
 .visible .entry daehan_gpu_sample_token_f32(\n\
     .param .u64 param_logits_f32,\n    .param .u64 param_token_counts_u32,\n\
-    .param .u64 param_probs_scratch_f32,\n    .param .u64 param_out_token_u32,\n\
+    .param .u64 param_probs_scratch_f32,\n    .param .u64 param_out_stats_16b,\n\
     .param .u32 param_vocab_size,\n    .param .f32 param_temperature,\n\
     .param .f32 param_top_p,\n    .param .f32 param_min_p,\n\
     .param .f32 param_presence_penalty,\n    .param .f32 param_frequency_penalty,\n\
     .param .f32 param_repetition_penalty,\n    .param .u64 param_seed\n)\n{\n\
     .shared .align 8 .b8 s_red[192];\n\
-    .reg .pred %p<10>;\n    .reg .b32 %r<22>;\n    .reg .b64 %rd<16>;\n    .reg .f32 %f<22>;\n\
+    .reg .pred %p<11>;\n    .reg .b32 %r<22>;\n    .reg .b64 %rd<16>;\n    .reg .f32 %f<26>;\n\
     mov.u32 %r0, %ntid.x; setp.ne.u32 %p0, %r0, 256; @%p0 bra L_done;\n\
-    ld.param.u32 %r1, [param_vocab_size];\n    setp.eq.u32 %p0, %r1, 0; @%p0 bra L_done;\n\
-    ld.param.u64 %rd0, [param_logits_f32];\n    ld.param.u64 %rd1, [param_token_counts_u32];\n\
-    ld.param.u64 %rd2, [param_probs_scratch_f32];\n    ld.param.u64 %rd3, [param_out_token_u32];\n\
-    ld.param.f32 %f0, [param_temperature];\n    ld.param.f32 %f1, [param_top_p];\n    ld.param.f32 %f2, [param_min_p];\n\
-    ld.param.f32 %f3, [param_presence_penalty];\n    ld.param.f32 %f4, [param_frequency_penalty];\n\
-    ld.param.f32 %f5, [param_repetition_penalty];\n    ld.param.u64 %rd4, [param_seed];\n\
+    ld.param.u32 %r1, [param_vocab_size]; setp.eq.u32 %p0, %r1, 0; @%p0 bra L_done;\n\
+    ld.param.u64 %rd0, [param_logits_f32]; ld.param.u64 %rd1, [param_token_counts_u32];\n\
+    ld.param.u64 %rd2, [param_probs_scratch_f32]; ld.param.u64 %rd3, [param_out_stats_16b];\n\
+    ld.param.f32 %f0, [param_temperature]; ld.param.f32 %f1, [param_top_p]; ld.param.f32 %f2, [param_min_p];\n\
+    ld.param.f32 %f3, [param_presence_penalty]; ld.param.f32 %f4, [param_frequency_penalty];\n\
+    ld.param.f32 %f5, [param_repetition_penalty]; ld.param.u64 %rd4, [param_seed];\n\
     cvta.to.global.u64 %rd0, %rd0; cvta.to.global.u64 %rd1, %rd1;\n\
     cvta.to.global.u64 %rd2, %rd2; cvta.to.global.u64 %rd3, %rd3; mov.u64 %rd5, s_red;\n\
     mov.u32 %r2, %tid.x; shr.u32 %r3, %r2, 5; and.b32 %r4, %r2, 31;\n\
@@ -451,7 +570,7 @@ L_p1:\n    setp.ge.u32 %p0, %r6, %r1; @%p0 bra L_p1w;\n\
     mul.wide.u32 %rd6, %r6, 4; add.u64 %rd7, %rd0, %rd6; ld.global.f32 %f9, [%rd7];\n\
     abs.f32 %f10, %f9; mov.b32 %r7, %f10; setp.ge.u32 %p3, %r7, 0x7f800000; @%p3 bra L_p1b;\n\
     add.u64 %rd8, %rd1, %rd6; ld.global.u32 %r8, [%rd8]; setp.eq.u32 %p4, %r8, 0; @%p4 bra L_p1c;\n\
-    @!%p1 bra L_p1f;\n    setp.gt.f32 %p5, %f9, %f7; div.rn.f32 %f11, %f9, %f5; mul.rn.f32 %f12, %f9, %f5;\n\
+    @!%p1 bra L_p1f; setp.gt.f32 %p5, %f9, %f7; div.rn.f32 %f11, %f9, %f5; mul.rn.f32 %f12, %f9, %f5;\n\
     selp.f32 %f9, %f11, %f12, %p5;\n\
 L_p1f:\n    cvt.rn.f32.u32 %f11, %r8; mul.rn.f32 %f11, %f11, %f4; sub.rn.f32 %f9, %f9, %f11; sub.rn.f32 %f9, %f9, %f3;\n\
     abs.f32 %f10, %f9; mov.b32 %r7, %f10; setp.ge.u32 %p3, %r7, 0x7f800000; @%p3 bra L_p1b;\n\
@@ -479,8 +598,9 @@ L_p1br:\n    setp.ge.u32 %p0, %r6, 8; @%p0 bra L_p1bc;\n\
 L_p1bc:\n    st.shared.f32 [%rd5+64], %f6; st.shared.u32 [%rd5+68], %r5;\n\
 L_p1b2:\n    bar.sync 0; ld.shared.f32 %f6, [%rd5+64]; ld.shared.u32 %r5, [%rd5+68];\n\
     setp.eq.u32 %p0, %r5, 0xffffffff; @%p0 bra L_zout;\n\
-    mov.f32 %f13, 0f358637BD; setp.le.f32 %p0, %f0, %f13; @%p0 bra L_gout;\n\
-    div.rn.f32 %f14, %f8, %f0; mov.f32 %f15, 0f3FB8AA3B; mov.f32 %f16, 0fC2FC0000; mov.f32 %f17, 0f00000000; mov.u32 %r6, %r2;\n\
+    mov.f32 %f13, 0f358637BD; abs.f32 %f10, %f0; mov.b32 %r7, %f10; setp.ge.u32 %p3, %r7, 0x7f800000; selp.f32 %f0, %f7, %f0, %p3;\n\
+    setp.le.f32 %p10, %f0, %f13; div.rn.f32 %f14, %f8, %f0; selp.f32 %f14, %f8, %f14, %p10;\n\
+    mov.f32 %f15, 0f3FB8AA3B; mov.f32 %f16, 0fC2FC0000; mov.f32 %f17, 0f00000000; mov.u32 %r6, %r2;\n\
 L_exp:\n    setp.ge.u32 %p0, %r6, %r1; @%p0 bra L_ew;\n\
     mul.wide.u32 %rd6, %r6, 4; add.u64 %rd9, %rd2, %rd6; ld.global.f32 %f11, [%rd9];\n\
     abs.f32 %f10, %f11; mov.b32 %r7, %f10; setp.ge.u32 %p3, %r7, 0x7f800000; @%p3 bra L_ebad;\n\
@@ -491,18 +611,34 @@ L_en:\n    add.u32 %r6, %r6, 256; bra L_exp;\n\
 L_ew:\n    mov.u32 %r9, 16;\n\
 L_ewl:\n    setp.eq.u32 %p0, %r9, 0; @%p0 bra L_es;\n\
     mov.b32 %r10, %f17;\n    shfl.sync.bfly.b32 %r11, %r10, %r9, 31, 0xffffffff;\n    mov.b32 %f10, %r11; add.rn.f32 %f17, %f17, %f10; shr.u32 %r9, %r9, 1; bra L_ewl;\n\
-L_es:\n    setp.eq.u32 %p0, %r4, 0; @!%p0 bra L_eb1;\n    mul.wide.u32 %rd6, %r3, 4; add.u64 %rd7, %rd5, %rd6; st.shared.f32 [%rd7], %f17;\n\
-L_eb1:\n    bar.sync 0; setp.eq.u32 %p0, %r2, 0; @!%p0 bra L_eb2;\n    mov.f32 %f17, 0f00000000; mov.u32 %r6, 0;\n\
+L_es:\n    setp.eq.u32 %p0, %r4, 0; @!%p0 bra L_eb1;\n\
+    mul.wide.u32 %rd6, %r3, 4; add.u64 %rd7, %rd5, %rd6; st.shared.f32 [%rd7], %f17;\n\
+L_eb1:\n    bar.sync 0; setp.eq.u32 %p0, %r2, 0; @!%p0 bra L_eb2;\n\
+    mov.f32 %f17, 0f00000000; mov.u32 %r6, 0;\n\
 L_ebr:\n    setp.ge.u32 %p0, %r6, 8; @%p0 bra L_ebc;\n\
     mul.wide.u32 %rd6, %r6, 4; add.u64 %rd7, %rd5, %rd6; ld.shared.f32 %f10, [%rd7]; add.rn.f32 %f17, %f17, %f10; add.u32 %r6, %r6, 1; bra L_ebr;\n\
 L_ebc:\n    st.shared.f32 [%rd5+72], %f17;\n\
-L_eb2:\n    bar.sync 0; ld.shared.f32 %f17, [%rd5+72]; setp.le.f32 %p0, %f17, %f7; @%p0 bra L_gout;\n\
-    div.rn.f32 %f18, %f8, %f17; mov.u32 %r6, %r2;\n\
-L_nm:\n    setp.ge.u32 %p0, %r6, %r1; @%p0 bra L_ti;\n\
+L_eb2:\n    bar.sync 0; ld.shared.f32 %f17, [%rd5+72]; setp.le.f32 %p0, %f17, %f7; @%p0 bra L_gdeg;\n\
+    div.rn.f32 %f18, %f8, %f17; mov.f32 %f22, 0f00000000; mov.f32 %f23, 0f3F317218; mov.u32 %r6, %r2;\n\
+L_nm:\n    setp.ge.u32 %p0, %r6, %r1; @%p0 bra L_hw;\n\
     mul.wide.u32 %rd6, %r6, 4; add.u64 %rd9, %rd2, %rd6; ld.global.f32 %f11, [%rd9]; mul.rn.f32 %f11, %f11, %f18;\n\
-    st.global.f32 [%rd9], %f11; add.u32 %r6, %r6, 256; bra L_nm;\n\
-L_ti:\n    bar.sync 0; max.f32 %f2, %f2, %f7; min.f32 %f2, %f2, %f8; mul.rn.f32 %f19, %f2, %f18; mov.f32 %f20, %f18;\n\
-    setp.ge.f32 %p0, %f1, %f8; @%p0 bra L_dr;\n    setp.le.f32 %p0, %f1, %f7; @%p0 bra L_gout;\n    mov.u32 %r13, 0;\n\
+    st.global.f32 [%rd9], %f11; setp.gt.f32 %p6, %f11, %f7; @!%p6 bra L_nmn;\n\
+    lg2.approx.f32 %f24, %f11; mul.rn.f32 %f24, %f24, %f23; mul.rn.f32 %f24, %f11, %f24; sub.rn.f32 %f22, %f22, %f24;\n\
+L_nmn:\n    add.u32 %r6, %r6, 256; bra L_nm;\n\
+L_hw:\n    mov.u32 %r9, 16;\n\
+L_hwl:\n    setp.eq.u32 %p0, %r9, 0; @%p0 bra L_hs;\n\
+    mov.b32 %r10, %f22;\n    shfl.sync.bfly.b32 %r11, %r10, %r9, 31, 0xffffffff;\n    mov.b32 %f10, %r11; add.rn.f32 %f22, %f22, %f10; shr.u32 %r9, %r9, 1; bra L_hwl;\n\
+L_hs:\n    setp.eq.u32 %p0, %r4, 0; @!%p0 bra L_hb1;\n\
+    mul.wide.u32 %rd6, %r3, 4; add.u64 %rd7, %rd5, %rd6; st.shared.f32 [%rd7], %f22;\n\
+L_hb1:\n    bar.sync 0; setp.eq.u32 %p0, %r2, 0; @!%p0 bra L_hb2;\n\
+    mov.f32 %f22, 0f00000000; mov.u32 %r6, 0;\n\
+L_hbr:\n    setp.ge.u32 %p0, %r6, 8; @%p0 bra L_hbc;\n\
+    mul.wide.u32 %rd6, %r6, 4; add.u64 %rd7, %rd5, %rd6; ld.shared.f32 %f10, [%rd7]; add.rn.f32 %f22, %f22, %f10; add.u32 %r6, %r6, 1; bra L_hbr;\n\
+L_hbc:\n    max.f32 %f22, %f22, %f7; st.shared.f32 [%rd5+80], %f22;\n\
+L_hb2:\n    bar.sync 0; ld.shared.f32 %f22, [%rd5+80];\n\
+    @%p10 bra L_gout;\n\
+    max.f32 %f2, %f2, %f7; min.f32 %f2, %f2, %f8; mul.rn.f32 %f19, %f2, %f18; mov.f32 %f20, %f18;\n\
+    setp.ge.f32 %p0, %f1, %f8; @%p0 bra L_dr; setp.le.f32 %p0, %f1, %f7; @%p0 bra L_gout; mov.u32 %r13, 0;\n\
 L_bi:\n    setp.ge.u32 %p0, %r13, 20; @%p0 bra L_dr;\n\
     add.rn.f32 %f21, %f19, %f20; mov.f32 %f10, 0f3F000000; mul.rn.f32 %f21, %f21, %f10; mov.f32 %f17, 0f00000000; mov.u32 %r6, %r2;\n\
 L_bs:\n    setp.ge.u32 %p0, %r6, %r1; @%p0 bra L_bw;\n\
@@ -512,8 +648,10 @@ L_bs:\n    setp.ge.u32 %p0, %r6, %r1; @%p0 bra L_bw;\n\
 L_bw:\n    mov.u32 %r9, 16;\n\
 L_bwl:\n    setp.eq.u32 %p0, %r9, 0; @%p0 bra L_bsh;\n\
     mov.b32 %r10, %f17;\n    shfl.sync.bfly.b32 %r11, %r10, %r9, 31, 0xffffffff;\n    mov.b32 %f10, %r11; add.rn.f32 %f17, %f17, %f10; shr.u32 %r9, %r9, 1; bra L_bwl;\n\
-L_bsh:\n    setp.eq.u32 %p0, %r4, 0; @!%p0 bra L_bb1;\n    mul.wide.u32 %rd6, %r3, 4; add.u64 %rd7, %rd5, %rd6; st.shared.f32 [%rd7], %f17;\n\
-L_bb1:\n    bar.sync 0; setp.eq.u32 %p0, %r2, 0; @!%p0 bra L_bb2;\n    mov.f32 %f17, 0f00000000; mov.u32 %r6, 0;\n\
+L_bsh:\n    setp.eq.u32 %p0, %r4, 0; @!%p0 bra L_bb1;\n\
+    mul.wide.u32 %rd6, %r3, 4; add.u64 %rd7, %rd5, %rd6; st.shared.f32 [%rd7], %f17;\n\
+L_bb1:\n    bar.sync 0; setp.eq.u32 %p0, %r2, 0; @!%p0 bra L_bb2;\n\
+    mov.f32 %f17, 0f00000000; mov.u32 %r6, 0;\n\
 L_bbr:\n    setp.ge.u32 %p0, %r6, 8; @%p0 bra L_bbc;\n\
     mul.wide.u32 %rd6, %r6, 4; add.u64 %rd7, %rd5, %rd6; ld.shared.f32 %f10, [%rd7]; add.rn.f32 %f17, %f17, %f10; add.u32 %r6, %r6, 1; bra L_bbr;\n\
 L_bbc:\n    st.shared.f32 [%rd5+76], %f17;\n\
@@ -528,16 +666,22 @@ L_dr:\n    setp.eq.u32 %p0, %r2, 0; @!%p0 bra L_done;\n\
 L_ks:\n    setp.ge.u32 %p0, %r6, %r1; @%p0 bra L_ci;\n\
     mul.wide.u32 %rd6, %r6, 4; add.u64 %rd9, %rd2, %rd6; ld.global.f32 %f12, [%rd9];\n\
     setp.ge.f32 %p6, %f12, %f19; setp.eq.u32 %p7, %r6, %r5; or.pred %p8, %p6, %p7;\n\
-    @!%p8 bra L_ksn;\n    add.rn.f32 %f17, %f17, %f12; mov.u32 %r15, %r6;\n\
+    @!%p8 bra L_ksn; add.rn.f32 %f17, %f17, %f12; mov.u32 %r15, %r6;\n\
 L_ksn:\n    add.u32 %r6, %r6, 1; bra L_ks;\n\
 L_ci:\n    mul.rn.f32 %f10, %f10, %f17; mov.f32 %f17, 0f00000000; mov.u32 %r6, 0;\n\
 L_cf:\n    setp.ge.u32 %p0, %r6, %r1; @%p0 bra L_el;\n\
     mul.wide.u32 %rd6, %r6, 4; add.u64 %rd9, %rd2, %rd6; ld.global.f32 %f12, [%rd9];\n\
     setp.ge.f32 %p6, %f12, %f19; setp.eq.u32 %p7, %r6, %r5; or.pred %p8, %p6, %p7;\n\
-    @!%p8 bra L_cfn;\n    add.rn.f32 %f17, %f17, %f12; setp.gt.f32 %p9, %f17, %f10; @%p9 bra L_ec;\n\
+    @!%p8 bra L_cfn; add.rn.f32 %f17, %f17, %f12; setp.gt.f32 %p9, %f17, %f10; @%p9 bra L_ec;\n\
 L_cfn:\n    add.u32 %r6, %r6, 1; bra L_cf;\n\
-L_ec:\n    st.global.u32 [%rd3], %r6; bra L_done;\n\
-L_el:\n    st.global.u32 [%rd3], %r15; bra L_done;\n\
-L_gout:\n    setp.eq.u32 %p0, %r2, 0; @!%p0 bra L_done;\n    st.global.u32 [%rd3], %r5; bra L_done;\n\
-L_zout:\n    setp.eq.u32 %p0, %r2, 0; @!%p0 bra L_done;\n    mov.u32 %r6, 0; st.global.u32 [%rd3], %r6;\n\
+L_ec:\n    mov.u32 %r15, %r6;\n\
+L_el:\n    mul.wide.u32 %rd6, %r15, 4; add.u64 %rd9, %rd2, %rd6; ld.global.f32 %f25, [%rd9];\n\
+    st.global.u32 [%rd3], %r15; st.global.f32 [%rd3+4], %f18; st.global.f32 [%rd3+8], %f22; st.global.f32 [%rd3+12], %f25; bra L_done;\n\
+L_gout:\n    setp.eq.u32 %p0, %r2, 0; @!%p0 bra L_done;\n\
+    mul.wide.u32 %rd6, %r5, 4; add.u64 %rd9, %rd2, %rd6; ld.global.f32 %f25, [%rd9];\n\
+    st.global.u32 [%rd3], %r5; st.global.f32 [%rd3+4], %f18; st.global.f32 [%rd3+8], %f22; st.global.f32 [%rd3+12], %f25; bra L_done;\n\
+L_gdeg:\n    setp.eq.u32 %p0, %r2, 0; @!%p0 bra L_done;\n\
+    st.global.u32 [%rd3], %r5; st.global.f32 [%rd3+4], %f8; st.global.f32 [%rd3+8], %f7; st.global.f32 [%rd3+12], %f8; bra L_done;\n\
+L_zout:\n    setp.eq.u32 %p0, %r2, 0; @!%p0 bra L_done;\n\
+    mov.u32 %r6, 0; st.global.u32 [%rd3], %r6; st.global.f32 [%rd3+4], %f8; st.global.f32 [%rd3+8], %f7; st.global.f32 [%rd3+12], %f8;\n\
 L_done:\n    ret;\n}\n\0";

@@ -249,3 +249,177 @@ pub fn plan_q4_elastic_cache_chunks(
     );
     (next_chunks, delta, floor_mib, slots_per_chunk)
 }
+
+/// Fixed maximum layer count covered by the `40 x 256 bit` GPU-resident hot-expert bitmap (`1,280 B`).
+pub const RESIDENCY_BITMAP_MAX_LAYERS: usize = 40;
+/// Fixed maximum experts per layer covered by the residency bitmap (`256` bits = `4 x u64`).
+pub const RESIDENCY_BITMAP_EXPERTS_PER_LAYER: usize = 256;
+/// `u64` words per layer in [`HotExpertResidencyBitmap`] (`4 * 64 = 256` bits).
+pub const RESIDENCY_BITMAP_WORDS_PER_LAYER: usize = 4;
+/// Total `u64` words in [`HotExpertResidencyBitmap`] (`40 * 4 = 160` words = `1,280 B`).
+pub const RESIDENCY_BITMAP_TOTAL_U64_WORDS: usize =
+    RESIDENCY_BITMAP_MAX_LAYERS * RESIDENCY_BITMAP_WORDS_PER_LAYER;
+/// Exact byte size of [`HotExpertResidencyBitmap`] (`1,280 B`).
+pub const RESIDENCY_BITMAP_BYTES: usize = RESIDENCY_BITMAP_TOTAL_U64_WORDS * 8;
+/// Exact byte size of [`AllGpuFastPathFlag`] (`16 B`).
+pub const ALL_GPU_FASTPATH_FLAG_BYTES: usize = 16;
+
+/// `40 x 256 bit` (`1,280 B` = `[u64; 160]`) GPU-resident hot-expert residency bitmap.
+///
+/// Mirrors exact GPU-resident experts (static hot + dynamic elastic cache) so layers where all
+/// `K=8` routed experts are GPU-resident can execute the all-GPU fast path without synchronous
+/// `DtoH` routing barriers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotExpertResidencyBitmap {
+    words: [u64; RESIDENCY_BITMAP_TOTAL_U64_WORDS],
+}
+
+impl Default for HotExpertResidencyBitmap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HotExpertResidencyBitmap {
+    /// Construct an empty (`0` resident experts) `1,280 B` residency bitmap.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            words: [0u64; RESIDENCY_BITMAP_TOTAL_U64_WORDS],
+        }
+    }
+
+    /// Set or clear a single `(layer_idx, expert_id)` bit. Returns `Some((word_idx, new_word))`
+    /// when in bounds so the caller can perform an `8 B` incremental GPU upload.
+    #[inline]
+    pub fn update_residency_bitmap_bit(
+        &mut self,
+        layer_idx: usize,
+        expert_id: u32,
+        resident: bool,
+    ) -> Option<(usize, u64)> {
+        let eid = expert_id as usize;
+        if layer_idx >= RESIDENCY_BITMAP_MAX_LAYERS || eid >= RESIDENCY_BITMAP_EXPERTS_PER_LAYER {
+            return None;
+        }
+        let word_idx = layer_idx * RESIDENCY_BITMAP_WORDS_PER_LAYER + (eid >> 6);
+        let mask = 1u64 << (eid & 63);
+        if resident {
+            self.words[word_idx] |= mask;
+        } else {
+            self.words[word_idx] &= !mask;
+        }
+        Some((word_idx, self.words[word_idx]))
+    }
+
+    /// Returns `true` iff `(layer_idx, expert_id)` is marked GPU-resident.
+    #[inline]
+    #[must_use]
+    pub const fn is_resident(&self, layer_idx: usize, expert_id: u32) -> bool {
+        let eid = expert_id as usize;
+        if layer_idx >= RESIDENCY_BITMAP_MAX_LAYERS || eid >= RESIDENCY_BITMAP_EXPERTS_PER_LAYER {
+            return false;
+        }
+        let word_idx = layer_idx * RESIDENCY_BITMAP_WORDS_PER_LAYER + (eid >> 6);
+        ((self.words[word_idx] >> (eid & 63)) & 1) != 0
+    }
+
+    /// Returns `true` iff `topk_ids` is non-empty and EVERY routed expert ID is GPU-resident.
+    #[inline]
+    #[must_use]
+    pub fn all_routed_experts_resident(&self, layer_idx: usize, topk_ids: &[u32]) -> bool {
+        if topk_ids.is_empty() || layer_idx >= RESIDENCY_BITMAP_MAX_LAYERS {
+            return false;
+        }
+        topk_ids.iter().all(|&eid| self.is_resident(layer_idx, eid))
+    }
+
+    /// Count GPU-resident experts in `layer_idx`.
+    #[inline]
+    #[must_use]
+    pub fn layer_resident_count(&self, layer_idx: usize) -> usize {
+        if layer_idx >= RESIDENCY_BITMAP_MAX_LAYERS {
+            return 0;
+        }
+        let base = layer_idx * RESIDENCY_BITMAP_WORDS_PER_LAYER;
+        let mut count = 0usize;
+        for w in 0..RESIDENCY_BITMAP_WORDS_PER_LAYER {
+            count += self.words[base + w].count_ones() as usize;
+        }
+        count
+    }
+
+    /// Clear all residency bits across all 40 layers.
+    pub fn clear_all(&mut self) {
+        self.words.fill(0);
+    }
+
+    /// Raw `[u64; 160]` word view (`1,280 B`).
+    #[inline]
+    #[must_use]
+    pub const fn as_u64_words(&self) -> &[u64; RESIDENCY_BITMAP_TOTAL_U64_WORDS] {
+        &self.words
+    }
+
+    /// Serialize the full `1,280 B` bitmap in little-endian word order for GPU upload.
+    #[must_use]
+    pub fn to_le_bytes(&self) -> [u8; RESIDENCY_BITMAP_BYTES] {
+        let mut out = [0u8; RESIDENCY_BITMAP_BYTES];
+        for (i, &w) in self.words.iter().enumerate() {
+            out[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+}
+
+/// Mapped zero-copy `16 B` GPU-resident fast-path flag emitted by
+/// `daehan_check_residency_bitmap_fastpath_u32` (non-zero `all_resident` means all routed
+/// experts for the layer/batch are GPU-resident, skipping cold CPU dispatch).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AllGpuFastPathFlag {
+    pub all_resident: u32,
+    pub layer_idx: u32,
+    pub m_width: u32,
+    pub top_k: u32,
+}
+
+impl AllGpuFastPathFlag {
+    #[inline]
+    #[must_use]
+    pub const fn is_all_gpu(&self) -> bool {
+        self.all_resident != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn to_le_bytes(self) -> [u8; ALL_GPU_FASTPATH_FLAG_BYTES] {
+        let mut out = [0u8; ALL_GPU_FASTPATH_FLAG_BYTES];
+        out[0..4].copy_from_slice(&self.all_resident.to_le_bytes());
+        out[4..8].copy_from_slice(&self.layer_idx.to_le_bytes());
+        out[8..12].copy_from_slice(&self.m_width.to_le_bytes());
+        out[12..16].copy_from_slice(&self.top_k.to_le_bytes());
+        out
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn from_le_bytes(raw: [u8; ALL_GPU_FASTPATH_FLAG_BYTES]) -> Self {
+        Self {
+            all_resident: u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+            layer_idx: u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
+            m_width: u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
+            top_k: u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]),
+        }
+    }
+}
+
+/// Storage precision mode for `DeltaNet` speculative rollback staging buffer (`deltanet_slot_b_buf`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DeltaNetSlotBStorageMode {
+    /// Full `F32` (`4 B`/element) dual-slot ping-pong buffer (legacy default for bit-exact `tau == M` slot swap).
+    #[default]
+    F32,
+    /// Compact IEEE-754 `FP16` (`2 B`/element) anchor checkpoint buffer cutting `slot_b` recurrent VRAM by `50%`.
+    Fp16,
+}

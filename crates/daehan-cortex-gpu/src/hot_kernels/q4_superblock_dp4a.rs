@@ -32,6 +32,51 @@ pub const Q4_SUBBLOCKS_PER_SUPERBLOCK: usize = 8;
 /// Weights per `4-bit` sub-block (`32`).
 pub const Q4_SUBBLOCK_WEIGHTS: usize = 32;
 
+/// Register-resident packed `IQ4_XS` non-linear lookup table (`ggml kvalues_iq4nl`, 4 × `u32`
+/// little-endian signed-byte words) used by inline PTX `prmt.b32` LUT unpacking (`0` `.const`
+/// bank replay stalls):
+/// - word 0: `[-127, -104, -83, -65]` = `[0x81, 0x98, 0xAD, 0xBF]` = `0xBFAD_9881`
+/// - word 1: `[-49, -35, -22, -10]` = `[0xCF, 0xDD, 0xEA, 0xF6]` = `0xF6EA_DDCF`
+/// - word 2: `[1, 13, 25, 38]` = `[0x01, 0x0D, 0x19, 0x26]` = `0x2619_0D01`
+/// - word 3: `[53, 69, 89, 113]` = `[0x35, 0x45, 0x59, 0x71]` = `0x7159_4535`
+pub const IQ4_NL_LUT_WORDS_U32: [u32; 4] = [0xBFAD_9881, 0xF6EA_DDCF, 0x2619_0D01, 0x7159_4535];
+
+/// Bit-exact Rust mirror of the register-resident PTX `prmt.b32` + byte-mask `IQ4_XS` unpacker.
+///
+/// Unpacks 4 packed `IQ4_XS` bytes (`packed_word`) into `(low_nibbles_i8x4, high_nibbles_i8x4)`
+/// using the exact 4-word `IQ4_NL_LUT_WORDS_U32` permute + mask sequence emitted in PTX.
+#[inline]
+#[must_use]
+pub const fn iq4_xs_unpack_prmt_lut_u32(packed_word: u32) -> (u32, u32) {
+    const fn prmt_u32(a: u32, b: u32, sel: u32) -> u32 {
+        let mut out = 0u32;
+        let mut lane = 0u32;
+        while lane < 4 {
+            let idx = (sel >> (lane * 4)) & 0x7;
+            let byte = if idx < 4 {
+                (a >> (idx * 8)) & 0xFF
+            } else {
+                (b >> ((idx - 4) * 8)) & 0xFF
+            };
+            out |= byte << (lane * 8);
+            lane += 1;
+        }
+        out
+    }
+
+    const fn unpack_half(word: u32) -> u32 {
+        let a = word & 0x0707_0707;
+        let b = a | (a >> 4);
+        let sel = prmt_u32(b, b, 0x0020);
+        let lo = prmt_u32(IQ4_NL_LUT_WORDS_U32[0], IQ4_NL_LUT_WORDS_U32[1], sel);
+        let hi = prmt_u32(IQ4_NL_LUT_WORDS_U32[2], IQ4_NL_LUT_WORDS_U32[3], sel);
+        let mask = ((word >> 3) & 0x0101_0101).wrapping_mul(255);
+        lo ^ ((hi ^ lo) & mask)
+    }
+
+    (unpack_half(packed_word), unpack_half(packed_word >> 4))
+}
+
 /// Built-in module ID for [`QUANTIZE_Q8_1_F32_PTX`].
 pub const BUILTIN_QUANTIZE_Q8_1_F32_MODULE_ID: &str = "__builtin_quantize_q8_1_f32";
 /// Entry symbol inside [`QUANTIZE_Q8_1_F32_PTX`].
@@ -983,15 +1028,15 @@ L_done:\n\
 }\n\0";
 
 /// Null-terminated PTX 7.0 (`sm_80+`) `IQ4_XS` (`136 B / 256 w`) `dp4a.s32.s32` + bit-exact
-/// integer `Q24.40` (`i64`) GEMV/GEMM (`M = 1..=4`, `1` warp per output row, `grid.y = 1`,
-/// loading & unpacking each `136 B` weight super-block ONCE across all `M` tokens).
+/// integer `Q24.40` (`i64`) GEMV/GEMM (`M = 1..=12`, `1` warp per output row, `grid.y = 1`,
+/// loading & unpacking each `136 B` weight super-block ONCE across all `M` tokens via
+/// register-resident 4-word `prmt.b32` LUT with ZERO `.const` bank replay stalls).
 ///
-/// Grid: `[ceil(rows / warps_per_block), 1, 1]`, Block: `[32 * warps_per_block, 1, 1]`.
+/// Grid: `[ceil(rows / warps_per_block), 1, 1]`, Block: `[32 * warps_per_block, 1, 1]` (`warps_per_block <= 4`).
 pub const IQ4_XS_GEMV_Q24_40_F32_PTX: &[u8] = b"\
 .version 7.0\n\
 .target sm_80\n\
 .address_size 64\n\
-.const .align 4 .s8 c_iq4_lut[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};\n\
 .visible .entry daehan_iq4_xs_gemv_q24_40_f32(\n\
     .param .u64 param_w_iq4,\n\
     .param .u64 param_x_q8_1,\n\
@@ -1003,14 +1048,17 @@ pub const IQ4_XS_GEMV_Q24_40_F32_PTX: &[u8] = b"\
     .param .u32 param_out_stride_elems\n\
 )\n\
 {\n\
+    .shared .align 8 .s64 s_acc[48];\n\
     .reg .pred %p<12>;\n\
-    .reg .b32 %r<48>;\n\
-    .reg .b64 %rd<36>;\n\
+    .reg .b32 %r<52>;\n\
+    .reg .b64 %rd<34>;\n\
     .reg .f32 %f<4>;\n\
     .reg .f64 %fd<4>;\n\
 \n\
     mov.u32 %r0, %ntid.x;\n\
     shr.u32 %r1, %r0, 5;\n\
+    setp.gt.u32 %p0, %r1, 4;\n\
+    @%p0 bra L_done;\n\
     mov.u32 %r2, %tid.x;\n\
     shr.u32 %r3, %r2, 5;\n\
     and.b32 %r4, %r2, 31;\n\
@@ -1022,6 +1070,8 @@ pub const IQ4_XS_GEMV_Q24_40_F32_PTX: &[u8] = b"\
     setp.ge.u32 %p0, %r7, %r8;\n\
     @%p0 bra L_done;\n\
     setp.eq.u32 %p0, %r10, 0;\n\
+    @%p0 bra L_done;\n\
+    setp.gt.u32 %p0, %r10, 12;\n\
     @%p0 bra L_done;\n\
     shr.u32 %r11, %r9, 8;\n\
 \n\
@@ -1053,12 +1103,29 @@ pub const IQ4_XS_GEMV_Q24_40_F32_PTX: &[u8] = b"\
     shl.b32 %r31, %r16, 2;\n\
     shl.b32 %r32, %r16, 1;\n\
 \n\
-    mov.s64 %rd30, 0;\n\
+    // Register-resident 4-word IQ4_XS LUT (zero constant-bank replays)\n\
+    mov.u32 %r48, 0xBFAD9881;\n\
+    mov.u32 %r49, 0xF6EADDCF;\n\
+    mov.u32 %r50, 0x26190D01;\n\
+    mov.u32 %r51, 0x71594535;\n\
+\n\
+    mov.u64 %rd24, s_acc;\n\
+    mul.wide.u32 %rd30, %r3, 96;\n\
+    add.u64 %rd24, %rd24, %rd30;\n\
+    setp.ne.u32 %p2, %r4, 0;\n\
+    @%p2 bra L_acc_init_done;\n\
+    mov.u32 %r44, 0;\n\
     mov.s64 %rd31, 0;\n\
-    mov.s64 %rd32, 0;\n\
-    mov.s64 %rd33, 0;\n\
+L_acc_init:\n\
+    setp.ge.u32 %p2, %r44, %r10;\n\
+    @%p2 bra L_acc_init_done;\n\
+    mul.wide.u32 %rd30, %r44, 8;\n\
+    add.u64 %rd30, %rd24, %rd30;\n\
+    st.shared.s64 [%rd30], %rd31;\n\
+    add.u32 %r44, %r44, 1;\n\
+    bra L_acc_init;\n\
+L_acc_init_done:\n\
     mov.u32 %r15, 0;\n\
-    mov.u64 %rd24, c_iq4_lut;\n\
 L_blk_loop:\n\
     setp.ge.u32 %p1, %r15, %r11;\n\
     @%p1 bra L_store;\n\
@@ -1067,19 +1134,18 @@ L_blk_loop:\n\
     mul.wide.u32 %rd7, %r15, 292;\n\
     add.u64 %rd8, %rd1, %rd7;\n\
 \n\
-    // Load & unpack 136 B IQ4_XS weight super-block ONCE across all m = 0..m_width\n\
+    // Load & unpack 136 B IQ4_XS weight super-block ONCE across all m = 0..m_width via prmt.b32 LUT\n\
     add.u64 %rd9, %rd6, %rd13;\n\
     ld.global.u32 %r20, [%rd9];\n\
-    mov.u32 %r21, 0;\n\
-    mov.u32 %r22, 0;\n\
-    and.b32 %r23, %r20, 15; cvt.u64.u32 %rd10, %r23; add.u64 %rd10, %rd24, %rd10; ld.const.u8 %r24, [%rd10]; or.b32 %r21, %r21, %r24;\n\
-    shr.u32 %r23, %r20, 8; and.b32 %r23, %r23, 15; cvt.u64.u32 %rd10, %r23; add.u64 %rd10, %rd24, %rd10; ld.const.u8 %r24, [%rd10]; shl.b32 %r24, %r24, 8; or.b32 %r21, %r21, %r24;\n\
-    shr.u32 %r23, %r20, 16; and.b32 %r23, %r23, 15; cvt.u64.u32 %rd10, %r23; add.u64 %rd10, %rd24, %rd10; ld.const.u8 %r24, [%rd10]; shl.b32 %r24, %r24, 16; or.b32 %r21, %r21, %r24;\n\
-    shr.u32 %r23, %r20, 24; and.b32 %r23, %r23, 15; cvt.u64.u32 %rd10, %r23; add.u64 %rd10, %rd24, %rd10; ld.const.u8 %r24, [%rd10]; shl.b32 %r24, %r24, 24; or.b32 %r21, %r21, %r24;\n\
-    shr.u32 %r23, %r20, 4; and.b32 %r23, %r23, 15; cvt.u64.u32 %rd10, %r23; add.u64 %rd10, %rd24, %rd10; ld.const.u8 %r24, [%rd10]; or.b32 %r22, %r22, %r24;\n\
-    shr.u32 %r23, %r20, 12; and.b32 %r23, %r23, 15; cvt.u64.u32 %rd10, %r23; add.u64 %rd10, %rd24, %rd10; ld.const.u8 %r24, [%rd10]; shl.b32 %r24, %r24, 8; or.b32 %r22, %r22, %r24;\n\
-    shr.u32 %r23, %r20, 20; and.b32 %r23, %r23, 15; cvt.u64.u32 %rd10, %r23; add.u64 %rd10, %rd24, %rd10; ld.const.u8 %r24, [%rd10]; shl.b32 %r24, %r24, 16; or.b32 %r22, %r22, %r24;\n\
-    shr.u32 %r23, %r20, 28; and.b32 %r23, %r23, 15; cvt.u64.u32 %rd10, %r23; add.u64 %rd10, %rd24, %rd10; ld.const.u8 %r24, [%rd10]; shl.b32 %r24, %r24, 24; or.b32 %r22, %r22, %r24;\n\
+    and.b32 %r23, %r20, 0x07070707; shr.u32 %r24, %r23, 4; or.b32 %r23, %r23, %r24; prmt.b32 %r23, %r23, %r23, 0x0020;\n\
+    prmt.b32 %r21, %r48, %r49, %r23; prmt.b32 %r24, %r50, %r51, %r23;\n\
+    shr.u32 %r23, %r20, 3; and.b32 %r23, %r23, 0x01010101; mul.lo.u32 %r23, %r23, 255;\n\
+    xor.b32 %r24, %r24, %r21; and.b32 %r24, %r24, %r23; xor.b32 %r21, %r21, %r24;\n\
+    shr.u32 %r20, %r20, 4;\n\
+    and.b32 %r23, %r20, 0x07070707; shr.u32 %r24, %r23, 4; or.b32 %r23, %r23, %r24; prmt.b32 %r23, %r23, %r23, 0x0020;\n\
+    prmt.b32 %r22, %r48, %r49, %r23; prmt.b32 %r24, %r50, %r51, %r23;\n\
+    shr.u32 %r23, %r20, 3; and.b32 %r23, %r23, 0x01010101; mul.lo.u32 %r23, %r23, 255;\n\
+    xor.b32 %r24, %r24, %r22; and.b32 %r24, %r24, %r23; xor.b32 %r22, %r22, %r24;\n\
 \n\
     // Signed 6-bit sub-scale sc[g] = ((low4 | (high2 << 4)) - 32)\n\
     ld.global.u16 %r29, [%rd6+2];\n\
@@ -1216,18 +1282,11 @@ L_shl_sign:\n\
     neg.s64 %rd27, %rd19;\n\
     selp.s64 %rd19, %rd27, %rd19, %p7;\n\
 L_m_acc:\n\
-    setp.eq.u32 %p11, %r44, 0;\n\
-    add.s64 %rd27, %rd30, %rd19;\n\
-    selp.s64 %rd30, %rd27, %rd30, %p11;\n\
-    setp.eq.u32 %p11, %r44, 1;\n\
-    add.s64 %rd27, %rd31, %rd19;\n\
-    selp.s64 %rd31, %rd27, %rd31, %p11;\n\
-    setp.eq.u32 %p11, %r44, 2;\n\
-    add.s64 %rd27, %rd32, %rd19;\n\
-    selp.s64 %rd32, %rd27, %rd32, %p11;\n\
-    setp.eq.u32 %p11, %r44, 3;\n\
-    add.s64 %rd27, %rd33, %rd19;\n\
-    selp.s64 %rd33, %rd27, %rd33, %p11;\n\
+    mul.wide.u32 %rd30, %r44, 8;\n\
+    add.u64 %rd30, %rd24, %rd30;\n\
+    ld.shared.s64 %rd31, [%rd30];\n\
+    add.s64 %rd31, %rd31, %rd19;\n\
+    st.shared.s64 [%rd30], %rd31;\n\
 L_m_next:\n\
     add.u64 %rd8, %rd8, %rd12;\n\
     add.u32 %r44, %r44, 1;\n\
@@ -1246,44 +1305,29 @@ L_store:\n\
     add.u64 %rd28, %rd2, %rd28;\n\
     cvt.u64.u32 %rd29, %r13;\n\
     shl.b64 %rd29, %rd29, 2;\n\
-\n\
-    cvt.rn.f64.s64 %fd0, %rd30;\n\
-    mul.rn.f64 %fd0, %fd0, %fd1;\n\
-    cvt.rn.f32.f64 %f0, %fd0;\n\
-    st.global.f32 [%rd28], %f0;\n\
-    setp.lt.u32 %p2, %r10, 2;\n\
+    mov.u32 %r44, 0;\n\
+L_st_loop:\n\
+    setp.ge.u32 %p2, %r44, %r10;\n\
     @%p2 bra L_done;\n\
-\n\
+    mul.wide.u32 %rd30, %r44, 8;\n\
+    add.u64 %rd30, %rd24, %rd30;\n\
+    ld.shared.s64 %rd31, [%rd30];\n\
     cvt.rn.f64.s64 %fd0, %rd31;\n\
     mul.rn.f64 %fd0, %fd0, %fd1;\n\
     cvt.rn.f32.f64 %f0, %fd0;\n\
-    add.u64 %rd28, %rd28, %rd29;\n\
     st.global.f32 [%rd28], %f0;\n\
-    setp.lt.u32 %p2, %r10, 3;\n\
-    @%p2 bra L_done;\n\
-\n\
-    cvt.rn.f64.s64 %fd0, %rd32;\n\
-    mul.rn.f64 %fd0, %fd0, %fd1;\n\
-    cvt.rn.f32.f64 %f0, %fd0;\n\
     add.u64 %rd28, %rd28, %rd29;\n\
-    st.global.f32 [%rd28], %f0;\n\
-    setp.lt.u32 %p2, %r10, 4;\n\
-    @%p2 bra L_done;\n\
-\n\
-    cvt.rn.f64.s64 %fd0, %rd33;\n\
-    mul.rn.f64 %fd0, %fd0, %fd1;\n\
-    cvt.rn.f32.f64 %f0, %fd0;\n\
-    add.u64 %rd28, %rd28, %rd29;\n\
-    st.global.f32 [%rd28], %f0;\n\
+    add.u32 %r44, %r44, 1;\n\
+    bra L_st_loop;\n\
 L_done:\n\
     ret;\n\
 }\n\0";
 
 /// Null-terminated PTX 7.0 (`sm_80+`) `Q4_K` (`144 B / 256 w`) `dp4a.s32.s32` + bit-exact
-/// integer `Q24.40` (`i64`) GEMV/GEMM (`M = 1..=4`, `1` warp per output row, `grid.y = 1`,
+/// integer `Q24.40` (`i64`) GEMV/GEMM (`M = 1..=12`, `1` warp per output row, `grid.y = 1`,
 /// loading & unpacking each `144 B` weight super-block ONCE across all `M` tokens).
 ///
-/// Grid: `[ceil(rows / warps_per_block), 1, 1]`, Block: `[32 * warps_per_block, 1, 1]`.
+/// Grid: `[ceil(rows / warps_per_block), 1, 1]`, Block: `[32 * warps_per_block, 1, 1]` (`warps_per_block <= 4`).
 pub const Q4_K_GEMV_Q24_40_F32_PTX: &[u8] = b"\
 .version 7.0\n\
 .target sm_80\n\
@@ -1299,6 +1343,7 @@ pub const Q4_K_GEMV_Q24_40_F32_PTX: &[u8] = b"\
     .param .u32 param_out_stride_elems\n\
 )\n\
 {\n\
+    .shared .align 8 .s64 s_acc[48];\n\
     .reg .pred %p<14>;\n\
     .reg .b32 %r<52>;\n\
     .reg .b64 %rd<36>;\n\
@@ -1307,6 +1352,8 @@ pub const Q4_K_GEMV_Q24_40_F32_PTX: &[u8] = b"\
 \n\
     mov.u32 %r0, %ntid.x;\n\
     shr.u32 %r1, %r0, 5;\n\
+    setp.gt.u32 %p0, %r1, 4;\n\
+    @%p0 bra L_done;\n\
     mov.u32 %r2, %tid.x;\n\
     shr.u32 %r3, %r2, 5;\n\
     and.b32 %r4, %r2, 31;\n\
@@ -1318,6 +1365,8 @@ pub const Q4_K_GEMV_Q24_40_F32_PTX: &[u8] = b"\
     setp.ge.u32 %p0, %r7, %r8;\n\
     @%p0 bra L_done;\n\
     setp.eq.u32 %p0, %r10, 0;\n\
+    @%p0 bra L_done;\n\
+    setp.gt.u32 %p0, %r10, 12;\n\
     @%p0 bra L_done;\n\
     shr.u32 %r11, %r9, 8;\n\
 \n\
@@ -1352,10 +1401,22 @@ pub const Q4_K_GEMV_Q24_40_F32_PTX: &[u8] = b"\
     shl.b32 %r47, %r47, 3;\n\
     mul.wide.u32 %rd34, %r4, 4;\n\
 \n\
-    mov.s64 %rd30, 0;\n\
+    mov.u64 %rd24, s_acc;\n\
+    mul.wide.u32 %rd30, %r3, 96;\n\
+    add.u64 %rd24, %rd24, %rd30;\n\
+    setp.ne.u32 %p2, %r4, 0;\n\
+    @%p2 bra L_acc_init_done;\n\
+    mov.u32 %r44, 0;\n\
     mov.s64 %rd31, 0;\n\
-    mov.s64 %rd32, 0;\n\
-    mov.s64 %rd33, 0;\n\
+L_acc_init:\n\
+    setp.ge.u32 %p2, %r44, %r10;\n\
+    @%p2 bra L_acc_init_done;\n\
+    mul.wide.u32 %rd30, %r44, 8;\n\
+    add.u64 %rd30, %rd24, %rd30;\n\
+    st.shared.s64 [%rd30], %rd31;\n\
+    add.u32 %r44, %r44, 1;\n\
+    bra L_acc_init;\n\
+L_acc_init_done:\n\
     mov.u32 %r15, 0;\n\
 L_blk_loop:\n\
     setp.ge.u32 %p1, %r15, %r11;\n\
@@ -1628,18 +1689,11 @@ L_m_sign:\n\
     selp.s64 %rd19, %rd27, %rd19, %p7;\n\
     sub.s64 %rd20, %rd20, %rd19;\n\
 L_m_commit:\n\
-    setp.eq.u32 %p12, %r44, 0;\n\
-    add.s64 %rd27, %rd30, %rd20;\n\
-    selp.s64 %rd30, %rd27, %rd30, %p12;\n\
-    setp.eq.u32 %p12, %r44, 1;\n\
-    add.s64 %rd27, %rd31, %rd20;\n\
-    selp.s64 %rd31, %rd27, %rd31, %p12;\n\
-    setp.eq.u32 %p12, %r44, 2;\n\
-    add.s64 %rd27, %rd32, %rd20;\n\
-    selp.s64 %rd32, %rd27, %rd32, %p12;\n\
-    setp.eq.u32 %p12, %r44, 3;\n\
-    add.s64 %rd27, %rd33, %rd20;\n\
-    selp.s64 %rd33, %rd27, %rd33, %p12;\n\
+    mul.wide.u32 %rd30, %r44, 8;\n\
+    add.u64 %rd30, %rd24, %rd30;\n\
+    ld.shared.s64 %rd31, [%rd30];\n\
+    add.s64 %rd31, %rd31, %rd20;\n\
+    st.shared.s64 [%rd30], %rd31;\n\
 L_m_next:\n\
     add.u64 %rd8, %rd8, %rd12;\n\
     add.u32 %r44, %r44, 1;\n\
@@ -1658,41 +1712,27 @@ L_store:\n\
     add.u64 %rd28, %rd2, %rd28;\n\
     cvt.u64.u32 %rd29, %r13;\n\
     shl.b64 %rd29, %rd29, 2;\n\
-\n\
-    cvt.rn.f64.s64 %fd0, %rd30;\n\
-    mul.rn.f64 %fd0, %fd0, %fd1;\n\
-    cvt.rn.f32.f64 %f0, %fd0;\n\
-    st.global.f32 [%rd28], %f0;\n\
-    setp.lt.u32 %p2, %r10, 2;\n\
+    mov.u32 %r44, 0;\n\
+L_st_loop:\n\
+    setp.ge.u32 %p2, %r44, %r10;\n\
     @%p2 bra L_done;\n\
-\n\
+    mul.wide.u32 %rd30, %r44, 8;\n\
+    add.u64 %rd30, %rd24, %rd30;\n\
+    ld.shared.s64 %rd31, [%rd30];\n\
     cvt.rn.f64.s64 %fd0, %rd31;\n\
     mul.rn.f64 %fd0, %fd0, %fd1;\n\
     cvt.rn.f32.f64 %f0, %fd0;\n\
-    add.u64 %rd28, %rd28, %rd29;\n\
     st.global.f32 [%rd28], %f0;\n\
-    setp.lt.u32 %p2, %r10, 3;\n\
-    @%p2 bra L_done;\n\
-\n\
-    cvt.rn.f64.s64 %fd0, %rd32;\n\
-    mul.rn.f64 %fd0, %fd0, %fd1;\n\
-    cvt.rn.f32.f64 %f0, %fd0;\n\
     add.u64 %rd28, %rd28, %rd29;\n\
-    st.global.f32 [%rd28], %f0;\n\
-    setp.lt.u32 %p2, %r10, 4;\n\
-    @%p2 bra L_done;\n\
-\n\
-    cvt.rn.f64.s64 %fd0, %rd33;\n\
-    mul.rn.f64 %fd0, %fd0, %fd1;\n\
-    cvt.rn.f32.f64 %f0, %fd0;\n\
-    add.u64 %rd28, %rd28, %rd29;\n\
-    st.global.f32 [%rd28], %f0;\n\
+    add.u32 %r44, %r44, 1;\n\
+    bra L_st_loop;\n\
 L_done:\n\
     ret;\n\
 }\n\0";
 
 /// Null-terminated PTX 7.0 (`sm_80+`) 2D fused unified `4-bit` (`IQ4_XS` / `Q4_K`) MoE
-/// `Gate + Up + deterministic SwiGLU` kernel over `num_pairs` `(token_m, expert)` pairs.
+/// `Gate + Up + deterministic SwiGLU` kernel over `num_pairs` `(token_m, expert)` pairs
+/// (register-resident `prmt.b32` `IQ4_XS` LUT, ZERO `.const` bank replays).
 ///
 /// Params (11 <= 15):
 /// `(gate_ptrs, up_ptrs, x_q8_1_base, token_m_arr, out_swiglu, inter_dim, hidden_dim, num_pairs, x_stride_bytes, quant_kind, out_stride_elems)`
@@ -1701,7 +1741,6 @@ pub const Q4_2D_GATE_UP_SWIGLU_F32_PTX: &[u8] = b"\
 .version 7.0\n\
 .target sm_80\n\
 .address_size 64\n\
-.const .align 4 .s8 c_iq4_lut_gu[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};\n\
 .visible .entry daehan_q4_2d_gate_up_swiglu_f32(\n\
     .param .u64 param_gate_ptrs,\n\
     .param .u64 param_up_ptrs,\n\
@@ -1717,7 +1756,7 @@ pub const Q4_2D_GATE_UP_SWIGLU_F32_PTX: &[u8] = b"\
 )\n\
 {\n\
     .reg .pred %p<10>;\n\
-    .reg .b32 %r<44>;\n\
+    .reg .b32 %r<48>;\n\
     .reg .b64 %rd<32>;\n\
     .reg .f32 %f<16>;\n\
     .reg .f64 %fd<4>;\n\
@@ -1771,7 +1810,10 @@ pub const Q4_2D_GATE_UP_SWIGLU_F32_PTX: &[u8] = b"\
     mul.wide.u32 %rd5, %r7, %r15;\n\
     add.u64 %rd0, %rd0, %rd5;\n\
     add.u64 %rd1, %rd1, %rd5;\n\
-    mov.u64 %rd24, c_iq4_lut_gu;\n\
+    mov.u32 %r44, 0xBFAD9881;\n\
+    mov.u32 %r45, 0xF6EADDCF;\n\
+    mov.u32 %r46, 0x26190D01;\n\
+    mov.u32 %r47, 0x71594535;\n\
 \n\
     // Two-pass loop: pass 0 = gate (%rd0 -> %f0), pass 1 = up (%rd1 -> %f1)\n\
     mov.u32 %r38, 0;\n\
@@ -1828,20 +1870,20 @@ L_gu_sc_mul:\n\
     mul.lo.s32 %r28, %r28, %r33; mul.lo.s32 %r25, %r25, %r34; add.s32 %r28, %r28, %r25;\n\
     bra L_gu_red;\n\
 L_unpack_iq4:\n\
-    // Canonical ggml block_iq4_xs: g = lane >> 2, pair = lane & 3\n\
+    // Canonical ggml block_iq4_xs: g = lane >> 2, pair = lane & 3 (register-resident prmt.b32 LUT)\n\
     shr.u32 %r16, %r4, 2;\n\
     and.b32 %r17, %r4, 3;\n\
     shl.b32 %r18, %r16, 4; shl.b32 %r19, %r17, 2; add.u32 %r18, %r18, %r19; add.u32 %r18, %r18, 8;\n\
     cvt.u64.u32 %rd9, %r18; add.u64 %rd9, %rd6, %rd9; ld.global.u32 %r20, [%rd9];\n\
-    mov.u32 %r21, 0; mov.u32 %r22, 0;\n\
-    and.b32 %r23, %r20, 15; cvt.u64.u32 %rd10, %r23; add.u64 %rd10, %rd24, %rd10; ld.const.u8 %r24, [%rd10]; or.b32 %r21, %r21, %r24;\n\
-    shr.u32 %r23, %r20, 8; and.b32 %r23, %r23, 15; cvt.u64.u32 %rd10, %r23; add.u64 %rd10, %rd24, %rd10; ld.const.u8 %r24, [%rd10]; shl.b32 %r24, %r24, 8; or.b32 %r21, %r21, %r24;\n\
-    shr.u32 %r23, %r20, 16; and.b32 %r23, %r23, 15; cvt.u64.u32 %rd10, %r23; add.u64 %rd10, %rd24, %rd10; ld.const.u8 %r24, [%rd10]; shl.b32 %r24, %r24, 16; or.b32 %r21, %r21, %r24;\n\
-    shr.u32 %r23, %r20, 24; and.b32 %r23, %r23, 15; cvt.u64.u32 %rd10, %r23; add.u64 %rd10, %rd24, %rd10; ld.const.u8 %r24, [%rd10]; shl.b32 %r24, %r24, 24; or.b32 %r21, %r21, %r24;\n\
-    shr.u32 %r23, %r20, 4; and.b32 %r23, %r23, 15; cvt.u64.u32 %rd10, %r23; add.u64 %rd10, %rd24, %rd10; ld.const.u8 %r24, [%rd10]; or.b32 %r22, %r22, %r24;\n\
-    shr.u32 %r23, %r20, 12; and.b32 %r23, %r23, 15; cvt.u64.u32 %rd10, %r23; add.u64 %rd10, %rd24, %rd10; ld.const.u8 %r24, [%rd10]; shl.b32 %r24, %r24, 8; or.b32 %r22, %r22, %r24;\n\
-    shr.u32 %r23, %r20, 20; and.b32 %r23, %r23, 15; cvt.u64.u32 %rd10, %r23; add.u64 %rd10, %rd24, %rd10; ld.const.u8 %r24, [%rd10]; shl.b32 %r24, %r24, 16; or.b32 %r22, %r22, %r24;\n\
-    shr.u32 %r23, %r20, 28; and.b32 %r23, %r23, 15; cvt.u64.u32 %rd10, %r23; add.u64 %rd10, %rd24, %rd10; ld.const.u8 %r24, [%rd10]; shl.b32 %r24, %r24, 24; or.b32 %r22, %r22, %r24;\n\
+    and.b32 %r23, %r20, 0x07070707; shr.u32 %r24, %r23, 4; or.b32 %r23, %r23, %r24; prmt.b32 %r23, %r23, %r23, 0x0020;\n\
+    prmt.b32 %r21, %r44, %r45, %r23; prmt.b32 %r24, %r46, %r47, %r23;\n\
+    shr.u32 %r23, %r20, 3; and.b32 %r23, %r23, 0x01010101; mul.lo.u32 %r23, %r23, 255;\n\
+    xor.b32 %r24, %r24, %r21; and.b32 %r24, %r24, %r23; xor.b32 %r21, %r21, %r24;\n\
+    shr.u32 %r20, %r20, 4;\n\
+    and.b32 %r23, %r20, 0x07070707; shr.u32 %r24, %r23, 4; or.b32 %r23, %r23, %r24; prmt.b32 %r23, %r23, %r23, 0x0020;\n\
+    prmt.b32 %r22, %r44, %r45, %r23; prmt.b32 %r24, %r46, %r47, %r23;\n\
+    shr.u32 %r23, %r20, 3; and.b32 %r23, %r23, 0x01010101; mul.lo.u32 %r23, %r23, 255;\n\
+    xor.b32 %r24, %r24, %r22; and.b32 %r24, %r24, %r23; xor.b32 %r22, %r22, %r24;\n\
     shl.b32 %r25, %r16, 5; shl.b32 %r26, %r17, 2; add.u32 %r25, %r25, %r26;\n\
     cvt.u64.u32 %rd11, %r25; add.u64 %rd11, %rd8, %rd11;\n\
     ld.global.u32 %r26, [%rd11]; ld.global.u32 %r27, [%rd11+16];\n\
@@ -2025,7 +2067,6 @@ pub const Q4_2D_DOWN_Q24_40_ADD_PTX: &[u8] = b"\
 .version 7.0\n\
 .target sm_80\n\
 .address_size 64\n\
-.const .align 4 .s8 c_iq4_lut_dn[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};\n\
 .visible .entry daehan_q4_2d_down_q24_40_add(\n\
     .param .u64 param_down_ptrs,\n\
     .param .u64 param_act_q8_1_base,\n\
@@ -2041,7 +2082,7 @@ pub const Q4_2D_DOWN_Q24_40_ADD_PTX: &[u8] = b"\
 )\n\
 {\n\
     .reg .pred %p<10>;\n\
-    .reg .b32 %r<44>;\n\
+    .reg .b32 %r<48>;\n\
     .reg .b64 %rd<32>;\n\
     .reg .f32 %f<6>;\n\
     .reg .f64 %fd<6>;\n\
@@ -2086,7 +2127,10 @@ pub const Q4_2D_DOWN_Q24_40_ADD_PTX: &[u8] = b"\
     mul.lo.u32 %r15, %r11, %r13;\n\
     mul.wide.u32 %rd5, %r7, %r15;\n\
     add.u64 %rd0, %rd0, %rd5;\n\
-    mov.u64 %rd24, c_iq4_lut_dn;\n\
+    mov.u32 %r44, 0xBFAD9881;\n\
+    mov.u32 %r45, 0xF6EADDCF;\n\
+    mov.u32 %r46, 0x26190D01;\n\
+    mov.u32 %r47, 0x71594535;\n\
 \n\
     mov.s64 %rd20, 0;\n\
     mov.u32 %r15, 0;\n\
@@ -2130,19 +2174,19 @@ L_dn_sc_mul:\n\
     mul.lo.s32 %r28, %r28, %r33; mul.lo.s32 %r25, %r25, %r34; add.s32 %r28, %r28, %r25;\n\
     bra L_dn_red;\n\
 L_dn_iq4:\n\
-    // Canonical ggml block_iq4_xs: g = lane >> 2, pair = lane & 3\n\
+    // Canonical ggml block_iq4_xs: g = lane >> 2, pair = lane & 3 (register-resident prmt.b32 LUT)\n\
     shr.u32 %r16, %r4, 2; and.b32 %r17, %r4, 3;\n\
     shl.b32 %r18, %r16, 4; shl.b32 %r19, %r17, 2; add.u32 %r18, %r18, %r19; add.u32 %r18, %r18, 8;\n\
     cvt.u64.u32 %rd9, %r18; add.u64 %rd9, %rd6, %rd9; ld.global.u32 %r20, [%rd9];\n\
-    mov.u32 %r21, 0; mov.u32 %r22, 0;\n\
-    and.b32 %r23, %r20, 15; cvt.u64.u32 %rd10, %r23; add.u64 %rd10, %rd24, %rd10; ld.const.u8 %r24, [%rd10]; or.b32 %r21, %r21, %r24;\n\
-    shr.u32 %r23, %r20, 8; and.b32 %r23, %r23, 15; cvt.u64.u32 %rd10, %r23; add.u64 %rd10, %rd24, %rd10; ld.const.u8 %r24, [%rd10]; shl.b32 %r24, %r24, 8; or.b32 %r21, %r21, %r24;\n\
-    shr.u32 %r23, %r20, 16; and.b32 %r23, %r23, 15; cvt.u64.u32 %rd10, %r23; add.u64 %rd10, %rd24, %rd10; ld.const.u8 %r24, [%rd10]; shl.b32 %r24, %r24, 16; or.b32 %r21, %r21, %r24;\n\
-    shr.u32 %r23, %r20, 24; and.b32 %r23, %r23, 15; cvt.u64.u32 %rd10, %r23; add.u64 %rd10, %rd24, %rd10; ld.const.u8 %r24, [%rd10]; shl.b32 %r24, %r24, 24; or.b32 %r21, %r21, %r24;\n\
-    shr.u32 %r23, %r20, 4; and.b32 %r23, %r23, 15; cvt.u64.u32 %rd10, %r23; add.u64 %rd10, %rd24, %rd10; ld.const.u8 %r24, [%rd10]; or.b32 %r22, %r22, %r24;\n\
-    shr.u32 %r23, %r20, 12; and.b32 %r23, %r23, 15; cvt.u64.u32 %rd10, %r23; add.u64 %rd10, %rd24, %rd10; ld.const.u8 %r24, [%rd10]; shl.b32 %r24, %r24, 8; or.b32 %r22, %r22, %r24;\n\
-    shr.u32 %r23, %r20, 20; and.b32 %r23, %r23, 15; cvt.u64.u32 %rd10, %r23; add.u64 %rd10, %rd24, %rd10; ld.const.u8 %r24, [%rd10]; shl.b32 %r24, %r24, 16; or.b32 %r22, %r22, %r24;\n\
-    shr.u32 %r23, %r20, 28; and.b32 %r23, %r23, 15; cvt.u64.u32 %rd10, %r23; add.u64 %rd10, %rd24, %rd10; ld.const.u8 %r24, [%rd10]; shl.b32 %r24, %r24, 24; or.b32 %r22, %r22, %r24;\n\
+    and.b32 %r23, %r20, 0x07070707; shr.u32 %r24, %r23, 4; or.b32 %r23, %r23, %r24; prmt.b32 %r23, %r23, %r23, 0x0020;\n\
+    prmt.b32 %r21, %r44, %r45, %r23; prmt.b32 %r24, %r46, %r47, %r23;\n\
+    shr.u32 %r23, %r20, 3; and.b32 %r23, %r23, 0x01010101; mul.lo.u32 %r23, %r23, 255;\n\
+    xor.b32 %r24, %r24, %r21; and.b32 %r24, %r24, %r23; xor.b32 %r21, %r21, %r24;\n\
+    shr.u32 %r20, %r20, 4;\n\
+    and.b32 %r23, %r20, 0x07070707; shr.u32 %r24, %r23, 4; or.b32 %r23, %r23, %r24; prmt.b32 %r23, %r23, %r23, 0x0020;\n\
+    prmt.b32 %r22, %r44, %r45, %r23; prmt.b32 %r24, %r46, %r47, %r23;\n\
+    shr.u32 %r23, %r20, 3; and.b32 %r23, %r23, 0x01010101; mul.lo.u32 %r23, %r23, 255;\n\
+    xor.b32 %r24, %r24, %r22; and.b32 %r24, %r24, %r23; xor.b32 %r22, %r22, %r24;\n\
     shl.b32 %r25, %r16, 5; shl.b32 %r26, %r17, 2; add.u32 %r25, %r25, %r26;\n\
     cvt.u64.u32 %rd11, %r25; add.u64 %rd11, %rd8, %rd11;\n\
     ld.global.u32 %r26, [%rd11]; ld.global.u32 %r27, [%rd11+16];\n\
@@ -2305,7 +2349,6 @@ pub const Q4_SHORTLIST_GEMM_Q24_40_F32_PTX: &[u8] = b"\
 .version 7.0\n\
 .target sm_80\n\
 .address_size 64\n\
-.const .align 4 .s8 c_iq4_lut_sl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};\n\
 .visible .entry daehan_q4_shortlist_gemm_q24_40_f32(\n\
     .param .u64 param_w_q4,\n\
     .param .u64 param_x_q8_1,\n\
@@ -2320,14 +2363,17 @@ pub const Q4_SHORTLIST_GEMM_Q24_40_F32_PTX: &[u8] = b"\
     .param .u32 param_quant_kind\n\
 )\n\
 {\n\
+    .shared .align 8 .s64 s_acc[48];\n\
     .reg .pred %p<14>;\n\
-    .reg .b32 %r<54>;\n\
+    .reg .b32 %r<58>;\n\
     .reg .b64 %rd<38>;\n\
     .reg .f32 %f<4>;\n\
     .reg .f64 %fd<4>;\n\
 \n\
     mov.u32 %r0, %ntid.x;\n\
     shr.u32 %r1, %r0, 5;\n\
+    setp.gt.u32 %p0, %r1, 4;\n\
+    @%p0 bra L_done;\n\
     mov.u32 %r2, %tid.x;\n\
     shr.u32 %r3, %r2, 5;\n\
     and.b32 %r4, %r2, 31;\n\
@@ -2341,7 +2387,7 @@ pub const Q4_SHORTLIST_GEMM_Q24_40_F32_PTX: &[u8] = b"\
     @%p0 bra L_done;\n\
     setp.eq.u32 %p0, %r10, 0;\n\
     @%p0 bra L_done;\n\
-    setp.gt.u32 %p0, %r10, 4;\n\
+    setp.gt.u32 %p0, %r10, 12;\n\
     @%p0 bra L_done;\n\
     shr.u32 %r11, %r9, 8;\n\
 \n\
@@ -2364,10 +2410,22 @@ pub const Q4_SHORTLIST_GEMM_Q24_40_F32_PTX: &[u8] = b"\
     @%p0 bra L_oob_row;\n\
 \n\
     cvt.u64.u32 %rd12, %r12;\n\
-    mov.s64 %rd30, 0;\n\
+    mov.u64 %rd24, s_acc;\n\
+    mul.wide.u32 %rd30, %r3, 96;\n\
+    add.u64 %rd24, %rd24, %rd30;\n\
+    setp.ne.u32 %p2, %r4, 0;\n\
+    @%p2 bra L_sl_acc_done;\n\
+    mov.u32 %r44, 0;\n\
     mov.s64 %rd31, 0;\n\
-    mov.s64 %rd32, 0;\n\
-    mov.s64 %rd33, 0;\n\
+L_sl_acc_init:\n\
+    setp.ge.u32 %p2, %r44, %r10;\n\
+    @%p2 bra L_sl_acc_done;\n\
+    mul.wide.u32 %rd30, %r44, 8;\n\
+    add.u64 %rd30, %rd24, %rd30;\n\
+    st.shared.s64 [%rd30], %rd31;\n\
+    add.u32 %r44, %r44, 1;\n\
+    bra L_sl_acc_init;\n\
+L_sl_acc_done:\n\
     setp.eq.u32 %p13, %r52, 1;\n\
     @%p13 bra L_iq4_entry;\n\
 \n\
@@ -2539,10 +2597,11 @@ L_q4k_m_sat:\n\
 L_q4k_m_sgn:\n\
     neg.s64 %rd27, %rd19; selp.s64 %rd19, %rd27, %rd19, %p7; sub.s64 %rd20, %rd20, %rd19;\n\
 L_q4k_m_commit:\n\
-    setp.eq.u32 %p12, %r44, 0; add.s64 %rd27, %rd30, %rd20; selp.s64 %rd30, %rd27, %rd30, %p12;\n\
-    setp.eq.u32 %p12, %r44, 1; add.s64 %rd27, %rd31, %rd20; selp.s64 %rd31, %rd27, %rd31, %p12;\n\
-    setp.eq.u32 %p12, %r44, 2; add.s64 %rd27, %rd32, %rd20; selp.s64 %rd32, %rd27, %rd32, %p12;\n\
-    setp.eq.u32 %p12, %r44, 3; add.s64 %rd27, %rd33, %rd20; selp.s64 %rd33, %rd27, %rd33, %p12;\n\
+    mul.wide.u32 %rd30, %r44, 8;\n\
+    add.u64 %rd30, %rd24, %rd30;\n\
+    ld.shared.s64 %rd31, [%rd30];\n\
+    add.s64 %rd31, %rd31, %rd20;\n\
+    st.shared.s64 [%rd30], %rd31;\n\
 L_q4k_m_next:\n\
     add.u64 %rd8, %rd8, %rd12;\n\
     add.u32 %r44, %r44, 1;\n\
@@ -2552,7 +2611,7 @@ L_q4k_blk_next:\n\
     bra L_q4k_blk;\n\
 \n\
 L_iq4_entry:\n\
-    // === IQ4_XS (136 B / 256 w) 1x-weight-read M=1..4 ===\n\
+    // === IQ4_XS (136 B / 256 w) 1x-weight-read M=1..12 (register-resident prmt.b32 LUT) ===\n\
     mul.lo.u32 %r14, %r11, 136;\n\
     mul.wide.u32 %rd3, %r50, %r14;\n\
     add.u64 %rd0, %rd0, %rd3;\n\
@@ -2564,7 +2623,10 @@ L_iq4_entry:\n\
     cvt.u64.u32 %rd14, %r25;\n\
     shl.b32 %r31, %r16, 2;\n\
     shl.b32 %r32, %r16, 1;\n\
-    mov.u64 %rd24, c_iq4_lut_sl;\n\
+    mov.u32 %r54, 0xBFAD9881;\n\
+    mov.u32 %r55, 0xF6EADDCF;\n\
+    mov.u32 %r56, 0x26190D01;\n\
+    mov.u32 %r57, 0x71594535;\n\
     mov.u32 %r15, 0;\n\
 L_iq4_blk:\n\
     setp.ge.u32 %p1, %r15, %r11;\n\
@@ -2575,15 +2637,15 @@ L_iq4_blk:\n\
     add.u64 %rd8, %rd1, %rd7;\n\
     add.u64 %rd9, %rd6, %rd13;\n\
     ld.global.u32 %r20, [%rd9];\n\
-    mov.u32 %r21, 0; mov.u32 %r22, 0;\n\
-    and.b32 %r23, %r20, 15; cvt.u64.u32 %rd10, %r23; add.u64 %rd10, %rd24, %rd10; ld.const.u8 %r24, [%rd10]; or.b32 %r21, %r21, %r24;\n\
-    shr.u32 %r23, %r20, 8; and.b32 %r23, %r23, 15; cvt.u64.u32 %rd10, %r23; add.u64 %rd10, %rd24, %rd10; ld.const.u8 %r24, [%rd10]; shl.b32 %r24, %r24, 8; or.b32 %r21, %r21, %r24;\n\
-    shr.u32 %r23, %r20, 16; and.b32 %r23, %r23, 15; cvt.u64.u32 %rd10, %r23; add.u64 %rd10, %rd24, %rd10; ld.const.u8 %r24, [%rd10]; shl.b32 %r24, %r24, 16; or.b32 %r21, %r21, %r24;\n\
-    shr.u32 %r23, %r20, 24; and.b32 %r23, %r23, 15; cvt.u64.u32 %rd10, %r23; add.u64 %rd10, %rd24, %rd10; ld.const.u8 %r24, [%rd10]; shl.b32 %r24, %r24, 24; or.b32 %r21, %r21, %r24;\n\
-    shr.u32 %r23, %r20, 4; and.b32 %r23, %r23, 15; cvt.u64.u32 %rd10, %r23; add.u64 %rd10, %rd24, %rd10; ld.const.u8 %r24, [%rd10]; or.b32 %r22, %r22, %r24;\n\
-    shr.u32 %r23, %r20, 12; and.b32 %r23, %r23, 15; cvt.u64.u32 %rd10, %r23; add.u64 %rd10, %rd24, %rd10; ld.const.u8 %r24, [%rd10]; shl.b32 %r24, %r24, 8; or.b32 %r22, %r22, %r24;\n\
-    shr.u32 %r23, %r20, 20; and.b32 %r23, %r23, 15; cvt.u64.u32 %rd10, %r23; add.u64 %rd10, %rd24, %rd10; ld.const.u8 %r24, [%rd10]; shl.b32 %r24, %r24, 16; or.b32 %r22, %r22, %r24;\n\
-    shr.u32 %r23, %r20, 28; and.b32 %r23, %r23, 15; cvt.u64.u32 %rd10, %r23; add.u64 %rd10, %rd24, %rd10; ld.const.u8 %r24, [%rd10]; shl.b32 %r24, %r24, 24; or.b32 %r22, %r22, %r24;\n\
+    and.b32 %r23, %r20, 0x07070707; shr.u32 %r24, %r23, 4; or.b32 %r23, %r23, %r24; prmt.b32 %r23, %r23, %r23, 0x0020;\n\
+    prmt.b32 %r21, %r54, %r55, %r23; prmt.b32 %r24, %r56, %r57, %r23;\n\
+    shr.u32 %r23, %r20, 3; and.b32 %r23, %r23, 0x01010101; mul.lo.u32 %r23, %r23, 255;\n\
+    xor.b32 %r24, %r24, %r21; and.b32 %r24, %r24, %r23; xor.b32 %r21, %r21, %r24;\n\
+    shr.u32 %r20, %r20, 4;\n\
+    and.b32 %r23, %r20, 0x07070707; shr.u32 %r24, %r23, 4; or.b32 %r23, %r23, %r24; prmt.b32 %r23, %r23, %r23, 0x0020;\n\
+    prmt.b32 %r22, %r54, %r55, %r23; prmt.b32 %r24, %r56, %r57, %r23;\n\
+    shr.u32 %r23, %r20, 3; and.b32 %r23, %r23, 0x01010101; mul.lo.u32 %r23, %r23, 255;\n\
+    xor.b32 %r24, %r24, %r22; and.b32 %r24, %r24, %r23; xor.b32 %r22, %r22, %r24;\n\
     ld.global.u16 %r29, [%rd6+2]; ld.global.u32 %r30, [%rd6+4];\n\
     shr.u32 %r30, %r30, %r31; and.b32 %r30, %r30, 15;\n\
     shr.u32 %r29, %r29, %r32; and.b32 %r29, %r29, 3; shl.b32 %r29, %r29, 4;\n\
@@ -2650,10 +2712,11 @@ L_iq4_sat:\n\
 L_iq4_sgn:\n\
     neg.s64 %rd27, %rd19; selp.s64 %rd19, %rd27, %rd19, %p7;\n\
 L_iq4_m_acc:\n\
-    setp.eq.u32 %p11, %r44, 0; add.s64 %rd27, %rd30, %rd19; selp.s64 %rd30, %rd27, %rd30, %p11;\n\
-    setp.eq.u32 %p11, %r44, 1; add.s64 %rd27, %rd31, %rd19; selp.s64 %rd31, %rd27, %rd31, %p11;\n\
-    setp.eq.u32 %p11, %r44, 2; add.s64 %rd27, %rd32, %rd19; selp.s64 %rd32, %rd27, %rd32, %p11;\n\
-    setp.eq.u32 %p11, %r44, 3; add.s64 %rd27, %rd33, %rd19; selp.s64 %rd33, %rd27, %rd33, %p11;\n\
+    mul.wide.u32 %rd30, %r44, 8;\n\
+    add.u64 %rd30, %rd24, %rd30;\n\
+    ld.shared.s64 %rd31, [%rd30];\n\
+    add.s64 %rd31, %rd31, %rd19;\n\
+    st.shared.s64 [%rd30], %rd31;\n\
 L_iq4_m_next:\n\
     add.u64 %rd8, %rd8, %rd12;\n\
     add.u32 %r44, %r44, 1;\n\
@@ -2671,14 +2734,14 @@ L_oob_row:\n\
     add.u64 %rd28, %rd2, %rd28;\n\
     cvt.u64.u32 %rd29, %r13;\n\
     shl.b64 %rd29, %rd29, 2;\n\
+    mov.u32 %r44, 0;\n\
+L_oob_loop:\n\
+    setp.ge.u32 %p2, %r44, %r10;\n\
+    @%p2 bra L_done;\n\
     st.global.f32 [%rd28], %f0;\n\
-    setp.lt.u32 %p2, %r10, 2; @%p2 bra L_done;\n\
-    add.u64 %rd28, %rd28, %rd29; st.global.f32 [%rd28], %f0;\n\
-    setp.lt.u32 %p2, %r10, 3; @%p2 bra L_done;\n\
-    add.u64 %rd28, %rd28, %rd29; st.global.f32 [%rd28], %f0;\n\
-    setp.lt.u32 %p2, %r10, 4; @%p2 bra L_done;\n\
-    add.u64 %rd28, %rd28, %rd29; st.global.f32 [%rd28], %f0;\n\
-    bra L_done;\n\
+    add.u64 %rd28, %rd28, %rd29;\n\
+    add.u32 %r44, %r44, 1;\n\
+    bra L_oob_loop;\n\
 \n\
 L_store:\n\
     setp.ne.u32 %p2, %r4, 0;\n\
@@ -2689,17 +2752,18 @@ L_store:\n\
     add.u64 %rd28, %rd2, %rd28;\n\
     cvt.u64.u32 %rd29, %r13;\n\
     shl.b64 %rd29, %rd29, 2;\n\
-    cvt.rn.f64.s64 %fd0, %rd30; mul.rn.f64 %fd0, %fd0, %fd1; cvt.rn.f32.f64 %f0, %fd0;\n\
-    st.global.f32 [%rd28], %f0;\n\
-    setp.lt.u32 %p2, %r10, 2; @%p2 bra L_done;\n\
+    mov.u32 %r44, 0;\n\
+L_st_loop:\n\
+    setp.ge.u32 %p2, %r44, %r10;\n\
+    @%p2 bra L_done;\n\
+    mul.wide.u32 %rd30, %r44, 8;\n\
+    add.u64 %rd30, %rd24, %rd30;\n\
+    ld.shared.s64 %rd31, [%rd30];\n\
     cvt.rn.f64.s64 %fd0, %rd31; mul.rn.f64 %fd0, %fd0, %fd1; cvt.rn.f32.f64 %f0, %fd0;\n\
-    add.u64 %rd28, %rd28, %rd29; st.global.f32 [%rd28], %f0;\n\
-    setp.lt.u32 %p2, %r10, 3; @%p2 bra L_done;\n\
-    cvt.rn.f64.s64 %fd0, %rd32; mul.rn.f64 %fd0, %fd0, %fd1; cvt.rn.f32.f64 %f0, %fd0;\n\
-    add.u64 %rd28, %rd28, %rd29; st.global.f32 [%rd28], %f0;\n\
-    setp.lt.u32 %p2, %r10, 4; @%p2 bra L_done;\n\
-    cvt.rn.f64.s64 %fd0, %rd33; mul.rn.f64 %fd0, %fd0, %fd1; cvt.rn.f32.f64 %f0, %fd0;\n\
-    add.u64 %rd28, %rd28, %rd29; st.global.f32 [%rd28], %f0;\n\
+    st.global.f32 [%rd28], %f0;\n\
+    add.u64 %rd28, %rd28, %rd29;\n\
+    add.u32 %r44, %r44, 1;\n\
+    bra L_st_loop;\n\
 L_done:\n\
     ret;\n\
 }\n\0";
