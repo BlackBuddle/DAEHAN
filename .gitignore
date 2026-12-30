@@ -1,0 +1,15 @@
+# Secrets & environment
+.env
+.env.*
+!.env.example
+
+# Python / Rust / C++ / Temp
+__pycache__/
+*.py[cod]
+.pytest_cache/
+target/
+build/
+tmp/
+.tmp/
+paper/_build_pngs/
+scratch/

@@ -1,0 +1,16 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=DAEHAN Solace
+Name[ko]=DAEHAN Solace (대한 무민 · 撫民)
+GenericName=AI Desktop Companion
+GenericName[ko]=로컬 AI 데스크톱 동반자
+Comment=Tend & Soothe the People (撫民) — Local AI Screen Guide & Assistant
+Comment[ko]=화면을 읽고 안전하게 안내·보조하는 로컬 AI 동반자 (撫民)
+Icon=daehan-solace
+Exec=__HOME__/.local/bin/daehan-solace
+Terminal=false
+Categories=Utility;System;
+StartupNotify=true
+StartupWMClass=org.blackbuddle.daehan.solace
+Keywords=DAEHAN;Solace;AI;Companion;무민;대한;
