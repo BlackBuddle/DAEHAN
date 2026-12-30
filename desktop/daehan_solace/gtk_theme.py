@@ -1,0 +1,309 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Required Notice: Copyright (c) 2026 BlackBuddle (https://github.com/BlackBuddle/DAEHAN)
+"""GTK4 Frosted-Obsidian Stylesheet & X11 Window Geometry Helper for DAEHAN Solace.
+
+CRITICAL ISOLATION INVARIANT:
+- Imports ONLY `Gtk 4.0` lazily inside GTK4 entrypoints (NEVER `Gtk 3.0`).
+- NEVER exports or relies on `GTK_THEME`.
+"""
+from __future__ import annotations
+
+import ctypes
+import logging
+import os
+from typing import Any
+
+from .models import (
+    ACCENT_FG,
+    ACCENT_GOLD,
+    ACCENT_JADE,
+    ACCENT_JADE_DEEP,
+    BG_0,
+    BG_1,
+    BG_2,
+    BORDER_HAIRLINE,
+    BORDER_INTERACTIVE,
+    FG_1,
+    FG_2,
+    STATUS_ERR,
+    STATUS_OK,
+    STATUS_STALE,
+    STATUS_WARN,
+)
+
+_LOG = logging.getLogger(__name__)
+
+SURFACE_FROST_1 = "#10151B"
+SURFACE_FROST_2 = "#151C24"
+SURFACE_FROST_3 = "#1B2430"
+
+# ---------------------------------------------------------------------------
+# DESIGN.md Frosted-Obsidian & Celadon Najeon GTK4 Stylesheet
+# - Mandatory #0B0E11 dark ink on #3EC9B0 / #C9B27C / #E0B866 / #E26D67
+# - Scoped `font-feature-settings: "tnum" 1` ONLY on `.numeric`
+# - ZERO purple/magenta gradients, ZERO neon glows, ZERO emoji icons
+# ---------------------------------------------------------------------------
+NAJEON_GTK4_CSS: str = f"""
+window.solace-window {{
+    background-color: {BG_0};
+    color: {FG_1};
+    font-family: "Noto Sans CJK KR", "Ubuntu Sans", "Cantarell", sans-serif;
+}}
+
+headerbar.solace-header {{
+    background-color: {SURFACE_FROST_2};
+    color: {FG_1};
+    border-bottom: 1px solid rgba(62, 201, 176, 0.22);
+    box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10);
+    padding: 6px 10px;
+}}
+
+.solace-title {{
+    color: {FG_1};
+    font-weight: 700;
+    font-size: 14px;
+}}
+
+.solace-hanja-badge {{
+    background-color: {SURFACE_FROST_1};
+    color: {ACCENT_GOLD};
+    border: 1px solid {ACCENT_GOLD};
+    border-radius: 6px;
+    padding: 2px 7px;
+    font-weight: 700;
+    font-size: 11px;
+}}
+
+.solace-telemetry-pill {{
+    background-color: {BG_1};
+    color: {FG_2};
+    border: 1px solid {BORDER_HAIRLINE};
+    border-radius: 10px;
+    padding: 3px 10px;
+    font-size: 11px;
+}}
+
+.solace-telemetry-pill.ok {{ border-color: {STATUS_OK}; color: {FG_1}; }}
+.solace-telemetry-pill.stale {{ border-color: {STATUS_STALE}; color: {STATUS_STALE}; }}
+
+.solace-telemetry-deck {{
+    background-color: {SURFACE_FROST_1};
+    border: 1px solid {BORDER_HAIRLINE};
+    border-radius: 10px;
+    box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10);
+    padding: 8px;
+}}
+
+.solace-gauge-cell {{
+    background-color: {SURFACE_FROST_2};
+    border: 1px solid {BORDER_HAIRLINE};
+    border-radius: 8px;
+    box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10);
+    padding: 6px 8px;
+}}
+
+.solace-gauge-name {{ color: #93A3B1; font-size: 10.5px; font-weight: 600; }}
+.solace-gauge-val {{ color: {FG_1}; font-size: 11px; font-weight: 700; }}
+
+.solace-status-pill {{
+    background-color: {SURFACE_FROST_3};
+    color: {FG_1};
+    border: 1px solid {BORDER_HAIRLINE};
+    border-radius: 99px;
+    padding: 2px 8px;
+    font-size: 10.5px;
+    font-weight: 700;
+}}
+.solace-status-pill.sev-ok {{ border-color: {STATUS_OK}; color: {STATUS_OK}; }}
+.solace-status-pill.sev-warn {{ border-color: {STATUS_WARN}; color: {STATUS_WARN}; }}
+.solace-status-pill.sev-err {{ border-color: {STATUS_ERR}; color: {STATUS_ERR}; }}
+.solace-status-pill.sev-stale {{ border-color: {STATUS_STALE}; color: {STATUS_STALE}; }}
+
+.numeric {{
+    font-family: "JetBrains Mono", "Ubuntu Mono", monospace;
+    font-feature-settings: "tnum" 1;
+}}
+
+.solace-card {{
+    background-color: {SURFACE_FROST_2};
+    color: {FG_1};
+    border: 1px solid {BORDER_HAIRLINE};
+    border-radius: 10px;
+    box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10);
+    padding: 12px;
+}}
+.solace-card.state-warn {{ border-color: {STATUS_WARN}; }}
+.solace-card.state-err {{ border-color: {STATUS_ERR}; }}
+.solace-card.state-stale {{ border-color: {STATUS_STALE}; }}
+
+.solace-muted {{ color: {FG_2}; font-size: 12px; }}
+.solace-section-label {{ color: {FG_2}; font-size: 11px; font-weight: 700; }}
+
+button.solace-seg {{
+    background-color: {SURFACE_FROST_2};
+    color: {FG_1};
+    border: 1px solid {BORDER_INTERACTIVE};
+    border-radius: 6px;
+    box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10);
+    padding: 6px 10px;
+    font-size: 12px;
+    transition: background-color 120ms ease-out, border-color 120ms ease-out;
+}}
+button.solace-seg:hover {{ background-color: {SURFACE_FROST_3}; border-color: {ACCENT_JADE}; }}
+button.solace-seg:focus-visible,
+button.solace-btn:focus-visible,
+entry.solace-entry:focus-visible {{ outline: 2px solid {ACCENT_JADE}; outline-offset: 1px; }}
+button.solace-seg.active {{
+    background-color: {ACCENT_JADE};
+    color: {ACCENT_FG};
+    border-color: {ACCENT_JADE};
+    font-weight: 700;
+}}
+
+button.solace-primary {{
+    background-color: {ACCENT_JADE};
+    color: {ACCENT_FG};
+    border: 1px solid {ACCENT_JADE};
+    border-radius: 6px;
+    padding: 6px 14px;
+    font-weight: 700;
+}}
+button.solace-primary:hover {{ background-color: {ACCENT_JADE_DEEP}; color: {ACCENT_FG}; }}
+
+button.solace-estop {{
+    background-color: {STATUS_ERR};
+    color: {ACCENT_FG};
+    border: 1px solid {STATUS_ERR};
+    border-radius: 6px;
+    padding: 6px 12px;
+    font-weight: 700;
+}}
+
+button.solace-secondary {{
+    background-color: {BG_2};
+    color: {FG_1};
+    border: 1px solid {BORDER_INTERACTIVE};
+    border-radius: 6px;
+    padding: 6px 10px;
+}}
+
+.solace-badge-warn {{ background-color: {STATUS_WARN}; color: {ACCENT_FG}; border-radius: 6px; padding: 2px 8px; font-weight: 700; font-size: 11px; }}
+.solace-badge-err {{ background-color: {STATUS_ERR}; color: {ACCENT_FG}; border-radius: 6px; padding: 2px 8px; font-weight: 700; font-size: 11px; }}
+.solace-badge-ok {{ background-color: {STATUS_OK}; color: {ACCENT_FG}; border-radius: 6px; padding: 2px 8px; font-weight: 700; font-size: 11px; }}
+.solace-error-text {{ color: {STATUS_ERR}; font-size: 12px; font-weight: 600; }}
+
+entry.solace-entry {{
+    background-color: {SURFACE_FROST_1};
+    color: {FG_1};
+    border: 1px solid {BORDER_INTERACTIVE};
+    border-radius: 6px;
+    padding: 7px 10px;
+}}
+
+progressbar.solace-progress trough {{ background-color: {BG_0}; border-radius: 4px; min-height: 4px; }}
+progressbar.solace-progress progress {{
+    background-image: linear-gradient(90deg, {ACCENT_JADE_DEEP}, {ACCENT_JADE} 78%, {ACCENT_GOLD});
+    border-radius: 4px;
+    min-height: 4px;
+}}
+
+.solace-yield-strip {{
+    background-color: {SURFACE_FROST_1};
+    color: {FG_2};
+    border: 1px solid {BORDER_HAIRLINE};
+    border-radius: 6px;
+    padding: 6px 10px;
+    font-size: 11px;
+}}
+
+.solace-log-row {{ color: {FG_2}; font-size: 11px; padding: 2px 4px; }}
+expander.solace-advanced title {{ background-color: {SURFACE_FROST_3}; color: {FG_1}; border-radius: 6px; padding: 6px 8px; }}
+"""
+
+
+def validate_gtk4_css() -> tuple[bool, list[str]]:
+    """Verify `NAJEON_GTK4_CSS` loads with 0 parsing errors when GTK4 is available."""
+    try:
+        import gi  # type: ignore[import-not-found]
+
+        gi.require_version("Gtk", "4.0")
+        from gi.repository import Gtk  # type: ignore[import-not-found]
+    except Exception as exc:
+        return (False, [f"GTK4 unavailable: {exc}"])
+
+    errors: list[str] = []
+    provider = Gtk.CssProvider()
+    provider.connect("parsing-error", lambda _p, sec, err: errors.append(f"{sec}: {err}"))
+    provider.load_from_data(NAJEON_GTK4_CSS.encode("utf-8"))
+    return (len(errors) == 0, errors)
+
+
+def query_gtk4_window_bounds(win: Any) -> tuple[int, int, int, int] | None:
+    """Query the GTK4 window root-space rectangle (x, y, w, h) on X11 for self-click protection."""
+    if os.name != "posix" or win is None:
+        return None
+    dpy = None
+    x11 = None
+    try:
+        native = win.get_native() if hasattr(win, "get_native") else None
+        surface = native.get_surface() if native is not None and hasattr(native, "get_surface") else None
+        if surface is None:
+            return None
+        import gi  # type: ignore[import-not-found]
+
+        gi.require_version("GdkX11", "4.0")
+        from gi.repository import GdkX11  # type: ignore[import-not-found]
+
+        if not isinstance(surface, GdkX11.X11Surface):
+            return None
+        xid = int(surface.get_xid())
+        if xid <= 0:
+            return None
+
+        x11 = ctypes.CDLL("libX11.so.6")
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        x11.XDefaultRootWindow.restype = ctypes.c_ulong
+        x11.XGetGeometry.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint),
+            ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint),
+        ]
+        x11.XGetGeometry.restype = ctypes.c_int
+        x11.XTranslateCoordinates.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_ulong),
+        ]
+        x11.XTranslateCoordinates.restype = ctypes.c_int
+
+        dpy = x11.XOpenDisplay(None)
+        if not dpy:
+            return None
+        root = x11.XDefaultRootWindow(dpy)
+        r_ret, gx, gy = ctypes.c_ulong(), ctypes.c_int(), ctypes.c_int()
+        gw, gh, gb, gd = ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint()
+        if not x11.XGetGeometry(
+            dpy, ctypes.c_ulong(xid), ctypes.byref(r_ret), ctypes.byref(gx), ctypes.byref(gy),
+            ctypes.byref(gw), ctypes.byref(gh), ctypes.byref(gb), ctypes.byref(gd),
+        ):
+            return None
+        dest_x, dest_y, child_ret = ctypes.c_int(), ctypes.c_int(), ctypes.c_ulong()
+        if not x11.XTranslateCoordinates(
+            dpy, ctypes.c_ulong(xid), root, 0, 0,
+            ctypes.byref(dest_x), ctypes.byref(dest_y), ctypes.byref(child_ret),
+        ):
+            return None
+        w, h = int(gw.value), int(gh.value)
+        return (int(dest_x.value), int(dest_y.value), w, h) if (w > 0 and h > 0) else None
+    except Exception as exc:
+        _LOG.debug("Unable to query GTK4 X11 window bounds: %s", exc)
+        return None
+    finally:
+        if dpy and x11 is not None:
+            try:
+                x11.XCloseDisplay(dpy)
+            except Exception as exc:
+                _LOG.debug("Failed closing X11 display handle: %s", exc)

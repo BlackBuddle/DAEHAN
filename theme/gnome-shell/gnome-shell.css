@@ -1,6 +1,6 @@
 /* DAEHAN-NAJEON-THEME: GNOME Shell 46.0
- * HPE-BrainOS (DAEHAN v3.6.0) — Obsidian Lacquer & Jade Najeon
- * Spec: DESIGN.md Sections 1, 2 & 4 (B-01 WCAG AA, M-05, N-02)
+ * HPE-BrainOS (DAEHAN v3.6.0) — Frosted-Obsidian Glass & Celadon Najeon
+ * Spec: DESIGN.md Sections 1, 2 & 4 (WCAG 2.2 AA)
  */
 
 @import url("resource:///org/gnome/shell/theme/gnome-shell.css");
@@ -14,7 +14,8 @@ stage {
 /* ── 2. Top Bar (#panel) ──────────────────────────────────────────────────── */
 #panel {
   background-color: rgba(11, 14, 17, 0.88);
-  border-bottom: 1px solid rgba(62, 201, 176, 0.22);
+  border-bottom: 1px solid rgba(62, 201, 176, 0.24);
+  box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10);
   color: #E6F2EE;
   height: 2.1em;
   transition-duration: 150ms;
@@ -23,7 +24,7 @@ stage {
 #panel.solid,
 #panel:overview {
   background-color: #0B0E11;
-  border-bottom: 1px solid rgba(62, 201, 176, 0.28);
+  border-bottom: 1px solid rgba(62, 201, 176, 0.30);
 }
 
 #panel .panel-button {
@@ -33,9 +34,9 @@ stage {
 }
 
 #panel .panel-button:hover {
-  background-color: rgba(27, 35, 44, 0.90);
+  background-color: rgba(27, 36, 48, 0.90);
   color: #E6F2EE;
-  box-shadow: inset 0 0 0 1px rgba(62, 201, 176, 0.35);
+  box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10), inset 0 0 0 1px rgba(62, 201, 176, 0.36);
 }
 
 #panel .panel-button:active,
@@ -52,7 +53,7 @@ stage {
 }
 
 #panel .workspace-dot {
-  background-color: #7E919B;
+  background-color: #93A3B1;
 }
 
 #panel .workspace-dot.active {
@@ -62,10 +63,10 @@ stage {
 /* ── 3. Ubuntu Dock (#dashtodockContainer) & GNOME Dash (#dash) ───────────── */
 #dashtodockContainer #dash .dash-background,
 #dash .dash-background {
-  background-color: rgba(19, 24, 30, 0.86);
+  background-color: rgba(16, 21, 27, 0.88);
   border: 1px solid #26323D;
   border-radius: 14px;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.42);
+  box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10), 0 8px 24px rgba(0, 0, 0, 0.48);
 }
 
 #dashtodockContainer.extended #dash .dash-background {
@@ -81,8 +82,8 @@ stage {
 
 #dash .dash-item-container .app-well-app:hover .overview-icon,
 #dash .dash-item-container .show-apps:hover .overview-icon {
-  background-color: rgba(27, 35, 44, 0.92);
-  box-shadow: inset 0 0 0 1px rgba(62, 201, 176, 0.45);
+  background-color: rgba(27, 36, 48, 0.92);
+  box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10), inset 0 0 0 1px rgba(62, 201, 176, 0.46);
 }
 
 #dash .dash-item-container .app-well-app:focus .overview-icon,
@@ -101,19 +102,20 @@ stage {
 }
 
 .dash-label {
-  background-color: #1B232C;
+  background-color: #1B2430;
   color: #E6F2EE;
   border: 1px solid #26323D;
   border-radius: 6px;
+  box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10);
 }
 
 /* ── 4. Popup Menus & Quick Settings ──────────────────────────────────────── */
 .popup-menu-content {
-  background-color: #13181E;
+  background-color: #151C24;
   color: #E6F2EE;
   border: 1px solid #26323D;
   border-radius: 14px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.50);
+  box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10), 0 10px 28px rgba(0, 0, 0, 0.54);
 }
 
 .popup-menu-item {
@@ -125,9 +127,9 @@ stage {
 .popup-menu-item:hover,
 .popup-menu-item:focus,
 .popup-menu-item.selected {
-  background-color: #1B232C;
+  background-color: #1B2430;
   color: #E6F2EE;
-  box-shadow: inset 0 0 0 1px rgba(62, 201, 176, 0.35);
+  box-shadow: inset 0 0 0 1px rgba(62, 201, 176, 0.36);
 }
 
 .popup-menu-item:active {
@@ -143,31 +145,33 @@ stage {
 }
 
 .popup-sub-menu {
-  background-color: #0F141A;
+  background-color: #10151B;
   border-radius: 10px;
 }
 
 /* Quick Settings */
 .quick-settings {
-  background-color: #13181E;
+  background-color: #151C24;
   color: #E6F2EE;
   border: 1px solid #26323D;
   border-radius: 14px;
+  box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10), 0 12px 32px rgba(0, 0, 0, 0.56);
 }
 
 .quick-toggle,
 .quick-menu-toggle .quick-toggle,
 .quick-menu-toggle .quick-toggle-arrow {
-  background-color: #1B232C;
+  background-color: #1B2430;
   color: #E6F2EE;
   border: 1px solid #4A5D6E;
+  box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10);
   transition-duration: 120ms;
 }
 
 .quick-toggle:hover,
 .quick-menu-toggle .quick-toggle:hover,
 .quick-menu-toggle .quick-toggle-arrow:hover {
-  background-color: #222C37;
+  background-color: #222E3D;
   border-color: #3EC9B0;
 }
 
@@ -177,7 +181,7 @@ stage {
   box-shadow: inset 0 0 0 1px #3EC9B0;
 }
 
-/* Mandatory dark ink #0B0E11 on #3EC9B0 active toggles (B-01) */
+/* Mandatory dark ink #0B0E11 on #3EC9B0 active toggles */
 .quick-toggle:checked,
 .quick-menu-toggle .quick-toggle:checked,
 .quick-menu-toggle .quick-toggle-arrow:checked {
@@ -195,7 +199,7 @@ stage {
 }
 
 .quick-toggle .quick-toggle-subtitle {
-  color: #9AB0AC;
+  color: #93A3B1;
 }
 
 .quick-toggle:checked .quick-toggle-subtitle {
@@ -203,7 +207,7 @@ stage {
 }
 
 .quick-toggle-menu {
-  background-color: #0F141A;
+  background-color: #10151B;
   border: 1px solid #26323D;
   border-radius: 10px;
 }
@@ -219,14 +223,15 @@ stage {
 }
 
 .icon-button {
-  background-color: #1B232C;
+  background-color: #1B2430;
   color: #E6F2EE;
   border: 1px solid #4A5D6E;
+  box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10);
 }
 
 .icon-button:hover {
   border-color: #3EC9B0;
-  background-color: #222C37;
+  background-color: #222E3D;
 }
 
 .icon-button:checked {
@@ -237,7 +242,7 @@ stage {
 
 /* ── 5. Calendar, Notifications & Message List ────────────────────────────── */
 .calendar {
-  background-color: #13181E;
+  background-color: #151C24;
   color: #E6F2EE;
   border-radius: 10px;
 }
@@ -250,7 +255,7 @@ stage {
 
 .calendar-day-base:hover,
 .calendar-day-base:focus {
-  background-color: #1B232C;
+  background-color: #1B2430;
   box-shadow: inset 0 0 0 1px #3EC9B0;
 }
 
@@ -275,16 +280,17 @@ stage {
 
 .message,
 .notification-banner {
-  background-color: #1B232C;
+  background-color: #1B2430;
   color: #E6F2EE;
   border: 1px solid #26323D;
   border-radius: 10px;
+  box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10);
 }
 
 .message:hover,
 .message:focus {
   border-color: #4A5D6E;
-  background-color: #202A34;
+  background-color: #222E3D;
 }
 
 .message .message-title {
@@ -294,7 +300,7 @@ stage {
 
 .message .message-body,
 .message .event-time {
-  color: #9AB0AC;
+  color: #93A3B1;
 }
 
 .message .event-time {
@@ -302,7 +308,7 @@ stage {
 }
 
 .message-list-clear-button {
-  background-color: #1B232C;
+  background-color: #1B2430;
   color: #E6F2EE;
   border: 1px solid #4A5D6E;
   border-radius: 6px;
@@ -314,11 +320,11 @@ stage {
 
 /* ── 6. OSD, Switcher (Alt-Tab) & Modal Dialogs ───────────────────────────── */
 .osd-window {
-  background-color: rgba(19, 24, 30, 0.94);
+  background-color: rgba(21, 28, 36, 0.94);
   color: #E6F2EE;
   border: 1px solid #26323D;
   border-radius: 14px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.50);
+  box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10), 0 8px 24px rgba(0, 0, 0, 0.52);
 }
 
 .osd-window .level {
@@ -329,11 +335,11 @@ stage {
 }
 
 .switcher-popup .switcher-list {
-  background-color: rgba(19, 24, 30, 0.94);
+  background-color: rgba(21, 28, 36, 0.94);
   color: #E6F2EE;
   border: 1px solid #26323D;
   border-radius: 14px;
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.52);
+  box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10), 0 10px 28px rgba(0, 0, 0, 0.54);
 }
 
 .switcher-list .item-box {
@@ -342,7 +348,7 @@ stage {
 }
 
 .switcher-list .item-box:hover {
-  background-color: #1B232C;
+  background-color: #1B2430;
 }
 
 .switcher-list .item-box:selected {
@@ -352,16 +358,16 @@ stage {
 }
 
 .modal-dialog {
-  background-color: #13181E;
+  background-color: #151C24;
   color: #E6F2EE;
   border: 1px solid #4A5D6E;
   border-top: 2px solid #C9B27C;
   border-radius: 14px;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.58);
+  box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10), 0 14px 36px rgba(0, 0, 0, 0.60);
 }
 
 .modal-dialog .modal-dialog-linked-button {
-  background-color: #1B232C;
+  background-color: #1B2430;
   color: #E6F2EE;
   border: 1px solid #4A5D6E;
   border-radius: 8px;
@@ -369,7 +375,7 @@ stage {
 
 .modal-dialog .modal-dialog-linked-button:hover {
   border-color: #3EC9B0;
-  background-color: #222C37;
+  background-color: #222E3D;
 }
 
 .modal-dialog .modal-dialog-linked-button:focus {
@@ -403,7 +409,7 @@ stage {
 }
 
 .search-entry {
-  background-color: #13181E;
+  background-color: #10151B;
   color: #E6F2EE;
   border: 1px solid #4A5D6E;
   border-radius: 99px;
@@ -412,23 +418,24 @@ stage {
 
 .search-entry:hover {
   border-color: #3EC9B0;
-  background-color: #1B232C;
+  background-color: #151C24;
 }
 
 .search-entry:focus {
   border-color: #3EC9B0;
-  background-color: #1B232C;
+  background-color: #151C24;
   box-shadow: inset 0 0 0 1px #3EC9B0;
 }
 
 .search-entry StLabel.hint-text {
-  color: #9AB0AC;
+  color: #93A3B1;
 }
 
 .search-section-content {
-  background-color: rgba(19, 24, 30, 0.90);
+  background-color: rgba(21, 28, 36, 0.92);
   border: 1px solid #26323D;
   border-radius: 14px;
+  box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10);
 }
 
 .list-search-result:hover,
@@ -450,8 +457,8 @@ stage {
 
 .app-well-app:hover .overview-icon,
 .app-folder:hover .overview-icon {
-  background-color: rgba(27, 35, 44, 0.88);
-  box-shadow: inset 0 0 0 1px rgba(62, 201, 176, 0.45);
+  background-color: rgba(27, 36, 48, 0.90);
+  box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10), inset 0 0 0 1px rgba(62, 201, 176, 0.46);
 }
 
 .app-well-app:focus .overview-icon,
@@ -462,9 +469,10 @@ stage {
 }
 
 .app-folder-dialog {
-  background-color: #13181E;
+  background-color: #151C24;
   border: 1px solid #26323D;
   border-radius: 18px;
+  box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10);
 }
 
 .workspace-thumbnail-indicator {
@@ -474,7 +482,7 @@ stage {
 }
 
 .window-caption {
-  background-color: rgba(19, 24, 30, 0.92);
+  background-color: rgba(21, 28, 36, 0.92);
   color: #E6F2EE;
   border: 1px solid #26323D;
   border-radius: 99px;
@@ -487,9 +495,10 @@ stage {
 }
 
 .screenshot-ui-panel {
-  background-color: rgba(19, 24, 30, 0.94);
+  background-color: rgba(21, 28, 36, 0.94);
   border: 1px solid #26323D;
   border-radius: 14px;
+  box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10);
 }
 
 .screenshot-ui-type-button:checked {

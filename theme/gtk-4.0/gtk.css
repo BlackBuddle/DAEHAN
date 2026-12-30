@@ -1,43 +1,43 @@
 /* DAEHAN-NAJEON-THEME: GTK4 / libadwaita 1.5
- * HPE-BrainOS (DAEHAN v3.6.0) — Obsidian Lacquer & Jade Najeon
- * Spec: DESIGN.md Sections 1, 2 & 4 (B-01 WCAG AA, M-05 libadwaita 1.5)
+ * HPE-BrainOS (DAEHAN v3.6.0) — Obsidian Glass & Celadon Najeon
+ * Spec: DESIGN.md Sections 1, 2 & 4 (WCAG 2.2 AA, libadwaita 1.5)
  */
 
-/* ── 1. Core libadwaita 1.5 Palette Overrides ─────────────────────────────── */
+/* ── 1. Core libadwaita 1.5 Frosted-Obsidian Elevation Palette ─────────────── */
 @define-color window_bg_color #0B0E11;
 @define-color window_fg_color #E6F2EE;
 
-@define-color view_bg_color #13181E;
+@define-color view_bg_color #10151B;
 @define-color view_fg_color #E6F2EE;
 
-@define-color headerbar_bg_color #13181E;
+@define-color headerbar_bg_color #151C24;
 @define-color headerbar_fg_color #E6F2EE;
 @define-color headerbar_border_color #26323D;
 @define-color headerbar_backdrop_color #0B0E11;
-@define-color headerbar_shade_color rgba(0, 0, 0, 0.36);
+@define-color headerbar_shade_color rgba(0, 0, 0, 0.42);
 
-@define-color sidebar_bg_color #0F141A;
+@define-color sidebar_bg_color #10151B;
 @define-color sidebar_fg_color #E6F2EE;
 @define-color sidebar_backdrop_color #0B0E11;
-@define-color sidebar_shade_color rgba(0, 0, 0, 0.36);
+@define-color sidebar_shade_color rgba(0, 0, 0, 0.40);
 
-@define-color secondary_sidebar_bg_color #13181E;
+@define-color secondary_sidebar_bg_color #151C24;
 @define-color secondary_sidebar_fg_color #E6F2EE;
 @define-color secondary_sidebar_backdrop_color #0B0E11;
-@define-color secondary_sidebar_shade_color rgba(0, 0, 0, 0.36);
+@define-color secondary_sidebar_shade_color rgba(0, 0, 0, 0.40);
 
-@define-color card_bg_color #13181E;
+@define-color card_bg_color #151C24;
 @define-color card_fg_color #E6F2EE;
-@define-color card_shade_color rgba(0, 0, 0, 0.36);
+@define-color card_shade_color rgba(0, 0, 0, 0.42);
 
-@define-color dialog_bg_color #13181E;
+@define-color dialog_bg_color #151C24;
 @define-color dialog_fg_color #E6F2EE;
 
-@define-color popover_bg_color #1B232C;
+@define-color popover_bg_color #1B2430;
 @define-color popover_fg_color #E6F2EE;
-@define-color popover_shade_color rgba(0, 0, 0, 0.42);
+@define-color popover_shade_color rgba(0, 0, 0, 0.48);
 
-@define-color thumbnail_bg_color #13181E;
+@define-color thumbnail_bg_color #10151B;
 @define-color thumbnail_fg_color #E6F2EE;
 
 @define-color accent_bg_color #3EC9B0;
@@ -60,17 +60,17 @@
 @define-color destructive_fg_color #0B0E11;
 @define-color destructive_color #E26D67;
 
-@define-color shade_color rgba(0, 0, 0, 0.45);
+@define-color shade_color rgba(0, 0, 0, 0.48);
 @define-color scrollbar_outline_color #26323D;
 
 /* Auxiliary semantic Najeon tokens */
-@define-color daehan_fg_muted #9AB0AC;
+@define-color daehan_fg_muted #93A3B1;
 @define-color daehan_border_hairline #26323D;
 @define-color daehan_border_interactive #4A5D6E;
 @define-color daehan_gold #C9B27C;
 @define-color daehan_stale #7E919B;
 
-/* ── 2. Structural Surfaces & Hairline Craft ──────────────────────────────── */
+/* ── 2. Frosted-Obsidian Surfaces & Top Specular Rim ──────────────────────── */
 window,
 .background {
   background-color: @window_bg_color;
@@ -80,13 +80,14 @@ window,
 headerbar {
   background-color: @headerbar_bg_color;
   color: @headerbar_fg_color;
-  border-bottom: 1px solid rgba(62, 201, 176, 0.20);
-  box-shadow: inset 0 -1px 0 rgba(38, 50, 61, 0.65);
+  border-bottom: 1px solid rgba(62, 201, 176, 0.22);
+  box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10), inset 0 -1px 0 rgba(38, 50, 61, 0.72);
 }
 
 headerbar:backdrop {
   background-color: @headerbar_backdrop_color;
   border-bottom-color: @daehan_border_hairline;
+  box-shadow: none;
 }
 
 .boxed-list,
@@ -94,12 +95,14 @@ headerbar:backdrop {
   background-color: @card_bg_color;
   color: @card_fg_color;
   border: 1px solid @daehan_border_hairline;
+  box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10);
 }
 
 popover > contents {
   background-color: @popover_bg_color;
   color: @popover_fg_color;
   border: 1px solid @daehan_border_hairline;
+  box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10), 0 12px 32px rgba(0, 0, 0, 0.52);
 }
 
 separator {
@@ -112,31 +115,38 @@ separator {
   color: @daehan_fg_muted;
 }
 
-/* ── 3. Interactive Controls & 5-State Discipline (M-05) ─────────────────── */
+/* ── 3. Interactive Controls & 5-State Discipline ─────────────────────────── */
 button {
+  background-color: #151C24;
   border: 1px solid @daehan_border_interactive;
+  box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10);
   transition: background-color 120ms ease-out, border-color 120ms ease-out, color 120ms ease-out;
 }
 
 button.flat,
 headerbar button.flat,
 row button.flat {
+  background-color: transparent;
   border-color: transparent;
+  box-shadow: none;
 }
 
 button:hover {
   border-color: @accent_bg_color;
-  background-color: #1B232C;
+  background-color: #1B2430;
 }
 
 button:active,
 button:checked {
   border-color: @accent_bg_color;
+  background-color: rgba(62, 201, 176, 0.16);
 }
 
 button:disabled {
+  background-color: #10151B;
   border-color: @daehan_border_hairline;
   color: @daehan_stale;
+  box-shadow: none;
 }
 
 button:focus-visible,
@@ -151,12 +161,13 @@ tab:focus-visible {
   outline-offset: 2px;
 }
 
-/* Suggested & Destructive CTA Buttons (WCAG AA+ dark ink #0B0E11) */
+/* Suggested & Destructive CTA Buttons (WCAG 2.2 AA dark ink #0B0E11) */
 button.suggested-action {
   background-color: #3EC9B0;
   color: #0B0E11;
   border-color: #3EC9B0;
   font-weight: 600;
+  box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.28);
 }
 
 button.suggested-action:hover {
@@ -172,7 +183,7 @@ button.suggested-action:active {
 }
 
 button.suggested-action:disabled {
-  background-color: rgba(62, 201, 176, 0.25);
+  background-color: rgba(62, 201, 176, 0.24);
   color: @daehan_stale;
   border-color: @daehan_border_hairline;
 }
@@ -199,21 +210,23 @@ button.destructive-action:active {
 /* Entries & Inputs */
 entry,
 spinbutton {
-  background-color: #0F141A;
+  background-color: #10151B;
   color: @window_fg_color;
   border: 1px solid @daehan_border_interactive;
   caret-color: #3EC9B0;
-  transition: border-color 120ms ease-out;
+  transition: border-color 120ms ease-out, background-color 120ms ease-out;
 }
 
 entry:hover,
 spinbutton:hover {
   border-color: #3EC9B0;
+  background-color: #151C24;
 }
 
 entry:focus-within,
 spinbutton:focus-within {
   border-color: #3EC9B0;
+  background-color: #151C24;
   box-shadow: inset 0 0 0 1px rgba(62, 201, 176, 0.35);
 }
 
@@ -229,6 +242,7 @@ spinbutton.warning {
 
 entry:disabled,
 spinbutton:disabled {
+  background-color: #0B0E11;
   border-color: @daehan_border_hairline;
   color: @daehan_stale;
 }
@@ -239,7 +253,7 @@ entry > text > placeholder {
 
 /* Checkbuttons, Radios & Switches */
 checkbutton > check {
-  background-color: #0F141A;
+  background-color: #10151B;
   border: 1px solid @daehan_border_interactive;
   transition: border-color 120ms ease-out, background-color 120ms ease-out;
 }
@@ -256,7 +270,7 @@ checkbutton > check:indeterminate {
 }
 
 switch {
-  background-color: #1B232C;
+  background-color: #1B2430;
   border: 1px solid @daehan_border_interactive;
   transition: background-color 120ms ease-out, border-color 120ms ease-out;
 }
@@ -281,7 +295,7 @@ switch:checked > slider {
 
 /* ── 4. Progress, Scale & Selection Hairlines ─────────────────────────────── */
 progressbar > trough {
-  background-color: #1B232C;
+  background-color: #1B2430;
   border: 1px solid @daehan_border_hairline;
 }
 
@@ -291,7 +305,7 @@ progressbar > trough > progress {
 }
 
 scale > trough {
-  background-color: #1B232C;
+  background-color: #1B2430;
 }
 
 scale > trough > highlight {
@@ -303,7 +317,6 @@ scale > trough > slider {
   border: 1px solid #3EC9B0;
 }
 
-/* Listbox rows & Navigation tabs without distorting libadwaita geometry */
 row:selected {
   background-color: rgba(62, 201, 176, 0.14);
   color: @window_fg_color;
@@ -311,14 +324,14 @@ row:selected {
 }
 
 row:selected:hover {
-  background-color: rgba(62, 201, 176, 0.20);
+  background-color: rgba(62, 201, 176, 0.22);
 }
 
 tabbar tab:checked,
 notebook > header tab:checked {
-  background-color: #1B232C;
+  background-color: #1B2430;
   color: @window_fg_color;
-  box-shadow: inset 0 -2px 0 #3EC9B0;
+  box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10), inset 0 -2px 0 #3EC9B0;
 }
 
 tabbar tab:hover:not(:checked),
@@ -326,15 +339,13 @@ notebook > header tab:hover:not(:checked) {
   box-shadow: inset 0 -1px 0 rgba(201, 178, 124, 0.55);
 }
 
-/* Text Selection */
 selection {
   background-color: rgba(62, 201, 176, 0.32);
   color: @window_fg_color;
 }
 
-/* Scrollbars */
 scrollbar > range > trough > slider {
-  background-color: rgba(154, 176, 172, 0.35);
+  background-color: rgba(147, 163, 177, 0.35);
 }
 
 scrollbar > range > trough > slider:hover {
@@ -345,17 +356,14 @@ scrollbar > range > trough > slider:active {
   background-color: #3EC9B0;
 }
 
-/* Tooltips & Banners */
 tooltip.background {
-  background-color: #1B232C;
+  background-color: #1B2430;
   color: @window_fg_color;
   border: 1px solid @daehan_border_hairline;
+  box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10);
 }
 
-.accent {
-  color: #3EC9B0;
-}
-
+.accent,
 .success {
   color: #3EC9B0;
 }
@@ -368,7 +376,7 @@ tooltip.background {
   color: #E26D67;
 }
 
-/* ── 5. Scoped Tabular Figures Only (M-05: Never global on Korean UI) ─────── */
+/* ── 5. Scoped Tabular Figures Only ───────────────────────────────────────── */
 .numeric,
 label.numeric,
 spinbutton > text,

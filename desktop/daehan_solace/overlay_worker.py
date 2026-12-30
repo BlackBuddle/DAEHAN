@@ -23,26 +23,15 @@ import time
 from typing import Any
 
 from .models import (
-    ACCENT_FG,
-    ACCENT_GOLD,
-    ACCENT_JADE,
-    BG_0,
-    BG_1,
-    BORDER_HAIRLINE,
-    FG_1,
-    STATUS_WARN,
     MonitorRect,
     REDACTED_MASK,
     clamp_to_monitor_union,
-    hex_to_rgb_float,
     virtual_bounds,
 )
+from .overlay_cairo import OpticalReticleState, render_cairo_scene
 from .pointer_motion import (
     OverlayEvent,
     OverlaySlotPool,
-    PillMode,
-    THINKING_BREATH_ALPHA_MAX,
-    THINKING_BREATH_ALPHA_MIN,
     sanitize_badge,
 )
 
@@ -64,10 +53,7 @@ def _safe_round_int(val: Any) -> int:
 
 
 def _read_bounded_stdin_line(stream: Any, max_bytes: int = MAX_JSON_LINE_BYTES) -> bytes | None:
-    """Read one UTF-8 line bounded to `max_bytes` bytes without buffering unbounded lines in RAM.
-
-    Returns `None` on EOF, `b""` on oversized/dropped line, or raw line bytes otherwise.
-    """
+    """Read one UTF-8 line bounded to `max_bytes` bytes without buffering unbounded lines in RAM."""
     chunk = stream.readline(max_bytes + 1)
     if not chunk:
         return None
@@ -110,6 +96,7 @@ class OverlaySceneState:
     def __init__(self, monitors: list[MonitorRect] | None = None) -> None:
         self.monitors: list[MonitorRect] = monitors if monitors else MonitorRect.reference_dual()
         self.pool: OverlaySlotPool = OverlaySlotPool()
+        self.reticle: OpticalReticleState = OpticalReticleState()
         self.marks: list[SomMarkVisual] = []
         self.spotlights: list[SpotlightVisual] = []
         self.arrows: list[ArrowVisual] = []
@@ -141,9 +128,14 @@ class OverlaySceneState:
 
     def step(self, dt_ms: float) -> None:
         self.pool.step(dt_ms)
+        self.reticle.step(dt_ms)
+        slots = self.pool.active_slots()
+        if slots and slots[0].core.cursor.initialized:
+            self.reticle.record_pointer(slots[0].core.cursor.x, slots[0].core.cursor.y)
 
     def clear_all(self) -> None:
         self.pool.force_hide_all()
+        self.reticle.reset()
         self.marks.clear()
         self.spotlights.clear()
         self.arrows.clear()
@@ -203,6 +195,8 @@ class OverlaySceneState:
                 ev_dict["coord"] = [pm.x + pm.width // 2, pm.y + pm.height // 2]
                 ev = OverlayEvent.from_dict(ev_dict)
             self.pool.apply(ev)
+            if ev.coord is not None:
+                self.reticle.record_pointer(float(ev.coord[0]), float(ev.coord[1]))
             if ev.kind.value != "hide":
                 self.hud_visible = True
             return None
@@ -289,9 +283,6 @@ def _parent_exited(initial_ppid: int) -> bool:
     return False
 
 
-# ---------------------------------------------------------------------------
-# Headless Worker Loop (Windows / Headless Linux CI / --sim)
-# ---------------------------------------------------------------------------
 def _run_headless_worker() -> int:
     scene = OverlaySceneState()
     initial_ppid = os.getppid()
@@ -341,305 +332,13 @@ def _run_headless_worker() -> int:
     return 0
 
 
-# ---------------------------------------------------------------------------
-# Isolated GTK3 + Cairo Click-Through Worker (Ubuntu 24.04 X11)
-# ---------------------------------------------------------------------------
-def _draw_rounded_rect(ctx: Any, x: float, y: float, w: float, h: float, r: float) -> None:
-    rad = min(r, w * 0.5, h * 0.5)
-    ctx.new_sub_path()
-    ctx.arc(x + w - rad, y + rad, rad, -math.pi * 0.5, 0.0)
-    ctx.arc(x + w - rad, y + h - rad, rad, 0.0, math.pi * 0.5)
-    ctx.arc(x + rad, y + h - rad, rad, math.pi * 0.5, math.pi)
-    ctx.arc(x + rad, y + rad, rad, math.pi, math.pi * 1.5)
-    ctx.close_path()
-
-
-def _render_cairo_scene(ctx: Any, scene: OverlaySceneState) -> None:
-    import cairo  # type: ignore[import-not-found]
-
-    ctx.set_operator(cairo.OPERATOR_CLEAR)
-    ctx.paint()
-    ctx.set_operator(cairo.OPERATOR_OVER)
-
-    if not scene.has_visuals():
-        return
-
-    vx, vy, vw, vh = scene.bounding_rect()
-    jade = hex_to_rgb_float(ACCENT_JADE)
-    gold = hex_to_rgb_float(ACCENT_GOLD)
-    bg_pill = hex_to_rgb_float(BG_1)
-    border = hex_to_rgb_float(BORDER_HAIRLINE)
-    fg_pearl = hex_to_rgb_float(FG_1)
-    ink_dark = hex_to_rgb_float(ACCENT_FG)
-    outline_dark = hex_to_rgb_float(BG_0)
-    amber = hex_to_rgb_float(STATUS_WARN)
-
-    ctx.select_font_face("Noto Sans CJK KR", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-
-    # 1. Set-of-Mark [1..N] badges
-    for m in scene.marks:
-        bx, by, bw, bh = m.bounds
-        lx = bx - vx
-        ly = by - vy
-        # Subtle target frame
-        _draw_rounded_rect(ctx, lx, ly, max(12, bw), max(12, bh), 6.0)
-        ctx.set_source_rgba(*jade, 0.78)
-        ctx.set_line_width(1.6)
-        ctx.stroke()
-
-        # Badge pill (#3EC9B0 fill + #0B0E11 mandatory dark ink B-01)
-        tag = f"[{m.mark_id}]"
-        ctx.set_font_size(11.5)
-        ext = ctx.text_extents(tag)
-        pw = max(22.0, ext.width + 10.0)
-        ph = 18.0
-        px = max(2.0, min(vw - pw - 2.0, lx))
-        py = max(2.0, ly - ph - 2.0) if ly >= ph + 4.0 else min(vh - ph - 2.0, ly + 2.0)
-        _draw_rounded_rect(ctx, px, py, pw, ph, 4.0)
-        ctx.set_source_rgba(*jade, 0.96)
-        ctx.fill_preserve()
-        ctx.set_source_rgba(*gold, 0.85)
-        ctx.set_line_width(1.0)
-        ctx.stroke()
-        ctx.set_source_rgba(*ink_dark, 1.0)
-        ctx.move_to(px + (pw - ext.width) * 0.5 - ext.x_bearing, py + (ph + ext.height) * 0.5 - 1.0)
-        ctx.show_text(tag)
-
-    # 2. Skydive Spotlights (Circle/Callout + Label)
-    for sp in scene.spotlights:
-        bx, by, bw, bh = sp.bounds
-        lx = bx - vx
-        ly = by - vy
-        _draw_rounded_rect(ctx, lx - 3.0, ly - 3.0, bw + 6.0, bh + 6.0, 10.0)
-        ctx.set_source_rgba(*jade, 0.14)
-        ctx.fill_preserve()
-        ctx.set_source_rgba(*jade, 0.95)
-        ctx.set_line_width(2.4)
-        ctx.stroke()
-
-        _draw_rounded_rect(ctx, lx - 6.0, ly - 6.0, bw + 12.0, bh + 12.0, 12.0)
-        ctx.set_source_rgba(*gold, 0.75)
-        ctx.set_line_width(1.1)
-        ctx.stroke()
-
-        if sp.caption:
-            prefix = f"{sp.step_ordinal}. " if sp.step_ordinal > 0 else ""
-            cap_text = f"{prefix}{sp.caption}"
-            ctx.set_font_size(12.5)
-            ext = ctx.text_extents(cap_text)
-            pw = min(320.0, ext.width + 20.0)
-            ph = 28.0
-            px = max(6.0, min(vw - pw - 6.0, lx))
-            py = ly + bh + 10.0
-            if py + ph > vh - 6.0:
-                py = max(6.0, ly - ph - 10.0)
-            _draw_rounded_rect(ctx, px, py, pw, ph, 7.0)
-            ctx.set_source_rgba(*bg_pill, 0.92)
-            ctx.fill_preserve()
-            ctx.set_source_rgba(*gold, 0.85)
-            ctx.set_line_width(1.2)
-            ctx.stroke()
-            ctx.save()
-            _draw_rounded_rect(ctx, px + 4.0, py, max(1.0, pw - 8.0), ph, 5.0)
-            ctx.clip()
-            ctx.set_source_rgba(*fg_pearl, 0.98)
-            ctx.move_to(px + 10.0, py + 18.5)
-            ctx.show_text(cap_text)
-            ctx.restore()
-
-    # 3. Skydive Arrows
-    for arr in scene.arrows:
-        fx, fy = arr.from_px[0] - vx, arr.from_px[1] - vy
-        tx, ty = arr.to_px[0] - vx, arr.to_px[1] - vy
-        ctx.set_source_rgba(*gold, 0.95)
-        ctx.set_line_width(2.5)
-        ctx.set_line_cap(cairo.LINE_CAP_ROUND)
-        ctx.move_to(fx, fy)
-        ctx.line_to(tx, ty)
-        ctx.stroke()
-
-        angle = math.atan2(ty - fy, tx - fx)
-        head = 11.0
-        ctx.move_to(tx, ty)
-        ctx.line_to(tx - head * math.cos(angle - 0.45), ty - head * math.sin(angle - 0.45))
-        ctx.line_to(tx - head * math.cos(angle + 0.45), ty - head * math.sin(angle + 0.45))
-        ctx.close_path()
-        ctx.set_source_rgba(*jade, 0.98)
-        ctx.fill()
-
-        if arr.label:
-            ctx.set_font_size(11.5)
-            ext = ctx.text_extents(arr.label)
-            mx = (fx + tx) * 0.5 - (ext.width + 14.0) * 0.5
-            my = (fy + ty) * 0.5 - 26.0
-            pw = ext.width + 14.0
-            ph = 22.0
-            mx = max(4.0, min(vw - pw - 4.0, mx))
-            my = max(4.0, min(vh - ph - 4.0, my))
-            _draw_rounded_rect(ctx, mx, my, pw, ph, 6.0)
-            ctx.set_source_rgba(*bg_pill, 0.92)
-            ctx.fill_preserve()
-            ctx.set_source_rgba(*border, 0.95)
-            ctx.set_line_width(1.0)
-            ctx.stroke()
-            ctx.set_source_rgba(*fg_pearl, 0.98)
-            ctx.move_to(mx + 7.0, my + 15.0)
-            ctx.show_text(arr.label)
-
-    # 4. Active Human-Like SpringCursor Slots (ripples + 5-sample motion blur + cursor + auto-flip Najeon pill)
-    for slot in scene.pool.active_slots():
-        core = slot.core
-        master = core.master_alpha()
-        if master <= 0.002 or not core.cursor.initialized:
-            continue
-        cx = core.cursor.x - vx
-        cy = core.cursor.y - vy
-
-        # 4a. Dual concentric click ripples (#3EC9B0 outer + #E6F2EE inner)
-        for rip in core.active_ripples():
-            rx = rip.x - vx
-            ry = rip.y - vy
-            ctx.new_sub_path()
-            ctx.arc(rx, ry, rip.outer.radius, 0.0, math.tau)
-            ctx.set_source_rgba(*jade, rip.outer.alpha * master)
-            ctx.set_line_width(rip.outer.stroke_width)
-            ctx.stroke()
-            if rip.inner is not None:
-                ctx.new_sub_path()
-                ctx.arc(rx, ry, rip.inner.radius, 0.0, math.tau)
-                ctx.set_source_rgba(*fg_pearl, rip.inner.alpha * master)
-                ctx.set_line_width(rip.inner.stroke_width)
-                ctx.stroke()
-
-        # 4b. 5-sample directional motion blur ghosts
-        for g in reversed(core.motion_blur()):
-            _draw_cursor_triangle(ctx, cx + g.dx, cy + g.dy, g.scale, jade, outline_dark, jade, g.alpha * master)
-
-        # 4c. Main Najeon AI cursor arrow (with click squash 0.84->1.0)
-        _draw_cursor_triangle(ctx, cx, cy, core.cursor_scale(), fg_pearl, outline_dark, jade, master)
-
-        # 4d. Auto-flipping Najeon status pill (S-01 / S-02 compliant)
-        pill = core.active_pill()
-        if pill is not None:
-            ctx.set_font_size(12.0)
-            ext = ctx.text_extents(pill.text)
-            pw = max(56.0, min(180.0, ext.width + 32.0))
-            ph = 26.0
-            px = cx + 18.0
-            if px + pw > vw - 6.0:
-                px = cx - 10.0 - pw
-            px = max(6.0, min(vw - pw - 6.0, px))
-            py = cy + 20.0
-            if py + ph > vh - 6.0:
-                py = cy - 10.0 - ph
-            py = max(6.0, min(vh - ph - 6.0, py))
-
-            _draw_rounded_rect(ctx, px, py, pw, ph, 6.0)
-            ctx.set_source_rgba(*bg_pill, 0.92 * master)
-            ctx.fill_preserve()
-            ctx.set_source_rgba(*(amber if pill.locked else border), 0.95 * master)
-            ctx.set_line_width(1.1)
-            ctx.stroke()
-
-            icon_x = px + 11.0
-            icon_y = py + ph * 0.5
-            if pill.locked:
-                # Amber lock glyph (#E0B866)
-                ctx.set_source_rgba(*amber, master)
-                ctx.arc(icon_x, icon_y - 2.2, 2.6, math.pi, 0.0)
-                ctx.set_line_width(1.3)
-                ctx.stroke()
-                _draw_rounded_rect(ctx, icon_x - 3.6, icon_y - 1.5, 7.2, 5.5, 1.2)
-                ctx.fill()
-            elif pill.mode is PillMode.THINKING:
-                b = max(THINKING_BREATH_ALPHA_MIN, min(THINKING_BREATH_ALPHA_MAX, core.thinking_breath_alpha()))
-                span = max(1e-4, THINKING_BREATH_ALPHA_MAX - THINKING_BREATH_ALPHA_MIN)
-                norm = (b - THINKING_BREATH_ALPHA_MIN) / span
-                ctx.new_sub_path()
-                ctx.arc(icon_x, icon_y, 3.6 + 0.65 * norm, 0.0, math.tau)
-                ctx.set_source_rgba(*jade, 0.28 * b * master)
-                ctx.set_line_width(0.9)
-                ctx.stroke()
-                ctx.new_sub_path()
-                ctx.arc(icon_x, icon_y, 2.2 + 0.5 * norm, 0.0, math.tau)
-                ctx.set_source_rgba(*jade, b * master)
-                ctx.fill()
-            else:
-                ctx.new_sub_path()
-                ctx.arc(icon_x, icon_y, 2.6, 0.0, math.tau)
-                ctx.set_source_rgba(*jade, master)
-                ctx.fill()
-
-            ctx.save()
-            _draw_rounded_rect(ctx, px + 19.0, py, max(1.0, pw - 23.0), ph, 4.0)
-            ctx.clip()
-            ctx.set_source_rgba(*(amber if pill.locked else fg_pearl), 0.96 * master)
-            ctx.move_to(px + 21.0, py + 17.0)
-            ctx.show_text(pill.text)
-            ctx.restore()
-
-    # 5. Top-right HUD pill on primary monitor
-    if scene.hud_visible:
-        pm = scene.primary_monitor()
-        hud_text = f"DAEHAN SOLACE · {scene.hud_mode} · ESC×2 STOP"
-        ctx.set_font_size(11.5)
-        ext = ctx.text_extents(hud_text)
-        pw = ext.width + 28.0
-        ph = 26.0
-        px = (pm.x - vx) + pm.width - pw - 16.0
-        py = (pm.y - vy) + 40.0
-        _draw_rounded_rect(ctx, px, py, pw, ph, 7.0)
-        ctx.set_source_rgba(*bg_pill, 0.92)
-        ctx.fill_preserve()
-        ctx.set_source_rgba(*gold, 0.72)
-        ctx.set_line_width(1.0)
-        ctx.stroke()
-        ctx.new_sub_path()
-        ctx.arc(px + 10.0, py + ph * 0.5, 3.0, 0.0, math.tau)
-        ctx.set_source_rgba(*jade, 1.0)
-        ctx.fill()
-        ctx.set_source_rgba(*fg_pearl, 0.96)
-        ctx.move_to(px + 19.0, py + 17.0)
-        ctx.show_text(hud_text)
-
-
-def _draw_cursor_triangle(
-    ctx: Any,
-    tip_x: float,
-    tip_y: float,
-    scale: float,
-    fill: tuple[float, float, float],
-    outline: tuple[float, float, float],
-    accent_dot: tuple[float, float, float],
-    alpha: float,
-) -> None:
-    if alpha <= 0.004:
-        return
-    s = max(0.5, min(2.5, scale))
-    ctx.new_path()
-    ctx.move_to(tip_x, tip_y)
-    ctx.line_to(tip_x, tip_y + 20.0 * s)
-    ctx.line_to(tip_x + 14.5 * s, tip_y + 14.2 * s)
-    ctx.close_path()
-    ctx.set_source_rgba(*fill, alpha)
-    ctx.fill_preserve()
-    ctx.set_source_rgba(*outline, alpha * 0.92)
-    ctx.set_line_width(1.35 * min(1.5, s))
-    ctx.stroke()
-
-    ctx.new_sub_path()
-    ctx.arc(tip_x + 4.8 * s, tip_y + 12.8 * s, 1.7 * s, 0.0, math.tau)
-    ctx.set_source_rgba(*accent_dot, alpha)
-    ctx.fill()
-
-
 def _run_gtk3_worker() -> int:
     try:
         import gi  # type: ignore[import-not-found]
 
         gi.require_version("Gtk", "3.0")
         gi.require_version("Gdk", "3.0")
-        from gi.repository import Gdk, GLib, Gtk  # type: ignore[import-not-found]
+        from gi.repository import GLib, Gtk  # type: ignore[import-not-found]
         import cairo  # type: ignore[import-not-found]
     except Exception as exc:
         raise _Gtk3InitError(f"GTK3/Cairo unavailable: {exc}") from exc
@@ -697,7 +396,7 @@ def _run_gtk3_worker() -> int:
     window.connect("size-allocate", _apply_click_through)
 
     drawing = Gtk.DrawingArea()
-    drawing.connect("draw", lambda _w, ctx: (_render_cairo_scene(ctx, scene), False)[1])
+    drawing.connect("draw", lambda _w, ctx: (render_cairo_scene(ctx, scene), False)[1])
     window.add(drawing)
     _sync_geometry()
     window.show_all()
@@ -719,7 +418,7 @@ def _run_gtk3_worker() -> int:
         drawing.queue_draw()
         if not scene.needs_tick():
             tick_source_id[0] = None
-            return False  # 0% idle CPU when inactive
+            return False
         return True
 
     def _schedule_drain() -> None:
@@ -771,9 +470,7 @@ def _run_gtk3_worker() -> int:
             return
         except queue.Full:
             if is_move:
-                # Drop/coalesce redundant high-frequency move events under backpressure
                 return
-            # Make room for control commands / EOF without blocking stdin reader
             try:
                 cmd_queue.get_nowait()
             except queue.Empty:
@@ -817,8 +514,7 @@ def _run_gtk3_worker() -> int:
         GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGTERM, _request_quit)
         GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGINT, _request_quit)
     GLib.timeout_add(1000, _check_parent)
-    reader = threading.Thread(target=_stdin_reader, name="solace-overlay-stdin", daemon=True)
-    reader.start()
+    threading.Thread(target=_stdin_reader, name="solace-overlay-stdin", daemon=True).start()
 
     gtk_ver = f"{Gtk.get_major_version()}.{Gtk.get_minor_version()}"
     _emit_json(

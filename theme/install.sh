@@ -11,6 +11,7 @@ STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/daehan-najeon"
 BACKUP_ENV="$STATE_DIR/backup.env"
 
 BG_DEST_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/backgrounds/daehan-najeon"
+BG_PROPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-background-properties"
 ICON_DEST_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/Daehan-Najeon"
 THEME_DEST_DIR="$HOME/.themes/Daehan-Najeon"
 GTK4_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/gtk-4.0"
@@ -22,18 +23,21 @@ PLYMOUTH_BACKUP_DIR="/var/backups/daehan-najeon-plymouth"
 DRY_RUN=0
 WITH_SYSTEM=0
 DING_TOP_LEFT=0
+PORTRAIT_MODE=0
 
 usage() {
   cat <<'EOF'
 Usage: install.sh [OPTIONS]
 
-Installs the DAEHAN-Najeon Obsidian Lacquer & Jade Najeon desktop theme on
+Installs the DAEHAN-Najeon Obsidian Lacquer & Celadon Najeon desktop theme on
 Ubuntu 24.04 / GNOME Shell 46 safely and idempotently.
 
 Options:
   --dry-run        Print every planned file copy, symlink, gsettings/dconf change,
                    and optional system command without modifying the system
   --user-only      Install user-space assets only (default; no sudo required)
+  --portrait       Set the active GNOME wallpaper to the 9:16 vertical portrait
+                   edition (1080x1920; both landscape & portrait XMLs are installed)
   --with-system    Opt-in system-level install for Plymouth boot & GDM3 login
                    (requires sudo; backs up original system files first)
   --ding-top-left  Also set Ubuntu Desktop Icons NG (DING) start-corner to
@@ -50,6 +54,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --user-only)
       WITH_SYSTEM=0
+      shift
+      ;;
+    --portrait)
+      PORTRAIT_MODE=1
       shift
       ;;
     --with-system)
@@ -99,7 +107,6 @@ uri_escape_path() {
     python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe="/:@-._~"))' "$raw"
     return 0
   fi
-  # Minimal pure-bash fallback escaping %, spaces, quotes, #, ?, &
   local out="$raw"
   out="${out//%/%25}"
   out="${out// /%20}"
@@ -261,10 +268,47 @@ EOF
   log_ok "Saved pre-theme gsettings snapshot: $BACKUP_ENV"
 }
 
-# ── Step 2: Wallpapers & Dark Color Scheme ───────────────────────────────────
+# ── Step 2: Landscape + Portrait Wallpapers, GNOME XML Entries & Dark Scheme ─
+write_gnome_bg_xml() {
+  local xml_path="$1"
+  local display_name="$2"
+  local img_path="$3"
+  local esc_name esc_img
+  esc_name="$(xml_escape "$display_name")"
+  esc_img="$(xml_escape "$img_path")"
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    log_plan "Write GNOME background entry $xml_path -> $img_path"
+    return 0
+  fi
+
+  mkdir -p "$BG_PROPS_DIR"
+  cat > "$xml_path" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE wallpapers SYSTEM "gnome-wp-list.dtd">
+<wallpapers>
+  <wallpaper deleted="false">
+    <name>${esc_name}</name>
+    <filename>${esc_img}</filename>
+    <filename-dark>${esc_img}</filename-dark>
+    <options>zoom</options>
+    <shade_type>solid</shade_type>
+    <pcolor>#0B0E11</pcolor>
+    <scolor>#0B0E11</scolor>
+  </wallpaper>
+</wallpapers>
+EOF
+  chmod 0644 "$xml_path"
+}
+
 install_wallpapers() {
   local wp_src_dir="$SCRIPT_DIR/wallpapers"
-  local primary_name="daehan-najeon-dark-1920x1080.png"
+  local landscape_name="daehan-najeon-dark-1920x1080.png"
+  local portrait_name="daehan-najeon-dark-portrait-1080x1920.png"
+  local primary_name="$landscape_name"
+  if [[ "$PORTRAIT_MODE" -eq 1 ]]; then
+    primary_name="$portrait_name"
+  fi
   local primary_dest="$BG_DEST_DIR/$primary_name"
   local wp_ready=0
 
@@ -273,7 +317,7 @@ install_wallpapers() {
   else
     local copied=0
     if [[ "$DRY_RUN" -eq 1 ]]; then
-      log_plan "mkdir -p $BG_DEST_DIR"
+      log_plan "mkdir -p $BG_DEST_DIR $BG_PROPS_DIR"
       local f
       for f in "$wp_src_dir"/daehan-najeon-dark-*.png; do
         [[ -f "$f" ]] || continue
@@ -281,7 +325,7 @@ install_wallpapers() {
         copied=$((copied + 1))
       done
     else
-      mkdir -p "$BG_DEST_DIR"
+      mkdir -p "$BG_DEST_DIR" "$BG_PROPS_DIR"
       local f
       for f in "$wp_src_dir"/daehan-najeon-dark-*.png; do
         [[ -f "$f" ]] || continue
@@ -289,8 +333,15 @@ install_wallpapers() {
         copied=$((copied + 1))
       done
       if (( copied > 0 )); then
-        log_ok "Installed wallpapers to $BG_DEST_DIR"
+        log_ok "Installed landscape + portrait wallpapers to $BG_DEST_DIR"
       fi
+    fi
+
+    if [[ -f "$wp_src_dir/$landscape_name" ]]; then
+      write_gnome_bg_xml "$BG_PROPS_DIR/daehan-najeon.xml" "DAEHAN-Najeon Dark (16:9)" "$BG_DEST_DIR/$landscape_name"
+    fi
+    if [[ -f "$wp_src_dir/$portrait_name" ]]; then
+      write_gnome_bg_xml "$BG_PROPS_DIR/daehan-najeon-portrait.xml" "DAEHAN-Najeon Dark Portrait (9:16)" "$BG_DEST_DIR/$portrait_name"
     fi
 
     if [[ ! -f "$wp_src_dir/$primary_name" ]]; then
@@ -465,7 +516,7 @@ install_gnome_shell_theme() {
   fi
 }
 
-# ── Step 6: Ubuntu Dock dconf Sync (N-02) ────────────────────────────────────
+# ── Step 6: Ubuntu Dock dconf Sync ───────────────────────────────────────────
 configure_ubuntu_dock() {
   if ! has_gsettings_schema "org.gnome.shell.extensions.dash-to-dock"; then
     log_info "Schema org.gnome.shell.extensions.dash-to-dock not present; skipping Ubuntu Dock sync."
@@ -473,13 +524,13 @@ configure_ubuntu_dock() {
   fi
 
   set_gsetting org.gnome.shell.extensions.dash-to-dock custom-background-color "true"
-  set_gsetting org.gnome.shell.extensions.dash-to-dock background-color "'#13181E'"
+  set_gsetting org.gnome.shell.extensions.dash-to-dock background-color "'#10151B'"
   set_gsetting org.gnome.shell.extensions.dash-to-dock transparency-mode "'FIXED'"
   set_gsetting org.gnome.shell.extensions.dash-to-dock background-opacity "0.86"
   set_gsetting org.gnome.shell.extensions.dash-to-dock custom-theme-running-dots-color "'#3EC9B0'"
   set_gsetting org.gnome.shell.extensions.dash-to-dock custom-theme-running-dots-border-color "'#C9B27C'"
   if [[ "$DRY_RUN" -eq 0 ]]; then
-    log_ok "Synced Ubuntu Dock colors with DAEHAN-Najeon lacquer palette"
+    log_ok "Synced Ubuntu Dock colors with DAEHAN-Najeon obsidian palette"
   fi
 }
 
@@ -575,7 +626,7 @@ install_system_layer() {
 }
 
 # ── Main Execution Flow ──────────────────────────────────────────────────────
-log_info "DAEHAN-Najeon installer starting (dry-run=$DRY_RUN, with-system=$WITH_SYSTEM)"
+log_info "DAEHAN-Najeon installer starting (dry-run=$DRY_RUN, portrait=$PORTRAIT_MODE, with-system=$WITH_SYSTEM)"
 
 snapshot_state
 install_wallpapers
