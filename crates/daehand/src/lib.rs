@@ -19,6 +19,7 @@ pub mod sensory_slots;
 pub mod sentinel;
 pub mod sleep_loop;
 pub mod soak;
+pub mod spec_t_gt_0;
 pub mod systemd_contract;
 
 pub use backend::{
@@ -68,7 +69,7 @@ pub use ppl_eval::{
 };
 pub use psi::{
     fg_p99_tail_inflation_ms, parse_proc_pressure, read_live_linux_psi, ElasticHugePagePolicy,
-    PsiControlDecision, PsiSample, PsiScheduler,
+    PsiControlDecision, PsiSample, PsiScheduler, CPU_PSI_SPIN_YIELD_THRESHOLD_PCT,
 };
 pub use sensory_slots::{
     derive_multi_sensory_ring_path, parse_sensory_uri, resolve_sensory_slot_name,
@@ -87,4 +88,8 @@ pub use sleep_loop::{
     ROLLBACK_SLA_MS,
 };
 pub use soak::{run_soak_test, SoakConfig, SoakReport};
+pub use spec_t_gt_0::{
+    can_use_compact_gpu_sampler_path, verify_mtp_t_gt_0_exact, CompactGpuSamplerProvider,
+    CompactGpuSamplerStats16, MtpDraftDist, COMPACT_GPU_SAMPLER_STATS_BYTES,
+};
 pub use systemd_contract::{validate_dual_daemon_oom_priority, SystemdServiceContract};

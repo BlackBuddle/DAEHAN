@@ -142,9 +142,15 @@ fn spec_width_bucket_mappings_and_fail_closed_fallback() {
     assert_eq!(SpecWidthBucket::default(), SpecWidthBucket::M1);
     assert_eq!(
         SpecWidthBucket::ALL,
-        [SpecWidthBucket::M1, SpecWidthBucket::M2, SpecWidthBucket::M4]
+        [
+            SpecWidthBucket::M1,
+            SpecWidthBucket::M2,
+            SpecWidthBucket::M4,
+            SpecWidthBucket::M8,
+            SpecWidthBucket::M12,
+        ]
     );
-    let expected_widths = [1usize, 2, 4];
+    let expected_widths = [1usize, 2, 4, 8, 12];
     for (idx, (&bucket, &width)) in SpecWidthBucket::ALL
         .iter()
         .zip(expected_widths.iter())
@@ -153,9 +159,17 @@ fn spec_width_bucket_mappings_and_fail_closed_fallback() {
         assert_eq!(bucket.as_width(), width);
         assert_eq!(bucket.as_index(), idx);
         assert_eq!(SpecWidthBucket::from_index(idx), bucket);
+        assert_eq!(SpecWidthBucket::from_width_floor(width), bucket);
     }
-    assert_eq!(SpecWidthBucket::from_index(3), SpecWidthBucket::M1);
+    assert_eq!(SpecWidthBucket::from_index(5), SpecWidthBucket::M1);
     assert_eq!(SpecWidthBucket::from_index(usize::MAX), SpecWidthBucket::M1);
+    assert_eq!(SpecWidthBucket::M12.clamp_to_max_width(4), SpecWidthBucket::M4);
+    assert_eq!(SpecWidthBucket::M8.clamp_to_max_width(12), SpecWidthBucket::M8);
+    assert_eq!(SpecWidthBucket::M4.clamp_to_max_width(0), SpecWidthBucket::M1);
+    assert_eq!(SpecWidthBucket::active_count_for_max_width(1), 1);
+    assert_eq!(SpecWidthBucket::active_count_for_max_width(4), 3);
+    assert_eq!(SpecWidthBucket::active_count_for_max_width(8), 4);
+    assert_eq!(SpecWidthBucket::active_count_for_max_width(12), 5);
 }
 
 #[test]

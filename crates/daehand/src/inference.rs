@@ -40,19 +40,20 @@ use daehan_core::{
     check_stop_sequences, chunks_to_global_vq_slots_dynamic, compute_free_vram_floor_mib_pct,
     endocrine_controller_step, eval_sleep_micro_expert_into_f32, extract_tool_calls, f32_to_q24_40,
     format_chatml_prompt_with_thinking, has_unclosed_tool_call,
-    plan_elastic_chunks_dynamic, quantize_row_symmetric_i8, round_robin_start_layer,
-    safe_utf8_slice, sample_logits_extended_f32, sample_token_f32, sample_token_top_p_f32,
+    plan_elastic_chunks_dynamic, plan_elastic_chunks_v37, quantize_row_symmetric_i8,
+    round_robin_start_layer, safe_utf8_slice, sample_logits_extended_f32, sample_token_f32,
+    sample_token_top_p_f32,
     speculation::{
-        sam_peak_prob_allows_draft, softmax_probs_top_p_f64,
-        speculative_verify_sam_point_mass_exact, DEFAULT_SAM_T_GT_0_MIN_PEAK_PROB,
+        sam_peak_prob_allows_draft, softmax_probs_top_p_f64, DEFAULT_SAM_T_GT_0_MIN_PEAK_PROB,
     },
     static_hot_experts_dynamic, wtinylfu_should_admit, BackgroundReclaimPolicy,
-    CausalOnlineRidgeGate, CausalSuffixAutomatonDrafter, ExtendedSamplingParams,
-    GlobalWTinyLfuTracker, HybridSamMtpGate, LyapunovDeficitQueues, OnlineCostRatioSpecGate,
-    PleRamCachePolicy, PromptLookupRing, ReclaimDecision, ReclaimSignals, RgbImage,
-    SessionShortlistRing, ShortlistCap, StopMatchOutcome, TokenizerCodec, CHATML_IM_END,
-    CHATML_IM_START, CHUNK_BYTES, MAX_VRAM_HEADROOM_PCT, MIN_VRAM_HEADROOM_PCT,
-    MTP_1L_SHORTLIST_16K_DRAFT_MS, THINK_CLOSE, THINK_OPEN,
+    CausalOnlineRidgeGate, CausalSuffixAutomatonDrafter, ElasticVramPlanInput,
+    ExtendedSamplingParams, GlobalWTinyLfuTracker, HybridSamMtpGate, LyapunovDeficitQueues,
+    OnlineCostRatioSpecGate, PleRamCachePolicy, PromptLookupRing, ReclaimDecision, ReclaimSignals,
+    RgbImage, SessionShortlistRing, ShortlistCap, StopMatchOutcome, ThinkingBudgetAction,
+    ThinkingBudgetScheduler, TokenizerCodec, UncertaintyTopKController, CHATML_IM_END,
+    CHATML_IM_START, CHUNK_BYTES, DEFAULT_VRAM_HEADROOM_PCT, MAX_VRAM_HEADROOM_PCT,
+    MIN_VRAM_HEADROOM_PCT, MTP_1L_SHORTLIST_16K_DRAFT_MS, THINK_CLOSE, THINK_OPEN,
 };
 use daehan_cortex_gpu::{
     open_hot_cortex_with_config, xorshift64star_step, CortexBackendKind, CortexPipelineConfig,
@@ -76,6 +77,10 @@ use crate::hippocampus::{
 use crate::ipc_ring::{IpcRing, SlotTicket};
 use crate::lm_head_lora::LmHeadLoraAdapter;
 use crate::psi::read_live_linux_psi;
+use crate::spec_t_gt_0::{
+    can_use_compact_gpu_sampler_path, verify_mtp_t_gt_0_exact, CompactGpuSamplerProvider,
+    MtpDraftDist,
+};
 
 /// Maximum per-turn final-layer `post_norm` vectors captured in the pre-allocated trace buffer
 /// (`0 B` hot-loop heap allocations during prefill + decode).
@@ -473,6 +478,7 @@ enum FinalHeadMode {
     FullLogits,
     BatchLogits,
     GreedyStats,
+    DeviceLogitsCompact,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -881,8 +887,16 @@ pub struct HeterogeneousInferenceEngine {
     turn_spec_steps_m1: u64,
     turn_spec_steps_m2: u64,
     turn_spec_steps_m4: u64,
+    turn_spec_steps_m8: u64,
+    turn_spec_steps_m12: u64,
     turn_spec_proposed_drafts: u64,
     turn_spec_accepted_drafts: u64,
+    turn_full_logits_dtoh_copies: u64,
+    turn_compact_sampler_hits: u64,
+    last_layer_cold_experts: Vec<Vec<u32>>,
+    thinking_budget: ThinkingBudgetScheduler,
+    uncertainty_top_k: UncertaintyTopKController,
+    compact_sampler_provider: Option<Box<dyn CompactGpuSamplerProvider>>,
     profiling_enabled: bool,
     turn_phase_timings: TurnPhaseTimings,
     pos: usize,
@@ -1146,9 +1160,9 @@ impl HeterogeneousInferenceEngine {
     /// Load `tokenizer.json`, `model.daehan-hot` (`DHHOT002`, streamed in `<= 16 MiB` chunks with
     /// Host-Tail `BF16` `TokenEmbed` excluded from GPU VRAM), and `model.daehan-slab` (`DHSLAB02`,
     /// single-path kernel-reclaimable file-backed `ReadOnlyFileMmap` with `0` anonymous full-file
-    /// copy) using the default Clause 8 `12.0%` free-VRAM floor.
+    /// copy) using the v3.7 default `50.0%` free-VRAM headroom (`<= 50%` active VRAM).
     pub fn load(model_dir: &Path, prefer_sim: bool, max_seq_len: usize) -> Result<Self, String> {
-        Self::load_with_headroom(model_dir, prefer_sim, max_seq_len, MIN_VRAM_HEADROOM_PCT)
+        Self::load_with_headroom(model_dir, prefer_sim, max_seq_len, DEFAULT_VRAM_HEADROOM_PCT)
     }
 
     /// Load model artifacts with a custom runtime `--vram-headroom-pct` floor (clamped `>= 12.0%`).
@@ -1645,7 +1659,7 @@ impl HeterogeneousInferenceEngine {
             token_step_idx: 0,
             sam: CausalSuffixAutomatonDrafter::new(),
             ridge_gate: CausalOnlineRidgeGate::default(),
-            online_spec_gate: OnlineCostRatioSpecGate::new(),
+            online_spec_gate: OnlineCostRatioSpecGate::with_max_batch_m(MAX_BATCH_M),
             prompt_lookup_ring: PromptLookupRing::new(),
             gpu_sampler,
             pending_extended_sampling: None,
@@ -1655,8 +1669,18 @@ impl HeterogeneousInferenceEngine {
             turn_spec_steps_m1: 0,
             turn_spec_steps_m2: 0,
             turn_spec_steps_m4: 0,
+            turn_spec_steps_m8: 0,
+            turn_spec_steps_m12: 0,
             turn_spec_proposed_drafts: 0,
             turn_spec_accepted_drafts: 0,
+            turn_full_logits_dtoh_copies: 0,
+            turn_compact_sampler_hits: 0,
+            last_layer_cold_experts: (0..num_layers)
+                .map(|_| Vec::with_capacity(MAX_ROUTER_TOP_K))
+                .collect(),
+            thinking_budget: ThinkingBudgetScheduler::default(),
+            uncertainty_top_k: UncertaintyTopKController::for_base_top_k(hdr.active_top_k as usize),
+            compact_sampler_provider: None,
             profiling_enabled: false,
             turn_phase_timings: TurnPhaseTimings::default(),
             pos: 0,
@@ -2644,10 +2668,10 @@ impl HeterogeneousInferenceEngine {
         (total_mib, free_mib, floor_mib)
     }
 
-    /// Clause 8/13 dynamic elastic VRAM monitor: query live free VRAM, run
-    /// `plan_elastic_chunks_dynamic`, and immediately release `64 MiB` chunks via `cuMemFree` /
-    /// `free_device_buffer` in `1` turn on pressure or smoothly re-expand by up to
-    /// `max_expand_per_turn` chunks on slack (`0` OOM).
+    /// Clause 8/13 & v3.7 elastic VRAM monitor: query live free VRAM, enforce `<= 50%` default
+    /// active VRAM with automatic `15%` active-floor pressure retreat under external GPU app
+    /// contention via [`plan_elastic_chunks_v37`], and immediately release `64 MiB` chunks in `1`
+    /// turn on pressure or smoothly re-expand by up to `max_expand_per_turn` chunks on slack.
     pub fn sync_elastic_vq_cache_vram(
         &mut self,
         max_expand_per_turn: usize,
@@ -2660,18 +2684,22 @@ impl HeterogeneousInferenceEngine {
             .map(|l| self.gpu.hot_experts_in_layer(l))
             .min()
             .unwrap_or(0);
-        let (target_chunks, _planned_delta) = plan_elastic_chunks_dynamic(
-            total_mib,
-            free_mib,
-            self.vram_headroom_pct,
-            cur_chunks,
+        let allocated_mib = (self.cortex.allocated_device_bytes() as f64) / (1024.0 * 1024.0);
+        let elastic_mib = (cur_chunks as f64) * 64.0;
+        let fixed_spine_mib = (allocated_mib - elastic_mib).max(0.0);
+        let v37_dec = plan_elastic_chunks_v37(&ElasticVramPlanInput {
+            vram_total_mib: total_mib,
+            vram_free_mib: free_mib,
+            fixed_spine_mib,
+            headroom_pct: self.vram_headroom_pct,
+            current_chunks: cur_chunks,
             max_expand_per_turn,
             num_layers,
             experts_per_layer,
-            static_hot,
-            self.vq_plan_bytes_per_expert,
-        );
-        let target_chunks = target_chunks.min(self.vq_max_chunks_cap);
+            static_hot_per_layer: static_hot,
+            bytes_per_expert: self.vq_plan_bytes_per_expert,
+        });
+        let target_chunks = v37_dec.next_chunks.min(self.vq_max_chunks_cap);
         if target_chunks != cur_chunks {
             self.gpu
                 .resize_vq_expert_cache_chunks(&mut *self.cortex, target_chunks)
@@ -2691,8 +2719,65 @@ impl HeterogeneousInferenceEngine {
         let (_, post_free_mib, _) = self.query_effective_free_vram_mib();
         self.last_vram_free_mib = post_free_mib;
         self.last_vram_floor_mib = floor_mib;
-        self.vram_pressure = (post_free_mib < floor_mib) || (actual_delta < 0);
+        self.vram_pressure =
+            (post_free_mib < floor_mib) || (actual_delta < 0) || v37_dec.pressure_retreat_active;
         Ok((actual_chunks, actual_delta))
+    }
+
+    /// Release lazy-loaded `27L ViT` (`VisionGpuModelRuntime`) immediately on text-only turns
+    /// (`0 B` VRAM leak) and return `Ok(true)` if VRAM was freed.
+    pub fn release_vision_if_loaded(&mut self) -> Result<bool, String> {
+        if let Some(mut vis) = self.vision.take() {
+            vis.release(&mut *self.cortex)
+                .map_err(|e| format!("VisionGpuModelRuntime::release failed: {e}"))?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Install or clear an optional compact `16 B` GPU sampler provider (eliminates the `1 MiB`
+    /// `FullLogits` DtoH copy and host masking/entropy scan on `T > 0` `M = 1` decode steps).
+    pub fn set_compact_sampler_provider(
+        &mut self,
+        provider: Option<Box<dyn CompactGpuSamplerProvider>>,
+    ) {
+        self.compact_sampler_provider = provider;
+    }
+
+    /// Number of `FullLogits`/`BatchLogits` DtoH copies executed during the most recent turn.
+    #[must_use]
+    pub const fn turn_full_logits_dtoh_copies(&self) -> u64 {
+        self.turn_full_logits_dtoh_copies
+    }
+
+    /// Number of compact `16 B` GPU sampler steps executed during the most recent turn (`0` `FullLogits` copy).
+    #[must_use]
+    pub const fn turn_compact_sampler_hits(&self) -> u64 {
+        self.turn_compact_sampler_hits
+    }
+
+    /// Access the underlying persistent [`ColdExpertWorkerPool`].
+    #[must_use]
+    pub fn cold_pool(&self) -> &Arc<ColdExpertWorkerPool> {
+        &self.cold_pool
+    }
+
+    /// Forward live CPU PSI `some` percentage (`>= 20%` yields cold-pool spin-waits).
+    pub fn set_cpu_psi_pct(&self, cpu_some_pct: f64) {
+        self.cold_pool.set_cpu_psi_pct(cpu_some_pct);
+    }
+
+    /// Inspect active Q2 [`ThinkingBudgetScheduler`] state.
+    #[must_use]
+    pub const fn thinking_budget(&self) -> &ThinkingBudgetScheduler {
+        &self.thinking_budget
+    }
+
+    /// Inspect active Q2 [`UncertaintyTopKController`] state.
+    #[must_use]
+    pub const fn uncertainty_top_k(&self) -> &UncertaintyTopKController {
+        &self.uncertainty_top_k
     }
 
     /// Download the last single-token hidden vector `[hidden_dim]` from VRAM (for `0`-ULP
@@ -2950,8 +3035,18 @@ impl HeterogeneousInferenceEngine {
         self.turn_spec_steps_m1 = 0;
         self.turn_spec_steps_m2 = 0;
         self.turn_spec_steps_m4 = 0;
+        self.turn_spec_steps_m8 = 0;
+        self.turn_spec_steps_m12 = 0;
         self.turn_spec_proposed_drafts = 0;
         self.turn_spec_accepted_drafts = 0;
+        self.turn_full_logits_dtoh_copies = 0;
+        self.turn_compact_sampler_hits = 0;
+        for row in &mut self.last_layer_cold_experts {
+            row.clear();
+        }
+        self.thinking_budget.reset(false);
+        self.uncertainty_top_k.reset();
+        self.online_spec_gate.set_max_batch_m(MAX_BATCH_M);
         self.turn_phase_timings = TurnPhaseTimings::default();
         self.last_routing_dispersion = 0.0;
         self.last_final_post_norm.fill(0.0);
@@ -3238,12 +3333,8 @@ impl HeterogeneousInferenceEngine {
 
         // Step A: Upload batched initial hidden states and M-RoPE tables onto VRAM (`0 B` alloc).
         {
-            let h_refs: [&[f32]; MAX_BATCH_M] = [
-                &self.hidden_batch[0][..h_dim],
-                &self.hidden_batch[1][..h_dim],
-                &self.hidden_batch[2][..h_dim],
-                &self.hidden_batch[3][..h_dim],
-            ];
+            let h_refs: [&[f32]; MAX_BATCH_M] =
+                core::array::from_fn(|m| &self.hidden_batch[m][..h_dim]);
             self.gpu
                 .begin_token_batch_on_device(
                     &mut *self.cortex,
@@ -3306,12 +3397,8 @@ impl HeterogeneousInferenceEngine {
                             }
                         }
                     }
-                    let ple_refs: [&[f32]; MAX_BATCH_M] = [
-                        &self.ple_emb_batch[0][..h_dim],
-                        &self.ple_emb_batch[1][..h_dim],
-                        &self.ple_emb_batch[2][..h_dim],
-                        &self.ple_emb_batch[3][..h_dim],
-                    ];
+                    let ple_refs: [&[f32]; MAX_BATCH_M] =
+                        core::array::from_fn(|m| &self.ple_emb_batch[m][..h_dim]);
                     self.gpu
                         .enqueue_ple_inject_batch_on_device(
                             &mut *self.cortex,
@@ -3467,13 +3554,8 @@ impl HeterogeneousInferenceEngine {
             let is_final_layer = l + 1 == num_layers;
             let need_post_norm_mask = cold_mask | if is_final_layer { all_tokens_mask } else { 0 };
             if need_post_norm_mask != 0 {
-                let [ref mut p0, ref mut p1, ref mut p2, ref mut p3] = self.post_norm_batch;
-                let mut pn_refs: [&mut [f32]; MAX_BATCH_M] = [
-                    &mut p0[..h_dim],
-                    &mut p1[..h_dim],
-                    &mut p2[..h_dim],
-                    &mut p3[..h_dim],
-                ];
+                let mut pn_refs: [&mut [f32]; MAX_BATCH_M] =
+                    self.post_norm_batch.each_mut().map(|v| &mut v[..h_dim]);
                 self.gpu
                     .download_layer_post_norm_batch_on_demand(
                         &mut *self.cortex,
@@ -3495,12 +3577,8 @@ impl HeterogeneousInferenceEngine {
             //    overlapping 100% concurrently with CPU ColdExpertWorkerPool below!
             let t_gpu = if prof { Some(Instant::now()) } else { None };
             {
-                let gpu_refs: [&[(u32, f32)]; MAX_BATCH_M] = [
-                    &self.gpu_experts_batch[0],
-                    &self.gpu_experts_batch[1],
-                    &self.gpu_experts_batch[2],
-                    &self.gpu_experts_batch[3],
-                ];
+                let gpu_refs: [&[(u32, f32)]; MAX_BATCH_M] =
+                    core::array::from_fn(|m| self.gpu_experts_batch[m].as_slice());
                 self.gpu
                     .enqueue_layer_gpu_experts_2d_q24_40_on_device(
                         &mut *self.cortex,
@@ -3517,6 +3595,25 @@ impl HeterogeneousInferenceEngine {
             }
             if let Some(s) = t_gpu {
                 self.turn_phase_timings.gpu_enqueue_ms += s.elapsed().as_secs_f64() * 1000.0;
+            }
+
+            // 4.5. Layer `l -> l+1` cold-expert CPU L3 prefetch overlapped with GPU execution.
+            if l + 1 < num_layers && !self.last_layer_cold_experts[l + 1].is_empty() {
+                let _ = self.cold_pool.prefetch_next_layer_cold_experts_l3(
+                    l + 1,
+                    &self.last_layer_cold_experts[l + 1],
+                    65_536,
+                );
+            }
+            if let Some(hist) = self.last_layer_cold_experts.get_mut(l) {
+                hist.clear();
+                for m in 0..m_width {
+                    for &(eid, _) in &self.cold_experts_batch[m] {
+                        if hist.len() < hist.capacity() && !hist.contains(&eid) {
+                            hist.push(eid);
+                        }
+                    }
+                }
             }
 
             // 5. Execute deduplicated union CPU cold misses in parallel into `Q24.40` (`i64`)
@@ -3538,26 +3635,13 @@ impl HeterogeneousInferenceEngine {
                         self.act_scales_batch[m] = 1.0;
                     }
                 }
-                let cold_refs: [&[(u32, f32)]; MAX_BATCH_M] = [
-                    &self.cold_experts_batch[0],
-                    &self.cold_experts_batch[1],
-                    &self.cold_experts_batch[2],
-                    &self.cold_experts_batch[3],
-                ];
-                let [ref mut q0, ref mut q1, ref mut q2, ref mut q3] = self.cold_q24_batch;
-                let mut q_refs: [&mut [i64]; MAX_BATCH_M] = [
-                    &mut q0[..h_dim],
-                    &mut q1[..h_dim],
-                    &mut q2[..h_dim],
-                    &mut q3[..h_dim],
-                ];
+                let cold_refs: [&[(u32, f32)]; MAX_BATCH_M] =
+                    core::array::from_fn(|m| self.cold_experts_batch[m].as_slice());
+                let mut q_refs: [&mut [i64]; MAX_BATCH_M] =
+                    self.cold_q24_batch.each_mut().map(|v| &mut v[..h_dim]);
                 let (simd_opt, _unique_swept, _clamps) = if self.slab_q4_quant.is_some() {
-                    let pn_f32_refs: [&[f32]; MAX_BATCH_M] = [
-                        &self.post_norm_batch[0][..h_dim],
-                        &self.post_norm_batch[1][..h_dim],
-                        &self.post_norm_batch[2][..h_dim],
-                        &self.post_norm_batch[3][..h_dim],
-                    ];
+                    let pn_f32_refs: [&[f32]; MAX_BATCH_M] =
+                        core::array::from_fn(|m| &self.post_norm_batch[m][..h_dim]);
                     self.cold_pool
                         .eval_layer_cold_experts_union_batch_q24_40_f32_into(
                             l,
@@ -3572,12 +3656,8 @@ impl HeterogeneousInferenceEngine {
                             )
                         })?
                 } else {
-                    let act_refs: [&[i8]; MAX_BATCH_M] = [
-                        &self.act_i8_batch[0][..h_dim],
-                        &self.act_i8_batch[1][..h_dim],
-                        &self.act_i8_batch[2][..h_dim],
-                        &self.act_i8_batch[3][..h_dim],
-                    ];
+                    let act_refs: [&[i8]; MAX_BATCH_M] =
+                        core::array::from_fn(|m| &self.act_i8_batch[m][..h_dim]);
                     self.cold_pool
                         .eval_layer_cold_experts_union_batch_q24_40_into(
                             l,
@@ -3650,12 +3730,8 @@ impl HeterogeneousInferenceEngine {
             //    strictly for tokens with `host_mask` bit set, then zeroes `q24_40_accum`).
             let t_commit = if prof { Some(Instant::now()) } else { None };
             {
-                let q_slices: [&[i64]; MAX_BATCH_M] = [
-                    &self.cold_q24_batch[0][..h_dim],
-                    &self.cold_q24_batch[1][..h_dim],
-                    &self.cold_q24_batch[2][..h_dim],
-                    &self.cold_q24_batch[3][..h_dim],
-                ];
+                let q_slices: [&[i64]; MAX_BATCH_M] =
+                    core::array::from_fn(|m| &self.cold_q24_batch[m][..h_dim]);
                 self.gpu
                     .enqueue_commit_layer_q24_40_on_device(
                         &mut *self.cortex,
@@ -3700,8 +3776,10 @@ impl HeterogeneousInferenceEngine {
         let mut top1_probs = [0.0f32; MAX_BATCH_M];
         let mut entropies = [0.0f32; MAX_BATCH_M];
         match head_mode {
-            FinalHeadMode::SkipLmHead => {}
+            FinalHeadMode::SkipLmHead | FinalHeadMode::DeviceLogitsCompact => {}
             FinalHeadMode::FullLogits => {
+                self.turn_full_logits_dtoh_copies =
+                    self.turn_full_logits_dtoh_copies.saturating_add(1);
                 self.gpu
                     .run_final_lm_head_on_device(&mut *self.cortex, &mut self.logits)
                     .map_err(|e| format!("run_final_lm_head_on_device failed: {e}"))?;
@@ -3710,6 +3788,8 @@ impl HeterogeneousInferenceEngine {
                 }
             }
             FinalHeadMode::BatchLogits => {
+                self.turn_full_logits_dtoh_copies =
+                    self.turn_full_logits_dtoh_copies.saturating_add(1);
                 let vocab_size = self.gpu.header().vocab_size as usize;
                 let need = m_width.saturating_mul(vocab_size);
                 if self.batch_logits.len() < need {
@@ -3784,13 +3864,8 @@ impl HeterogeneousInferenceEngine {
                 } else {
                     let vocab_size = self.gpu.header().vocab_size as usize;
                     {
-                        let [ref mut h0, ref mut h1, ref mut h2, ref mut h3] = self.hidden_batch;
-                        let mut h_refs: [&mut [f32]; MAX_BATCH_M] = [
-                            &mut h0[..h_dim],
-                            &mut h1[..h_dim],
-                            &mut h2[..h_dim],
-                            &mut h3[..h_dim],
-                        ];
+                        let mut h_refs: [&mut [f32]; MAX_BATCH_M] =
+                            self.hidden_batch.each_mut().map(|v| &mut v[..h_dim]);
                         self.gpu
                             .download_hidden_batch_on_device(
                                 &mut *self.cortex,
@@ -3864,7 +3939,8 @@ impl HeterogeneousInferenceEngine {
                 }
                 FinalHeadMode::FullLogits
                 | FinalHeadMode::BatchLogits
-                | FinalHeadMode::GreedyStats => {
+                | FinalHeadMode::GreedyStats
+                | FinalHeadMode::DeviceLogitsCompact => {
                     if has_any_empty {
                         (4 * m_width, 1)
                     } else if self.h_gpu_ema < 0.78 {
@@ -4382,10 +4458,18 @@ impl HeterogeneousInferenceEngine {
         self.prepare_for_turn_wake()?;
 
         let cold_pool_ref = Arc::clone(&self.cold_pool);
+        if let Some((cpu_psi, _mem_psi)) = read_live_linux_psi() {
+            cold_pool_ref.set_cpu_psi_pct(cpu_psi.some_avg10);
+        }
         let _spin_guard = cold_pool_ref.enter_active_turn();
         self.reset_turn_state()?;
-        // Clause 8/13: Check live free VRAM at turn start (`1`-turn elastic chunk shrink on pressure,
-        // bounded re-expansion on slack, `0` OOM).
+        self.thinking_budget.reset(opts.enable_thinking);
+        // Lazy `27L ViT` release on text-only turns (`0 B` VRAM leak, reclaims ~436 MiB).
+        if images.is_empty() {
+            let _ = self.release_vision_if_loaded()?;
+        }
+        // Clause 8/13 & v3.7: Check live free VRAM at turn start (`<= 50%` active default,
+        // `15%` active-floor pressure retreat under external GPU contention, `0` OOM).
         let _ = self.sync_elastic_vq_cache_vram(4)?;
 
         let num_layers = self.gpu.header().num_layers as usize;
@@ -4871,9 +4955,11 @@ impl HeterogeneousInferenceEngine {
                             let pos_avail = max_seq - self.pos;
                             let max_batch_here = remaining.min(pos_avail).min(MAX_BATCH_M);
 
-                            // B0: GPU PTX fused `lm_head` LoRA unlocks `HC4` `M=1..4` speculation!
+                            // B0: GPU PTX fused `lm_head` LoRA unlocks `HC4` `M=1..MAX_BATCH_M` speculation!
                             let allow_spec_here = self.speculative_enabled;
-                            let ema_bucket = self.online_spec_gate.select_bucket();
+                            let ema_bucket = self
+                                .online_spec_gate
+                                .select_bucket_capped(max_batch_here);
                             let ema_cap = ema_bucket.as_width().min(max_batch_here);
                             let (_suffix_len, mut raw_drafts) =
                                 if allow_spec_here && ema_cap >= 2 {
@@ -4989,15 +5075,33 @@ impl HeterogeneousInferenceEngine {
                                 let ent_j = out.entropies[j];
                                 let disp_j = out.mean_dispersions[j];
 
-                                let high_unc_j = top1_j < 0.15 || ent_j > 0.72 || disp_j > 0.85;
-                                let triggers_reflection = high_unc_j
+                                let step_ms = round_t0.elapsed().as_secs_f64() * 1000.0;
+                                let topk_dec = self.uncertainty_top_k.observe_step(
+                                    ent_j,
+                                    top1_j,
+                                    disp_j,
+                                    step_ms,
+                                    max_experts,
+                                );
+                                let triggers_reflection = topk_dec.escalated
                                     && self.sensory_ring.reflection_turns_used() < MAX_REFLECTION_TURNS
                                     && self.sensory_ring.try_begin_reflection_turn();
                                 final_next_top_k = if triggers_reflection {
-                                    Some((base_top_k + 1).min(max_experts))
+                                    Some(topk_dec.active_top_k.max(base_top_k).min(max_experts))
                                 } else {
                                     None
                                 };
+                                match self.tokenizer.id_to_token(y_j) {
+                                    Some(THINK_OPEN) => self.thinking_budget.enter_think(),
+                                    Some(THINK_CLOSE) => self.thinking_budget.exit_think(),
+                                    _ => {}
+                                }
+                                if matches!(
+                                    self.thinking_budget.observe_token(ent_j),
+                                    ThinkingBudgetAction::InjectThinkClose { .. }
+                                ) {
+                                    self.thinking_budget.exit_think();
+                                }
 
                                 cur_top1_prob = top1_j;
                                 self.last_routing_dispersion = disp_j;
@@ -5099,10 +5203,12 @@ impl HeterogeneousInferenceEngine {
                                 self.turn_mtp_accepted_drafts += acc_drafts as u64;
                                 self.turn_spec_proposed_drafts += prop_drafts as u64;
                                 self.turn_spec_accepted_drafts += acc_drafts as u64;
-                                if m_width == 2 {
-                                    self.turn_spec_steps_m2 += 1;
-                                } else {
-                                    self.turn_spec_steps_m4 += 1;
+                                match SpecWidthBucket::from_width_floor(m_width) {
+                                    SpecWidthBucket::M1 => self.turn_spec_steps_m1 += 1,
+                                    SpecWidthBucket::M2 => self.turn_spec_steps_m2 += 1,
+                                    SpecWidthBucket::M4 => self.turn_spec_steps_m4 += 1,
+                                    SpecWidthBucket::M8 => self.turn_spec_steps_m8 += 1,
+                                    SpecWidthBucket::M12 => self.turn_spec_steps_m12 += 1,
                                 }
                                 if let Some(mf) = mtp_feats_opt {
                                     let realized_alpha = (acc_drafts as f64) / (prop_drafts.max(1) as f64);
@@ -5120,30 +5226,22 @@ impl HeterogeneousInferenceEngine {
                                         self.advance_mtp_kv_step(draft_buf[m], m)?;
                                     }
                                 }
-                                match m_width {
-                                    1 => {
-                                        self.turn_spec_steps_m1 += 1;
-                                    }
-                                    2 => {
-                                        self.turn_spec_steps_m2 += 1;
-                                        let acc_drafts = accepted_tau.saturating_sub(1);
-                                        self.turn_spec_proposed_drafts += 1;
-                                        self.turn_spec_accepted_drafts += acc_drafts as u64;
-                                    }
-                                    _ => {
-                                        self.turn_spec_steps_m4 += 1;
-                                        let prop_drafts = m_width - 1;
-                                        let acc_drafts = accepted_tau.saturating_sub(1);
-                                        self.turn_spec_proposed_drafts += prop_drafts as u64;
-                                        self.turn_spec_accepted_drafts += acc_drafts as u64;
-                                    }
+                                let bucket_used = SpecWidthBucket::from_width_floor(m_width);
+                                match bucket_used {
+                                    SpecWidthBucket::M1 => self.turn_spec_steps_m1 += 1,
+                                    SpecWidthBucket::M2 => self.turn_spec_steps_m2 += 1,
+                                    SpecWidthBucket::M4 => self.turn_spec_steps_m4 += 1,
+                                    SpecWidthBucket::M8 => self.turn_spec_steps_m8 += 1,
+                                    SpecWidthBucket::M12 => self.turn_spec_steps_m12 += 1,
+                                }
+                                if m_width >= 2 {
+                                    let prop_drafts = m_width - 1;
+                                    let acc_drafts = accepted_tau.saturating_sub(1);
+                                    self.turn_spec_proposed_drafts += prop_drafts as u64;
+                                    self.turn_spec_accepted_drafts += acc_drafts as u64;
                                 }
                             }
-                            let obs_bucket = match m_width {
-                                1 => SpecWidthBucket::M1,
-                                2 => SpecWidthBucket::M2,
-                                _ => SpecWidthBucket::M4,
-                            };
+                            let obs_bucket = SpecWidthBucket::from_width_floor(m_width);
                             self.online_spec_gate.observe(
                                 obs_bucket,
                                 accepted_tau,
@@ -5159,8 +5257,10 @@ impl HeterogeneousInferenceEngine {
                             }
                         }
                     } else {
-                        // C3 / U2-3: Exact `T > 0` Leviathan-Chen speculative sampling with peak-prob-gated
-                        // `0-MiB` SAM + `1L MTP`, `Dual-Slot DeltaNet` rollback, and exact residual resampling!
+                        // C3 / U2-3 / v3.7: Exact `T > 0` Leviathan-Chen speculative sampling with
+                        // `1L MTP` draft chain + peak-prob-gated `0-MiB` SAM + `PromptLookup`,
+                        // `Dual-Slot DeltaNet` rollback, exact `(p-q)_+ / Z` residual resampling,
+                        // and zero-`FullLogits`-copy compact `16 B` GPU sampler path on `M = 1`!
                         let _ = self.sync_elastic_vq_cache_vram(4)?;
                         let mut decode_iter: usize = 0;
                         let mut draft_buf = [0u32; MAX_BATCH_M - 1];
@@ -5180,7 +5280,9 @@ impl HeterogeneousInferenceEngine {
                             let allow_spec_here = self.speculative_enabled
                                 && next_step_top_k.is_none()
                                 && max_batch_here >= 2;
-                            let ema_bucket = self.online_spec_gate.select_bucket();
+                            let ema_bucket = self
+                                .online_spec_gate
+                                .select_bucket_capped(max_batch_here);
                             let ema_cap = ema_bucket.as_width().min(max_batch_here);
                             let (_suffix_len, mut raw_drafts) = if allow_spec_here
                                 && ema_cap >= 2
@@ -5216,122 +5318,262 @@ impl HeterogeneousInferenceEngine {
                             let round_t0 = Instant::now();
                             let gen_before_round = generated_ids.len();
 
+                            let h_gpu = self.h_gpu_ema;
+                            let mut used_mtp = false;
+                            let mut mtp_written_count: usize = 0;
+                            let old_mtp_pos = self.mtp_pos;
+                            let mut mtp_feats_opt: Option<[f64; 5]> = None;
+
                             let selected_m = if allow_spec_here
                                 && ema_cap >= 2
-                                && avail_drafts >= 1
                                 && !self.vram_pressure
                             {
-                                (avail_drafts + 1).min(ema_cap)
+                                if avail_drafts >= 1 {
+                                    (avail_drafts + 1).min(ema_cap)
+                                } else if self.mtp_enabled && self.mtp_gpu.is_some() {
+                                    let ple_tot = self.ple_hits + self.ple_misses;
+                                    let ple_hit_rate = if ple_tot > 0 {
+                                        (self.ple_hits as f64) / (ple_tot as f64)
+                                    } else {
+                                        0.90
+                                    };
+                                    let mtp_conf = f64::from(cur_top1_prob).clamp(0.0, 1.0);
+                                    let want = (ema_cap - 1).min(max_batch_here - 1);
+                                    let got = self.run_mtp_draft_chain(
+                                        cur_tok,
+                                        last_committed_m,
+                                        want,
+                                        &mut draft_buf,
+                                    )?;
+                                    if got >= 1 {
+                                        used_mtp = true;
+                                        mtp_written_count = got;
+                                        mtp_feats_opt = Some([
+                                            1.0,
+                                            mtp_conf,
+                                            mtp_conf,
+                                            f64::from(h_gpu),
+                                            ple_hit_rate,
+                                        ]);
+                                        self.turn_mtp_draft_steps += 1;
+                                        got + 1
+                                    } else {
+                                        1
+                                    }
+                                } else {
+                                    1
+                                }
                             } else {
                                 1
                             };
                             let m_width = selected_m.clamp(1, max_batch_here);
 
                             if m_width == 1 {
-                                // Exact `M = 1` path wired to live `GpuParallelSampler::sample_from_device_logits`
-                                // (falling back cleanly to CPU only when GPU sampler is unavailable or fails).
+                                // v3.7 `T > 0` `M = 1` fast path: when compact GPU sampler stats
+                                // (`GpuSamplerStats16` adapter) are available and no CPU-only LoRA
+                                // requires host logits, skip the `1 MiB` `FullLogits` DtoH copy
+                                // and the `248K` host masking + entropy scan completely!
                                 if self.mtp_enabled && self.mtp_gpu.is_some() {
                                     self.advance_mtp_kv_step(cur_tok, last_committed_m)?;
                                 }
                                 let p = self.mrope_next_pos;
-                                let _ = self.forward_token_with_head_mode(
-                                    cur_tok,
-                                    [p, p, p],
-                                    next_step_top_k,
-                                    FinalHeadMode::FullLogits,
-                                )?;
-                                last_committed_m = 0;
-                                self.turn_spec_steps_m1 += 1;
-
-                                for idx in 0..vocab_size {
-                                    self.masked_logits[idx] = if self.valid_vocab_mask[idx] {
-                                        self.logits[idx]
-                                    } else {
-                                        f32::NEG_INFINITY
-                                    };
-                                }
-                                let (top1, norm_ent) =
-                                    logit_uncertainty_metrics(&self.masked_logits[..vocab_size]);
-                                cur_top1_prob = top1;
-                                let gpu_tok = if self.lm_head_lora.is_none()
-                                    || self.gpu.has_gpu_lm_head_lora()
-                                {
-                                    let _ = self.gpu.mask_invalid_device_logits(&mut *self.cortex);
-                                    let (l_buf, l_off) = self.gpu.device_logits_buffer();
-                                    let gparams = if let Some(ep) = ext_sampling {
-                                        GpuSamplerParams {
-                                            temperature: ep.temperature,
-                                            top_p: ep.top_p,
-                                            min_p: ep.min_p,
-                                            presence_penalty: ep.presence_penalty,
-                                            frequency_penalty: ep.frequency_penalty,
-                                            repetition_penalty: ep.repetition_penalty,
-                                            seed: rng_state,
-                                            auto_record_sampled: false,
-                                        }
-                                    } else {
-                                        GpuSamplerParams::stochastic(
-                                            temperature,
-                                            opts.top_p,
-                                            0.0,
-                                            rng_state,
-                                        )
-                                    };
-                                    rng_state = xorshift64star_step(rng_state);
-                                    self.gpu_sampler
-                                        .as_mut()
-                                        .and_then(|s| {
-                                            s.sample_from_device_logits(
-                                                &mut *self.cortex,
-                                                l_buf,
-                                                l_off,
-                                                &gparams,
-                                                0,
-                                            )
-                                            .ok()
-                                        })
-                                        .filter(|&t| {
-                                            (t as usize) < vocab_size
-                                                && self.valid_vocab_mask[t as usize]
-                                        })
+                                let cpu_only_lora =
+                                    self.lm_head_lora.is_some() && !self.gpu.has_gpu_lm_head_lora();
+                                let use_compact_stats = can_use_compact_gpu_sampler_path(
+                                    self.compact_sampler_provider.is_some(),
+                                    cpu_only_lora,
+                                );
+                                let gparams = if let Some(ep) = ext_sampling {
+                                    GpuSamplerParams {
+                                        temperature: ep.temperature,
+                                        top_p: ep.top_p,
+                                        min_p: ep.min_p,
+                                        presence_penalty: ep.presence_penalty,
+                                        frequency_penalty: ep.frequency_penalty,
+                                        repetition_penalty: ep.repetition_penalty,
+                                        seed: rng_state,
+                                        auto_record_sampled: false,
+                                    }
                                 } else {
-                                    None
-                                };
-                                let next_tok = if let Some(tok) = gpu_tok {
-                                    tok
-                                } else if has_ext_penalties {
-                                    let p = ext_sampling.expect("checked");
-                                    sample_logits_extended_f32(
-                                        &self.masked_logits[..vocab_size],
-                                        &generated_ids,
-                                        &p,
-                                        &mut rng_state,
-                                    )
-                                } else {
-                                    sample_token_top_p_f32(
-                                        &self.masked_logits[..vocab_size],
+                                    GpuSamplerParams::stochastic(
                                         temperature,
                                         opts.top_p,
-                                        &mut rng_state,
+                                        0.0,
+                                        rng_state,
                                     )
                                 };
 
-                                let high_unc = top1 < 0.15
-                                    || norm_ent > 0.72
-                                    || self.last_routing_dispersion > 0.85;
-                                next_step_top_k = if high_unc
+                                let (next_tok, top1, norm_ent) = if use_compact_stats {
+                                    let _ = self.forward_token_with_head_mode(
+                                        cur_tok,
+                                        [p, p, p],
+                                        next_step_top_k,
+                                        FinalHeadMode::DeviceLogitsCompact,
+                                    )?;
+                                    last_committed_m = 0;
+                                    self.turn_spec_steps_m1 += 1;
+                                    rng_state = xorshift64star_step(rng_state);
+
+                                    let mut provider = self
+                                        .compact_sampler_provider
+                                        .take()
+                                        .expect("checked is_some");
+                                    let compact_res = provider.sample_compact_stats16(
+                                        &mut self.gpu,
+                                        &mut *self.cortex,
+                                        self.gpu_sampler.as_mut(),
+                                        &gparams,
+                                        vocab_size,
+                                    );
+                                    self.compact_sampler_provider = Some(provider);
+
+                                    let valid_stats = compact_res
+                                        .ok()
+                                        .flatten()
+                                        .filter(|st| st.is_valid(vocab_size, &self.valid_vocab_mask));
+                                    if let Some(st) = valid_stats {
+                                        self.turn_compact_sampler_hits =
+                                            self.turn_compact_sampler_hits.saturating_add(1);
+                                        (st.sampled_id, st.top1_prob, st.entropy)
+                                    } else {
+                                        // Fail-closed fallback to full-logits download if compact provider declined.
+                                        self.turn_full_logits_dtoh_copies =
+                                            self.turn_full_logits_dtoh_copies.saturating_add(1);
+                                        self.gpu
+                                            .run_final_lm_head_on_device(
+                                                &mut *self.cortex,
+                                                &mut self.logits,
+                                            )
+                                            .map_err(|e| {
+                                                format!("run_final_lm_head_on_device fallback failed: {e}")
+                                            })?;
+                                        for idx in 0..vocab_size {
+                                            self.masked_logits[idx] = if self.valid_vocab_mask[idx]
+                                            {
+                                                self.logits[idx]
+                                            } else {
+                                                f32::NEG_INFINITY
+                                            };
+                                        }
+                                        let (t1, ent) = logit_uncertainty_metrics(
+                                            &self.masked_logits[..vocab_size],
+                                        );
+                                        let tok = if has_ext_penalties {
+                                            let ep = ext_sampling.expect("checked");
+                                            sample_logits_extended_f32(
+                                                &self.masked_logits[..vocab_size],
+                                                &generated_ids,
+                                                &ep,
+                                                &mut rng_state,
+                                            )
+                                        } else {
+                                            sample_token_top_p_f32(
+                                                &self.masked_logits[..vocab_size],
+                                                temperature,
+                                                opts.top_p,
+                                                &mut rng_state,
+                                            )
+                                        };
+                                        (tok, t1, ent)
+                                    }
+                                } else {
+                                    let _ = self.forward_token_with_head_mode(
+                                        cur_tok,
+                                        [p, p, p],
+                                        next_step_top_k,
+                                        FinalHeadMode::FullLogits,
+                                    )?;
+                                    last_committed_m = 0;
+                                    self.turn_spec_steps_m1 += 1;
+
+                                    for idx in 0..vocab_size {
+                                        self.masked_logits[idx] = if self.valid_vocab_mask[idx] {
+                                            self.logits[idx]
+                                        } else {
+                                            f32::NEG_INFINITY
+                                        };
+                                    }
+                                    let (t1, ent) =
+                                        logit_uncertainty_metrics(&self.masked_logits[..vocab_size]);
+                                    let gpu_tok = if !cpu_only_lora {
+                                        let _ = self
+                                            .gpu
+                                            .mask_invalid_device_logits(&mut *self.cortex);
+                                        let (l_buf, l_off) = self.gpu.device_logits_buffer();
+                                        rng_state = xorshift64star_step(rng_state);
+                                        self.gpu_sampler
+                                            .as_mut()
+                                            .and_then(|s| {
+                                                s.sample_from_device_logits(
+                                                    &mut *self.cortex,
+                                                    l_buf,
+                                                    l_off,
+                                                    &gparams,
+                                                    0,
+                                                )
+                                                .ok()
+                                            })
+                                            .filter(|&t| {
+                                                (t as usize) < vocab_size
+                                                    && self.valid_vocab_mask[t as usize]
+                                            })
+                                    } else {
+                                        None
+                                    };
+                                    let tok = if let Some(tok) = gpu_tok {
+                                        tok
+                                    } else if has_ext_penalties {
+                                        let ep = ext_sampling.expect("checked");
+                                        sample_logits_extended_f32(
+                                            &self.masked_logits[..vocab_size],
+                                            &generated_ids,
+                                            &ep,
+                                            &mut rng_state,
+                                        )
+                                    } else {
+                                        sample_token_top_p_f32(
+                                            &self.masked_logits[..vocab_size],
+                                            temperature,
+                                            opts.top_p,
+                                            &mut rng_state,
+                                        )
+                                    };
+                                    (tok, t1, ent)
+                                };
+
+                                cur_top1_prob = top1;
+                                let step_ms = round_t0.elapsed().as_secs_f64() * 1000.0;
+                                let topk_dec = self.uncertainty_top_k.observe_step(
+                                    norm_ent,
+                                    top1,
+                                    self.last_routing_dispersion,
+                                    step_ms,
+                                    max_experts,
+                                );
+                                let triggers_reflection = topk_dec.escalated
                                     && self.sensory_ring.reflection_turns_used() < MAX_REFLECTION_TURNS
-                                    && self.sensory_ring.try_begin_reflection_turn()
-                                {
-                                    Some((base_top_k + 1).min(max_experts))
+                                    && self.sensory_ring.try_begin_reflection_turn();
+                                next_step_top_k = if triggers_reflection {
+                                    Some(topk_dec.active_top_k.max(base_top_k).min(max_experts))
                                 } else {
                                     None
                                 };
+                                match self.tokenizer.id_to_token(next_tok) {
+                                    Some(THINK_OPEN) => self.thinking_budget.enter_think(),
+                                    Some(THINK_CLOSE) => self.thinking_budget.exit_think(),
+                                    _ => {}
+                                }
+                                if matches!(
+                                    self.thinking_budget.observe_token(norm_ent),
+                                    ThinkingBudgetAction::InjectThinkClose { .. }
+                                ) {
+                                    self.thinking_budget.exit_think();
+                                }
 
                                 self.online_spec_gate.observe(
                                     SpecWidthBucket::M1,
                                     1,
-                                    round_t0.elapsed().as_secs_f64() * 1000.0,
+                                    step_ms,
                                 );
                                 if is_stop(next_tok) {
                                     finish_by_stop = true;
@@ -5368,12 +5610,13 @@ impl HeterogeneousInferenceEngine {
                                     let _ = stream_decoder.push_token(&self.tokenizer, next_tok);
                                 }
                             } else {
-                                // Exact `T > 0` Leviathan-Chen batched `M = 2..=4` verification!
+                                // Exact `T > 0` Leviathan-Chen batched `M = 2..=MAX_BATCH_M` verification
+                                // covering `1L MTP` draft chains + `SAM` + `PromptLookup`!
                                 let _ = self
                                     .cortex
                                     .wake_p0_if_needed()
                                     .map_err(|e| format!("wake_p0_if_needed failed: {e}"))?;
-                                if self.mtp_enabled && self.mtp_gpu.is_some() {
+                                if !used_mtp && self.mtp_enabled && self.mtp_gpu.is_some() {
                                     self.advance_mtp_kv_step(cur_tok, last_committed_m)?;
                                 }
                                 self.gpu
@@ -5421,13 +5664,17 @@ impl HeterogeneousInferenceEngine {
                                 }
                                 let prob_slices: Vec<&[f64]> =
                                     target_probs.iter().map(Vec::as_slice).collect();
-                                let spec_out = speculative_verify_sam_point_mass_exact(
-                                    &draft_buf[..m_width - 1],
+                                let mtp_draft_dists: Vec<MtpDraftDist> = draft_buf[..m_width - 1]
+                                    .iter()
+                                    .map(|&token_id| MtpDraftDist::PointMass { token_id })
+                                    .collect();
+                                let spec_out = verify_mtp_t_gt_0_exact(
+                                    &mtp_draft_dists,
                                     &prob_slices[..m_width],
                                     temperature,
                                     &mut rng_state,
                                 )
-                                .map_err(|e| format!("speculative_verify_sam_point_mass_exact failed: {e}"))?;
+                                .map_err(|e| format!("verify_mtp_t_gt_0_exact failed: {e}"))?;
 
                                 let mut accepted_tau: usize = 0;
                                 let mut hit_stop = false;
@@ -5438,15 +5685,33 @@ impl HeterogeneousInferenceEngine {
                                     let disp_j = out.mean_dispersions[j];
                                     cur_top1_prob = top1_j;
                                     self.last_routing_dispersion = disp_j;
-                                    let high_unc_j = top1_j < 0.15 || ent_j > 0.72 || disp_j > 0.85;
-                                    let triggers_reflection = high_unc_j
+                                    let step_ms = round_t0.elapsed().as_secs_f64() * 1000.0;
+                                    let topk_dec = self.uncertainty_top_k.observe_step(
+                                        ent_j,
+                                        top1_j,
+                                        disp_j,
+                                        step_ms,
+                                        max_experts,
+                                    );
+                                    let triggers_reflection = topk_dec.escalated
                                         && self.sensory_ring.reflection_turns_used() < MAX_REFLECTION_TURNS
                                         && self.sensory_ring.try_begin_reflection_turn();
                                     final_next_top_k = if triggers_reflection {
-                                        Some((base_top_k + 1).min(max_experts))
+                                        Some(topk_dec.active_top_k.max(base_top_k).min(max_experts))
                                     } else {
                                         None
                                     };
+                                    match self.tokenizer.id_to_token(y_j) {
+                                        Some(THINK_OPEN) => self.thinking_budget.enter_think(),
+                                        Some(THINK_CLOSE) => self.thinking_budget.exit_think(),
+                                        _ => {}
+                                    }
+                                    if matches!(
+                                        self.thinking_budget.observe_token(ent_j),
+                                        ThinkingBudgetAction::InjectThinkClose { .. }
+                                    ) {
+                                        self.thinking_budget.exit_think();
+                                    }
 
                                     accepted_tau = j + 1;
                                     if is_stop(y_j) {
@@ -5506,25 +5771,61 @@ impl HeterogeneousInferenceEngine {
                                     self.mrope_next_pos.saturating_add(accepted_tau as u32);
                                 next_step_top_k = final_next_top_k;
 
-                                if self.mtp_enabled && self.mtp_gpu.is_some() {
+                                let prop_drafts = m_width - 1;
+                                let acc_drafts = accepted_tau.saturating_sub(1);
+                                if used_mtp {
+                                    let written_end = old_mtp_pos.saturating_add(mtp_written_count);
+                                    let target_mtp_pos = old_mtp_pos.saturating_add(accepted_tau);
+                                    if written_end > target_mtp_pos {
+                                        if let Some(mtp_gpu) = self.mtp_gpu.as_mut() {
+                                            mtp_gpu
+                                                .truncate_to_pos(
+                                                    &mut *self.cortex,
+                                                    target_mtp_pos,
+                                                    written_end,
+                                                )
+                                                .map_err(|e| {
+                                                    format!(
+                                                        "MTP T>0 reject truncate_to_pos({target_mtp_pos}, {written_end}) failed: {e}"
+                                                    )
+                                                })?;
+                                        }
+                                        self.mtp_pos = target_mtp_pos;
+                                    } else if written_end < target_mtp_pos {
+                                        self.mtp_pos = written_end;
+                                        let tail_idx = mtp_written_count.saturating_sub(1);
+                                        self.advance_mtp_kv_step(draft_buf[tail_idx], tail_idx)?;
+                                    } else {
+                                        self.mtp_pos = target_mtp_pos;
+                                    }
+                                    self.turn_mtp_proposed_drafts += prop_drafts as u64;
+                                    self.turn_mtp_accepted_drafts += acc_drafts as u64;
+                                    if let Some(mf) = mtp_feats_opt {
+                                        let realized_alpha =
+                                            (acc_drafts as f64) / (prop_drafts.max(1) as f64);
+                                        self.hybrid_gate.mtp_rls.update(
+                                            mf,
+                                            realized_alpha,
+                                            prop_drafts,
+                                            acc_drafts,
+                                            false,
+                                        );
+                                    }
+                                } else if self.mtp_enabled && self.mtp_gpu.is_some() {
                                     for m in 0..accepted_tau.saturating_sub(1) {
                                         self.advance_mtp_kv_step(draft_buf[m], m)?;
                                     }
                                 }
-                                let prop_drafts = m_width - 1;
-                                let acc_drafts = accepted_tau.saturating_sub(1);
                                 self.turn_spec_proposed_drafts += prop_drafts as u64;
                                 self.turn_spec_accepted_drafts += acc_drafts as u64;
-                                if m_width == 2 {
-                                    self.turn_spec_steps_m2 += 1;
-                                } else {
-                                    self.turn_spec_steps_m4 += 1;
+                                let obs_bucket = SpecWidthBucket::from_width_floor(m_width);
+                                match obs_bucket {
+                                    SpecWidthBucket::M1 => self.turn_spec_steps_m1 += 1,
+                                    SpecWidthBucket::M2 => self.turn_spec_steps_m2 += 1,
+                                    SpecWidthBucket::M4 => self.turn_spec_steps_m4 += 1,
+                                    SpecWidthBucket::M8 => self.turn_spec_steps_m8 += 1,
+                                    SpecWidthBucket::M12 => self.turn_spec_steps_m12 += 1,
                                 }
-                                let obs_bucket = if m_width == 2 {
-                                    SpecWidthBucket::M2
-                                } else {
-                                    SpecWidthBucket::M4
-                                };
                                 self.online_spec_gate.observe(
                                     obs_bucket,
                                     accepted_tau,
@@ -5668,7 +5969,7 @@ impl HeterogeneousInferenceEngine {
             gpu_hit_pct,
             sol_pct: sol_rep.effective_sol_pct,
             cached_prompt_tokens: prefix_cache_hit_tokens.min(u32::MAX as usize) as u32,
-            reasoning_tokens: 0,
+            reasoning_tokens: self.thinking_budget.think_tokens_used().min(u32::MAX as usize) as u32,
         };
 
         Ok(InferenceTurnReport {

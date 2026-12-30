@@ -94,6 +94,9 @@ impl ElasticHugePagePolicy {
     }
 }
 
+/// CPU PSI `some` percentage threshold (`>= 20.0%`) that yields cold-pool spin-waits.
+pub const CPU_PSI_SPIN_YIELD_THRESHOLD_PCT: f64 = 20.0;
+
 /// Single control decision produced by the `PSI` closed-loop scheduler (`<= 50 ms` SLO).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PsiControlDecision {
@@ -106,6 +109,7 @@ pub struct PsiControlDecision {
     pub cooldown_active: bool,
     pub target_pool_mb: u32,
     pub estimated_settle_ms: f64,
+    pub yield_cold_pool_spin: bool,
 }
 
 /// Closed-loop `PSI` foreground scheduler (`T_sample = 10 ms + step 10 ms + T_park 5 ms = 25 ms <= 50 ms`)
@@ -259,6 +263,8 @@ impl PsiScheduler {
 
         // Settling budget: T_sample (tick_ms) + 1 discrete halving step (tick_ms) + T_park (5 ms).
         let estimated_settle_ms = (self.tick_ms * 2 + self.park_ms) as f64;
+        let yield_cold_pool_spin =
+            !cpu_some_pct.is_finite() || cpu_p >= CPU_PSI_SPIN_YIELD_THRESHOLD_PCT;
 
         PsiControlDecision {
             cpu_some_pct: cpu_p,
@@ -270,6 +276,7 @@ impl PsiScheduler {
             cooldown_active,
             target_pool_mb,
             estimated_settle_ms,
+            yield_cold_pool_spin,
         }
     }
 }

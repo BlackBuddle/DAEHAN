@@ -22,6 +22,61 @@ use crate::simd_avx512::{vq165_dot_packed_avx512, vq165_gemv_avx512};
 /// Required SIMD alignment (bytes) enforced by the checked AVX2 fast path.
 pub const AVX2_SLICE_ALIGN_BYTES: usize = 32;
 
+/// Safely prefetch `bytes` into CPU L3 cache (`_MM_HINT_T2`) at 64-byte cacheline stride.
+///
+/// Guarded by `#[cfg(target_arch = "x86_64")]` with a deterministic no-op fallback on other
+/// architectures. Safe on empty, unaligned, or arbitrary-length slices (`0 B` heap alloc).
+#[inline]
+pub fn prefetch_slice_l3(bytes: &[u8]) {
+    prefetch_slice_impl(bytes, false);
+}
+
+/// Safely prefetch `bytes` into CPU L2 cache (`_MM_HINT_T1`) at 64-byte cacheline stride.
+///
+/// Guarded by `#[cfg(target_arch = "x86_64")]` with a deterministic no-op fallback on other
+/// architectures. Safe on empty, unaligned, or arbitrary-length slices (`0 B` heap alloc).
+#[inline]
+pub fn prefetch_slice_l2(bytes: &[u8]) {
+    prefetch_slice_impl(bytes, true);
+}
+
+#[inline]
+fn prefetch_slice_impl(bytes: &[u8], l2_hint: bool) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T1, _MM_HINT_T2};
+        let len = bytes.len();
+        if len == 0 {
+            return;
+        }
+        let ptr = bytes.as_ptr();
+        let mut off = 0usize;
+        if l2_hint {
+            while off < len {
+                // SAFETY: `off < len`, so `ptr.add(off)` is within the valid byte slice;
+                // `_mm_prefetch` is a non-faulting architectural hint.
+                unsafe {
+                    _mm_prefetch(ptr.add(off).cast::<i8>(), _MM_HINT_T1);
+                }
+                off = off.saturating_add(64);
+            }
+        } else {
+            while off < len {
+                // SAFETY: `off < len`, so `ptr.add(off)` is within the valid byte slice;
+                // `_mm_prefetch` is a non-faulting architectural hint.
+                unsafe {
+                    _mm_prefetch(ptr.add(off).cast::<i8>(), _MM_HINT_T2);
+                }
+                off = off.saturating_add(64);
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (bytes, l2_hint);
+    }
+}
+
 /// Checked number of tiled packed bytes required for a `(rows, cols)` ternary matrix
 /// (`32`-row blocks x `ceil(cols / 4)` column groups x `32` bytes), returning `None` on overflow.
 #[must_use]
