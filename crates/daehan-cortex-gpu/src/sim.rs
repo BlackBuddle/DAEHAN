@@ -52,12 +52,6 @@ use crate::hot_kernels::gpu_sampler_ptx::{
     STAGE_OFF_BLK_SUM_E, STAGE_OFF_BLK_SUM_EX, STAGE_OFF_COARSE_HIST, STAGE_OFF_FINE_HIST,
     STAGE_OFF_SCALARS,
 };
-use crate::hot_kernels::hc4_fused::{
-    hc4_grouped_rmsnorm_quant_i8_reference_f32, hc4_mix_down_silu_i8_reference_f32,
-    hc4_mix_up_gate_reduce_i8_reference_f32, Hc4MixUpShape, Hc4NormQuantShape,
-    HC4_GROUPED_RMSNORM_QUANT_I8_F32_ENTRY_SYMBOL,
-    HC4_MIX_DOWN_SILU_I8_F32_ENTRY_SYMBOL, HC4_MIX_UP_GATE_REDUCE_I8_F32_ENTRY_SYMBOL,
-};
 use crate::hot_kernels::q4_grouped_dedup::{
     Q4_GROUPED_DOWN_Q24_40_ADD_ENTRY_SYMBOL, Q4_GROUPED_GATE_UP_SWIGLU_F32_ENTRY_SYMBOL,
 };
@@ -778,16 +772,7 @@ impl SimHotCortex {
             )?;
             f32::from_le_bytes([sb[0], sb[1], sb[2], sb[3]])
         };
-        // Recognize Cycle-1 Split-K (`grid == rows && ntid >= 128`) and 2-rows-per-warp
-        // (`grid * warps_per_block < rows`) modes so SimHotCortex matches GPU PTX row coverage.
-        let warps_per_block = (spec.block_dim[0] as usize) / 32;
-        let launched_warps = (spec.grid_dim[0] as usize).saturating_mul(warps_per_block);
-        let mut sim_spec = spec.clone();
-        if launched_warps < rows {
-            let needed_blocks = rows.div_ceil(warps_per_block.max(1));
-            sim_spec.grid_dim[0] = needed_blocks as u32;
-        }
-        self.execute_sim_dp4a_gemv_inner(&sim_spec, args, rows, cols, act_scale)
+        self.execute_sim_dp4a_gemv_inner(spec, args, rows, cols, act_scale)
     }
 
     /// Execute bit-exact integer inner-product parity for built-in [`VQ165_GEMV_DSCALE_ENTRY_SYMBOL`]
@@ -5013,113 +4998,6 @@ impl SimHotCortex {
         Ok(())
     }
 
-    fn execute_sim_hc4_grouped_rmsnorm_quant_i8_f32(&mut self, args: &[KernelArg]) -> Result<(), CortexError> {
-        let m_w = match args[5] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
-        let hc_c = match args[6] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
-        let h_dim = match args[7] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
-        let eps = match args[8] { KernelArg::F32(v) => v, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
-        let zc = match args[9] { KernelArg::U32(v) => v != 0, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
-        let out_i8_stride = match args[10] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
-        let hc_flat = hc_c * h_dim;
-        let tot = m_w * hc_flat;
-        let i8_bytes = (m_w - 1) * out_i8_stride + hc_flat;
-        Self::read_f32_arg_into_parts(&self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[0], tot, &mut self.scratch.buf_a)?;
-        Self::read_f32_arg_into_parts(&self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[1], hc_flat, &mut self.scratch.buf_b)?;
-        self.scratch.buf_out.resize(tot, 0.0);
-        self.scratch.buf_bytes.resize(i8_bytes, 0);
-        self.scratch.buf_c.resize(m_w, 0.0);
-        hc4_grouped_rmsnorm_quant_i8_reference_f32(
-            &self.scratch.buf_a[..tot],
-            &self.scratch.buf_b[..hc_flat],
-            &mut self.scratch.buf_out[..tot],
-            &mut self.scratch.buf_bytes[..i8_bytes],
-            &mut self.scratch.buf_c[..m_w],
-            Hc4NormQuantShape {
-                m_width: m_w,
-                hc_count: hc_c,
-                h_dim,
-                eps,
-                zero_centered: zc,
-                out_i8_stride,
-            },
-        )
-        .map_err(|_| CortexError::InvalidKernelLaunchConfig)?;
-        Self::write_f32_arg_parts(&self.config, &mut self.pinned_dtoh, &mut self.device_buffers, args[2], &self.scratch.buf_out[..tot])?;
-        let i8_dst = Self::resolve_write_slice_parts(&self.config, &mut self.pinned_dtoh, &mut self.device_buffers, args[3], i8_bytes)?;
-        i8_dst.copy_from_slice(&self.scratch.buf_bytes[..i8_bytes]);
-        Self::write_f32_arg_parts(&self.config, &mut self.pinned_dtoh, &mut self.device_buffers, args[4], &self.scratch.buf_c[..m_w])?;
-        Ok(())
-    }
-
-    fn execute_sim_hc4_mix_down_silu_i8_f32(&mut self, args: &[KernelArg]) -> Result<(), CortexError> {
-        let rows = match args[4] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
-        let cols = match args[5] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
-        let silu_scale = match args[7] { KernelArg::F32(v) => v, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
-        let act_scale = {
-            let sb = Self::resolve_read_slice_parts(&self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[6], 4)?;
-            f32::from_le_bytes([sb[0], sb[1], sb[2], sb[3]])
-        };
-        Self::read_f32_arg_into_parts(&self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[1], rows, &mut self.scratch.buf_a)?;
-        self.scratch.buf_out.resize(rows, 0.0);
-        {
-            let w_slice = Self::resolve_read_slice_parts(&self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[0], rows * cols)?;
-            let x_slice = Self::resolve_read_slice_parts(&self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[2], cols)?;
-            hc4_mix_down_silu_i8_reference_f32(
-                w_slice,
-                &self.scratch.buf_a[..rows],
-                x_slice,
-                act_scale,
-                silu_scale,
-                rows,
-                cols,
-                &mut self.scratch.buf_out[..rows],
-            )
-            .map_err(|_| CortexError::InvalidKernelLaunchConfig)?;
-        }
-        Self::write_f32_arg_parts(&self.config, &mut self.pinned_dtoh, &mut self.device_buffers, args[3], &self.scratch.buf_out[..rows])
-    }
-
-    fn execute_sim_hc4_mix_up_gate_reduce_i8_f32(&mut self, args: &[KernelArg]) -> Result<(), CortexError> {
-        let hc_c = match args[7] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
-        let h_dim = match args[8] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
-        let lowrank = match args[9] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
-        let zero_flag = match args[10] { KernelArg::U32(v) => v != 0, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
-        let rows = hc_c * h_dim;
-        let act_scale = {
-            let sb = Self::resolve_read_slice_parts(&self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[3], 4)?;
-            f32::from_le_bytes([sb[0], sb[1], sb[2], sb[3]])
-        };
-        Self::read_f32_arg_into_parts(&self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[1], rows, &mut self.scratch.buf_a)?;
-        Self::read_f32_arg_into_parts(&self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[4], rows, &mut self.scratch.buf_b)?;
-        self.scratch.buf_out.resize(h_dim, 0.0);
-        {
-            let w_slice = Self::resolve_read_slice_parts(&self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[0], rows * lowrank)?;
-            let x_slice = Self::resolve_read_slice_parts(&self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[2], lowrank)?;
-            hc4_mix_up_gate_reduce_i8_reference_f32(
-                w_slice,
-                &self.scratch.buf_a[..rows],
-                x_slice,
-                act_scale,
-                &self.scratch.buf_b[..rows],
-                &mut self.scratch.buf_out[..h_dim],
-                None,
-                Hc4MixUpShape {
-                    hc_count: hc_c,
-                    h_dim,
-                    lowrank_cols: lowrank,
-                },
-            )
-            .map_err(|_| CortexError::InvalidKernelLaunchConfig)?;
-        }
-        Self::write_f32_arg_parts(&self.config, &mut self.pinned_dtoh, &mut self.device_buffers, args[5], &self.scratch.buf_out[..h_dim])?;
-        if zero_flag {
-            self.scratch.buf_c.resize(h_dim, 0.0);
-            self.scratch.buf_c[..h_dim].fill(0.0);
-            Self::write_f32_arg_parts(&self.config, &mut self.pinned_dtoh, &mut self.device_buffers, args[6], &self.scratch.buf_c[..h_dim])?;
-        }
-        Ok(())
-    }
-
     fn execute_sim_fused_hc4_pre_mix_q8_1_f32(&mut self, args: &[KernelArg]) -> Result<(), CortexError> {
         let m_w = match args[4] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
         let hc_c = match args[5] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
@@ -5896,9 +5774,6 @@ impl HotCortexPort for SimHotCortex {
             GpuSampleP3FineHistF32,
             GpuSampleP4KeptF32,
             GpuSampleP5PickF32,
-            Hc4GroupedRmsNormQuantI8F32,
-            Hc4MixDownSiluI8F32,
-            Hc4MixUpGateReduceI8F32,
             Generic,
         }
 
@@ -6001,13 +5876,6 @@ impl HotCortexPort for SimHotCortex {
                 GPU_SAMPLE_P3_FINE_HIST_F32_ENTRY_SYMBOL => SimBuiltinOp::GpuSampleP3FineHistF32,
                 GPU_SAMPLE_P4_KEPT_F32_ENTRY_SYMBOL => SimBuiltinOp::GpuSampleP4KeptF32,
                 GPU_SAMPLE_P5_PICK_F32_ENTRY_SYMBOL => SimBuiltinOp::GpuSampleP5PickF32,
-                HC4_GROUPED_RMSNORM_QUANT_I8_F32_ENTRY_SYMBOL => {
-                    SimBuiltinOp::Hc4GroupedRmsNormQuantI8F32
-                }
-                HC4_MIX_DOWN_SILU_I8_F32_ENTRY_SYMBOL => SimBuiltinOp::Hc4MixDownSiluI8F32,
-                HC4_MIX_UP_GATE_REDUCE_I8_F32_ENTRY_SYMBOL => {
-                    SimBuiltinOp::Hc4MixUpGateReduceI8F32
-                }
                 _ => SimBuiltinOp::Generic,
             }
         };
@@ -6178,13 +6046,6 @@ impl HotCortexPort for SimHotCortex {
             }
             SimBuiltinOp::GpuSampleP4KeptF32 => self.execute_sim_gpu_sample_p4_kept_f32(args)?,
             SimBuiltinOp::GpuSampleP5PickF32 => self.execute_sim_gpu_sample_p5_pick_f32(args)?,
-            SimBuiltinOp::Hc4GroupedRmsNormQuantI8F32 => {
-                self.execute_sim_hc4_grouped_rmsnorm_quant_i8_f32(args)?
-            }
-            SimBuiltinOp::Hc4MixDownSiluI8F32 => self.execute_sim_hc4_mix_down_silu_i8_f32(args)?,
-            SimBuiltinOp::Hc4MixUpGateReduceI8F32 => {
-                self.execute_sim_hc4_mix_up_gate_reduce_i8_f32(args)?
-            }
             SimBuiltinOp::Generic => {
                 let act_bytes = self.config.layer_activation_bytes;
                 let start = spec.target_layer_idx * act_bytes;

@@ -54,10 +54,6 @@ use super::fused_epilogue::{
     launch_fused_hc4_pre_mix_q8_1_f32, launch_fused_residual_rmsnorm_q8_1_f32,
     launch_fused_swiglu_q8_1_f32,
 };
-use super::hc4_fused::{
-    BUILTIN_HC4_GROUPED_RMSNORM_QUANT_I8_F32_MODULE_ID,
-    BUILTIN_HC4_MIX_DOWN_SILU_I8_F32_MODULE_ID, BUILTIN_HC4_MIX_UP_GATE_REDUCE_I8_F32_MODULE_ID,
-};
 use super::q4_grouped_dedup::{
     launch_q4_grouped_down_q24_40_add, launch_q4_grouped_gate_up_swiglu_f32, Q4GroupedDedupStats,
 };
@@ -5608,32 +5604,27 @@ impl HotGpuModelRuntime {
 
             let hc_fused_q8 = if let Some(hc) = mlp_hc {
                 let fuse_q8 = need_post_norm_q8_1 && h_dim >= 256 && h_dim % 256 == 0;
-                let zeroed_inside = self.enqueue_hc4_pre_mix_batch_with_q8_1(
+                self.enqueue_hc4_pre_mix_batch_with_q8_1(
                     cortex,
                     hc,
                     m_width,
-                    (
-                        self.scratch.post_norm_batch,
-                        if fuse_q8 {
-                            Some((
-                                self.scratch.q8_1_post_norm,
-                                self.scratch.q8_1_post_norm_stride,
-                            ))
-                        } else {
-                            None
-                        },
-                        true,
-                        target_layer,
-                    ),
+                    self.scratch.post_norm_batch,
+                    if fuse_q8 {
+                        Some((
+                            self.scratch.q8_1_post_norm,
+                            self.scratch.q8_1_post_norm_stride,
+                        ))
+                    } else {
+                        None
+                    },
+                    target_layer,
                 )?;
-                if !zeroed_inside {
-                    self.launch_zero_f32(
-                        cortex,
-                        self.scratch.hidden,
-                        (m_width * h_dim) as u32,
-                        target_layer,
-                    )?;
-                }
+                self.launch_zero_f32(
+                    cortex,
+                    self.scratch.hidden,
+                    (m_width * h_dim) as u32,
+                    target_layer,
+                )?;
                 fuse_q8
             } else {
                 let pn = post_attn_norm.ok_or_else(|| hot_err("missing LayerPostAttnNorm"))?;
@@ -6122,123 +6113,37 @@ impl HotGpuModelRuntime {
                     let gate_base = self.scratch.fused_act_f32;
                     let up_base = self.scratch.fused_act_f32 + MAX_BATCH_M * i_dim * 4;
                     let act_base = self.scratch.fused_act_f32 + (2 * MAX_BATCH_M) * i_dim * 4;
-                    let fused_i8_shared_gu = shared.gate.dtype == HotTensorDtypeV3::I8RowScale
-                        && shared.up.dtype == HotTensorDtypeV3::I8RowScale
-                        && shared.down.dtype == HotTensorDtypeV3::I8RowScale;
-                    if fused_i8_shared_gu {
-                        // Fuse shared `gate + up + SwiGLU` into 1 2D 128-bit `I8` launch (`-80` launches/token).
-                        let gu_w_bytes = i_dim * h_dim;
-                        let i_s_bytes = i_dim * 4;
-                        self.ptr_stage_scratch.clear();
-                        for m in 0..m_width {
-                            self.ptr_stage_scratch.push((
-                                self.weights_buf,
-                                shared.gate.data_offset,
-                                gu_w_bytes,
-                            ));
-                            self.ptr_stage_scratch.push((
-                                self.weights_buf,
-                                shared.gate.scale_offset,
-                                i_s_bytes,
-                            ));
-                            self.ptr_stage_scratch.push((
-                                self.weights_buf,
-                                shared.up.data_offset,
-                                gu_w_bytes,
-                            ));
-                            self.ptr_stage_scratch.push((
-                                self.weights_buf,
-                                shared.up.scale_offset,
-                                i_s_bytes,
-                            ));
-                            self.ptr_stage_scratch.push((
-                                self.scratch_buf,
-                                self.scratch.post_norm_i8 + m * self.scratch.post_norm_i8_stride,
-                                h_dim,
-                            ));
-                            self.ptr_stage_scratch.push((
-                                self.scratch_buf,
-                                self.scratch.post_norm_scale + m * 4,
-                                4,
-                            ));
-                        }
-                        cortex.stage_typed_ptr_table_async(
-                            self.scratch_buf,
-                            self.scratch.i8_gate_up_ptr_table,
-                            &self.ptr_stage_scratch,
-                            0,
-                        )?;
-                        let warps_per_block = if i_dim <= 512 { 4u32 } else { 8u32 };
-                        let gu_spec = KernelLaunchSpec::single_layer_2d(
-                            BUILTIN_I8_2D_GATE_UP_SWIGLU_F32_MODULE_ID,
-                            (i_dim as u32).max(1).div_ceil(warps_per_block),
-                            m_width as u32,
-                            warps_per_block * 32,
-                            target_layer,
-                        );
-                        cortex.launch_kernel_with_args(
-                            &gu_spec,
-                            &[
-                                KernelArg::DeviceBuffer {
-                                    buffer_id: self.scratch_buf,
-                                    byte_offset: self.scratch.i8_gate_up_ptr_table,
-                                },
-                                KernelArg::DeviceBuffer {
-                                    buffer_id: self.scratch_buf,
-                                    byte_offset: act_base,
-                                },
-                                KernelArg::U32(i_dim as u32),
-                                KernelArg::U32(h_dim as u32),
-                                KernelArg::U32(m_width as u32),
-                                KernelArg::U32(i_dim as u32),
-                            ],
-                        )?;
-                        self.launch_batch_quantize_row_i8(
-                            cortex,
-                            act_base,
-                            self.scratch.fused_act_i8,
-                            self.scratch.fused_act_scale,
-                            i_dim as u32,
-                            m_width as u32,
-                            i_dim as u32,
-                            self.scratch.fused_act_i8_stride as u32,
-                            target_layer,
-                        )?;
-                    } else {
-                        self.launch_linear_batch_m4_with_q8_1(
-                            cortex,
-                            shared.gate,
-                            self.scratch.post_norm_batch,
-                            h_dim,
-                            self.scratch.post_norm_i8,
-                            self.scratch.post_norm_i8_stride,
-                            self.scratch.post_norm_scale,
-                            pn_q8_1,
-                            self.scratch_buf,
-                            gate_base,
-                            i_dim,
-                            m_width,
-                            target_layer,
-                        )?;
-                        self.launch_linear_batch_m4_with_q8_1(
-                            cortex,
-                            shared.up,
-                            self.scratch.post_norm_batch,
-                            h_dim,
-                            self.scratch.post_norm_i8,
-                            self.scratch.post_norm_i8_stride,
-                            self.scratch.post_norm_scale,
-                            pn_q8_1,
-                            self.scratch_buf,
-                            up_base,
-                            i_dim,
-                            m_width,
-                            target_layer,
-                        )?;
-                    }
-                    let down_q8_1 = if fused_i8_shared_gu {
-                        None
-                    } else if shared.down.q4_quant_kind().is_some()
+                    self.launch_linear_batch_m4_with_q8_1(
+                        cortex,
+                        shared.gate,
+                        self.scratch.post_norm_batch,
+                        h_dim,
+                        self.scratch.post_norm_i8,
+                        self.scratch.post_norm_i8_stride,
+                        self.scratch.post_norm_scale,
+                        pn_q8_1,
+                        self.scratch_buf,
+                        gate_base,
+                        i_dim,
+                        m_width,
+                        target_layer,
+                    )?;
+                    self.launch_linear_batch_m4_with_q8_1(
+                        cortex,
+                        shared.up,
+                        self.scratch.post_norm_batch,
+                        h_dim,
+                        self.scratch.post_norm_i8,
+                        self.scratch.post_norm_i8_stride,
+                        self.scratch.post_norm_scale,
+                        pn_q8_1,
+                        self.scratch_buf,
+                        up_base,
+                        i_dim,
+                        m_width,
+                        target_layer,
+                    )?;
+                    let down_q8_1 = if shared.down.q4_quant_kind().is_some()
                         && i_dim >= 256
                         && i_dim % 256 == 0
                     {
@@ -7185,13 +7090,14 @@ impl HotGpuModelRuntime {
         out_x_offset: usize,
         target_layer: usize,
     ) -> Result<(), CortexError> {
-        let _ = self.enqueue_hc4_pre_mix_batch_with_q8_1(
+        self.enqueue_hc4_pre_mix_batch_with_q8_1(
             cortex,
             hc,
             m_width,
-            (out_x_offset, None, false, target_layer),
-        )?;
-        Ok(())
+            out_x_offset,
+            None,
+            target_layer,
+        )
     }
 
     fn enqueue_hc4_pre_mix_batch_with_q8_1(
@@ -7199,15 +7105,45 @@ impl HotGpuModelRuntime {
         cortex: &mut dyn HotCortexPort,
         hc: HcBlockTensors,
         m_width: usize,
-        opts: (usize, Option<(usize, usize)>, bool, usize),
-    ) -> Result<bool, CortexError> {
-        let (out_x_offset, fused_q8_1_out, zero_hidden_after, target_layer) = opts;
+        out_x_offset: usize,
+        fused_q8_1_out: Option<(usize, usize)>,
+        target_layer: usize,
+    ) -> Result<(), CortexError> {
         let h_dim = self.header.hidden_dim as usize;
         let hc_count = self.hc_count;
         let hc_lowrank = self.hc_lowrank;
         let hc_flat = hc_count * h_dim;
         let rms_eps = self.header.rms_eps_f32();
         let zc = u32::from(self.zero_centered_rms_norm);
+
+        let gnorm_spec = KernelLaunchSpec::single_layer_1d(
+            BUILTIN_HC4_GROUPED_RMSNORM_F32_MODULE_ID,
+            (m_width * hc_count) as u32,
+            256,
+            target_layer,
+        );
+        cortex.launch_kernel_with_args(
+            &gnorm_spec,
+            &[
+                KernelArg::DeviceBuffer {
+                    buffer_id: self.scratch_buf,
+                    byte_offset: self.scratch.hc_streams,
+                },
+                KernelArg::DeviceBuffer {
+                    buffer_id: self.weights_buf,
+                    byte_offset: hc.norm.data_offset,
+                },
+                KernelArg::DeviceBuffer {
+                    buffer_id: self.scratch_buf,
+                    byte_offset: self.scratch.hc_norm,
+                },
+                KernelArg::U32(m_width as u32),
+                KernelArg::U32(hc_count as u32),
+                KernelArg::U32(h_dim as u32),
+                KernelArg::F32(rms_eps),
+                KernelArg::U32(zc),
+            ],
+        )?;
 
         let need_q_norm = hc.mix_down.dtype == HotTensorDtypeV3::I8RowScale
             || hc
@@ -7217,77 +7153,19 @@ impl HotGpuModelRuntime {
             || hc
                 .block_inject
                 .is_some_and(|inj| inj.q4_quant_kind().is_some());
-
-        // Fuse `HC4_GROUPED_RMSNORM` + `BATCH_QUANTIZE_ROW_I8` into 1 launch when `I8` norm quant is needed (`-80` launches/token).
         if need_q_norm {
-            let fnorm_spec = KernelLaunchSpec::single_layer_1d(
-                BUILTIN_HC4_GROUPED_RMSNORM_QUANT_I8_F32_MODULE_ID,
+            self.launch_batch_quantize_row_i8(
+                cortex,
+                self.scratch.hc_norm,
+                self.scratch.quant_i8,
+                self.scratch.quant_scale,
+                hc_flat as u32,
                 m_width as u32,
-                256,
+                hc_flat as u32,
+                self.scratch.quant_i8_stride as u32,
                 target_layer,
-            );
-            cortex.launch_kernel_with_args(
-                &fnorm_spec,
-                &[
-                    KernelArg::DeviceBuffer {
-                        buffer_id: self.scratch_buf,
-                        byte_offset: self.scratch.hc_streams,
-                    },
-                    KernelArg::DeviceBuffer {
-                        buffer_id: self.weights_buf,
-                        byte_offset: hc.norm.data_offset,
-                    },
-                    KernelArg::DeviceBuffer {
-                        buffer_id: self.scratch_buf,
-                        byte_offset: self.scratch.hc_norm,
-                    },
-                    KernelArg::DeviceBuffer {
-                        buffer_id: self.scratch_buf,
-                        byte_offset: self.scratch.quant_i8,
-                    },
-                    KernelArg::DeviceBuffer {
-                        buffer_id: self.scratch_buf,
-                        byte_offset: self.scratch.quant_scale,
-                    },
-                    KernelArg::U32(m_width as u32),
-                    KernelArg::U32(hc_count as u32),
-                    KernelArg::U32(h_dim as u32),
-                    KernelArg::F32(rms_eps),
-                    KernelArg::U32(zc),
-                    KernelArg::U32(self.scratch.quant_i8_stride as u32),
-                ],
-            )?;
-        } else {
-            let gnorm_spec = KernelLaunchSpec::single_layer_1d(
-                BUILTIN_HC4_GROUPED_RMSNORM_F32_MODULE_ID,
-                (m_width * hc_count) as u32,
-                256,
-                target_layer,
-            );
-            cortex.launch_kernel_with_args(
-                &gnorm_spec,
-                &[
-                    KernelArg::DeviceBuffer {
-                        buffer_id: self.scratch_buf,
-                        byte_offset: self.scratch.hc_streams,
-                    },
-                    KernelArg::DeviceBuffer {
-                        buffer_id: self.weights_buf,
-                        byte_offset: hc.norm.data_offset,
-                    },
-                    KernelArg::DeviceBuffer {
-                        buffer_id: self.scratch_buf,
-                        byte_offset: self.scratch.hc_norm,
-                    },
-                    KernelArg::U32(m_width as u32),
-                    KernelArg::U32(hc_count as u32),
-                    KernelArg::U32(h_dim as u32),
-                    KernelArg::F32(rms_eps),
-                    KernelArg::U32(zc),
-                ],
             )?;
         }
-
         let hc_q8_1 = if need_q4_norm {
             launch_quantize_q8_1_f32(
                 cortex,
@@ -7305,62 +7183,21 @@ impl HotGpuModelRuntime {
         } else {
             None
         };
-
-        // Fuse `hc.mix_down` + `HC4_SCALE_SILU` into Split-K `8` warps/row when `M == 1` & `I8RowScale` (`-81` launches/token + 8x occupancy).
-        let fused_mix_down_silu =
-            m_width == 1 && hc.mix_down.dtype == HotTensorDtypeV3::I8RowScale;
-        if fused_mix_down_silu {
-            let md_spec = KernelLaunchSpec::single_layer_1d(
-                BUILTIN_HC4_MIX_DOWN_SILU_I8_F32_MODULE_ID,
-                hc.mix_down.rows.max(1),
-                256,
-                target_layer,
-            );
-            cortex.launch_kernel_with_args(
-                &md_spec,
-                &[
-                    KernelArg::DeviceBuffer {
-                        buffer_id: self.weights_buf,
-                        byte_offset: hc.mix_down.data_offset,
-                    },
-                    KernelArg::DeviceBuffer {
-                        buffer_id: self.weights_buf,
-                        byte_offset: hc.mix_down.scale_offset,
-                    },
-                    KernelArg::DeviceBuffer {
-                        buffer_id: self.scratch_buf,
-                        byte_offset: self.scratch.quant_i8,
-                    },
-                    KernelArg::DeviceBuffer {
-                        buffer_id: self.scratch_buf,
-                        byte_offset: self.scratch.hc_u,
-                    },
-                    KernelArg::U32(hc.mix_down.rows),
-                    KernelArg::U32(hc.mix_down.cols),
-                    KernelArg::DeviceBuffer {
-                        buffer_id: self.scratch_buf,
-                        byte_offset: self.scratch.quant_scale,
-                    },
-                    KernelArg::F32(1.0 / (hc_count as f32)),
-                ],
-            )?;
-        } else {
-            self.launch_linear_batch_m4_with_q8_1(
-                cortex,
-                hc.mix_down,
-                self.scratch.hc_norm,
-                hc_flat,
-                self.scratch.quant_i8,
-                self.scratch.quant_i8_stride,
-                self.scratch.quant_scale,
-                hc_q8_1,
-                self.scratch_buf,
-                self.scratch.hc_u,
-                hc_lowrank,
-                m_width,
-                target_layer,
-            )?;
-        }
+        self.launch_linear_batch_m4_with_q8_1(
+            cortex,
+            hc.mix_down,
+            self.scratch.hc_norm,
+            hc_flat,
+            self.scratch.quant_i8,
+            self.scratch.quant_i8_stride,
+            self.scratch.quant_scale,
+            hc_q8_1,
+            self.scratch_buf,
+            self.scratch.hc_u,
+            hc_lowrank,
+            m_width,
+            target_layer,
+        )?;
         if let Some(inj) = hc.block_inject {
             self.launch_linear_batch_m4_with_q8_1(
                 cortex,
@@ -7379,26 +7216,24 @@ impl HotGpuModelRuntime {
             )?;
         }
 
-        if !fused_mix_down_silu {
-            let u_elems = (m_width * hc_lowrank) as u32;
-            let silu_spec = KernelLaunchSpec::single_layer_1d(
-                BUILTIN_HC4_SCALE_SILU_F32_MODULE_ID,
-                u_elems.max(1).div_ceil(256),
-                256,
-                target_layer,
-            );
-            cortex.launch_kernel_with_args(
-                &silu_spec,
-                &[
-                    KernelArg::DeviceBuffer {
-                        buffer_id: self.scratch_buf,
-                        byte_offset: self.scratch.hc_u,
-                    },
-                    KernelArg::U32(u_elems),
-                    KernelArg::F32(1.0 / (hc_count as f32)),
-                ],
-            )?;
-        }
+        let u_elems = (m_width * hc_lowrank) as u32;
+        let silu_spec = KernelLaunchSpec::single_layer_1d(
+            BUILTIN_HC4_SCALE_SILU_F32_MODULE_ID,
+            u_elems.max(1).div_ceil(256),
+            256,
+            target_layer,
+        );
+        cortex.launch_kernel_with_args(
+            &silu_spec,
+            &[
+                KernelArg::DeviceBuffer {
+                    buffer_id: self.scratch_buf,
+                    byte_offset: self.scratch.hc_u,
+                },
+                KernelArg::U32(u_elems),
+                KernelArg::F32(1.0 / (hc_count as f32)),
+            ],
+        )?;
 
         if hc.mix_up.dtype == HotTensorDtypeV3::I8RowScale {
             self.launch_batch_quantize_row_i8(
@@ -7413,63 +7248,6 @@ impl HotGpuModelRuntime {
                 target_layer,
             )?;
         }
-
-        // Fuse `hc.mix_up` + `HC4_GATE_REDUCE` (+ optional `zero_hidden`) into 1 warp-per-channel
-        // kernel when `M == 1`, `I8RowScale`, and `fused_q8_1_out.is_none()` (`-121` launches/token,
-        // `75%` fewer activation loads, `0` `hc_g` global round-trip!).
-        if m_width == 1
-            && fused_q8_1_out.is_none()
-            && hc.mix_up.dtype == HotTensorDtypeV3::I8RowScale
-            && hc.mix_up.rows as usize == hc_flat
-            && hc.mix_up.cols as usize == hc_lowrank
-        {
-            let warps_per_block = 8u32;
-            let mu_spec = KernelLaunchSpec::single_layer_1d(
-                BUILTIN_HC4_MIX_UP_GATE_REDUCE_I8_F32_MODULE_ID,
-                (h_dim as u32).max(1).div_ceil(warps_per_block),
-                warps_per_block * 32,
-                target_layer,
-            );
-            cortex.launch_kernel_with_args(
-                &mu_spec,
-                &[
-                    KernelArg::DeviceBuffer {
-                        buffer_id: self.weights_buf,
-                        byte_offset: hc.mix_up.data_offset,
-                    },
-                    KernelArg::DeviceBuffer {
-                        buffer_id: self.weights_buf,
-                        byte_offset: hc.mix_up.scale_offset,
-                    },
-                    KernelArg::DeviceBuffer {
-                        buffer_id: self.scratch_buf,
-                        byte_offset: self.scratch.quant_i8,
-                    },
-                    KernelArg::DeviceBuffer {
-                        buffer_id: self.scratch_buf,
-                        byte_offset: self.scratch.quant_scale,
-                    },
-                    KernelArg::DeviceBuffer {
-                        buffer_id: self.scratch_buf,
-                        byte_offset: self.scratch.hc_norm,
-                    },
-                    KernelArg::DeviceBuffer {
-                        buffer_id: self.scratch_buf,
-                        byte_offset: out_x_offset,
-                    },
-                    KernelArg::DeviceBuffer {
-                        buffer_id: self.scratch_buf,
-                        byte_offset: self.scratch.hidden,
-                    },
-                    KernelArg::U32(hc_count as u32),
-                    KernelArg::U32(h_dim as u32),
-                    KernelArg::U32(hc_lowrank as u32),
-                    KernelArg::U32(u32::from(zero_hidden_after)),
-                ],
-            )?;
-            return Ok(zero_hidden_after);
-        }
-
         self.launch_linear_batch_m4(
             cortex,
             hc.mix_up,
@@ -7486,7 +7264,7 @@ impl HotGpuModelRuntime {
         )?;
 
         if let Some((q8_out_off, q8_stride)) = fused_q8_1_out {
-            launch_fused_hc4_pre_mix_q8_1_f32(
+            return launch_fused_hc4_pre_mix_q8_1_f32(
                 cortex,
                 self.scratch_buf,
                 self.scratch.hc_g,
@@ -7501,8 +7279,7 @@ impl HotGpuModelRuntime {
                 h_dim,
                 q8_stride,
                 target_layer,
-            )?;
-            return Ok(false);
+            );
         }
 
         let out_elems = (m_width * h_dim) as u32;
@@ -7531,8 +7308,7 @@ impl HotGpuModelRuntime {
                 KernelArg::U32(hc_count as u32),
                 KernelArg::U32(h_dim as u32),
             ],
-        )?;
-        Ok(false)
+        )
     }
 
     fn launch_hc4_post_inject_batch(
@@ -10575,11 +10351,8 @@ impl HotGpuModelRuntime {
         match tensor.dtype {
             HotTensorDtypeV3::I8RowScale => {
                 if m_width == 1 {
-                    let spec = KernelLaunchSpec::for_dp4a_gemv_dscale_tuned(
-                        tensor.rows,
-                        tensor.cols,
-                        target_layer,
-                    );
+                    let spec =
+                        KernelLaunchSpec::for_dp4a_gemv_dscale_wave_split(tensor.rows, target_layer);
                     let args = [
                         KernelArg::DeviceBuffer {
                             buffer_id: self.weights_buf,
@@ -10691,7 +10464,7 @@ impl HotGpuModelRuntime {
                 let mut m_off = 0usize;
                 while m_off < m_width {
                     let chunk_m = (m_width - m_off).min(4);
-                    let (blocks, threads) = if tensor.rows <= 256 && tensor.cols >= 512 {
+                    let (blocks, threads) = if tensor.rows <= 32 && tensor.cols >= 512 {
                         (tensor.rows.max(1) * (chunk_m as u32), 256u32)
                     } else {
                         let warps_per_block = if tensor.rows > 256 {

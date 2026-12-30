@@ -1498,17 +1498,28 @@ impl HeterogeneousInferenceEngine {
                         )
                         .map_err(|e| format!("MTP ColdExpertWorkerPool failed: {e}"))?,
                     );
-                    // Give MTP 1 elastic 64 MiB chunk (filled on-demand via empty-slot admission
-                    // during prefill/draft) if VRAM headroom allows.
+                    // Give `1L MTP` up to 4 elastic 64 MiB chunks (112/256 experts = 44% -> ~84%
+                    // Zipf hit rate) when VRAM headroom <= 20% and >= 512 MiB buffer above floor
+                    // remains; compact 50% headroom mode stays at 1 chunk (strict >= floor guard).
                     let free_after_mtp_mib =
                         cortex.query_free_vram_bytes() as f64 / (1024.0 * 1024.0);
                     if free_after_mtp_mib > vram_floor_mib + 128.0 {
+                        let mtp_chunks = if cortex.backend_kind() == CortexBackendKind::CudaDriver
+                            && vram_headroom_pct <= 20.0
+                            && free_after_mtp_mib > vram_floor_mib + 512.0
+                        {
+                            ((free_after_mtp_mib - vram_floor_mib - 512.0) / 64.0)
+                                .floor()
+                                .clamp(1.0, 4.0) as usize
+                        } else {
+                            1usize
+                        };
                         if let Some(mq) = m_q4_quant {
                             let _ = m_gpu.init_elastic_q4_expert_cache(
                                 &mut *cortex,
                                 mq,
                                 chunk_bytes,
-                                1,
+                                mtp_chunks,
                             );
                         } else {
                             let _ = m_gpu.init_elastic_mixed_expert_cache(
@@ -1516,7 +1527,7 @@ impl HeterogeneousInferenceEngine {
                                 expert_slice_bytes,
                                 0,
                                 chunk_bytes,
-                                1,
+                                mtp_chunks,
                             );
                         }
                     }
@@ -2367,6 +2378,51 @@ impl HeterogeneousInferenceEngine {
                 let draft_tok = mtp_gpu
                     .run_mtp_final_hc4_collapse_and_shortlist_argmax(&mut self.gpu, &mut *self.cortex)
                     .map_err(|e| format!("MTP 16K shortlist argmax failed: {e}"))?;
+                // Warm-fill remaining empty MTP GPU cache slots (<= 2/draft) during early drafts.
+                if !cold_pairs.is_empty() && mtp_gpu.vq_cache_has_empty_slot() {
+                    if let Some(m_store) = self._mtp_slab_store.as_ref() {
+                        if let Ok(reader) = m_store.acquire_reader() {
+                            if let Some(gen) = reader.generation() {
+                                let mut filled = 0usize;
+                                for &(eid, _) in &cold_pairs {
+                                    if filled >= 2 || !mtp_gpu.vq_cache_has_empty_slot() {
+                                        break;
+                                    }
+                                    if !mtp_gpu.has_cached_vq_expert(0, eid) {
+                                        if let Some((_sub, sl)) = gen.layer_expert_slice(0, eid) {
+                                            let ok = if is_cold_expert_q4_ffn_slice(sl) {
+                                                mtp_gpu
+                                                    .evict_or_upload_q4_expert_global(
+                                                        &mut *self.cortex,
+                                                        0,
+                                                        eid,
+                                                        sl,
+                                                        1,
+                                                        None,
+                                                    )
+                                                    .unwrap_or(false)
+                                            } else {
+                                                mtp_gpu
+                                                    .evict_or_upload_vq_expert_global(
+                                                        &mut *self.cortex,
+                                                        0,
+                                                        eid,
+                                                        sl,
+                                                        1,
+                                                        None,
+                                                    )
+                                                    .unwrap_or(false)
+                                            };
+                                            if ok {
+                                                filled += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 out_drafts[k] = draft_tok;
                 cur_in_tok = draft_tok;
                 produced += 1;
@@ -2800,9 +2856,13 @@ impl HeterogeneousInferenceEngine {
         &self.cold_pool
     }
 
-    /// Forward live CPU PSI `some` percentage (`>= 20%` yields cold-pool spin-waits).
+    /// Forward live CPU PSI `some` percentage (`>= 20%` yields cold-pool spin-waits and throttles
+    /// active workers down to `max(1, physical_cores - 2)`).
     pub fn set_cpu_psi_pct(&self, cpu_some_pct: f64) {
         self.cold_pool.set_cpu_psi_pct(cpu_some_pct);
+        if let Some(ref mtp_pool) = self.mtp_cold_pool {
+            mtp_pool.set_cpu_psi_pct(cpu_some_pct);
+        }
     }
 
     /// Inspect active Q2 [`ThinkingBudgetScheduler`] state.
@@ -3088,6 +3148,7 @@ impl HeterogeneousInferenceEngine {
         }
         self.thinking_budget.reset(false);
         self.uncertainty_top_k.reset();
+        self.online_spec_gate.reset();
         self.online_spec_gate.set_max_batch_m(MAX_BATCH_M);
         self.turn_phase_timings = TurnPhaseTimings::default();
         self.last_routing_dispersion = 0.0;
@@ -3996,14 +4057,17 @@ impl HeterogeneousInferenceEngine {
                 b.2.cmp(&a.2).then_with(|| da.cmp(&db)).then_with(|| a.1.cmp(&b.1))
             });
             let has_any_empty = self.gpu.vq_cache_has_empty_slot();
-            let (max_promos, min_cand_freq): (usize, u16) = match head_mode {
+            // Cycle 2 (Upgrade 2B): Fast empty-slot warmup fill (`8*M` decode / `32*M` prefill),
+            // then bounded steady-state sync promo (`<= 2` independent of `m_width`, eliminating
+            // `4*M` PCIe stalls on `M4` and W-TinyLFU thrash churn with `+2` doorkeeper margin).
+            let (max_promos, min_cand_freq, admit_margin): (usize, u16, u16) = match head_mode {
                 FinalHeadMode::SkipLmHead => {
                     if has_any_empty {
-                        (32 * m_width, 1)
+                        (32 * m_width, 1, 1)
                     } else {
                         // Fast W-TinyLFU prefill topic-adaptation: warms the new prompt's hot
                         // expert working set before decode token 1 while rejecting 1-hit noise.
-                        (16 * m_width, 2)
+                        (16 * m_width, 2, 1)
                     }
                 }
                 FinalHeadMode::FullLogits
@@ -4011,19 +4075,21 @@ impl HeterogeneousInferenceEngine {
                 | FinalHeadMode::GreedyStats
                 | FinalHeadMode::DeviceLogitsCompact => {
                     if has_any_empty {
-                        (4 * m_width, 1)
-                    } else if self.h_gpu_ema < 0.78 {
-                        // Fast cold-cache / post-reclaim / prefix-hit decode warmup:
-                        // eliminates >22% CPU cold-miss penalty without waiting for a full prefill.
-                        (4 * m_width, 2)
-                    } else if (self.token_step_idx & 1) == 0 {
-                        if self.h_gpu_ema < 0.88 {
-                            (1, 2)
+                        (8 * m_width, 1, 1)
+                    } else if self.h_gpu_ema < 0.75 {
+                        // Bounded steady-state topic adaptation: <= 2 uploads/step independent of
+                        // `m_width` so `W3 Code`/`W4 Math` never burn `2.8 ms/step` or stall `M4`.
+                        (2, 2, 1)
+                    } else if self.h_gpu_ema < 0.85 {
+                        if (self.token_step_idx & 1) == 0 {
+                            (1, 3, 1)
                         } else {
-                            (1, 3)
+                            (0, 3, 1)
                         }
+                    } else if (self.token_step_idx & 3) == 0 {
+                        (1, 3, 2)
                     } else {
-                        (0, 3)
+                        (0, 3, 2)
                     }
                 }
             };
@@ -4053,9 +4119,10 @@ impl HeterogeneousInferenceEngine {
                     };
                     let has_empty = self.gpu.vq_cache_has_empty_slot_for_kind(is_i8_cand);
                     let cand_freq = self.wtinylfu.effective_freq(l, eid as usize);
+                    let req_victim = victim_freq.saturating_add(admit_margin.saturating_sub(1));
                     if !has_empty
                         && (cand_freq < min_cand_freq
-                            || !wtinylfu_should_admit(cand_freq, victim_freq))
+                            || !wtinylfu_should_admit(cand_freq, req_victim))
                     {
                         continue;
                     }
@@ -4529,6 +4596,9 @@ impl HeterogeneousInferenceEngine {
         let cold_pool_ref = Arc::clone(&self.cold_pool);
         if let Some((cpu_psi, _mem_psi)) = read_live_linux_psi() {
             cold_pool_ref.set_cpu_psi_pct(cpu_psi.some_avg10);
+            if let Some(ref mtp_pool) = self.mtp_cold_pool {
+                mtp_pool.set_cpu_psi_pct(cpu_psi.some_avg10);
+            }
         }
         let _spin_guard = cold_pool_ref.enter_active_turn();
         self.reset_turn_state()?;
@@ -5057,30 +5127,44 @@ impl HeterogeneousInferenceEngine {
                             let pos_avail = max_seq - self.pos;
                             let max_batch_here = remaining.min(pos_avail).min(MAX_BATCH_M);
 
-                            // B0: GPU PTX fused `lm_head` LoRA unlocks `HC4` `M=1..MAX_BATCH_M` speculation!
-                            let allow_spec_here = self.speculative_enabled;
-                            let ema_bucket = self
-                                .online_spec_gate
-                                .select_bucket_capped(max_batch_here);
-                            let ema_cap = ema_bucket.as_width().min(max_batch_here);
-                            let (_suffix_len, mut raw_drafts) =
-                                if allow_spec_here && ema_cap >= 2 {
-                                    self.sam.query_draft_into(MAX_BATCH_M - 1, 8, &mut draft_buf)
-                                } else {
-                                    (0, 0)
-                                };
-                            if allow_spec_here && ema_cap >= 2 && raw_drafts == 0 {
+                            // B0 + Cycle 2 (Upgrade 2D): Query 0-ms SAM/PromptLookup first; when
+                            // only 1L MTP is available, cap OnlineCostRatioSpecGate to M4
+                            // (`{M1, M2, M4}`) so MTP never wastes 7..11 sequential drafts on
+                            // M8/M12 probes or stalls on unprobed M8 buckets!
+                            let allow_spec_here = self.speculative_enabled
+                                && next_step_top_k.is_none()
+                                && !self.vram_pressure
+                                && max_batch_here >= 2;
+                            let (_suffix_len, mut raw_drafts) = if allow_spec_here {
+                                self.sam.query_draft_into(MAX_BATCH_M - 1, 8, &mut draft_buf)
+                            } else {
+                                (0, 0)
+                            };
+                            if allow_spec_here && raw_drafts == 0 {
                                 let (pl_cnt, _pl_match) = self
                                     .prompt_lookup_ring
                                     .propose_continuation_with_match_len(
                                         2,
-                                        ema_cap.saturating_sub(1),
+                                        max_batch_here.saturating_sub(1),
                                         &mut draft_buf,
                                     );
                                 if pl_cnt > 0 {
                                     raw_drafts = pl_cnt;
                                 }
                             }
+                            let gate_cap_here = if !allow_spec_here {
+                                1
+                            } else if raw_drafts >= 1 {
+                                max_batch_here.min(raw_drafts + 1)
+                            } else if self.mtp_enabled && self.mtp_gpu.is_some() {
+                                max_batch_here.min(4)
+                            } else {
+                                1
+                            };
+                            let ema_bucket = self
+                                .online_spec_gate
+                                .select_bucket_capped(gate_cap_here);
+                            let ema_cap = ema_bucket.as_width().min(gate_cap_here);
                             let avail_drafts = raw_drafts.min(ema_cap.saturating_sub(1));
                             let round_t0 = Instant::now();
                             let gen_before_round = generated_ids.len();
@@ -5389,41 +5473,42 @@ impl HeterogeneousInferenceEngine {
 
                             let allow_spec_here = self.speculative_enabled
                                 && next_step_top_k.is_none()
+                                && !self.vram_pressure
                                 && max_batch_here >= 2;
-                            let ema_bucket = self
-                                .online_spec_gate
-                                .select_bucket_capped(max_batch_here);
-                            let ema_cap = ema_bucket.as_width().min(max_batch_here);
-                            let (_suffix_len, mut raw_drafts) = if allow_spec_here
-                                && ema_cap >= 2
+                            let sam_allowed = allow_spec_here
                                 && sam_peak_prob_allows_draft(
                                     cur_top1_prob,
                                     temperature,
                                     DEFAULT_SAM_T_GT_0_MIN_PEAK_PROB,
-                                )
-                            {
+                                );
+                            let (_suffix_len, mut raw_drafts) = if sam_allowed {
                                 self.sam.query_draft_into(MAX_BATCH_M - 1, 8, &mut draft_buf)
                             } else {
                                 (0, 0)
                             };
-                            if allow_spec_here
-                                && ema_cap >= 2
-                                && raw_drafts == 0
-                                && sam_peak_prob_allows_draft(
-                                    cur_top1_prob,
-                                    temperature,
-                                    DEFAULT_SAM_T_GT_0_MIN_PEAK_PROB,
-                                )
-                            {
+                            if sam_allowed && raw_drafts == 0 {
                                 let (pl_cnt, _) = self
                                     .prompt_lookup_ring
                                     .propose_continuation_with_match_len(
                                         2,
-                                        ema_cap.saturating_sub(1),
+                                        max_batch_here.saturating_sub(1),
                                         &mut draft_buf,
                                     );
                                 raw_drafts = pl_cnt;
                             }
+                            let gate_cap_here = if !allow_spec_here {
+                                1
+                            } else if raw_drafts >= 1 {
+                                max_batch_here.min(raw_drafts + 1)
+                            } else if self.mtp_enabled && self.mtp_gpu.is_some() {
+                                max_batch_here.min(4)
+                            } else {
+                                1
+                            };
+                            let ema_bucket = self
+                                .online_spec_gate
+                                .select_bucket_capped(gate_cap_here);
+                            let ema_cap = ema_bucket.as_width().min(gate_cap_here);
                             let avail_drafts = raw_drafts.min(ema_cap.saturating_sub(1));
                             let round_t0 = Instant::now();
                             let gen_before_round = generated_ids.len();

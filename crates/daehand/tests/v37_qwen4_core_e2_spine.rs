@@ -49,7 +49,8 @@ use daehan_slab::{
     default_cold_pool_workers_for_logical_cpus, emit_deterministic_4l_fixture,
     emit_deterministic_vision_fixture, emit_synthetic_qwen4_hf_fixture, import_huggingface_model,
     plan_elastic_ram_budget, prefetch_slice_l2, prefetch_slice_l2_avx512, prefetch_slice_l3,
-    prefetch_slice_l3_avx512, ColdExpertWorkerPool, EpochSlabStore, LoadedSuperSlabGeneration,
+    prefetch_slice_l3_avx512, psi_throttled_cold_pool_workers_for_logical_cpus,
+    ColdExpertWorkerPool, EpochSlabStore, LoadedSuperSlabGeneration,
     TokenEmbedCache, TrunkQuantPolicy, UniversalImportOptions, CPU_PSI_SPIN_YIELD_THRESHOLD_PCT,
     DEFAULT_EMBED_HOT_CACHE_MAX_BYTES, DEFAULT_EMBED_HOT_CACHE_TOKENS,
     TARGET_NVME_MISS_RATE_CEILING,
@@ -395,11 +396,17 @@ fn e2_cold_pool_worker_cap_psi_spin_yield_and_l3_prefetch() {
         (16, 8),
         (32, 16),
     ] {
-        let w = default_cold_pool_workers_for_logical_cpus(logical);
-        let max_allowed = expected_phys.saturating_sub(2).max(1);
+        let w_idle = default_cold_pool_workers_for_logical_cpus(logical);
+        let max_idle = expected_phys.clamp(1, 8);
+        assert_eq!(
+            w_idle, max_idle,
+            "logical={logical} phys={expected_phys}: idle workers={w_idle} != {max_idle}"
+        );
+        let w_psi = psi_throttled_cold_pool_workers_for_logical_cpus(logical);
+        let max_psi = expected_phys.saturating_sub(2).clamp(1, 8);
         assert!(
-            w >= 1 && w <= max_allowed,
-            "logical={logical} phys={expected_phys}: workers={w} > max(1, phys-2)={max_allowed}"
+            w_psi >= 1 && w_psi <= max_psi,
+            "logical={logical} phys={expected_phys}: psi workers={w_psi} > max(1, phys-2)={max_psi}"
         );
     }
 
@@ -434,6 +441,15 @@ fn e2_cold_pool_worker_cap_psi_spin_yield_and_l3_prefetch() {
         pool_default.num_workers(),
         default_cold_pool_workers_for_logical_cpus(host_logical)
     );
+    assert_eq!(pool_default.active_workers(), pool_default.num_workers());
+    pool_default.set_cpu_psi_pct(CPU_PSI_SPIN_YIELD_THRESHOLD_PCT);
+    assert_eq!(
+        pool_default.active_workers(),
+        psi_throttled_cold_pool_workers_for_logical_cpus(host_logical)
+            .min(pool_default.num_workers())
+    );
+    pool_default.set_cpu_psi_pct(5.0);
+    assert_eq!(pool_default.active_workers(), pool_default.num_workers());
 
     // Next-layer L3 prefetch returns actual prefetched expert count.
     let prefetched = pool_default.prefetch_next_layer_cold_experts_l3(1, &[0, 1, 2, 9999], 65_536);
