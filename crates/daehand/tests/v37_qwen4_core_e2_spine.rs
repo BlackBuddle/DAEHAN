@@ -286,6 +286,7 @@ fn e2_t_gt_0_1l_mtp_exact_leviathan_chen_and_zero_full_logits_dtoh_copy() {
                 stop_sequences: &[],
                 seed: Some(77),
                 enable_thinking: false,
+                ..PromptTurnOptions::default()
             },
             None,
         )
@@ -754,6 +755,7 @@ fn e2_builtin_default_compact_sampler_t07_think_close_injection_and_residency_fa
                 stop_sequences: &[],
                 seed: Some(2026),
                 enable_thinking: true,
+                ..PromptTurnOptions::default()
             },
             None,
         )
@@ -883,6 +885,7 @@ fn e2_builtin_default_compact_sampler_t07_think_close_injection_and_residency_fa
                     stop_sequences: &[],
                     seed: Some(99),
                     enable_thinking: true,
+                    ..PromptTurnOptions::default()
                 },
                 None,
             )
