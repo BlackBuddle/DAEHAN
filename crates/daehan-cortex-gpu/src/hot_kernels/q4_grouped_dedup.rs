@@ -694,7 +694,7 @@ L_cm_m:\n\
     min.s64 %rd20, %rd20, %rd26; max.s64 %rd20, %rd20, %rd27;\n\
     mul.wide.u32 %rd30, %r53, %r41; cvt.u64.u32 %rd31, %r7; add.u64 %rd30, %rd30, %rd31;\n\
     shl.b64 %rd30, %rd30, 3; add.u64 %rd30, %rd4, %rd30;\n\
-    atom.global.add.s64 %rd28, [%rd30], %rd20;\n\
+    atom.global.add.u64 %rd28, [%rd30], %rd20;\n\
 L_cm_next:\n\
     add.u32 %r53, %r53, 1; bra L_cm_m;\n\
 L_done:\n    ret;\n}\n\0";
