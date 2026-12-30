@@ -1161,7 +1161,7 @@ impl HeterogeneousInferenceEngine {
     /// Load `tokenizer.json`, `model.daehan-hot` (`DHHOT002`, streamed in `<= 16 MiB` chunks with
     /// Host-Tail `BF16` `TokenEmbed` excluded from GPU VRAM), and `model.daehan-slab` (`DHSLAB02`,
     /// single-path kernel-reclaimable file-backed `ReadOnlyFileMmap` with `0` anonymous full-file
-    /// copy) using the v3.7 default `50.0%` free-VRAM headroom (`<= 50%` active VRAM).
+    /// copy) using the default `12.0%` free-VRAM headroom (`<= 88%` active VRAM, `F32 slot_b`).
     pub fn load(model_dir: &Path, prefer_sim: bool, max_seq_len: usize) -> Result<Self, String> {
         Self::load_with_headroom(model_dir, prefer_sim, max_seq_len, DEFAULT_VRAM_HEADROOM_PCT)
     }
@@ -2703,10 +2703,11 @@ impl HeterogeneousInferenceEngine {
         (total_mib, free_mib, floor_mib)
     }
 
-    /// Clause 8/13 & v3.7 elastic VRAM monitor: query live free VRAM, enforce `<= 50%` default
-    /// active VRAM with automatic `15%` active-floor pressure retreat under external GPU app
-    /// contention via [`plan_elastic_chunks_v37`], and immediately release `64 MiB` chunks in `1`
-    /// turn on pressure or smoothly re-expand by up to `max_expand_per_turn` chunks on slack.
+    /// Clause 8/13 & v3.7 elastic VRAM monitor: query live free VRAM, enforce the configured
+    /// active VRAM cap (default `12.0%` headroom => `<= 88%` active VRAM; `<= 50%` opt-in) with
+    /// automatic `15%` active-floor pressure retreat under external GPU app contention via
+    /// [`plan_elastic_chunks_v37`], and immediately release `64 MiB` chunks in `1` turn on
+    /// pressure or smoothly re-expand by up to `max_expand_per_turn` chunks on slack.
     pub fn sync_elastic_vq_cache_vram(
         &mut self,
         max_expand_per_turn: usize,
@@ -4535,8 +4536,8 @@ impl HeterogeneousInferenceEngine {
         if images.is_empty() {
             let _ = self.release_vision_if_loaded()?;
         }
-        // Clause 8/13 & v3.7: Check live free VRAM at turn start (`<= 50%` active default,
-        // `15%` active-floor pressure retreat under external GPU contention, `0` OOM).
+        // Clause 8/13 & v3.7: Check live free VRAM at turn start (default `<= 88%` active / `12%`
+        // headroom, optional `<= 50%` mode, `15%` active-floor pressure retreat, `0` OOM).
         let _ = self.sync_elastic_vq_cache_vram(4)?;
 
         let num_layers = self.gpu.header().num_layers as usize;

@@ -164,8 +164,9 @@ pub fn plan_elastic_chunks(
 
 /// Minimum free-VRAM headroom floor percentage (`12.0%`, `docs/INVARIANTS.md` Clause 8/13).
 pub const MIN_VRAM_HEADROOM_PCT: f64 = 12.0;
-/// v3.7 default free-VRAM headroom floor percentage (`50.0%` => active VRAM `<= 50%`).
-pub const DEFAULT_VRAM_HEADROOM_PCT: f64 = 50.0;
+/// Default free-VRAM headroom floor percentage (`12.0%` => active VRAM `<= 88%`; pass
+/// `--vram-headroom-pct 50` for the optional `<= 50%` VRAM diet mode).
+pub const DEFAULT_VRAM_HEADROOM_PCT: f64 = 12.0;
 /// v3.7 minimum active VRAM budget floor percentage (`15.0%`) during external GPU app contention
 /// (elastic chunks retreat down to `<= 15%` active VRAM so foreground GPU apps never OOM).
 pub const PRESSURE_RETREAT_ACTIVE_VRAM_FLOOR_PCT: f64 = 15.0;
@@ -177,7 +178,8 @@ pub const MAX_VRAM_HEADROOM_PCT: f64 = 90.0;
 pub const MIN_VRAM_FLOOR_MIB: f64 = 768.0;
 
 /// Compute the active VRAM cap (`MiB`) under the v3.7 elastic budget policy:
-/// - Normal steady state: `<= (100 - effective_headroom_pct)% * V_total` (default `<= 50%`).
+/// - Normal steady state: `<= (100 - effective_headroom_pct)% * V_total` (default `<= 88%`,
+///   or `<= 50%` when `--vram-headroom-pct 50` is selected).
 /// - Under external GPU contention (`external_contention == true`): retreats to the `15%`
 ///   active VRAM floor (`PRESSURE_RETREAT_ACTIVE_VRAM_FLOOR_PCT`), releasing elastic chunks.
 #[must_use]
@@ -232,8 +234,9 @@ pub struct ElasticVramRetreatDecision {
     pub pressure_retreat_active: bool,
 }
 
-/// v3.7 elastic `<= 50%` default VRAM planner with automatic `15%` active-floor pressure retreat
-/// under external GPU app contention (`0 B` alloc, fail-closed on non-finite telemetry).
+/// v3.7 elastic VRAM planner (default `12.0%` headroom => `<= 88%` active VRAM, optional `50%`
+/// diet mode) with automatic `15%` active-floor pressure retreat under external GPU app contention
+/// (`0 B` alloc, fail-closed on non-finite telemetry).
 #[must_use]
 pub fn plan_elastic_chunks_v37(inp: &ElasticVramPlanInput) -> ElasticVramRetreatDecision {
     if !inp.vram_total_mib.is_finite()

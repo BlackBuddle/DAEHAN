@@ -259,7 +259,7 @@ fn e2_t_gt_0_1l_mtp_exact_leviathan_chen_and_zero_full_logits_dtoh_copy() {
     convert_safetensors_to_daehan(&raw_dir, &model_dir, 0.25).expect("convert 4l");
 
     let mut engine = HeterogeneousInferenceEngine::load(&model_dir, true, 128).expect("load");
-    // Default v3.7 headroom is 50.0% (`<= 50%` active VRAM).
+    // Default headroom is 12.0% (`<= 88%` active VRAM, `F32 slot_b`).
     assert!((engine.vram_headroom_pct() - DEFAULT_VRAM_HEADROOM_PCT).abs() < 1e-9);
     engine.set_speculative_decoding_enabled(false); // Force M=1 decode loop to isolate compact sampler path!
 
@@ -489,23 +489,29 @@ fn e2_cold_pool_worker_cap_psi_spin_yield_and_l3_prefetch() {
 
 #[test]
 fn e2_elastic_50pct_vram_15pct_retreat_lazy_vit_release_q1_and_q2() {
-    // 1. Default 50% VRAM headroom & 15% active-floor retreat under external GPU contention.
-    assert_eq!(DEFAULT_VRAM_HEADROOM_PCT, 50.0);
+    // 1. Default 12% VRAM headroom (`<= 88%` active), explicit 50% opt-in, and 15% active-floor
+    //    retreat under external GPU contention.
+    assert_eq!(DEFAULT_VRAM_HEADROOM_PCT, 12.0);
     assert_eq!(PRESSURE_RETREAT_ACTIVE_VRAM_FLOOR_PCT, 15.0);
     assert_eq!(DEFAULT_STATIC_HOT_EXPERTS_PER_LAYER, 0);
-    assert_eq!(ResidentDaemonConfig::default().vram_headroom_pct, 50.0);
+    assert_eq!(ResidentDaemonConfig::default().vram_headroom_pct, 12.0);
 
-    let cap_normal = compute_elastic_active_vram_cap_mib(12_288.0, DEFAULT_VRAM_HEADROOM_PCT, false);
-    assert!((cap_normal - 6_144.0).abs() < 1e-6);
-    let cap_retreat = compute_elastic_active_vram_cap_mib(12_288.0, DEFAULT_VRAM_HEADROOM_PCT, true);
+    let cap_default = compute_elastic_active_vram_cap_mib(12_288.0, DEFAULT_VRAM_HEADROOM_PCT, false);
+    assert!((cap_default - 10_813.44).abs() < 1e-4);
+    let cap_normal_50 = compute_elastic_active_vram_cap_mib(12_288.0, 50.0, false);
+    assert!((cap_normal_50 - 6_144.0).abs() < 1e-6);
+    let cap_retreat = compute_elastic_active_vram_cap_mib(12_288.0, 50.0, true);
     assert!((cap_retreat - 1_843.2).abs() < 1e-6);
+    let cap_retreat_default = compute_elastic_active_vram_cap_mib(12_288.0, DEFAULT_VRAM_HEADROOM_PCT, true);
+    assert!((cap_retreat_default - 1_843.2).abs() < 1e-6);
 
-    // Steady state on 12 GiB GPU: 2.0 GiB fixed spine + 20 chunks (1.28 GiB) => ~3.28 GiB active <= 6 GiB.
+    // Steady state on 12 GiB GPU with explicit 50% headroom: 2.0 GiB fixed spine + 20 chunks
+    // (1.28 GiB) => ~3.28 GiB active <= 6 GiB.
     let steady = plan_elastic_chunks_v37(&ElasticVramPlanInput {
         vram_total_mib: 12_288.0,
         vram_free_mib: 8_800.0,
         fixed_spine_mib: 2_048.0,
-        headroom_pct: DEFAULT_VRAM_HEADROOM_PCT,
+        headroom_pct: 50.0,
         current_chunks: 20,
         max_expand_per_turn: 4,
         num_layers: 40,
@@ -523,7 +529,7 @@ fn e2_elastic_50pct_vram_15pct_retreat_lazy_vit_release_q1_and_q2() {
         vram_total_mib: 12_288.0,
         vram_free_mib: 4_200.0,
         fixed_spine_mib: 2_048.0,
-        headroom_pct: DEFAULT_VRAM_HEADROOM_PCT,
+        headroom_pct: 50.0,
         current_chunks: 24,
         max_expand_per_turn: 4,
         num_layers: 40,
