@@ -6841,6 +6841,16 @@ impl HotGpuModelRuntime {
     /// Collapse `self.scratch.hc_streams[0]` via `self.hc_final` and evaluate `trunk`'s resident
     /// `I8RowScale lm_head` ONLY on the `16K` hot-vocab shortlist (`~0.12 ms` on RTX 4070 SUPER!),
     /// returning the top-1 draft token ID (`0` duplicated `lm_head` matrix).
+    /// Return `true` when the trunk `LmHead` supports the fast `1L MTP` `16K` shortlist/W4 argmax
+    /// kernel (`Q4` or `I8RowScale` with a non-empty shortlist).
+    #[must_use]
+    pub fn supports_mtp_shortlist_argmax(&self) -> bool {
+        self.lm_head.is_some_and(|lm| {
+            lm.q4_quant_kind().is_some()
+                || (lm.dtype == HotTensorDtypeV3::I8RowScale && self.shortlist_len > 0)
+        })
+    }
+
     pub fn run_mtp_final_hc4_collapse_and_shortlist_argmax(
         &mut self,
         trunk: &mut Self,
@@ -8475,7 +8485,7 @@ impl HotGpuModelRuntime {
         )
     }
 
-    fn enqueue_final_lm_head_logits_on_device(
+    pub fn enqueue_final_lm_head_logits_on_device(
         &mut self,
         cortex: &mut dyn HotCortexPort,
     ) -> Result<usize, CortexError> {

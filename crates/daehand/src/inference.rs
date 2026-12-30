@@ -78,8 +78,8 @@ use crate::ipc_ring::{IpcRing, SlotTicket};
 use crate::lm_head_lora::LmHeadLoraAdapter;
 use crate::psi::read_live_linux_psi;
 use crate::spec_t_gt_0::{
-    can_use_compact_gpu_sampler_path, verify_mtp_t_gt_0_exact, CompactGpuSamplerProvider,
-    MtpDraftDist,
+    can_use_compact_gpu_sampler_path, verify_mtp_t_gt_0_exact,
+    BuiltinDeviceGpuSamplerStats16Provider, CompactGpuSamplerProvider, MtpDraftDist,
 };
 
 /// Maximum per-turn final-layer `post_norm` vectors captured in the pre-allocated trace buffer
@@ -1625,6 +1625,17 @@ impl HeterogeneousInferenceEngine {
             .ok_or_else(|| "MAX_TURN_ANCHOR_TRACE * hidden_dim overflow".to_owned())?;
         let promo_cap = num_layers.saturating_mul(8 * MAX_BATCH_M).max(16);
         let gpu_sampler = GpuParallelSampler::init(&mut *cortex, vocab_size).ok();
+        let compact_sampler_provider: Option<Box<dyn CompactGpuSamplerProvider>> = gpu_sampler
+            .as_ref()
+            .map(|_| Box::new(BuiltinDeviceGpuSamplerStats16Provider) as Box<dyn CompactGpuSamplerProvider>);
+        // In v3.7 `<= 50%` VRAM default mode, compress `DeltaNet` `slot_b` S-state to `FP16`
+        // (`-50%` `slot_b` VRAM, `cos > 0.99999`, `0 B` leak on mode switch).
+        if vram_headroom_pct >= 50.0 {
+            let _ = gpu.set_deltanet_slot_b_storage_mode(
+                &mut *cortex,
+                daehan_cortex_gpu::DeltaNetSlotBStorageMode::Fp16,
+            );
+        }
 
         Ok(Self {
             tokenizer,
@@ -1680,7 +1691,7 @@ impl HeterogeneousInferenceEngine {
                 .collect(),
             thinking_budget: ThinkingBudgetScheduler::default(),
             uncertainty_top_k: UncertaintyTopKController::for_base_top_k(hdr.active_top_k as usize),
-            compact_sampler_provider: None,
+            compact_sampler_provider,
             profiling_enabled: false,
             turn_phase_timings: TurnPhaseTimings::default(),
             pos: 0,
@@ -2202,6 +2213,10 @@ impl HeterogeneousInferenceEngine {
         let Some(mut mtp_gpu) = self.mtp_gpu.take() else {
             return Ok(0);
         };
+        if !self.gpu.supports_mtp_shortlist_argmax() {
+            self.mtp_gpu = Some(mtp_gpu);
+            return Ok(0);
+        }
         let res = (|| -> Result<usize, String> {
             let Some(mtp_pool) = self.mtp_cold_pool.as_ref() else {
                 return Ok(0);
@@ -2266,7 +2281,7 @@ impl HeterogeneousInferenceEngine {
                 if has_cold {
                     let mut pn_slices: [&mut [f32]; 1] = [&mut self.mtp_post_norm_scratch[..h_dim]];
                     mtp_gpu
-                        .download_layer_post_norm_batch_on_demand(&mut *self.cortex, 1u8, &mut pn_slices)
+                        .download_layer_post_norm_batch_on_demand(&mut *self.cortex, 1u16, &mut pn_slices)
                         .map_err(|e| format!("MTP post_norm download failed: {e}"))?;
                 }
                 let gpu_ref: [&[(u32, f32)]; 1] = [&gpu_pairs];
@@ -2319,12 +2334,12 @@ impl HeterogeneousInferenceEngine {
                             0,
                             1,
                             Some(&cold_commit),
-                            1u8,
+                            1u16,
                         )
                         .map_err(|e| format!("MTP commit failed: {e}"))?;
                 } else {
                     mtp_gpu
-                        .enqueue_commit_layer_q24_40_on_device(&mut *self.cortex, 0, 1, None, 0u8)
+                        .enqueue_commit_layer_q24_40_on_device(&mut *self.cortex, 0, 1, None, 0u16)
                         .map_err(|e| format!("MTP commit failed: {e}"))?;
                 }
 
@@ -3352,7 +3367,7 @@ impl HeterogeneousInferenceEngine {
         let mut dispersion_sum = [0.0f32; MAX_BATCH_M];
         let mut sleep_hits_per_tok = [0u64; MAX_BATCH_M];
         let cap_global = self.gpu.vq_cache_global_capacity();
-        let all_tokens_mask = (1u8 << m_width) - 1;
+        let all_tokens_mask = (1u16 << m_width) - 1;
         let prof = self.profiling_enabled && head_mode != FinalHeadMode::SkipLmHead;
         if prof {
             self.turn_phase_timings.steps += 1;
@@ -3505,7 +3520,7 @@ impl HeterogeneousInferenceEngine {
 
             // 2. Partition GPU-resident (Hot + Elastic VQ cache) vs CPU Cold misses and update
             //    global `W-TinyLFU` (`W = max(512, 8 * cap_global)`).
-            let mut cold_mask = 0u8;
+            let mut cold_mask = 0u16;
             for m in 0..m_width {
                 dispersion_sum[m] += self.dispersions_batch[m];
                 self.gpu_experts_batch[m].clear();
@@ -3536,7 +3551,7 @@ impl HeterogeneousInferenceEngine {
                             self.total_hot_expert_evals += 1;
                         } else {
                             self.cold_experts_batch[m].push((eid, weight));
-                            cold_mask |= 1u8 << m;
+                            cold_mask |= 1u16 << m;
                             if cap_global > 0
                                 && self.promo_candidates.len() < self.promo_candidates.capacity()
                             {
@@ -3623,7 +3638,7 @@ impl HeterogeneousInferenceEngine {
             if cold_mask != 0 {
                 let mut layer_cold_evals = 0u64;
                 for m in 0..m_width {
-                    if (cold_mask & (1u8 << m)) != 0 {
+                    if (cold_mask & (1u16 << m)) != 0 {
                         if self.slab_q4_quant.is_none() {
                             self.act_scales_batch[m] = quantize_row_symmetric_i8(
                                 &self.post_norm_batch[m][..h_dim],
@@ -3706,7 +3721,7 @@ impl HeterogeneousInferenceEngine {
                                     &mut self.sleep_delta[..h_dim],
                                     1.5,
                                 ) {
-                                    if (host_mask & (1u8 << m)) == 0 && !tok_sleep_ran {
+                                    if (host_mask & (1u16 << m)) == 0 && !tok_sleep_ran {
                                         self.cold_q24_batch[m][..h_dim].fill(0);
                                     }
                                     for i in 0..h_dim {
@@ -3719,7 +3734,7 @@ impl HeterogeneousInferenceEngine {
                                 }
                             }
                             if tok_sleep_ran {
-                                host_mask |= 1u8 << m;
+                                host_mask |= 1u16 << m;
                             }
                         }
                     }

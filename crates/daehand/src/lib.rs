@@ -89,7 +89,8 @@ pub use sleep_loop::{
 };
 pub use soak::{run_soak_test, SoakConfig, SoakReport};
 pub use spec_t_gt_0::{
-    can_use_compact_gpu_sampler_path, verify_mtp_t_gt_0_exact, CompactGpuSamplerProvider,
+    can_use_compact_gpu_sampler_path, verify_mtp_t_gt_0_exact,
+    BuiltinDeviceGpuSamplerStats16Provider, CompactGpuSamplerProvider,
     CompactGpuSamplerStats16, MtpDraftDist, COMPACT_GPU_SAMPLER_STATS_BYTES,
 };
 pub use systemd_contract::{validate_dual_daemon_oom_priority, SystemdServiceContract};

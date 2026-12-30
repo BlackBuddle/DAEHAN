@@ -292,6 +292,40 @@ pub fn verify_mtp_t_gt_0_exact(
     })
 }
 
+/// Built-in production [`CompactGpuSamplerProvider`] wrapping `daehan-cortex-gpu`'s
+/// `enqueue_final_lm_head_logits_on_device` + `mask_invalid_device_logits` +
+/// `GpuParallelSampler::sample_with_stats_from_device_logits` (`16 B` DtoH, `0` `FullLogits` copy).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct BuiltinDeviceGpuSamplerStats16Provider;
+
+impl CompactGpuSamplerProvider for BuiltinDeviceGpuSamplerStats16Provider {
+    fn sample_compact_stats16(
+        &mut self,
+        gpu: &mut HotGpuModelRuntime,
+        cortex: &mut dyn HotCortexPort,
+        sampler: Option<&mut GpuParallelSampler>,
+        params: &GpuSamplerParams,
+        _vocab_size: usize,
+    ) -> Result<Option<CompactGpuSamplerStats16>, String> {
+        let Some(sampler) = sampler else {
+            return Ok(None);
+        };
+        gpu.enqueue_final_lm_head_logits_on_device(cortex)
+            .map_err(|e| format!("enqueue_final_lm_head_logits_on_device failed: {e}"))?;
+        let _ = gpu.mask_invalid_device_logits(cortex);
+        let (l_buf, l_off) = gpu.device_logits_buffer();
+        let st = sampler
+            .sample_with_stats_from_device_logits(cortex, l_buf, l_off, params, 0)
+            .map_err(|e| format!("sample_with_stats_from_device_logits failed: {e}"))?;
+        Ok(Some(CompactGpuSamplerStats16 {
+            sampled_id: st.sampled_id,
+            top1_prob: st.top1_prob,
+            entropy: st.entropy,
+            sampled_prob: st.sampled_prob,
+        }))
+    }
+}
+
 /// Convenience helper checking whether `T > 0` `M = 1` decode can bypass the `1 MiB` `FullLogits`
 /// DtoH transfer and host masking/entropy loop.
 #[inline]
