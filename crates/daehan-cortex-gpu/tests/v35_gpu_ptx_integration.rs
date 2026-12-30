@@ -754,7 +754,7 @@ fn test_v35_gpu_parallel_sampler_zero_alloc_greedy_and_stochastic_parity() {
     let vocab = 512usize;
     let mut sampler = GpuParallelSampler::init(&mut cortex, vocab).expect("init sampler");
     assert_eq!(sampler.vocab_size(), vocab);
-    assert_eq!(sampler.init_alloc_bytes(), vocab * 8 + 4);
+    assert_eq!(sampler.init_alloc_bytes(), vocab * 8 + 16);
     assert_eq!(sampler.post_init_alloc_bytes(), 0);
 
     let buf_logits = cortex.alloc_device_buffer(vocab * 4).unwrap();

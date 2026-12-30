@@ -867,6 +867,36 @@ fn test_all_builtin_ptx70_kernels_syntax_signatures_and_registers() {
             VIS_BIAS_ADD_2D_F32_ENTRY_SYMBOL,
             &[8, 8, 4, 4],
         ),
+        (
+            BUILTIN_FUSED_HC4_PRE_MIX_Q8_1_F32_MODULE_ID,
+            FUSED_HC4_PRE_MIX_Q8_1_F32_PTX,
+            FUSED_HC4_PRE_MIX_Q8_1_F32_ENTRY_SYMBOL,
+            &[8, 8, 8, 8, 4, 4, 4, 4],
+        ),
+        (
+            BUILTIN_Q4_GROUPED_GATE_UP_SWIGLU_F32_MODULE_ID,
+            Q4_GROUPED_GATE_UP_SWIGLU_F32_PTX,
+            Q4_GROUPED_GATE_UP_SWIGLU_F32_ENTRY_SYMBOL,
+            &[8, 8, 8, 8, 8, 8, 4, 4, 4, 4, 4, 4, 4],
+        ),
+        (
+            BUILTIN_Q4_GROUPED_DOWN_Q24_40_ADD_MODULE_ID,
+            Q4_GROUPED_DOWN_Q24_40_ADD_PTX,
+            Q4_GROUPED_DOWN_Q24_40_ADD_ENTRY_SYMBOL,
+            &[8, 8, 8, 8, 8, 8, 4, 4, 4, 4, 4, 4, 4],
+        ),
+        (
+            BUILTIN_F16_TO_F32_UNPACK_MODULE_ID,
+            F16_TO_F32_UNPACK_PTX,
+            F16_TO_F32_UNPACK_ENTRY_SYMBOL,
+            &[8, 8, 4],
+        ),
+        (
+            BUILTIN_CHECK_RESIDENCY_BITMAP_FASTPATH_U32_MODULE_ID,
+            CHECK_RESIDENCY_BITMAP_FASTPATH_U32_PTX,
+            CHECK_RESIDENCY_BITMAP_FASTPATH_U32_ENTRY_SYMBOL,
+            &[8, 8, 8, 4, 4, 4],
+        ),
     ];
 
     assert_eq!(expected_sigs.len(), BUILTIN_HOT_PTX_MODULES.len());
@@ -2001,6 +2031,59 @@ fn test_builtin_hot_kernels_oob_forged_ptr_and_ptx_guards() {
         KernelArg::U32(4),
         KernelArg::U32(16),
     ];
+    let fused_hc4_q8_valid_args = [
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::U32(2),
+        KernelArg::U32(4),
+        KernelArg::U32(256),
+        KernelArg::U32(292),
+    ];
+    let q4_grouped_gu_valid_args = [
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::U32(16),
+        KernelArg::U32(256),
+        KernelArg::U32(1),
+        KernelArg::U32(292),
+        KernelArg::U32(1),
+        KernelArg::U32(16),
+        KernelArg::U32(2),
+    ];
+    let q4_grouped_down_valid_args = [
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::U32(16),
+        KernelArg::U32(256),
+        KernelArg::U32(1),
+        KernelArg::U32(292),
+        KernelArg::U32(1),
+        KernelArg::U32(16),
+        KernelArg::U32(2),
+    ];
+    let f16_to_f32_valid_args = [
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::U32(64),
+    ];
+    let residency_bitmap_fastpath_valid_args = [
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::U32(0),
+        KernelArg::U32(2),
+        KernelArg::U32(2),
+    ];
 
     let cases_1d: &[(&str, &[KernelArg])] = &[
         (BUILTIN_RMSNORM_F32_MODULE_ID, &rms_valid_args),
@@ -2106,6 +2189,14 @@ fn test_builtin_hot_kernels_oob_forged_ptr_and_ptx_guards() {
             BUILTIN_VIS_BIAS_ADD_2D_F32_MODULE_ID,
             &vis_bias_add_2d_valid_args,
         ),
+        (
+            BUILTIN_F16_TO_F32_UNPACK_MODULE_ID,
+            &f16_to_f32_valid_args,
+        ),
+        (
+            BUILTIN_CHECK_RESIDENCY_BITMAP_FASTPATH_U32_MODULE_ID,
+            &residency_bitmap_fastpath_valid_args,
+        ),
     ];
     let cases_2d: &[(&str, &[KernelArg])] = &[
         (
@@ -2156,6 +2247,18 @@ fn test_builtin_hot_kernels_oob_forged_ptr_and_ptx_guards() {
         (
             BUILTIN_FUSED_SWIGLU_Q8_1_F32_MODULE_ID,
             &fused_swiglu_q8_valid_args,
+        ),
+        (
+            BUILTIN_FUSED_HC4_PRE_MIX_Q8_1_F32_MODULE_ID,
+            &fused_hc4_q8_valid_args,
+        ),
+        (
+            BUILTIN_Q4_GROUPED_GATE_UP_SWIGLU_F32_MODULE_ID,
+            &q4_grouped_gu_valid_args,
+        ),
+        (
+            BUILTIN_Q4_GROUPED_DOWN_Q24_40_ADD_MODULE_ID,
+            &q4_grouped_down_valid_args,
         ),
     ];
     assert_eq!(cases_1d.len() + cases_2d.len(), BUILTIN_HOT_PTX_MODULES.len());
@@ -4704,7 +4807,7 @@ fn test_q24_40_zero_chunk_vs_full_chunk_bit_exact_zero_ulp_parity() {
             }
 
             let mut host_q24 = vec![0i64; cfg.hidden_dim];
-            let mut host_mask = 0u8;
+            let mut host_mask = 0u16;
             let mut gpu_list: Vec<(u32, f32)> = Vec::new();
             gpu_list.push((0, 0.15));
 
@@ -5820,7 +5923,7 @@ fn test_prefix_state_snapshot_mtp_companion_tamper_guards_and_hc4_ple() {
 
     // `download_hc_streams_row_f32` guards & exact `4 * H` capture.
     assert_eq!(
-        rt_hc4.download_hc_streams_row_f32(&mut sim_hc4, 4, &mut vec![0.0f32; hc_flat]),
+        rt_hc4.download_hc_streams_row_f32(&mut sim_hc4, crate::MAX_BATCH_M, &mut vec![0.0f32; hc_flat]),
         Err(CortexError::InvalidKernelLaunchConfig)
     );
     assert!(matches!(
@@ -6688,7 +6791,11 @@ fn test_v34_fix2_q4_1d_batched_m1_to_m4_1x_weight_read_parity() {
             "{name} PTX must be strictly 1D (no %ctaid.y 2D weight re-reads)"
         );
         assert!(ptx.contains("L_m_loop:"), "{name} PTX must contain fused multi-token loop");
-        assert!(ptx.contains("%rd30") && ptx.contains("%rd33"), "{name} PTX must hold M=4 Q24.40 accumulators");
+        assert!(ptx.contains("s_acc[48]"), "{name} PTX must hold M=1..12 Q24.40 shared accumulators");
+        if name == "IQ4_XS" {
+            assert!(!ptx.contains("ld.const.u8"), "IQ4_XS PTX must have zero ld.const.u8 LUT stalls");
+            assert!(ptx.contains("prmt.b32"), "IQ4_XS PTX must use register-resident prmt.b32 LUT");
+        }
     }
 
     let rows = 24usize;

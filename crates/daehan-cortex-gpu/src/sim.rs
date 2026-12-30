@@ -35,11 +35,15 @@ use crate::composable_kernels::{
     QSA_INDEXER_TOPK_F32_ENTRY_SYMBOL, ZERO_F32_ENTRY_SYMBOL, GEMM_F32_M4_ENTRY_SYMBOL,
 };
 use crate::hot_kernels::fused_epilogue::{
-    fused_residual_rmsnorm_q8_1_reference_f32, fused_swiglu_q8_1_reference_f32,
+    fused_hc4_pre_mix_q8_1_reference_f32, fused_residual_rmsnorm_q8_1_reference_f32,
+    fused_swiglu_q8_1_reference_f32, FUSED_HC4_PRE_MIX_Q8_1_F32_ENTRY_SYMBOL,
     FUSED_RESIDUAL_RMSNORM_Q8_1_F32_ENTRY_SYMBOL, FUSED_SWIGLU_Q8_1_F32_ENTRY_SYMBOL,
 };
 use crate::hot_kernels::gpu_sampler::{
-    gpu_sample_token_reference_f32, GpuSamplerParams, GPU_SAMPLE_TOKEN_F32_ENTRY_SYMBOL,
+    gpu_sample_token_with_stats_reference_f32, GpuSamplerParams, GPU_SAMPLE_TOKEN_F32_ENTRY_SYMBOL,
+};
+use crate::hot_kernels::q4_grouped_dedup::{
+    Q4_GROUPED_DOWN_Q24_40_ADD_ENTRY_SYMBOL, Q4_GROUPED_GATE_UP_SWIGLU_F32_ENTRY_SYMBOL,
 };
 use crate::hot_kernels::q4_superblock_dp4a::{
     q4_row_dot_q24_40_exact, quantize_f32_block_to_q8_1,
@@ -50,21 +54,22 @@ use crate::hot_kernels::rht_kv::{
     RHT_KV_WRITE_PLANAR_I8_F32_ENTRY_SYMBOL, RHT_TRANSFORM_F32_ENTRY_SYMBOL,
 };
 use crate::hot_kernels::{
-    f32_to_q24_40_clamped, q24_40_to_f32, BATCH_QUANTIZE_ROW_I8_F32_ENTRY_SYMBOL,
+    f32_to_q24_40_clamped, q24_40_to_f32, AllGpuFastPathFlag, ALL_GPU_FASTPATH_FLAG_BYTES,
+    BATCH_QUANTIZE_ROW_I8_F32_ENTRY_SYMBOL, CHECK_RESIDENCY_BITMAP_FASTPATH_U32_ENTRY_SYMBOL,
     COPY_F32_ENTRY_SYMBOL, DELTANET_CHUNK_M4_F32_ENTRY_SYMBOL,
     DELTANET_CONV1D_SILU_F32_ENTRY_SYMBOL, DELTANET_RMSNORM_GATED_BATCH_F32_ENTRY_SYMBOL,
     DELTANET_STEP_F32_ENTRY_SYMBOL, DELTANET_STEP_SIGMOID_F32_ENTRY_SYMBOL,
     DP4A_GEMM_M4_DSCALE_ENTRY_SYMBOL, DP4A_GEMV_DSCALE_ENTRY_SYMBOL,
-    DP4A_SHORTLIST_GEMM_M4_DSCALE_ENTRY_SYMBOL, F32_TO_F16_PACK_ENTRY_SYMBOL,
-    GEMV_F32_ENTRY_SYMBOL, GQA_ATTN_STEP_F16_KV_F32_ENTRY_SYMBOL, GQA_ATTN_STEP_F32_ENTRY_SYMBOL,
-    I8_2D_DOWN_Q24_40_ADD_ENTRY_SYMBOL, I8_2D_GATE_UP_SWIGLU_F32_ENTRY_SYMBOL,
-    IQ4_XS_GEMV_Q24_40_F32_ENTRY_SYMBOL, LM_HEAD_LORA_A_BATCH_F32_ENTRY_SYMBOL,
-    LM_HEAD_LORA_B_ADD_BATCH_F32_ENTRY_SYMBOL, LOGITS_ARGMAX_STATS_F32_ENTRY_SYMBOL,
-    MOE_ROUTER_TOPK_F32_ENTRY_SYMBOL, Q24_40_COMMIT_HIDDEN_F32_ENTRY_SYMBOL,
-    Q4_2D_DOWN_Q24_40_ADD_ENTRY_SYMBOL, Q4_2D_GATE_UP_SWIGLU_F32_ENTRY_SYMBOL,
-    Q4_K_GEMV_Q24_40_F32_ENTRY_SYMBOL, Q4_SHORTLIST_GEMM_Q24_40_F32_ENTRY_SYMBOL,
-    Q8_1_BLOCK_BYTES, QUANTIZE_Q8_1_F32_ENTRY_SYMBOL,
-    QUANTIZE_ROW_I8_F32_ENTRY_SYMBOL, RESIDUAL_SCALE_ADD_F32_ENTRY_SYMBOL,
+    DP4A_SHORTLIST_GEMM_M4_DSCALE_ENTRY_SYMBOL, F16_TO_F32_UNPACK_ENTRY_SYMBOL,
+    F32_TO_F16_PACK_ENTRY_SYMBOL, GEMV_F32_ENTRY_SYMBOL, GQA_ATTN_STEP_F16_KV_F32_ENTRY_SYMBOL,
+    GQA_ATTN_STEP_F32_ENTRY_SYMBOL, I8_2D_DOWN_Q24_40_ADD_ENTRY_SYMBOL,
+    I8_2D_GATE_UP_SWIGLU_F32_ENTRY_SYMBOL, IQ4_XS_GEMV_Q24_40_F32_ENTRY_SYMBOL,
+    LM_HEAD_LORA_A_BATCH_F32_ENTRY_SYMBOL, LM_HEAD_LORA_B_ADD_BATCH_F32_ENTRY_SYMBOL,
+    LOGITS_ARGMAX_STATS_F32_ENTRY_SYMBOL, MOE_ROUTER_TOPK_F32_ENTRY_SYMBOL,
+    Q24_40_COMMIT_HIDDEN_F32_ENTRY_SYMBOL, Q4_2D_DOWN_Q24_40_ADD_ENTRY_SYMBOL,
+    Q4_2D_GATE_UP_SWIGLU_F32_ENTRY_SYMBOL, Q4_K_GEMV_Q24_40_F32_ENTRY_SYMBOL,
+    Q4_SHORTLIST_GEMM_Q24_40_F32_ENTRY_SYMBOL, Q8_1_BLOCK_BYTES, QUANTIZE_Q8_1_F32_ENTRY_SYMBOL,
+    QUANTIZE_ROW_I8_F32_ENTRY_SYMBOL, RESIDENCY_BITMAP_BYTES, RESIDUAL_SCALE_ADD_F32_ENTRY_SYMBOL,
     RESIDUAL_SIGMOID_SCALE_ADD_F32_ENTRY_SYMBOL, RMSNORM_F32_ENTRY_SYMBOL,
     RMSNORM_ZERO_CENTERED_F32_ENTRY_SYMBOL, ROPE_INPLACE_F32_ENTRY_SYMBOL,
     SWIGLU_F32_ENTRY_SYMBOL, VQ165_2D_DOWN_Q24_40_ADD_ENTRY_SYMBOL,
@@ -82,7 +87,7 @@ use crate::port::{
     HotCortexPort, KernelArg, KernelLaunchSpec, PipelineSyncTelemetry, PowerTransitionReport,
     PtxParamSignature, WakeP0Report, ASYNC_STAGING_SLOT_BYTES, BUILTIN_DP4A_GEMV_MODULE_ID,
     DEEPSLEEP_VRAM_THRESHOLD_BYTES, DEFAULT_PIPELINE_LAYERS, DP4A_GEMV_ENTRY_SYMBOL,
-    DP4A_GEMV_PTX, MAX_KERNEL_ARGS, P0_WAKE_DUMMY_PTX, P0_WAKE_ENTRY_SYMBOL,
+    DP4A_GEMV_PTX, MAX_BATCH_M, MAX_KERNEL_ARGS, P0_WAKE_DUMMY_PTX, P0_WAKE_ENTRY_SYMBOL,
     ROUTER_TOPK_RECORD_BYTES,
 };
 
@@ -876,7 +881,7 @@ impl SimHotCortex {
             .checked_mul(row_bytes)
             .ok_or(CortexError::InvalidKernelLaunchConfig)?;
 
-        let mut all_stats = [0u32; 16];
+        let mut all_stats = [0u32; MAX_BATCH_M * 4];
         {
             let all_logits_bytes = Self::resolve_read_slice_parts(
                 &self.config,
@@ -2432,7 +2437,7 @@ impl SimHotCortex {
             _ => return Err(CortexError::InvalidKernelLaunchConfig),
         };
         let m_width = match args[6] {
-            KernelArg::U32(v) if (1..=4).contains(&v) => v as usize,
+            KernelArg::U32(v) if (1..=MAX_BATCH_M as u32).contains(&v) => v as usize,
             _ => return Err(CortexError::InvalidKernelLaunchConfig),
         };
         let accum_stride_elems = match args[7] {
@@ -2573,7 +2578,7 @@ impl SimHotCortex {
             _ => return Err(CortexError::InvalidKernelLaunchConfig),
         };
         let m_width = match args[6] {
-            KernelArg::U32(v) if (1..=4).contains(&v) => v as usize,
+            KernelArg::U32(v) if (1..=MAX_BATCH_M as u32).contains(&v) => v as usize,
             _ => return Err(CortexError::InvalidKernelLaunchConfig),
         };
         let accum_stride_elems = match args[7] {
@@ -2686,7 +2691,7 @@ impl SimHotCortex {
             _ => return Err(CortexError::InvalidKernelLaunchConfig),
         };
         let m_width = match args[4] {
-            KernelArg::U32(v) if (1..=4).contains(&v) => v as usize,
+            KernelArg::U32(v) if (1..=MAX_BATCH_M as u32).contains(&v) => v as usize,
             _ => return Err(CortexError::InvalidKernelLaunchConfig),
         };
         let hidden_stride_elems = match args[5] {
@@ -4618,14 +4623,261 @@ impl SimHotCortex {
             }
         }
         self.scratch.buf_out.resize(vocab, 0.0);
-        let tok = gpu_sample_token_reference_f32(
+        let stats = gpu_sample_token_with_stats_reference_f32(
             &self.scratch.buf_a[..vocab],
             &self.scratch.buf_u32[..vocab],
             &mut self.scratch.buf_out[..vocab],
             &params,
         )?;
         Self::write_f32_arg_parts(&self.config, &mut self.pinned_dtoh, &mut self.device_buffers, args[2], &self.scratch.buf_out[..vocab])?;
-        Self::write_u32_arg_parts(&self.config, &mut self.pinned_dtoh, &mut self.device_buffers, args[3], &[tok])
+        let dst = Self::resolve_write_slice_parts(
+            &self.config,
+            &mut self.pinned_dtoh,
+            &mut self.device_buffers,
+            args[3],
+            16,
+        )?;
+        dst.copy_from_slice(&stats.to_le_bytes());
+        Ok(())
+    }
+
+    fn execute_sim_fused_hc4_pre_mix_q8_1_f32(&mut self, args: &[KernelArg]) -> Result<(), CortexError> {
+        let m_w = match args[4] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
+        let hc_c = match args[5] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
+        let h_dim = match args[6] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
+        let q8_stride = match args[7] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
+        let hc_tot = m_w * hc_c * h_dim;
+        let out_tot = m_w * h_dim;
+        let row_q8 = (h_dim / 256) * Q8_1_BLOCK_BYTES;
+        let out_q8_bytes = (m_w - 1) * q8_stride + row_q8;
+        Self::read_f32_arg_into_parts(&self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[0], hc_tot, &mut self.scratch.buf_a)?;
+        Self::read_f32_arg_into_parts(&self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[1], hc_tot, &mut self.scratch.buf_b)?;
+        self.scratch.buf_out.resize(out_tot, 0.0);
+        self.scratch.buf_bytes.resize(out_q8_bytes, 0);
+        fused_hc4_pre_mix_q8_1_reference_f32(
+            &self.scratch.buf_a[..hc_tot],
+            &self.scratch.buf_b[..hc_tot],
+            &mut self.scratch.buf_out[..out_tot],
+            &mut self.scratch.buf_bytes[..out_q8_bytes],
+            m_w,
+            hc_c,
+            h_dim,
+            q8_stride,
+        )?;
+        Self::write_f32_arg_parts(&self.config, &mut self.pinned_dtoh, &mut self.device_buffers, args[2], &self.scratch.buf_out[..out_tot])?;
+        let dst = Self::resolve_write_slice_parts(&self.config, &mut self.pinned_dtoh, &mut self.device_buffers, args[3], out_q8_bytes)?;
+        dst.copy_from_slice(&self.scratch.buf_bytes[..out_q8_bytes]);
+        Ok(())
+    }
+
+    fn execute_sim_q4_grouped_gate_up_swiglu_f32(&mut self, args: &[KernelArg]) -> Result<(), CortexError> {
+        let inter_dim = match args[6] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
+        let hidden_dim = match args[7] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
+        let num_groups = match args[8] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
+        let x_stride = match args[9] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
+        let quant = match args[10] {
+            KernelArg::U32(1) => WeightQuantKind::Iq4Xs,
+            KernelArg::U32(2) => WeightQuantKind::Q4K,
+            _ => return Err(CortexError::InvalidKernelLaunchConfig),
+        };
+        let out_stride = match args[11] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
+        let m_width = match args[12] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
+        let sb_bytes = quant.superblock_bytes().ok_or(CortexError::InvalidKernelLaunchConfig)?;
+        let num_blocks = hidden_dim / 256;
+        let row_bytes = num_blocks * sb_bytes;
+        let mat_bytes = inter_dim * row_bytes;
+        let x_row_bytes = num_blocks * Q8_1_BLOCK_BYTES;
+
+        let read_u64s = |arg: KernelArg, n: usize, sim: &SimHotCortex| -> Result<Vec<u64>, CortexError> {
+            let s = Self::resolve_read_slice_parts(&sim.config, &sim.pinned_htod, &sim.pinned_dtoh, &sim.device_buffers, arg, n * 8)?;
+            Ok(s.chunks_exact(8).map(|c| u64::from_le_bytes([c[0],c[1],c[2],c[3],c[4],c[5],c[6],c[7]])).collect())
+        };
+        let read_u32s = |arg: KernelArg, n: usize, sim: &SimHotCortex| -> Result<Vec<u32>, CortexError> {
+            let s = Self::resolve_read_slice_parts(&sim.config, &sim.pinned_htod, &sim.pinned_dtoh, &sim.device_buffers, arg, n * 4)?;
+            Ok(s.chunks_exact(4).map(|c| u32::from_le_bytes([c[0],c[1],c[2],c[3]])).collect())
+        };
+        let gate_ptrs = read_u64s(args[0], num_groups, self)?;
+        let up_ptrs = read_u64s(args[1], num_groups, self)?;
+        let bitmasks = read_u32s(args[3], num_groups, self)?;
+        let pair_slots = read_u32s(args[4], num_groups * MAX_BATCH_M, self)?;
+        let x_total_bytes = (m_width - 1) * x_stride + x_row_bytes;
+        let x_all = Self::resolve_read_slice_parts(&self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[2], x_total_bytes)?.to_vec();
+
+        let mut max_slot = 0usize;
+        let mut any_active = false;
+        for g in 0..num_groups {
+            let mask = bitmasks[g];
+            for m in 0..m_width {
+                if ((mask >> m) & 1) != 0 {
+                    any_active = true;
+                    max_slot = max_slot.max(pair_slots[g * MAX_BATCH_M + m] as usize);
+                }
+            }
+        }
+        if !any_active {
+            return Ok(());
+        }
+        let out_len = max_slot * out_stride + inter_dim;
+        self.scratch.buf_out.resize(out_len, 0.0);
+        for g in 0..num_groups {
+            let mask = bitmasks[g];
+            if mask == 0 {
+                continue;
+            }
+            let gate_w = Self::resolve_tagged_ptr_slice(&self.device_buffers, gate_ptrs[g], mat_bytes)?;
+            let up_w = Self::resolve_tagged_ptr_slice(&self.device_buffers, up_ptrs[g], mat_bytes)?;
+            for m in 0..m_width {
+                if ((mask >> m) & 1) == 0 {
+                    continue;
+                }
+                let slot = pair_slots[g * MAX_BATCH_M + m] as usize;
+                let x_row = &x_all[m * x_stride..m * x_stride + x_row_bytes];
+                for r in 0..inter_dim {
+                    let gv = q24_40_to_f32(q4_row_dot_q24_40_exact(quant, &gate_w[r * row_bytes..(r + 1) * row_bytes], x_row, num_blocks));
+                    let uv = q24_40_to_f32(q4_row_dot_q24_40_exact(quant, &up_w[r * row_bytes..(r + 1) * row_bytes], x_row, num_blocks));
+                    self.scratch.buf_out[slot * out_stride + r] = vq165_swiglu_elem_f32(gv, uv);
+                }
+            }
+        }
+        Self::write_f32_arg_parts(&self.config, &mut self.pinned_dtoh, &mut self.device_buffers, args[5], &self.scratch.buf_out[..out_len])
+    }
+
+    fn execute_sim_q4_grouped_down_q24_40_add(&mut self, args: &[KernelArg]) -> Result<(), CortexError> {
+        let hidden_dim = match args[6] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
+        let inter_dim = match args[7] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
+        let num_groups = match args[8] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
+        let act_stride = match args[9] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
+        let quant = match args[10] {
+            KernelArg::U32(1) => WeightQuantKind::Iq4Xs,
+            KernelArg::U32(2) => WeightQuantKind::Q4K,
+            _ => return Err(CortexError::InvalidKernelLaunchConfig),
+        };
+        let acc_stride = match args[11] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
+        let m_width = match args[12] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
+        let sb_bytes = quant.superblock_bytes().ok_or(CortexError::InvalidKernelLaunchConfig)?;
+        let num_blocks = inter_dim / 256;
+        let row_bytes = num_blocks * sb_bytes;
+        let mat_bytes = hidden_dim * row_bytes;
+        let a_row_bytes = num_blocks * Q8_1_BLOCK_BYTES;
+
+        let down_raw = Self::resolve_read_slice_parts(&self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[0], num_groups * 8)?;
+        let down_ptrs: Vec<u64> = down_raw.chunks_exact(8).map(|c| u64::from_le_bytes([c[0],c[1],c[2],c[3],c[4],c[5],c[6],c[7]])).collect();
+        let bm_raw = Self::resolve_read_slice_parts(&self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[2], num_groups * 4)?;
+        let bitmasks: Vec<u32> = bm_raw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0],c[1],c[2],c[3]])).collect();
+        let ps_raw = Self::resolve_read_slice_parts(&self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[3], num_groups * MAX_BATCH_M * 4)?;
+        let pair_slots: Vec<u32> = ps_raw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0],c[1],c[2],c[3]])).collect();
+        let rw_raw = Self::resolve_read_slice_parts(&self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[4], num_groups * MAX_BATCH_M * 4)?;
+        let router_ws: Vec<f32> = rw_raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0],c[1],c[2],c[3]])).collect();
+
+        let mut max_slot = 0usize;
+        let mut any_active = false;
+        for g in 0..num_groups {
+            let mask = bitmasks[g];
+            for m in 0..m_width {
+                if ((mask >> m) & 1) != 0 {
+                    any_active = true;
+                    max_slot = max_slot.max(pair_slots[g * MAX_BATCH_M + m] as usize);
+                }
+            }
+        }
+        if !any_active {
+            return Ok(());
+        }
+        let a_total_bytes = max_slot * act_stride + a_row_bytes;
+        let act_all = Self::resolve_read_slice_parts(&self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[1], a_total_bytes)?.to_vec();
+        let acc_elems = (m_width - 1) * acc_stride + hidden_dim;
+        self.scratch.buf_i64.resize(acc_elems, 0);
+        {
+            let acc_raw = Self::resolve_read_slice_parts(&self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[5], acc_elems * 8)?;
+            for (c, dst) in acc_raw.chunks_exact(8).zip(self.scratch.buf_i64[..acc_elems].iter_mut()) {
+                *dst = i64::from_le_bytes([c[0],c[1],c[2],c[3],c[4],c[5],c[6],c[7]]);
+            }
+        }
+        for g in 0..num_groups {
+            let mask = bitmasks[g];
+            if mask == 0 {
+                continue;
+            }
+            let down_w = Self::resolve_tagged_ptr_slice(&self.device_buffers, down_ptrs[g], mat_bytes)?;
+            for m in 0..m_width {
+                if ((mask >> m) & 1) == 0 {
+                    continue;
+                }
+                let slot = pair_slots[g * MAX_BATCH_M + m] as usize;
+                let rw = router_ws[g * MAX_BATCH_M + m];
+                let a_row = &act_all[slot * act_stride..slot * act_stride + a_row_bytes];
+                for r in 0..hidden_dim {
+                    let y = q24_40_to_f32(q4_row_dot_q24_40_exact(quant, &down_w[r * row_bytes..(r + 1) * row_bytes], a_row, num_blocks));
+                    let q_term = f32_to_q24_40_clamped(y * rw);
+                    let idx = m * acc_stride + r;
+                    self.scratch.buf_i64[idx] = self.scratch.buf_i64[idx].wrapping_add(q_term);
+                }
+            }
+        }
+        let acc_dst = Self::resolve_write_slice_parts(&self.config, &mut self.pinned_dtoh, &mut self.device_buffers, args[5], acc_elems * 8)?;
+        for (&v, chunk) in self.scratch.buf_i64[..acc_elems].iter().zip(acc_dst.chunks_exact_mut(8)) {
+            chunk.copy_from_slice(&v.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    fn execute_sim_f16_to_f32_unpack(&mut self, args: &[KernelArg]) -> Result<(), CortexError> {
+        let n = match args[2] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
+        let src = Self::resolve_read_slice_parts(&self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[0], n * 2)?;
+        self.scratch.buf_out.resize(n, 0.0);
+        for (chunk, dst) in src.chunks_exact(2).zip(self.scratch.buf_out[..n].iter_mut()) {
+            *dst = f16_le_to_f32([chunk[0], chunk[1]]);
+        }
+        Self::write_f32_arg_parts(&self.config, &mut self.pinned_dtoh, &mut self.device_buffers, args[1], &self.scratch.buf_out[..n])
+    }
+
+    fn execute_sim_check_residency_bitmap_fastpath_u32(&mut self, args: &[KernelArg]) -> Result<(), CortexError> {
+        let layer_idx = match args[3] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
+        let m_width = match args[4] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
+        let top_k = match args[5] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
+        let recs = Self::resolve_read_slice_parts(
+            &self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[0], m_width * ROUTER_TOPK_RECORD_BYTES,
+        )?.to_vec();
+        let bm = Self::resolve_read_slice_parts(
+            &self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[1], RESIDENCY_BITMAP_BYTES,
+        )?.to_vec();
+        let mut all_res = 1u32;
+        if layer_idx >= 40 || m_width == 0 || top_k == 0 {
+            all_res = 0;
+        } else {
+            let layer_byte_base = layer_idx * 32;
+            'outer: for m in 0..m_width {
+                let rec_base = m * ROUTER_TOPK_RECORD_BYTES;
+                for k in 0..top_k {
+                    let off = rec_base + k * 4;
+                    let eid = u32::from_le_bytes([recs[off], recs[off + 1], recs[off + 2], recs[off + 3]]) as usize;
+                    if eid >= 256 {
+                        all_res = 0;
+                        break 'outer;
+                    }
+                    let word_off = layer_byte_base + (eid >> 6) * 8;
+                    let word = u64::from_le_bytes([
+                        bm[word_off], bm[word_off + 1], bm[word_off + 2], bm[word_off + 3],
+                        bm[word_off + 4], bm[word_off + 5], bm[word_off + 6], bm[word_off + 7],
+                    ]);
+                    if ((word >> (eid & 63)) & 1) == 0 {
+                        all_res = 0;
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        let flag = AllGpuFastPathFlag {
+            all_resident: all_res,
+            layer_idx: layer_idx as u32,
+            m_width: m_width as u32,
+            top_k: top_k as u32,
+        };
+        let dst = Self::resolve_write_slice_parts(
+            &self.config, &mut self.pinned_dtoh, &mut self.device_buffers, args[2], ALL_GPU_FASTPATH_FLAG_BYTES,
+        )?;
+        dst.copy_from_slice(&flag.to_le_bytes());
+        Ok(())
     }
 }
 
@@ -5154,6 +5406,11 @@ impl HotCortexPort for SimHotCortex {
             GqaAttnStepRhtI8KvF32,
             FusedResidualRmsNormQ81F32,
             FusedSwigluQ81F32,
+            FusedHc4PreMixQ81F32,
+            Q4GroupedGateUpSwigluF32,
+            Q4GroupedDownQ2440Add,
+            F16ToF32Unpack,
+            CheckResidencyBitmapFastpathU32,
             GpuSampleTokenF32,
             Generic,
         }
@@ -5244,6 +5501,13 @@ impl HotCortexPort for SimHotCortex {
                     SimBuiltinOp::FusedResidualRmsNormQ81F32
                 }
                 FUSED_SWIGLU_Q8_1_F32_ENTRY_SYMBOL => SimBuiltinOp::FusedSwigluQ81F32,
+                FUSED_HC4_PRE_MIX_Q8_1_F32_ENTRY_SYMBOL => SimBuiltinOp::FusedHc4PreMixQ81F32,
+                Q4_GROUPED_GATE_UP_SWIGLU_F32_ENTRY_SYMBOL => SimBuiltinOp::Q4GroupedGateUpSwigluF32,
+                Q4_GROUPED_DOWN_Q24_40_ADD_ENTRY_SYMBOL => SimBuiltinOp::Q4GroupedDownQ2440Add,
+                F16_TO_F32_UNPACK_ENTRY_SYMBOL => SimBuiltinOp::F16ToF32Unpack,
+                CHECK_RESIDENCY_BITMAP_FASTPATH_U32_ENTRY_SYMBOL => {
+                    SimBuiltinOp::CheckResidencyBitmapFastpathU32
+                }
                 GPU_SAMPLE_TOKEN_F32_ENTRY_SYMBOL => SimBuiltinOp::GpuSampleTokenF32,
                 _ => SimBuiltinOp::Generic,
             }
@@ -5392,6 +5656,19 @@ impl HotCortexPort for SimHotCortex {
                 self.execute_sim_fused_residual_rmsnorm_q8_1_f32(args)?
             }
             SimBuiltinOp::FusedSwigluQ81F32 => self.execute_sim_fused_swiglu_q8_1_f32(args)?,
+            SimBuiltinOp::FusedHc4PreMixQ81F32 => {
+                self.execute_sim_fused_hc4_pre_mix_q8_1_f32(args)?
+            }
+            SimBuiltinOp::Q4GroupedGateUpSwigluF32 => {
+                self.execute_sim_q4_grouped_gate_up_swiglu_f32(args)?
+            }
+            SimBuiltinOp::Q4GroupedDownQ2440Add => {
+                self.execute_sim_q4_grouped_down_q24_40_add(args)?
+            }
+            SimBuiltinOp::F16ToF32Unpack => self.execute_sim_f16_to_f32_unpack(args)?,
+            SimBuiltinOp::CheckResidencyBitmapFastpathU32 => {
+                self.execute_sim_check_residency_bitmap_fastpath_u32(args)?
+            }
             SimBuiltinOp::GpuSampleTokenF32 => self.execute_sim_gpu_sample_token_f32(args)?,
             SimBuiltinOp::Generic => {
                 let act_bytes = self.config.layer_activation_bytes;

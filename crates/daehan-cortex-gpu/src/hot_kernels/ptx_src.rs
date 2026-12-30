@@ -37,13 +37,20 @@ use crate::vision_ptx::{
 };
 
 use super::fused_epilogue::{
+    BUILTIN_FUSED_HC4_PRE_MIX_Q8_1_F32_MODULE_ID,
     BUILTIN_FUSED_RESIDUAL_RMSNORM_Q8_1_F32_MODULE_ID, BUILTIN_FUSED_SWIGLU_Q8_1_F32_MODULE_ID,
+    FUSED_HC4_PRE_MIX_Q8_1_F32_ENTRY_SYMBOL, FUSED_HC4_PRE_MIX_Q8_1_F32_PTX,
     FUSED_RESIDUAL_RMSNORM_Q8_1_F32_ENTRY_SYMBOL, FUSED_RESIDUAL_RMSNORM_Q8_1_F32_PTX,
     FUSED_SWIGLU_Q8_1_F32_ENTRY_SYMBOL, FUSED_SWIGLU_Q8_1_F32_PTX,
 };
 use super::gpu_sampler::{
     BUILTIN_GPU_SAMPLE_TOKEN_F32_MODULE_ID, GPU_SAMPLE_TOKEN_F32_ENTRY_SYMBOL,
     GPU_SAMPLE_TOKEN_F32_PTX,
+};
+use super::q4_grouped_dedup::{
+    BUILTIN_Q4_GROUPED_DOWN_Q24_40_ADD_MODULE_ID, BUILTIN_Q4_GROUPED_GATE_UP_SWIGLU_F32_MODULE_ID,
+    Q4_GROUPED_DOWN_Q24_40_ADD_ENTRY_SYMBOL, Q4_GROUPED_DOWN_Q24_40_ADD_PTX,
+    Q4_GROUPED_GATE_UP_SWIGLU_F32_ENTRY_SYMBOL, Q4_GROUPED_GATE_UP_SWIGLU_F32_PTX,
 };
 use super::q4_superblock_dp4a::{
     BUILTIN_IQ4_XS_GEMV_Q24_40_F32_MODULE_ID, BUILTIN_Q4_2D_DOWN_Q24_40_ADD_MODULE_ID,
@@ -234,10 +241,22 @@ pub const BUILTIN_RMSNORM_ZERO_CENTERED_F32_MODULE_ID: &str =
 /// Entry symbol inside [`RMSNORM_ZERO_CENTERED_F32_PTX`].
 pub const RMSNORM_ZERO_CENTERED_F32_ENTRY_SYMBOL: &str = "daehan_rmsnorm_zero_centered_f32";
 
-/// Built-in module ID for [`F32_TO_F16_PACK_PTX`] (`F16` KV cache pack).
+/// Built-in module ID for [`F32_TO_F16_PACK_PTX`] (`F16` KV cache / `DeltaNet` `slot_b` pack).
 pub const BUILTIN_F32_TO_F16_PACK_MODULE_ID: &str = "__builtin_f32_to_f16_pack";
 /// Entry symbol inside [`F32_TO_F16_PACK_PTX`].
 pub const F32_TO_F16_PACK_ENTRY_SYMBOL: &str = "daehan_f32_to_f16_pack";
+
+/// Built-in module ID for [`F16_TO_F32_UNPACK_PTX`] (`FP16 -> F32` `DeltaNet` `slot_b` restore).
+pub const BUILTIN_F16_TO_F32_UNPACK_MODULE_ID: &str = "__builtin_f16_to_f32_unpack";
+/// Entry symbol inside [`F16_TO_F32_UNPACK_PTX`].
+pub const F16_TO_F32_UNPACK_ENTRY_SYMBOL: &str = "daehan_f16_to_f32_unpack";
+
+/// Built-in module ID for [`CHECK_RESIDENCY_BITMAP_FASTPATH_U32_PTX`].
+pub const BUILTIN_CHECK_RESIDENCY_BITMAP_FASTPATH_U32_MODULE_ID: &str =
+    "__builtin_check_residency_bitmap_fastpath_u32";
+/// Entry symbol inside [`CHECK_RESIDENCY_BITMAP_FASTPATH_U32_PTX`].
+pub const CHECK_RESIDENCY_BITMAP_FASTPATH_U32_ENTRY_SYMBOL: &str =
+    "daehan_check_residency_bitmap_fastpath_u32";
 
 /// Built-in module ID for [`GQA_ATTN_STEP_F16_KV_F32_PTX`].
 pub const BUILTIN_GQA_ATTN_STEP_F16_KV_F32_MODULE_ID: &str =
@@ -5897,6 +5916,99 @@ L_done:\n\
     ret;\n\
 }\n\0";
 
+/// Null-terminated PTX 7.0 (`sm_80+`, `0` `.local` spill, `<= 128` regs) `F16 -> F32` unpack kernel
+/// for `DeltaNet` `FP16` `slot_b` rollback restore (`grid = [ceil(n / 256), 1, 1]`, `block = [256, 1, 1]`).
+pub const F16_TO_F32_UNPACK_PTX: &[u8] = b"\
+.version 7.0\n\
+.target sm_80\n\
+.address_size 64\n\
+.visible .entry daehan_f16_to_f32_unpack(\n\
+    .param .u64 param_src_f16,\n\
+    .param .u64 param_dst_f32,\n\
+    .param .u32 param_n\n\
+)\n\
+{\n\
+    .reg .pred %p<2>;\n\
+    .reg .b32 %r<5>;\n\
+    .reg .b16 %h<2>;\n\
+    .reg .b64 %rd<6>;\n\
+    .reg .f32 %f<2>;\n\
+\n\
+    mov.u32 %r0, %ctaid.x;\n\
+    mov.u32 %r1, %ntid.x;\n\
+    mov.u32 %r2, %tid.x;\n\
+    mad.lo.u32 %r3, %r0, %r1, %r2;\n\
+    ld.param.u32 %r4, [param_n];\n\
+    setp.ge.u32 %p0, %r3, %r4;\n\
+    @%p0 bra L_done;\n\
+\n\
+    ld.param.u64 %rd0, [param_src_f16];\n\
+    ld.param.u64 %rd1, [param_dst_f32];\n\
+    cvta.to.global.u64 %rd0, %rd0;\n\
+    cvta.to.global.u64 %rd1, %rd1;\n\
+    mul.wide.u32 %rd2, %r3, 2;\n\
+    mul.wide.u32 %rd3, %r3, 4;\n\
+    add.u64 %rd4, %rd0, %rd2;\n\
+    add.u64 %rd5, %rd1, %rd3;\n\
+    ld.global.u16 %h0, [%rd4];\n\
+    cvt.f32.f16 %f0, %h0;\n\
+    st.global.f32 [%rd5], %f0;\n\
+L_done:\n\
+    ret;\n\
+}\n\0";
+
+/// Null-terminated PTX 7.0 (`sm_80+`, `0` `.local` spill, `<= 128` regs) single-warp GPU-resident
+/// `40x256 bit` (`1,280 B`) hot-expert residency bitmap check writing a `16 B` `AllGpuFastPathFlag`
+/// (`all_resident = 1` iff every routed expert in `router_topk_out[0..m_width][0..top_k]` has its
+/// bit set in `residency_bitmap[layer_idx]`). `grid = [1, 1, 1]`, `block = [32, 1, 1]`.
+pub const CHECK_RESIDENCY_BITMAP_FASTPATH_U32_PTX: &[u8] = b"\
+.version 7.0\n\
+.target sm_80\n\
+.address_size 64\n\
+.visible .entry daehan_check_residency_bitmap_fastpath_u32(\n\
+    .param .u64 param_router_topk_out,\n\
+    .param .u64 param_residency_bitmap,\n\
+    .param .u64 param_out_flag_16b,\n\
+    .param .u32 param_layer_idx,\n\
+    .param .u32 param_m_width,\n\
+    .param .u32 param_top_k\n\
+)\n\
+{\n\
+    .reg .pred %p<5>;\n\
+    .reg .b32 %r<16>;\n\
+    .reg .b64 %rd<12>;\n\
+    mov.u32 %r0, %tid.x; setp.ne.u32 %p0, %r0, 0; @%p0 bra L_done;\n\
+    ld.param.u64 %rd0, [param_router_topk_out]; ld.param.u64 %rd1, [param_residency_bitmap];\n\
+    ld.param.u64 %rd2, [param_out_flag_16b];\n\
+    ld.param.u32 %r1, [param_layer_idx]; ld.param.u32 %r2, [param_m_width]; ld.param.u32 %r3, [param_top_k];\n\
+    cvta.to.global.u64 %rd0, %rd0; cvta.to.global.u64 %rd1, %rd1; cvta.to.global.u64 %rd2, %rd2;\n\
+    mov.u32 %r4, 1;\n\
+    setp.ge.u32 %p1, %r1, 40; @%p1 bra L_miss;\n\
+    setp.eq.u32 %p1, %r2, 0; @%p1 bra L_miss;\n\
+    setp.eq.u32 %p1, %r3, 0; @%p1 bra L_miss;\n\
+    mul.wide.u32 %rd3, %r1, 32; add.u64 %rd1, %rd1, %rd3;\n\
+    mov.u32 %r5, 0;\n\
+L_m:\n\
+    setp.ge.u32 %p1, %r5, %r2; @%p1 bra L_store;\n\
+    mul.wide.u32 %rd4, %r5, 144; add.u64 %rd5, %rd0, %rd4; mov.u32 %r6, 0;\n\
+L_k:\n\
+    setp.ge.u32 %p1, %r6, %r3; @%p1 bra L_m_next;\n\
+    mul.wide.u32 %rd6, %r6, 4; add.u64 %rd7, %rd5, %rd6; ld.global.nc.u32 %r7, [%rd7];\n\
+    setp.ge.u32 %p2, %r7, 256; @%p2 bra L_miss;\n\
+    shr.u32 %r8, %r7, 6; and.b32 %r9, %r7, 63;\n\
+    mul.wide.u32 %rd8, %r8, 8; add.u64 %rd9, %rd1, %rd8; ld.global.nc.u64 %rd10, [%rd9];\n\
+    shr.b64 %rd10, %rd10, %r9; and.b64 %rd10, %rd10, 1; setp.eq.u64 %p3, %rd10, 0; @%p3 bra L_miss;\n\
+    add.u32 %r6, %r6, 1; bra L_k;\n\
+L_m_next:\n\
+    add.u32 %r5, %r5, 1; bra L_m;\n\
+L_miss:\n\
+    mov.u32 %r4, 0;\n\
+L_store:\n\
+    st.global.u32 [%rd2], %r4; st.global.u32 [%rd2+4], %r1; st.global.u32 [%rd2+8], %r2; st.global.u32 [%rd2+12], %r3;\n\
+L_done:\n\
+    ret;\n\
+}\n\0";
+
 /// Null-terminated PTX 7.0 (`sm_80+`) `C2` `F16` KV cache gated Grouped-Query Attention step kernel
 /// (`11` params, reading `k_cache_f16` and `v_cache_f16` as `u16` and accumulating in `f32`).
 pub const GQA_ATTN_STEP_F16_KV_F32_PTX: &[u8] = b"\
@@ -6855,6 +6967,31 @@ pub const BUILTIN_HOT_PTX_MODULES: &[(&str, &[u8], &str)] = &[
         BUILTIN_FUSED_SWIGLU_Q8_1_F32_MODULE_ID,
         FUSED_SWIGLU_Q8_1_F32_PTX,
         FUSED_SWIGLU_Q8_1_F32_ENTRY_SYMBOL,
+    ),
+    (
+        BUILTIN_FUSED_HC4_PRE_MIX_Q8_1_F32_MODULE_ID,
+        FUSED_HC4_PRE_MIX_Q8_1_F32_PTX,
+        FUSED_HC4_PRE_MIX_Q8_1_F32_ENTRY_SYMBOL,
+    ),
+    (
+        BUILTIN_Q4_GROUPED_GATE_UP_SWIGLU_F32_MODULE_ID,
+        Q4_GROUPED_GATE_UP_SWIGLU_F32_PTX,
+        Q4_GROUPED_GATE_UP_SWIGLU_F32_ENTRY_SYMBOL,
+    ),
+    (
+        BUILTIN_Q4_GROUPED_DOWN_Q24_40_ADD_MODULE_ID,
+        Q4_GROUPED_DOWN_Q24_40_ADD_PTX,
+        Q4_GROUPED_DOWN_Q24_40_ADD_ENTRY_SYMBOL,
+    ),
+    (
+        BUILTIN_F16_TO_F32_UNPACK_MODULE_ID,
+        F16_TO_F32_UNPACK_PTX,
+        F16_TO_F32_UNPACK_ENTRY_SYMBOL,
+    ),
+    (
+        BUILTIN_CHECK_RESIDENCY_BITMAP_FASTPATH_U32_MODULE_ID,
+        CHECK_RESIDENCY_BITMAP_FASTPATH_U32_PTX,
+        CHECK_RESIDENCY_BITMAP_FASTPATH_U32_ENTRY_SYMBOL,
     ),
     (
         BUILTIN_GPU_SAMPLE_TOKEN_F32_MODULE_ID,
