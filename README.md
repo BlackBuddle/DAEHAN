@@ -6,7 +6,7 @@
 
 **`H`eterogeneous `P`rocessing `E`ngine BrainOS · `D`eterministic `A`gent `E`ngine on `H`ugePage-`A`ligned `N`ative-CPU & GPU**
 
-*Unified Dual-Regime AI-Native Linux Runtime running 35B MoE + 27L Vision models inside a bounded 12 GiB VRAM or 0-VRAM envelope.*<br/>
+*Brain-Inspired Heterogeneous GPU+CPU AI-Native Linux Runtime executing 35B MoE + 27L Vision models within a bounded 12 GiB desktop VRAM envelope.*<br/>
 *Zero external Rust crates · Air-gapped `AF_UNIX` compute plane · Kernel-enforced Landlock & 0.190 ms hardware preemption.*
 
 <p>
