@@ -9,13 +9,14 @@ use daehan_core::{
 };
 
 use super::contract::{
-    SolaceActionIntent, SolaceDesktopExecOp, SolaceElementRef, SOLACE_COORD_MAX_PX,
+    MonitorRect, SolaceActionIntent, SolaceDesktopExecOp, SolaceElementRef, SOLACE_COORD_MAX_PX,
     SOLACE_MAX_BOUNDED_OPS, SOLACE_MAX_KEY_MODIFIERS, SOLACE_MAX_PLAN_STEPS,
     SOLACE_MAX_SCROLL_DELTA, SOLACE_MAX_TYPE_TEXT_CHARS,
 };
 use super::prompt_plan::{
     sanitize_atspi_text, SolaceLoweringError, SolaceValidationError, ALLOWED_MODIFIER_KEYCODES,
 };
+use super::vlm_bridge::parse_click_visual_point_args;
 
 pub(crate) fn find_element_by_mark(
     elements: &[SolaceElementRef],
@@ -117,7 +118,7 @@ fn extract_bare_solace_tool_calls(raw_text: &str) -> (String, Vec<BackendToolCal
                 .unwrap_or(&map);
             if let Some(name) = target_obj.get("name").and_then(JsonValue::as_str) {
                 let trimmed_name = name.trim();
-                if trimmed_name.starts_with("solace_") {
+                if trimmed_name.starts_with("solace_") || trimmed_name == "click_visual_point" {
                     let arguments_json = match target_obj.get("arguments") {
                         Some(JsonValue::String(s)) => {
                             if s.trim().is_empty() { "{}".to_owned() } else { s.clone() }
@@ -164,6 +165,15 @@ pub fn parse_solace_tool_calls(
     tool_calls: &[BackendToolCall],
     raw_assistant_text: &str,
     ranked_elements: &[SolaceElementRef],
+) -> Result<(String, Vec<SolaceActionIntent>), SolaceValidationError> {
+    parse_solace_tool_calls_with_monitor(tool_calls, raw_assistant_text, ranked_elements, None)
+}
+
+pub fn parse_solace_tool_calls_with_monitor(
+    tool_calls: &[BackendToolCall],
+    raw_assistant_text: &str,
+    ranked_elements: &[SolaceElementRef],
+    target_monitor: Option<&MonitorRect>,
 ) -> Result<(String, Vec<SolaceActionIntent>), SolaceValidationError> {
     if has_unclosed_tool_call(raw_assistant_text) {
         return Err(SolaceValidationError::UnclosedToolCall);
@@ -363,6 +373,7 @@ pub fn parse_solace_tool_calls(
                     .to_owned();
                 SolaceActionIntent::Rollback { reason }
             }
+            "click_visual_point" => parse_click_visual_point_args(&args, target_monitor)?,
             other => return Err(SolaceValidationError::UnknownTool(other.to_owned())),
         };
         intents.push(intent);
@@ -441,6 +452,20 @@ pub fn lower_to_bounded_gui_ops(
                     out.push(op);
                 }
             }
+            SolaceActionIntent::ClickVisualPoint { x_px, y_px, button, tap_count, .. } => {
+                if !(*button >= 1 && *button <= 3) {
+                    return Err(SolaceLoweringError::InvalidButton(*button));
+                }
+                if !(*tap_count >= 1 && *tap_count <= 2) {
+                    return Err(SolaceLoweringError::InvalidTapCount(*tap_count));
+                }
+                let (x, y) = check_coord_u16(*x_px, *y_px)?;
+                for _ in 0..*tap_count {
+                    let op = BoundedGuiOp::ButtonClick { button: *button, x_px: x, y_px: y };
+                    debug_assert!(op.is_valid());
+                    out.push(op);
+                }
+            }
             SolaceActionIntent::KeyTap { keycode } => {
                 if !is_valid_solace_keycode(*keycode) {
                     return Err(SolaceLoweringError::ForbiddenKeycode(*keycode));
@@ -483,6 +508,22 @@ pub fn lower_to_desktop_client_ops(
                     return Err(SolaceLoweringError::InvalidButton(*button));
                 }
                 if !(*tap_count >= 1 && *tap_count <= 3) {
+                    return Err(SolaceLoweringError::InvalidTapCount(*tap_count));
+                }
+                let (x, y) = check_coord_u16(*x_px, *y_px)?;
+                for _ in 0..*tap_count {
+                    out.push(SolaceDesktopExecOp::Spinal(BoundedGuiOp::ButtonClick {
+                        button: *button,
+                        x_px: x,
+                        y_px: y,
+                    }));
+                }
+            }
+            SolaceActionIntent::ClickVisualPoint { x_px, y_px, button, tap_count, .. } => {
+                if !(*button >= 1 && *button <= 3) {
+                    return Err(SolaceLoweringError::InvalidButton(*button));
+                }
+                if !(*tap_count >= 1 && *tap_count <= 2) {
                     return Err(SolaceLoweringError::InvalidTapCount(*tap_count));
                 }
                 let (x, y) = check_coord_u16(*x_px, *y_px)?;

@@ -15,6 +15,7 @@ pub mod pointer_guard;
 pub mod pointer_motion;
 pub mod prompt_plan;
 pub mod session_fsm;
+pub mod vlm_bridge;
 
 pub use bridge_state::SolaceBridgeState;
 pub use contract::{
@@ -26,12 +27,16 @@ pub use contract::{
     SOLACE_DEFAULT_ACTOR_ID, SOLACE_MAX_ACTOR_ID_LEN, SOLACE_MAX_BOUNDED_OPS, SOLACE_MAX_ELEMENTS,
     SOLACE_MAX_GOAL_BYTES, SOLACE_MAX_KEY_MODIFIERS, SOLACE_MAX_LABEL_CHARS,
     SOLACE_MAX_MONITORS, SOLACE_MAX_PLAN_STEPS, SOLACE_MAX_SCROLL_DELTA,
-    SOLACE_MAX_TYPE_TEXT_CHARS, SOLACE_REDACTED_MASK,
+    SOLACE_MAX_TYPE_TEXT_CHARS, SOLACE_REDACTED_MASK, SOLACE_VERSION,
 };
 pub use http_routes::handle_solace_route;
 pub use lowering::{
     is_valid_modifier_keycode, is_valid_solace_keycode, lower_to_bounded_gui_ops,
-    lower_to_desktop_client_ops, parse_solace_tool_calls,
+    lower_to_desktop_client_ops, parse_solace_tool_calls, parse_solace_tool_calls_with_monitor,
+};
+pub use vlm_bridge::{
+    has_sensitive_or_password_element, is_password_element, query_live_vram_free_pct,
+    read_linux_psi_10ms_pct, resolve_screen_monitor, SolaceRuntimeContext,
 };
 pub use plan_compile::compile_solace_action_plan;
 pub use pointer_motion::{

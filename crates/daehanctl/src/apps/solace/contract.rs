@@ -19,6 +19,7 @@ pub const SOLACE_DEFAULT_ACTOR_ID: &str = "primary";
 pub const SOLACE_COORD_MAX_PX: i32 = 16_384;
 pub const SOLACE_APPROVAL_TTL_MS: u64 = 60_000;
 pub const SOLACE_REDACTED_MASK: &str = "••••";
+pub const SOLACE_VERSION: &str = "3.6.0";
 
 const PLAN_DIGEST_DOMAIN: &[u8] = b"DHSOLACEPLAN01";
 
@@ -198,6 +199,13 @@ pub enum SolaceActionIntent {
         button: u8,
         tap_count: u8,
     },
+    ClickVisualPoint {
+        x_px: i32,
+        y_px: i32,
+        button: u8,
+        tap_count: u8,
+        label: String,
+    },
     Drag {
         start_x_px: i32,
         start_y_px: i32,
@@ -371,6 +379,14 @@ fn encode_intent(out: &mut Vec<u8>, intent: &SolaceActionIntent) {
             out.push(0x0B);
             push_len_prefixed(out, reason.as_bytes());
         }
+        SolaceActionIntent::ClickVisualPoint { x_px, y_px, button, tap_count, label } => {
+            out.push(0x0C);
+            out.extend_from_slice(&x_px.to_le_bytes());
+            out.extend_from_slice(&y_px.to_le_bytes());
+            out.push(*button);
+            out.push(*tap_count);
+            push_len_prefixed(out, label.as_bytes());
+        }
     }
 }
 
@@ -472,6 +488,8 @@ pub struct SolacePlanRequest {
     pub monitors: Vec<MonitorRect>,
     pub elements: Vec<SolaceElementRef>,
     pub solace_window_bounds: Option<[i32; 4]>,
+    pub screen_image: Option<String>,
+    pub screen_monitor: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -485,6 +503,10 @@ pub struct SolacePlanResponse {
     pub model_id: String,
     pub elapsed_ms: f64,
     pub tokens_per_sec: f64,
+    pub reasoning_summary: String,
+    pub ttft_ms: f64,
+    pub decode_tok_s: f64,
+    pub vlm_used: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -524,6 +546,16 @@ pub struct SolaceStatusResponse {
     pub backend_kind: String,
     pub vram_free_pct: f64,
     pub has_pending_approval: bool,
+    pub ready: bool,
+    pub kv_free_pct: f32,
+    pub psi_10ms_pct: f32,
+    pub decode_tok_s: f32,
+    pub ttft_ms: f64,
+    pub free_slots: u32,
+    pub queued_requests: u32,
+    pub generation_epoch: u64,
+    pub vlm_capable: bool,
+    pub solace_version: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]

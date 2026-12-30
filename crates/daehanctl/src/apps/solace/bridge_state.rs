@@ -32,6 +32,8 @@ pub struct SolaceBridgeState {
     pub(crate) prefer_sim: bool,
     pub(crate) nonce_seq: AtomicU64,
     pub(crate) plan_seq: AtomicU64,
+    pub(crate) last_decode_tok_s_bits: AtomicU64,
+    pub(crate) last_ttft_ms_bits: AtomicU64,
 }
 
 impl SolaceBridgeState {
@@ -51,7 +53,28 @@ impl SolaceBridgeState {
             prefer_sim,
             nonce_seq: AtomicU64::new(1),
             plan_seq: AtomicU64::new(1),
+            last_decode_tok_s_bits: AtomicU64::new(0.0_f64.to_bits()),
+            last_ttft_ms_bits: AtomicU64::new(0.0_f64.to_bits()),
         }
+    }
+
+    pub fn record_infer_telemetry(&self, ttft_ms: f64, decode_tok_s: f64) {
+        let safe_ttft = if ttft_ms.is_finite() && ttft_ms >= 0.0 { ttft_ms } else { 0.0 };
+        let safe_tps = if decode_tok_s.is_finite() && decode_tok_s >= 0.0 { decode_tok_s } else { 0.0 };
+        self.last_ttft_ms_bits.store(safe_ttft.to_bits(), Ordering::Release);
+        self.last_decode_tok_s_bits.store(safe_tps.to_bits(), Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn last_decode_tok_s(&self) -> f32 {
+        let v = f64::from_bits(self.last_decode_tok_s_bits.load(Ordering::Acquire));
+        if v.is_finite() && v >= 0.0 { v as f32 } else { 0.0 }
+    }
+
+    #[must_use]
+    pub fn last_ttft_ms(&self) -> f64 {
+        let v = f64::from_bits(self.last_ttft_ms_bits.load(Ordering::Acquire));
+        if v.is_finite() && v >= 0.0 { v } else { 0.0 }
     }
 
     pub(crate) fn mono_now_ms(&self) -> u64 {
@@ -185,6 +208,26 @@ pub(crate) fn parse_plan_request_with_sim(
         }
     }
 
+    let screen_image = match root.get("screen_image") {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() { None } else { Some(trimmed.to_owned()) }
+        }
+        Some(_) => return Err("field 'screen_image' must be a string or null".to_owned()),
+    };
+    let screen_monitor = match root.get("screen_monitor") {
+        None | Some(JsonValue::Null) => None,
+        Some(v) => {
+            let raw_idx = v
+                .as_u64()
+                .ok_or_else(|| "field 'screen_monitor' must be a non-negative integer".to_owned())?;
+            let idx = usize::try_from(raw_idx)
+                .map_err(|_| "field 'screen_monitor' index overflow".to_owned())?;
+            Some(idx)
+        }
+    };
+
     Ok(SolacePlanRequest {
         session_id,
         goal,
@@ -193,6 +236,8 @@ pub(crate) fn parse_plan_request_with_sim(
         monitors,
         elements,
         solace_window_bounds: parse_i32_arr4(root.get("solace_window_bounds")),
+        screen_image,
+        screen_monitor,
     })
 }
 
@@ -363,6 +408,10 @@ fn serialize_intent(intent: &SolaceActionIntent) -> String {
         SolaceActionIntent::Rollback { reason } => {
             format!("{{\"intent\":\"Rollback\",\"reason\":{}}}", json_escape_str(reason))
         }
+        SolaceActionIntent::ClickVisualPoint { x_px, y_px, button, tap_count, label } => format!(
+            "{{\"intent\":\"ClickVisualPoint\",\"x_px\":{x_px},\"y_px\":{y_px},\"button\":{button},\"tap_count\":{tap_count},\"label\":{}}}",
+            json_escape_str(label),
+        ),
     }
 }
 
@@ -386,8 +435,9 @@ fn serialize_plan(plan: &SolaceActionPlan) -> String {
 }
 
 pub(crate) fn serialize_plan_response(resp: &SolacePlanResponse) -> String {
+    let safe = |v: f64| if v.is_finite() && v >= 0.0 { v } else { 0.0 };
     format!(
-        "{{\"state\":{},\"plan\":{},\"approval_nonce_hex\":{},\"approval_session_id\":{},\"action_digest_hex\":{},\"approval_expires_unix_ms\":{},\"model_id\":{},\"elapsed_ms\":{:.3},\"tokens_per_sec\":{:.2}}}",
+        "{{\"state\":{},\"plan\":{},\"approval_nonce_hex\":{},\"approval_session_id\":{},\"action_digest_hex\":{},\"approval_expires_unix_ms\":{},\"model_id\":{},\"elapsed_ms\":{:.3},\"tokens_per_sec\":{:.2},\"reasoning_summary\":{},\"ttft_ms\":{:.3},\"decode_tok_s\":{:.2},\"vlm_used\":{}}}",
         json_escape_str(resp.state.as_str()),
         serialize_plan(&resp.plan),
         opt_str_json(resp.approval_nonce_hex.as_deref()),
@@ -395,8 +445,12 @@ pub(crate) fn serialize_plan_response(resp: &SolacePlanResponse) -> String {
         opt_str_json(resp.action_digest_hex.as_deref()),
         opt_u64_json(resp.approval_expires_unix_ms),
         json_escape_str(&resp.model_id),
-        resp.elapsed_ms,
-        resp.tokens_per_sec,
+        safe(resp.elapsed_ms),
+        safe(resp.tokens_per_sec),
+        json_escape_str(&resp.reasoning_summary),
+        safe(resp.ttft_ms),
+        safe(resp.decode_tok_s),
+        resp.vlm_used,
     )
 }
 
@@ -423,8 +477,13 @@ pub(crate) fn serialize_cancel_response(resp: &SolaceCancelResponse) -> String {
 }
 
 pub(crate) fn serialize_status_response(resp: &SolaceStatusResponse) -> String {
+    let kv_free = if resp.kv_free_pct.is_finite() { resp.kv_free_pct.clamp(0.0, 100.0) } else { 0.0 };
+    let psi = if resp.psi_10ms_pct.is_finite() { resp.psi_10ms_pct.clamp(0.0, 100.0) } else { 0.0 };
+    let tps = if resp.decode_tok_s.is_finite() && resp.decode_tok_s >= 0.0 { resp.decode_tok_s } else { 0.0 };
+    let ttft = if resp.ttft_ms.is_finite() && resp.ttft_ms >= 0.0 { resp.ttft_ms } else { 0.0 };
+    let vram = if resp.vram_free_pct.is_finite() { resp.vram_free_pct } else { -1.0 };
     format!(
-        "{{\"state\":{},\"mode\":{},\"motion_profile\":{},\"effective_motion_profile\":{},\"human_yield_remaining_ms\":{},\"model_id\":{},\"backend_kind\":{},\"vram_free_pct\":{:.2},\"has_pending_approval\":{}}}",
+        "{{\"state\":{},\"mode\":{},\"motion_profile\":{},\"effective_motion_profile\":{},\"human_yield_remaining_ms\":{},\"model_id\":{},\"backend_kind\":{},\"vram_free_pct\":{:.2},\"has_pending_approval\":{},\"ready\":{},\"kv_free_pct\":{:.2},\"psi_10ms_pct\":{:.2},\"decode_tok_s\":{:.2},\"ttft_ms\":{:.3},\"free_slots\":{},\"queued_requests\":{},\"generation_epoch\":{},\"vlm_capable\":{},\"solace_version\":{}}}",
         json_escape_str(resp.state.as_str()),
         json_escape_str(resp.mode.as_str()),
         json_escape_str(resp.motion_profile.wire_id()),
@@ -432,8 +491,18 @@ pub(crate) fn serialize_status_response(resp: &SolaceStatusResponse) -> String {
         resp.human_yield_remaining_ms,
         json_escape_str(&resp.model_id),
         json_escape_str(&resp.backend_kind),
-        resp.vram_free_pct,
+        vram,
         resp.has_pending_approval,
+        resp.ready,
+        kv_free,
+        psi,
+        tps,
+        ttft,
+        resp.free_slots,
+        resp.queued_requests,
+        resp.generation_epoch,
+        resp.vlm_capable,
+        json_escape_str(&resp.solace_version),
     )
 }
 

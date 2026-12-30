@@ -31,6 +31,7 @@ fn intent_is_actuation(intent: &SolaceActionIntent) -> bool {
         intent,
         SolaceActionIntent::PointerMove { .. }
             | SolaceActionIntent::Click { .. }
+            | SolaceActionIntent::ClickVisualPoint { .. }
             | SolaceActionIntent::Drag { .. }
             | SolaceActionIntent::KeyTap { .. }
             | SolaceActionIntent::KeyCombo { .. }
@@ -96,6 +97,32 @@ pub fn compile_solace_action_plan(
                         caption: "안내 모드: 여기를 직접 클릭해 주세요".to_owned(),
                         step_ordinal: step_ord,
                     });
+                }
+                SolaceActionIntent::ClickVisualPoint { x_px, y_px, label, .. } => {
+                    if point_in_monitor_union(&req.monitors, *x_px, *y_px)
+                        && !req.solace_window_bounds.is_some_and(|sw| point_in_rect(sw, *x_px, *y_px))
+                    {
+                        step_ord = step_ord.saturating_add(1);
+                        let caption = if label.is_empty() {
+                            "안내 모드: 표시된 위치를 직접 클릭해 주세요".to_owned()
+                        } else {
+                            format!("안내 모드: '{label}' 위치를 직접 클릭해 주세요")
+                        };
+                        overlay_ops.push(SolaceOverlayOp::Spotlight {
+                            mark_id: None,
+                            bounds: clamp_overlay_bounds(&req.monitors, [x_px - 24, y_px - 24, 48, 48]),
+                            caption,
+                            step_ordinal: step_ord,
+                        });
+                        overlay_ops.push(SolaceOverlayOp::CursorEvent {
+                            actor_id: None,
+                            kind: "reticle".to_owned(),
+                            coord: Some([*x_px, *y_px]),
+                            bounds: Some([x_px - 24, y_px - 24, 48, 48]),
+                            label: if label.is_empty() { None } else { Some(label.clone()) },
+                            password: false,
+                        });
+                    }
                 }
                 SolaceActionIntent::PointerMove { x_px, y_px }
                 | SolaceActionIntent::Scroll { x_px, y_px, .. } => {
@@ -233,6 +260,48 @@ pub fn compile_solace_action_plan(
                     coord: Some([*x_px, *y_px]),
                     bounds: target_el.map(|e| e.bounds),
                     label: if is_pw { None } else { target_el.map(|e| e.label.clone()) },
+                    password: is_pw,
+                });
+            }
+            SolaceActionIntent::ClickVisualPoint { x_px, y_px, label, .. } => {
+                if !point_in_monitor_union(&req.monitors, *x_px, *y_px) {
+                    blocked_reason = Some(format!(
+                        "ClickVisualPoint ({x_px}, {y_px}) outside active monitor union (dead-zone/off-screen rejected)"
+                    ));
+                    break;
+                }
+                if req.solace_window_bounds.is_some_and(|sw| point_in_rect(sw, *x_px, *y_px)) {
+                    blocked_reason =
+                        Some("ClickVisualPoint targeting Solace own window blocked".to_owned());
+                    break;
+                }
+                if contains_sensitive_keyword(label) {
+                    sensitive = true;
+                }
+                let target_el = find_element_covering_point(ranked_elements, *x_px, *y_px);
+                let mut is_pw = false;
+                if let Some(el) = target_el {
+                    if el.is_password
+                        || is_terminal_or_auth_app(&el.app_name, &el.role)
+                        || contains_sensitive_keyword(&el.label)
+                    {
+                        sensitive = true;
+                    }
+                    is_pw = el.is_password;
+                }
+                let wire_label = if is_pw {
+                    None
+                } else if !label.is_empty() {
+                    Some(label.clone())
+                } else {
+                    target_el.map(|e| e.label.clone())
+                };
+                overlay_ops.push(SolaceOverlayOp::CursorEvent {
+                    actor_id: None,
+                    kind: "click".to_owned(),
+                    coord: Some([*x_px, *y_px]),
+                    bounds: target_el.map(|e| e.bounds),
+                    label: wire_label,
                     password: is_pw,
                 });
             }

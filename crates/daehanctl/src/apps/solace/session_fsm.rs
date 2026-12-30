@@ -322,6 +322,8 @@ mod tests {
             monitors: mons,
             elements: ranked.clone(),
             solace_window_bounds: Some([2500, 20, 480, 640]),
+            screen_image: None,
+            screen_monitor: None,
         };
         assert!(build_solace_infer_request("qwen4", &req, &ranked).validate().is_ok());
 

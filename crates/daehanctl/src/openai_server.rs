@@ -75,7 +75,10 @@ impl OpenAiServerBackendMode {
 
 use crate::agent_compat::handle_anthropic_messages_routed;
 use crate::agent_compat_responses::handle_openai_responses_routed;
-use crate::apps::solace::{handle_solace_route, SolaceBridgeState};
+use crate::apps::solace::{
+    handle_solace_route, query_live_vram_free_pct, read_linux_psi_10ms_pct, SolaceBridgeState,
+    SolaceRuntimeContext,
+};
 use crate::http_gateway_util::{
     build_routed_turn_request, classify_ipc_backend_error, format_openai_error_json,
     map_backend_err_status, unix_epoch_secs, validate_gateway_infer_request, write_http_json,
@@ -1213,16 +1216,18 @@ pub fn handle_http_connection_v36(
     let path = head.path.as_str();
     let content_length = head.content_length;
 
+    let is_solace_plan = method == "POST" && path == "/v1/solace/plan";
     let is_infer_route = method == "POST"
         && matches!(
             path,
             "/v1/chat/completions" | "/v1/messages" | "/v1/responses"
         );
-    let max_transport_body = if is_infer_route && backend.capabilities().supports_vision {
-        MAX_MULTIMODAL_BODY_BYTES
-    } else {
-        MAX_REQUEST_BODY_BYTES
-    };
+    let max_transport_body =
+        if is_solace_plan || (is_infer_route && backend.capabilities().supports_vision) {
+            MAX_MULTIMODAL_BODY_BYTES
+        } else {
+            MAX_REQUEST_BODY_BYTES
+        };
     let body_bytes = if head.is_chunked {
         match read_chunked_request_body(&mut reader, max_transport_body) {
             Ok(b) => b,
@@ -1277,17 +1282,52 @@ pub fn handle_http_connection_v36(
         }
     };
 
-    if let Some((code, status_text, json_body)) = handle_solace_route(
-        method,
-        path,
-        &body_str,
-        peer_addr,
-        backend,
-        default_model_id,
-        solace,
-    ) {
-        let _ = write_http_json(&mut stream, code, status_text, &json_body);
-        return Ok(());
+    if path.starts_with("/v1/solace/") {
+        let kv_free_pct = if let Some(nb) = native_backend {
+            let pct = nb.last_kv_free_pct();
+            admission.update_kv_free_pct(pct);
+            pct
+        } else if let Some(ib) = ipc_backend {
+            let pct = ib.last_kv_free_pct();
+            admission.update_kv_free_pct(pct);
+            pct
+        } else {
+            admission.health_snapshot(true).kv_free_pct
+        };
+        let wait_stream_clone = stream.try_clone().ok();
+        let disconnected_fn = || {
+            wait_stream_clone
+                .as_ref()
+                .is_some_and(probe_tcp_peer_disconnected)
+        };
+        let solace_ctx = SolaceRuntimeContext {
+            admission,
+            queue_timeout,
+            router: Some(router),
+            kv_free_pct,
+            vram_free_pct: query_live_vram_free_pct(),
+            psi_10ms_pct: read_linux_psi_10ms_pct(),
+            sensory_dir: sensory_ring_path,
+            disconnected_fn: Some(&disconnected_fn),
+        };
+        if let Some((code, status_text, json_body)) = handle_solace_route(
+            method,
+            path,
+            &body_str,
+            peer_addr,
+            backend,
+            default_model_id,
+            solace,
+            &solace_ctx,
+        ) {
+            if let Some(nb) = native_backend {
+                admission.update_kv_free_pct(nb.last_kv_free_pct());
+            } else if let Some(ib) = ipc_backend {
+                admission.update_kv_free_pct(ib.last_kv_free_pct());
+            }
+            let _ = write_http_json(&mut stream, code, status_text, &json_body);
+            return Ok(());
+        }
     }
 
     match (method, path) {
