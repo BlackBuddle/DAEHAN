@@ -363,7 +363,9 @@ impl DaehanGate {
             }
             ActionPacket::MutateFiles { ops } => {
                 let _ = self.virtual_procs.reap_exited();
-                let receipt = self.journal.execute_transaction(ops, now_mono_ms)?;
+                let receipt =
+                    self.journal
+                        .execute_transaction_for_session(Some(session_id), ops, now_mono_ms)?;
                 Ok(GateOutcome::TxCommitted(receipt))
             }
             ActionPacket::ExecDirectSpec { spec } => {

@@ -23,6 +23,8 @@ pub mod soak;
 pub mod spec_t_gt_0;
 pub mod spec_width_policy;
 pub mod systemd_contract;
+pub mod turn_helpers;
+pub mod watchdog_progress;
 
 pub use backend::{
     build_tools_system_prompt, format_messages_for_template, DaemonBackendMode, NativeDaehanBackend,
@@ -34,7 +36,8 @@ pub use composable_engine::{
 pub use daemon::{
     load_rgb_image_file, run_resident_daemon, send_control_over_shared_ipc,
     send_large_prompt_over_shared_ipc, send_large_prompt_stream_over_shared_ipc,
-    send_prompt_over_shared_ipc, ResidentDaemonConfig, ResidentDaemonSummary,
+    send_large_prompt_stream_over_shared_ipc_cancellable, send_prompt_over_shared_ipc,
+    ResidentDaemonConfig, ResidentDaemonSummary,
 };
 pub use dual_daemon::{run_dual_daemon_crash_isolation, CrashIsolationReport};
 pub use hippocampus::{
@@ -57,10 +60,11 @@ pub use inference::{
     TurnPhaseTimings,
 };
 pub use ipc_ring::{
-    pack_state_epoch, shared_ipc_ring_byte_len, unpack_state_epoch, validate_production_ring_path,
-    ConsumedMessage, DaemonSlotLease, IpcError, IpcRing, IpcSlotHeader, ReapReport, SharedIpcRing,
-    SlotState, SlotTicket, StreamClientAction, DEFAULT_IPC_RING_PATH, DEFAULT_SHARED_RING_SLOTS,
-    MAX_SLOT_PAYLOAD, SHARED_IPC_RING_MAGIC, SUBMIT_DEADLINE_NS,
+    next_logical_ipc_client_id, pack_state_epoch, shared_ipc_ring_byte_len, unpack_state_epoch,
+    validate_production_ring_path, ConsumedMessage, DaemonSlotLease, IpcError, IpcRing,
+    IpcSlotHeader, ReapReport, SharedIpcRing, SlotState, SlotTicket, StreamClientAction,
+    DEFAULT_IPC_RING_PATH, DEFAULT_SHARED_RING_SLOTS, MAX_SLOT_PAYLOAD, SHARED_IPC_RING_MAGIC,
+    SUBMIT_DEADLINE_NS,
 };
 pub use lm_head_lora::{LmHeadLoraAdapter, LmHeadLoraConfig, DEFAULT_LM_HEAD_LORA_ENV};
 pub use logprob_capture::{
@@ -103,4 +107,9 @@ pub use spec_width_policy::{
     allow_t_gt_0_mtp_spec, cap_lookup_spec_width, query_lookup_drafts_with_match_len,
     resolve_spec_gate_cap, update_spec_accept_ema, DEFAULT_INITIAL_SPEC_ACCEPT_EMA,
 };
+pub use daehan_contract::SLOT_OFF_CANCEL_EPOCH;
 pub use systemd_contract::{validate_dual_daemon_oom_priority, SystemdServiceContract};
+pub use turn_helpers::{
+    evaluate_resident_idle_reclaim, TurnExecutionHooks,
+};
+pub use watchdog_progress::{LongOpProgressGuard, ProgressWatchdog, ProgressWatchdogState};
