@@ -11728,8 +11728,9 @@ impl HotGpuModelRuntime {
     }
 
     /// Flush a 2D batch of unified `4-bit` (`IQ4_XS` / `Q4_K`) cached experts into the shared
-    /// `Q24.40` (`i64`) accumulator buffer (`0` LSB drift vs CPU integer dequant, `0` CUDA Graphs).
-    fn flush_q4_2d_q24_40_batch(
+    /// `Q24.40` (`i64`) accumulator buffer (`0` LSB drift vs CPU integer dequant, `0` CUDA Graphs,
+    /// `0 B` heap alloc, packed 2-DMA staging for `ng <= 40`).
+    pub(crate) fn flush_q4_2d_q24_40_batch(
         &mut self,
         cortex: &mut dyn HotCortexPort,
         pairs: &[(usize, DeviceBufferId, usize, ColdExpertQ4FfnHeader, f32)],
@@ -11779,9 +11780,11 @@ impl HotGpuModelRuntime {
             let gu_mat_bytes = i_dim * (h_dim / 256) * sb_bytes;
             let dn_mat_bytes = h_dim * (i_dim / 256) * sb_bytes;
 
-            // Group pairs by unique GPU-resident expert `(cbuf, coff)` so each expert's weights
-            // are loaded ONCE from HBM across all matched tokens (`token_bitmask`, `M <= 12`).
-            // `slice` is already sorted by `(quant_kind, cbuf.0, coff, m)`.
+            // Group pairs by unique GPU-resident expert `(cbuf, coff)` on stack (`0 B` heap alloc)
+            // so each expert's weights are loaded ONCE from HBM across all matched tokens (`M <= 12`).
+            const MAX_Q4_BATCH_PAIRS: usize = MAX_BATCH_M * MAX_ROUTER_TOP_K;
+            const MAX_PACKED_Q4_META_GROUPS: usize = 40;
+            #[derive(Clone, Copy)]
             struct GroupedDevExpert {
                 cbuf: DeviceBufferId,
                 coff: usize,
@@ -11791,26 +11794,32 @@ impl HotGpuModelRuntime {
                 pair_slots: [u32; MAX_BATCH_M],
                 router_w: [f32; MAX_BATCH_M],
             }
-            let mut groups: Vec<GroupedDevExpert> = Vec::with_capacity(np);
+            let empty_group = GroupedDevExpert {
+                cbuf: DeviceBufferId(0),
+                coff: 0,
+                hdr: slice[0].3,
+                bitmask: 0,
+                active_tokens: 0,
+                pair_slots: [0u32; MAX_BATCH_M],
+                router_w: [0.0f32; MAX_BATCH_M],
+            };
+            let mut groups = [empty_group; MAX_Q4_BATCH_PAIRS];
+            let mut total_unique_groups = 0usize;
             for &(m, cbuf, coff, hdr, rw) in slice {
                 if m >= m_width || m >= MAX_BATCH_M {
                     return Err(CortexError::InvalidKernelLaunchConfig);
                 }
-                let need_new = groups
-                    .last()
-                    .is_none_or(|g| g.cbuf != cbuf || g.coff != coff);
+                let need_new = total_unique_groups == 0
+                    || groups[total_unique_groups - 1].cbuf != cbuf
+                    || groups[total_unique_groups - 1].coff != coff;
                 if need_new {
-                    groups.push(GroupedDevExpert {
-                        cbuf,
-                        coff,
-                        hdr,
-                        bitmask: 0,
-                        active_tokens: 0,
-                        pair_slots: [0u32; MAX_BATCH_M],
-                        router_w: [0.0f32; MAX_BATCH_M],
-                    });
+                    if total_unique_groups >= MAX_Q4_BATCH_PAIRS {
+                        return Err(CortexError::InvalidKernelLaunchConfig);
+                    }
+                    groups[total_unique_groups] = GroupedDevExpert { cbuf, coff, hdr, ..empty_group };
+                    total_unique_groups += 1;
                 }
-                let g = groups.last_mut().expect("group pushed");
+                let g = &mut groups[total_unique_groups - 1];
                 let bit = 1u32 << m;
                 if (g.bitmask & bit) == 0 {
                     g.bitmask |= bit;
@@ -11820,11 +11829,6 @@ impl HotGpuModelRuntime {
                     g.router_w[m] += rw;
                 }
             }
-            let total_unique_groups = groups.len();
-            // Dispatch grouped experts in chunks bounded by `MAX_FUSED_EXPERT_PAIRS` (64)
-            // for both unique expert count AND active `(expert, token)` activation slots so
-            // every unique expert across `M <= 12, K <= 8` (up to 96 pairs) is read strictly ONCE
-            // while staying within the `4,096 B` async staging ring ceiling.
             let mut g_start = 0usize;
             while g_start < total_unique_groups {
                 let mut g_end = g_start;
@@ -11848,141 +11852,61 @@ impl HotGpuModelRuntime {
                 let ng = chunk.len();
                 let total_slots = chunk_slots;
 
+                // Packed 1-DMA pointer table `[gate | up | down]` (`3*ng <= 192` -> `<= 1,536 B`).
+                debug_assert_eq!(self.scratch.q4_up_ptrs, self.scratch.q4_gate_ptrs + MAX_FUSED_EXPERT_PAIRS * 8);
+                debug_assert_eq!(self.scratch.q4_down_ptrs, self.scratch.q4_up_ptrs + MAX_FUSED_EXPERT_PAIRS * 8);
                 self.ptr_stage_scratch.clear();
-                for g in chunk {
-                    self.ptr_stage_scratch
-                        .push((g.cbuf, g.coff + g.hdr.gate_blocks_offset as usize, gu_mat_bytes));
-                }
-                cortex.stage_typed_ptr_table_async(
-                    self.scratch_buf,
+                for g in chunk { self.ptr_stage_scratch.push((g.cbuf, g.coff + g.hdr.gate_blocks_offset as usize, gu_mat_bytes)); }
+                for g in chunk { self.ptr_stage_scratch.push((g.cbuf, g.coff + g.hdr.up_blocks_offset as usize, gu_mat_bytes)); }
+                for g in chunk { self.ptr_stage_scratch.push((g.cbuf, g.coff + g.hdr.down_blocks_offset as usize, dn_mat_bytes)); }
+                let (gate_ptrs_off, up_ptrs_off, down_ptrs_off) = (
                     self.scratch.q4_gate_ptrs,
-                    &self.ptr_stage_scratch,
-                    0,
-                )?;
+                    self.scratch.q4_gate_ptrs + ng * 8,
+                    self.scratch.q4_gate_ptrs + 2 * ng * 8,
+                );
+                cortex.stage_typed_ptr_table_async(self.scratch_buf, gate_ptrs_off, &self.ptr_stage_scratch, 0)?;
 
-                self.ptr_stage_scratch.clear();
-                for g in chunk {
-                    self.ptr_stage_scratch
-                        .push((g.cbuf, g.coff + g.hdr.up_blocks_offset as usize, gu_mat_bytes));
-                }
-                cortex.stage_typed_ptr_table_async(
-                    self.scratch_buf,
-                    self.scratch.q4_up_ptrs,
-                    &self.ptr_stage_scratch,
-                    0,
-                )?;
-
-                self.ptr_stage_scratch.clear();
-                for g in chunk {
-                    self.ptr_stage_scratch
-                        .push((g.cbuf, g.coff + g.hdr.down_blocks_offset as usize, dn_mat_bytes));
-                }
-                cortex.stage_typed_ptr_table_async(
-                    self.scratch_buf,
-                    self.scratch.q4_down_ptrs,
-                    &self.ptr_stage_scratch,
-                    0,
-                )?;
-
-                self.meta_stage_scratch.clear();
-                for g in chunk {
-                    self.meta_stage_scratch
-                        .extend_from_slice(&g.bitmask.to_le_bytes());
-                }
-                cortex.upload_device_buffer_async(
-                    self.scratch_buf,
-                    self.scratch.q4_grouped_bitmasks,
-                    &self.meta_stage_scratch,
-                    0,
-                )?;
-
-                self.meta_stage_scratch.clear();
-                for g in chunk {
-                    for &slot in &g.pair_slots {
-                        self.meta_stage_scratch
-                            .extend_from_slice(&slot.to_le_bytes());
-                    }
-                }
-                cortex.upload_device_buffer_async(
-                    self.scratch_buf,
-                    self.scratch.q4_grouped_pair_slots,
-                    &self.meta_stage_scratch,
-                    1,
-                )?;
-
-                self.meta_stage_scratch.clear();
-                for g in chunk {
-                    for &rw in &g.router_w {
-                        self.meta_stage_scratch
-                            .extend_from_slice(&rw.to_le_bytes());
-                    }
-                }
-                cortex.upload_device_buffer_async(
-                    self.scratch_buf,
-                    self.scratch.q4_grouped_router_w,
-                    &self.meta_stage_scratch,
-                    2,
-                )?;
+                // Packed 1-DMA metadata `[bitmasks | pair_slots | router_w]` for `ng <= 40` (`<= 4,000 B`),
+                // falling back cleanly to 3 individual uploads when `ng > 40`.
+                let (bitmasks_off, pair_slots_off, router_w_off) = if ng <= MAX_PACKED_Q4_META_GROUPS {
+                    self.meta_stage_scratch.clear();
+                    for g in chunk { self.meta_stage_scratch.extend_from_slice(&g.bitmask.to_le_bytes()); }
+                    for g in chunk { for &s in &g.pair_slots { self.meta_stage_scratch.extend_from_slice(&s.to_le_bytes()); } }
+                    for g in chunk { for &rw in &g.router_w { self.meta_stage_scratch.extend_from_slice(&rw.to_le_bytes()); } }
+                    let bm = self.scratch.q4_grouped_bitmasks;
+                    let ps = bm + ng * 4;
+                    let rw = ps + ng * MAX_BATCH_M * 4;
+                    cortex.upload_device_buffer_async(self.scratch_buf, bm, &self.meta_stage_scratch, 1)?;
+                    (bm, ps, rw)
+                } else {
+                    self.meta_stage_scratch.clear();
+                    for g in chunk { self.meta_stage_scratch.extend_from_slice(&g.bitmask.to_le_bytes()); }
+                    cortex.upload_device_buffer_async(self.scratch_buf, self.scratch.q4_grouped_bitmasks, &self.meta_stage_scratch, 0)?;
+                    self.meta_stage_scratch.clear();
+                    for g in chunk { for &s in &g.pair_slots { self.meta_stage_scratch.extend_from_slice(&s.to_le_bytes()); } }
+                    cortex.upload_device_buffer_async(self.scratch_buf, self.scratch.q4_grouped_pair_slots, &self.meta_stage_scratch, 1)?;
+                    self.meta_stage_scratch.clear();
+                    for g in chunk { for &rw in &g.router_w { self.meta_stage_scratch.extend_from_slice(&rw.to_le_bytes()); } }
+                    cortex.upload_device_buffer_async(self.scratch_buf, self.scratch.q4_grouped_router_w, &self.meta_stage_scratch, 2)?;
+                    (self.scratch.q4_grouped_bitmasks, self.scratch.q4_grouped_pair_slots, self.scratch.q4_grouped_router_w)
+                };
 
                 launch_q4_grouped_gate_up_swiglu_f32(
-                    cortex,
-                    self.scratch_buf,
-                    self.scratch.q4_gate_ptrs,
-                    self.scratch_buf,
-                    self.scratch.q4_up_ptrs,
-                    self.scratch_buf,
-                    self.scratch.q8_1_post_norm,
-                    self.scratch_buf,
-                    self.scratch.q4_grouped_bitmasks,
-                    self.scratch_buf,
-                    self.scratch.q4_grouped_pair_slots,
-                    self.scratch_buf,
-                    self.scratch.fused_act_f32,
-                    i_dim,
-                    h_dim,
-                    ng,
-                    self.scratch.q8_1_post_norm_stride,
-                    quant,
-                    i_dim,
-                    m_width,
-                    target_layer,
+                    cortex, self.scratch_buf, gate_ptrs_off, self.scratch_buf, up_ptrs_off,
+                    self.scratch_buf, self.scratch.q8_1_post_norm, self.scratch_buf, bitmasks_off,
+                    self.scratch_buf, pair_slots_off, self.scratch_buf, self.scratch.fused_act_f32,
+                    i_dim, h_dim, ng, self.scratch.q8_1_post_norm_stride, quant, i_dim, m_width, target_layer,
                 )?;
-
                 launch_quantize_q8_1_f32(
-                    cortex,
-                    self.scratch_buf,
-                    self.scratch.fused_act_f32,
-                    self.scratch_buf,
-                    self.scratch.q8_1_fused_act,
-                    i_dim,
-                    total_slots,
-                    i_dim,
-                    self.scratch.q8_1_fused_act_stride,
-                    target_layer,
+                    cortex, self.scratch_buf, self.scratch.fused_act_f32, self.scratch_buf,
+                    self.scratch.q8_1_fused_act, i_dim, total_slots, i_dim,
+                    self.scratch.q8_1_fused_act_stride, target_layer,
                 )?;
-
                 launch_q4_grouped_down_q24_40_add(
-                    cortex,
-                    self.scratch_buf,
-                    self.scratch.q4_down_ptrs,
-                    self.scratch_buf,
-                    self.scratch.q8_1_fused_act,
-                    self.scratch_buf,
-                    self.scratch.q4_grouped_bitmasks,
-                    self.scratch_buf,
-                    self.scratch.q4_grouped_pair_slots,
-                    self.scratch_buf,
-                    self.scratch.q4_grouped_router_w,
-                    self.scratch_buf,
-                    self.scratch.q24_40_accum,
-                    h_dim,
-                    i_dim,
-                    ng,
-                    self.scratch.q8_1_fused_act_stride,
-                    quant,
-                    h_dim,
-                    m_width,
-                    target_layer,
+                    cortex, self.scratch_buf, down_ptrs_off, self.scratch_buf, self.scratch.q8_1_fused_act,
+                    self.scratch_buf, bitmasks_off, self.scratch_buf, pair_slots_off,
+                    self.scratch_buf, router_w_off, self.scratch_buf, self.scratch.q24_40_accum,
+                    h_dim, i_dim, ng, self.scratch.q8_1_fused_act_stride, quant, h_dim, m_width, target_layer,
                 )?;
                 g_start = g_end;
             }
@@ -11999,6 +11923,12 @@ impl HotGpuModelRuntime {
             start = end;
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn q4_batch_test_scratch_handles(&mut self) -> (DeviceBufferId, usize, usize, usize, usize) {
+        self.post_norm_q8_1_ready = false;
+        (self.scratch_buf, self.scratch.post_norm_batch, self.scratch.q8_1_post_norm, self.scratch.q8_1_post_norm_stride, self.scratch.q24_40_accum)
     }
 
     /// Launch `C2` zero-centered `(1 + w)` `GemmaRMSNorm` directly on GPU scratch.

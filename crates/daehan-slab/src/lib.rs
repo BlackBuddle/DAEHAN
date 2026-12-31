@@ -21,6 +21,7 @@ pub mod fp8_stream;
 pub mod gguf_import;
 pub mod nocow_arena;
 pub mod ple_store;
+pub mod reuse_artifacts;
 pub mod sensory_multi_ring;
 pub mod simd_avx2;
 pub mod simd_avx512;
@@ -79,6 +80,10 @@ pub use nocow_arena::{
 };
 pub use ple_store::{
     write_dhple001_file, PleDirectStore, PleLookupStats, PleStoreError, PLE_MAX_BATCH_SECTORS,
+};
+pub use reuse_artifacts::{
+    hardlink_or_copy_verified, verify_and_reuse_dhple001, verify_and_reuse_dhslab02,
+    verify_and_reuse_dhvis001_if_present, SlabReuseSpec, DEFAULT_VISION_FILENAME,
 };
 pub use sensory_multi_ring::{
     parse_sensory_uri, validate_sensory_slot_name, MultiSlotSensoryRing, SensoryFrameSnapshot,
