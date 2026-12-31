@@ -31,8 +31,8 @@ pub use arch_spec::{
     Q4_SUPERBLOCK_WEIGHTS,
 };
 pub use crypto::{
-    crc32c, crc32c_update, ct_eq, hmac_sha256, hmac_sha256_hex, sha256, sha256_hex, to_hex_lower,
-    Sha256,
+    crc32c, crc32c_update, crc32c_update_scalar_1b, ct_eq, hmac_sha256, hmac_sha256_hex, sha256,
+    sha256_hex, to_hex_lower, Sha256,
 };
 pub use gguf::{
     validate_gguf_header_preamble, GgmlType, GgufArchFamily, GgufContractError, GgufFileSummary,
@@ -89,6 +89,7 @@ pub use ipc::{
     LARGE_PROMPT_VALID_FLAGS_MASK, LARGE_RESPONSE_FLAG_ERROR,
     LARGE_RESPONSE_FLAG_HAS_FIRST_LOGPROBS, LARGE_RESPONSE_FLAG_HAS_V35_TIMINGS,
     LARGE_RESPONSE_FLAG_TAINTED, LARGE_RESPONSE_VALID_FLAGS_MASK, MAX_SLOT_PAYLOAD,
+    SLOT_OFF_CANCEL_EPOCH,
 };
 pub use logprob_wire::{
     IpcTokenLogprob, IPC_MAX_ALLOWED_TOKEN_IDS, IPC_MAX_TOKEN_BYTES, IPC_MAX_TOP_LOGPROBS,

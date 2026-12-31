@@ -20,7 +20,9 @@ pub mod hot_kernels;
 pub mod port;
 pub mod sim;
 pub mod vision_kernels;
+pub mod vision_live_pipeline;
 pub mod vision_ptx;
+pub mod vision_ptx_ext;
 
 pub use composable_kernels::{
     dense_ffn_elastic_headroom_bytes, gelu_tanh_f32, hc4_post_inject_reference_f32,
@@ -170,16 +172,31 @@ pub use port::{
 };
 pub use sim::SimHotCortex;
 pub use vision_kernels::{
-    load_builtin_vision_kernels, VisionGpuModelRuntime, BUILTIN_LAYERNORM_F32_MODULE_ID,
-    BUILTIN_VIT_MHA_STEP_F32_MODULE_ID, LAYERNORM_F32_ENTRY_SYMBOL, LAYERNORM_F32_PTX,
-    VIT_MHA_STEP_F32_ENTRY_SYMBOL, VIT_MHA_STEP_F32_PTX,
+    load_builtin_vision_kernels, unreleased_vision_runtime_drop_count, VisionGpuModelRuntime,
+    BUILTIN_LAYERNORM_F32_MODULE_ID, BUILTIN_VIT_MHA_STEP_F32_MODULE_ID, LAYERNORM_F32_ENTRY_SYMBOL,
+    LAYERNORM_F32_PTX, VIT_MHA_STEP_F32_ENTRY_SYMBOL, VIT_MHA_STEP_F32_PTX,
+};
+pub use vision_live_pipeline::{
+    launch_vis_bias_add_2d, launch_vis_dp4a_gemm_batched_dscale, launch_vis_f32_gemm_batched,
+    launch_vis_gelu_erf_inplace, launch_vis_gelu_tanh_inplace, launch_vis_mha_batched,
+    launch_vis_qkv_split_rope_2d,
 };
 pub use vision_ptx::{
     vis_gelu_erf_reference_f32, vis_gelu_tanh_reference_f32, BUILTIN_VISION_EXTRA_PTX_MODULES,
     BUILTIN_VIS_BIAS_ADD_2D_F32_MODULE_ID, BUILTIN_VIS_GELU_ERF_F32_MODULE_ID,
-    BUILTIN_VIS_GELU_TANH_F32_MODULE_ID, VIS_BIAS_ADD_2D_F32_ENTRY_SYMBOL,
+    BUILTIN_VIS_GELU_TANH_F32_MODULE_ID, BUILTIN_VIS_MHA_BATCHED_F32_MODULE_ID,
+    BUILTIN_VIS_QKV_SPLIT_ROPE_2D_F32_MODULE_ID, VIS_BIAS_ADD_2D_F32_ENTRY_SYMBOL,
     VIS_BIAS_ADD_2D_F32_PTX, VIS_GELU_ERF_F32_ENTRY_SYMBOL, VIS_GELU_ERF_F32_PTX,
-    VIS_GELU_TANH_F32_ENTRY_SYMBOL, VIS_GELU_TANH_F32_PTX,
+    VIS_GELU_TANH_F32_ENTRY_SYMBOL, VIS_GELU_TANH_F32_PTX, VIS_MHA_BATCHED_F32_ENTRY_SYMBOL,
+    VIS_MHA_BATCHED_F32_PTX, VIS_QKV_SPLIT_ROPE_2D_F32_ENTRY_SYMBOL,
+    VIS_QKV_SPLIT_ROPE_2D_F32_PTX,
+};
+pub use vision_ptx_ext::{
+    BUILTIN_VISION_ALL_7_PTX_MODULES, BUILTIN_VISION_BATCHED_PTX_MODULES,
+    BUILTIN_VIS_DP4A_GEMM_BATCHED_DSCALE_F32_MODULE_ID,
+    BUILTIN_VIS_F32_GEMM_BATCHED_F32_MODULE_ID, VIS_DP4A_GEMM_BATCHED_DSCALE_F32_ENTRY_SYMBOL,
+    VIS_DP4A_GEMM_BATCHED_DSCALE_F32_PTX, VIS_F32_GEMM_BATCHED_F32_ENTRY_SYMBOL,
+    VIS_F32_GEMM_BATCHED_F32_PTX,
 };
 
 /// Single-binary runtime hot-cortex factory with default `8,192 B`/layer activation geometry.

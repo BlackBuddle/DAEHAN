@@ -37,13 +37,12 @@ use daehan_contract::{
     VISION_WEIGHTS_HEADER_SIZE,
 };
 use daehan_core::{
-    build_byte_to_unicode, build_unicode_to_byte, build_universal_shortlist_for_tokenizer,
-    check_stop_sequences, chunks_to_global_vq_slots_dynamic, compute_free_vram_floor_mib_pct,
-    endocrine_controller_step, eval_sleep_micro_expert_into_f32, extract_tool_calls, f32_to_q24_40,
-    format_chatml_prompt_with_thinking, has_unclosed_tool_call,
-    plan_elastic_chunks_dynamic, plan_elastic_chunks_v37, quantize_row_symmetric_i8,
-    round_robin_start_layer, safe_utf8_slice, sample_logits_extended_f32, sample_token_f32,
-    sample_token_top_p_f32,
+    build_universal_shortlist_for_tokenizer, chunks_to_global_vq_slots_dynamic,
+    compute_free_vram_floor_mib_pct, endocrine_controller_step, eval_sleep_micro_expert_into_f32,
+    extract_tool_calls, f32_to_q24_40, format_chatml_prompt_with_thinking,
+    has_unclosed_tool_call, plan_elastic_chunks_dynamic, plan_elastic_chunks_v37,
+    quantize_row_symmetric_i8, round_robin_start_layer, safe_utf8_slice,
+    sample_logits_extended_f32, sample_token_f32, sample_token_top_p_f32,
     speculation::{
         sam_peak_prob_allows_draft, softmax_probs_top_p_f64, DEFAULT_SAM_T_GT_0_MIN_PEAK_PROB,
     },
@@ -51,12 +50,13 @@ use daehan_core::{
     CausalOnlineRidgeGate, CausalSuffixAutomatonDrafter, ElasticVramPlanInput,
     ExtendedSamplingParams, GlobalWTinyLfuTracker, HybridSamMtpGate, LyapunovDeficitQueues,
     OnlineCostRatioSpecGate, PleRamCachePolicy, PromptLookupRing, ReclaimDecision, ReclaimSignals,
-    RgbImage, SessionShortlistRing, ShortlistCap, StopMatchOutcome, ThinkingBudgetAction,
-    ThinkingBudgetConfig, ThinkingBudgetScheduler, TokenizerCodec, UncertaintyTopKController,
-    CHATML_IM_END, CHATML_IM_START, CHUNK_BYTES, DEFAULT_VRAM_HEADROOM_PCT,
-    MAX_VRAM_HEADROOM_PCT, MIN_VRAM_HEADROOM_PCT, MTP_1L_SHORTLIST_16K_DRAFT_MS, THINK_CLOSE,
-    THINK_OPEN,
+    RgbImage, SessionShortlistRing, ShortlistCap, ThinkingBudgetAction, ThinkingBudgetConfig,
+    ThinkingBudgetScheduler, TokenizerCodec, UncertaintyTopKController, CHATML_IM_END,
+    CHATML_IM_START, CHUNK_BYTES, DEFAULT_VRAM_HEADROOM_PCT, MAX_VRAM_HEADROOM_PCT,
+    MIN_VRAM_HEADROOM_PCT, MTP_1L_SHORTLIST_16K_DRAFT_MS, THINK_CLOSE, THINK_OPEN,
 };
+#[cfg(test)]
+use daehan_core::{check_stop_sequences, StopMatchOutcome};
 use daehan_cortex_gpu::{
     open_hot_cortex_with_config, xorshift64star_step, CortexBackendKind, CortexPipelineConfig,
     DeltaNetSlotBStorageMode, GpuParallelSampler, GpuSamplerParams, HotCortexPort,
@@ -87,6 +87,10 @@ use crate::spec_width_policy::{
     allow_t_gt_0_mtp_spec, query_lookup_drafts_with_match_len, resolve_spec_gate_cap,
     update_spec_accept_ema, DEFAULT_INITIAL_SPEC_ACCEPT_EMA,
 };
+pub use crate::turn_helpers::{
+    evaluate_resident_idle_reclaim, IncrementalUtf8StreamDecoder, TurnExecutionHooks,
+};
+use crate::turn_helpers::plan_multimodal_chatml_segments;
 
 /// Maximum per-turn final-layer `post_norm` vectors captured in the pre-allocated trace buffer
 /// (`0 B` hot-loop heap allocations during prefill + decode).
@@ -227,143 +231,6 @@ pub struct InferenceTurnReport {
 /// Plan ChatML prefill text token segments interleaved around `num_images` visual grids.
 ///
 /// Matches Qwen3.6 / Qwen4 `chat_template` & `encoding_qwen4.py`:
-/// - Splits at each `<|image_pad|>` token (up to `num_images`) when present.
-/// - For any remaining images without explicit placeholders, prepends `<|vision_start|>[GRID]<|vision_end|>`
-///   at the start of `<|im_start|>user\n`.
-/// - Honors `enable_thinking`: appends `<think>\n\n</think>\n\n` only when `enable_thinking == false`.
-fn plan_multimodal_chatml_segments(
-    tokenizer: &TokenizerCodec,
-    system: Option<&str>,
-    user_prompt: &str,
-    num_images: usize,
-    enable_thinking: bool,
-    vis_start_id: u32,
-    vis_end_id: u32,
-    _image_pad_id: u32,
-    vocab_size: usize,
-) -> Vec<Vec<u32>> {
-    if num_images == 0 {
-        let formatted = format_chatml_prompt_with_thinking(system, user_prompt, enable_thinking);
-        return vec![tokenizer.encode(&formatted)];
-    }
-
-    const IMAGE_PAD_LIT: &str = "<|image_pad|>";
-    const VIS_START_LIT: &str = "<|vision_start|>";
-    const VIS_END_LIT: &str = "<|vision_end|>";
-
-    let user_header = match system {
-        Some(sys) => format!(
-            "{CHATML_IM_START}system\n{sys}{CHATML_IM_END}\n{CHATML_IM_START}user\n"
-        ),
-        None => format!("{CHATML_IM_START}user\n"),
-    };
-    let assistant_tail = if enable_thinking {
-        format!("{CHATML_IM_END}\n{CHATML_IM_START}assistant\n{THINK_OPEN}\n")
-    } else {
-        format!(
-            "{CHATML_IM_END}\n{CHATML_IM_START}assistant\n{THINK_OPEN}\n\n{THINK_CLOSE}\n\n"
-        )
-    };
-
-    let parts: Vec<&str> = user_prompt.split(IMAGE_PAD_LIT).collect();
-    let splits = parts.len().saturating_sub(1);
-    let k = splits.min(num_images);
-    let extra_prepend = num_images - k;
-
-    // Build `k + 1` user text chunks; if `splits > num_images`, concatenate `parts[k..]` to strip
-    // all excess unmatched `<|image_pad|>` literals cleanly.
-    let mut user_chunks: Vec<String> = Vec::with_capacity(k + 1);
-    for part in &parts[..k] {
-        user_chunks.push((*part).to_owned());
-    }
-    user_chunks.push(parts[k..].concat());
-
-    let push_vis_start = |buf: &mut Vec<u32>| {
-        if (vis_start_id as usize) < vocab_size {
-            buf.push(vis_start_id);
-        }
-    };
-    let push_vis_end = |buf: &mut Vec<u32>| {
-        if (vis_end_id as usize) < vocab_size {
-            buf.push(vis_end_id);
-        }
-    };
-
-    let mut segs: Vec<Vec<u32>> = Vec::with_capacity(num_images + 1);
-    if extra_prepend == 0 {
-        let mut first = tokenizer.encode(&format!("{user_header}{}", user_chunks[0]));
-        if !user_chunks[0].ends_with(VIS_START_LIT) {
-            push_vis_start(&mut first);
-        }
-        segs.push(first);
-
-        for i in 1..k {
-            let mut mid = Vec::new();
-            if !user_chunks[i].starts_with(VIS_END_LIT) {
-                push_vis_end(&mut mid);
-            }
-            mid.extend(tokenizer.encode(&user_chunks[i]));
-            if !user_chunks[i].ends_with(VIS_START_LIT) {
-                push_vis_start(&mut mid);
-            }
-            segs.push(mid);
-        }
-
-        let mut last = Vec::new();
-        if !user_chunks[k].starts_with(VIS_END_LIT) {
-            push_vis_end(&mut last);
-        }
-        last.extend(tokenizer.encode(&format!("{}{assistant_tail}", user_chunks[k])));
-        segs.push(last);
-    } else {
-        let mut first = tokenizer.encode(&user_header);
-        push_vis_start(&mut first);
-        segs.push(first);
-
-        for _ in 1..extra_prepend {
-            let mut mid = Vec::new();
-            push_vis_end(&mut mid);
-            push_vis_start(&mut mid);
-            segs.push(mid);
-        }
-
-        if k == 0 {
-            let mut last = Vec::new();
-            push_vis_end(&mut last);
-            last.extend(tokenizer.encode(&format!("{}{assistant_tail}", user_chunks[0])));
-            segs.push(last);
-        } else {
-            let mut bridge = Vec::new();
-            push_vis_end(&mut bridge);
-            bridge.extend(tokenizer.encode(&user_chunks[0]));
-            if !user_chunks[0].ends_with(VIS_START_LIT) {
-                push_vis_start(&mut bridge);
-            }
-            segs.push(bridge);
-
-            for i in 1..k {
-                let mut mid = Vec::new();
-                if !user_chunks[i].starts_with(VIS_END_LIT) {
-                    push_vis_end(&mut mid);
-                }
-                mid.extend(tokenizer.encode(&user_chunks[i]));
-                if !user_chunks[i].ends_with(VIS_START_LIT) {
-                    push_vis_start(&mut mid);
-                }
-                segs.push(mid);
-            }
-
-            let mut last = Vec::new();
-            if !user_chunks[k].starts_with(VIS_END_LIT) {
-                push_vis_end(&mut last);
-            }
-            last.extend(tokenizer.encode(&format!("{}{assistant_tail}", user_chunks[k])));
-            segs.push(last);
-        }
-    }
-    segs
-}
-
 #[cfg(test)]
 fn plan_multimodal_chatml_tokens(
     tokenizer: &TokenizerCodec,
@@ -388,122 +255,6 @@ fn plan_multimodal_chatml_tokens(
     let suffix = segs.pop().unwrap_or_default();
     let prefix = segs.into_iter().next().unwrap_or_default();
     (prefix, suffix)
-}
-
-/// `B0` `O(1)`-per-token incremental UTF-8 streaming decoder (`0` `O(N^2)` full-sequence re-decode).
-///
-/// Accumulates only newly emitted token bytes into a tiny (`<= 3 B` steady-state) pending buffer,
-/// drains every complete UTF-8 scalar immediately into `committed_text`, holds back incomplete
-/// trailing multi-byte UTF-8 sequences (`error_len() == None`), and flushes any remaining bytes at
-/// EOF to match [`TokenizerCodec::decode_with_specials`] identically.
-#[derive(Debug, Clone)]
-pub struct IncrementalUtf8StreamDecoder {
-    unicode_to_byte: [Option<u8>; 512],
-    pending_bytes: Vec<u8>,
-    committed_text: String,
-    skip_special: bool,
-}
-
-impl IncrementalUtf8StreamDecoder {
-    #[must_use]
-    pub fn new(skip_special: bool) -> Self {
-        let b2u = build_byte_to_unicode();
-        let u2b = build_unicode_to_byte(&b2u);
-        Self {
-            unicode_to_byte: u2b,
-            pending_bytes: Vec::with_capacity(16),
-            committed_text: String::new(),
-            skip_special,
-        }
-    }
-
-    #[inline]
-    fn drain_valid_utf8_prefix(&mut self) {
-        let mut cursor = 0usize;
-        while cursor < self.pending_bytes.len() {
-            match core::str::from_utf8(&self.pending_bytes[cursor..]) {
-                Ok(valid) => {
-                    self.committed_text.push_str(valid);
-                    cursor = self.pending_bytes.len();
-                }
-                Err(err) => {
-                    let valid_up_to = err.valid_up_to();
-                    if valid_up_to > 0 {
-                        if let Ok(valid) = core::str::from_utf8(
-                            &self.pending_bytes[cursor..cursor + valid_up_to],
-                        ) {
-                            self.committed_text.push_str(valid);
-                        }
-                        cursor += valid_up_to;
-                    }
-                    if let Some(invalid_len) = err.error_len() {
-                        self.committed_text.push('\u{FFFD}');
-                        cursor += invalid_len;
-                    } else {
-                        // Incomplete trailing multi-byte UTF-8 sequence (1..3 bytes): hold back!
-                        break;
-                    }
-                }
-            }
-        }
-        if cursor > 0 {
-            self.pending_bytes.drain(..cursor);
-        }
-    }
-
-    #[inline]
-    fn flush_pending_lossy(&mut self) {
-        if !self.pending_bytes.is_empty() {
-            self.committed_text
-                .push_str(&String::from_utf8_lossy(&self.pending_bytes));
-            self.pending_bytes.clear();
-        }
-    }
-
-    /// Push a single emitted token ID in `O(token_len) = O(1)` time and return the current
-    /// monotonically growing valid UTF-8 prefix.
-    pub fn push_token(&mut self, tokenizer: &TokenizerCodec, token_id: u32) -> Result<&str, String> {
-        let tok = tokenizer
-            .id_to_token(token_id)
-            .ok_or_else(|| format!("unknown token id {token_id}"))?;
-        if tokenizer.is_special_id(token_id) {
-            self.flush_pending_lossy();
-            if !self.skip_special {
-                self.committed_text.push_str(tok);
-            }
-            return Ok(&self.committed_text);
-        }
-        for ch in tok.chars() {
-            let code = ch as usize;
-            if code < self.unicode_to_byte.len() {
-                if let Some(b) = self.unicode_to_byte[code] {
-                    self.pending_bytes.push(b);
-                    continue;
-                }
-            }
-            self.flush_pending_lossy();
-            self.committed_text.push(ch);
-        }
-        self.drain_valid_utf8_prefix();
-        Ok(&self.committed_text)
-    }
-
-    #[must_use]
-    pub fn text(&self) -> &str {
-        &self.committed_text
-    }
-
-    #[must_use]
-    pub fn pending_len(&self) -> usize {
-        self.pending_bytes.len()
-    }
-
-    /// Flush any incomplete trailing UTF-8 bytes at EOF and return the final decoded text.
-    #[must_use]
-    pub fn finish(mut self) -> String {
-        self.flush_pending_lossy();
-        self.committed_text
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2666,6 +2417,39 @@ impl HeterogeneousInferenceEngine {
         policy.evaluate(&sig, self.gpu.vq_cache_active_chunks())
     }
 
+    /// Resident daemon warm-cache-preserving background evaluation (`180 s` pressure-gated):
+    /// preserves 100% of warm GPU VQ/Q4 expert chunks and warm PLE slots across `180 s+` idle
+    /// pauses unless real VRAM deficit (`< max(12%, 768 MiB)`), active external VRAM lease, or
+    /// host PSI/RAM pressure exists.
+    #[must_use]
+    pub fn evaluate_resident_background_reclaim(
+        &mut self,
+        policy: &BackgroundReclaimPolicy,
+        idle_secs: f64,
+        active_vram_leases: usize,
+    ) -> ReclaimDecision {
+        let sig = self.read_reclaim_signals(idle_secs);
+        evaluate_resident_idle_reclaim(
+            policy,
+            &sig,
+            self.gpu.vq_cache_active_chunks(),
+            active_vram_leases,
+        )
+    }
+
+    /// Lightweight idle page-cache drop: reclaims cold `DHSLAB02` file-backed mmap pages via
+    /// `MADV_DONTNEED` without evicting warm GPU VQ chunks, MTP VQ chunks, prefix snapshots, or
+    /// warm `DHPLE001` RAM slots.
+    pub fn reclaim_cold_slab_pages(&mut self) -> Result<BackgroundReclaimReport, String> {
+        let dec = ReclaimDecision {
+            release_vram_chunks: false,
+            madvise_slab_dontneed: true,
+            ple_target_mib: None,
+            reason: "idle_slab_reclaim",
+        };
+        self.apply_background_reclaim(&dec)
+    }
+
     /// Execute a [`ReclaimDecision`]: (1) `cuMemFree` dynamic GPU VQ chunks to `0`, (2) `MADV_DONTNEED`
     /// + `POSIX_FADV_DONTNEED` on active `DHSLAB02` mappings, and (3) shrink `DHPLE001` RAM cache.
     pub fn apply_background_reclaim(
@@ -4489,10 +4273,14 @@ impl HeterogeneousInferenceEngine {
         tokens: &[u32],
         prefill_step: &mut usize,
         total_prefill_tokens: usize,
-    ) -> Result<usize, String> {
+        hooks: &TurnExecutionHooks<'_>,
+    ) -> Result<(usize, bool), String> {
         let mut idx = 0usize;
         let mut last_batch_len = 0usize;
         while idx < tokens.len() {
+            if hooks.poll_cancelled_and_progress() {
+                return Ok((last_batch_len, true));
+            }
             let remaining_in_slice = tokens.len() - idx;
             let remaining_total = total_prefill_tokens.saturating_sub(*prefill_step);
             if remaining_total <= 1 {
@@ -4567,7 +4355,7 @@ impl HeterogeneousInferenceEngine {
                 last_batch_len = batch_len;
             }
         }
-        Ok(last_batch_len)
+        Ok((last_batch_len, false))
     }
 
     /// Execute a full ChatML prompt prefill + autoregressive decode turn (text-only convenience wrapper).
@@ -4647,6 +4435,33 @@ impl HeterogeneousInferenceEngine {
         temperature: f32,
         tainted: bool,
         opts: &PromptTurnOptions<'_>,
+        on_token: Option<&mut dyn FnMut(u32, &str, usize, usize) -> bool>,
+    ) -> Result<InferenceTurnReport, String> {
+        self.run_prompt_turn_multimodal_with_hooks(
+            system,
+            user_prompt,
+            images,
+            max_new_tokens,
+            temperature,
+            tainted,
+            opts,
+            TurnExecutionHooks::none(),
+            on_token,
+        )
+    }
+
+    /// Full multimodal prompt prefill + decode turn with `< 50 ms` prefill/vision/decode
+    /// cancellation (`SLOT_OFF_CANCEL_EPOCH`) and progress-gated `sd_notify` watchdog hooks.
+    pub fn run_prompt_turn_multimodal_with_hooks(
+        &mut self,
+        system: Option<&str>,
+        user_prompt: &str,
+        images: &[RgbImage],
+        max_new_tokens: usize,
+        temperature: f32,
+        tainted: bool,
+        opts: &PromptTurnOptions<'_>,
+        hooks: TurnExecutionHooks<'_>,
         mut on_token: Option<&mut dyn FnMut(u32, &str, usize, usize) -> bool>,
     ) -> Result<InferenceTurnReport, String> {
         // Wake recovery BEFORE entering zero-alloc spin guard so PLE re-expansion and idle VQ
@@ -4677,6 +4492,61 @@ impl HeterogeneousInferenceEngine {
         let base_top_k = self.gpu.header().active_top_k as usize;
         let max_experts = self.gpu.header().experts_per_layer as usize;
 
+        let cold_simd_backend_now = self.last_cold_simd_backend.unwrap_or_else(|| {
+            if self.lut_disp.avx512_available() {
+                SimdLutBackend::Avx512VbmiVnni
+            } else if self.lut_disp.avx2_available() {
+                SimdLutBackend::Avx2
+            } else {
+                SimdLutBackend::ScalarFallback
+            }
+        });
+        let early_cancelled_report = |this: &Self,
+                                      prompt_toks: usize,
+                                      vis_toks: usize,
+                                      prefill_ms_val: f64,
+                                      hit_toks: usize|
+         -> InferenceTurnReport {
+            InferenceTurnReport {
+                backend_kind: this.cortex.backend_kind(),
+                cold_simd_backend: cold_simd_backend_now,
+                prompt_tokens: prompt_toks,
+                generated_tokens: 0,
+                generated_ids: Vec::new(),
+                response_text: String::new(),
+                validated_tool_calls: Vec::new(),
+                blocked_tool_calls: Vec::new(),
+                reflection_turns: this.sensory_ring.reflection_turns_used(),
+                adaptive_lead_layers: this.lookahead_policy.lead_distance(),
+                prefill_ms: prefill_ms_val,
+                decode_ms: 0.0,
+                hot_expert_evals: this.turn_hot_expert_evals,
+                cold_expert_evals: this.turn_cold_expert_evals,
+                vision_tokens_injected: vis_toks,
+                first_token_logits: Vec::new(),
+                vq_cache_active_chunks: this.gpu.vq_cache_active_chunks(),
+                vq_cache_global_capacity: this.gpu.vq_cache_global_capacity(),
+                vram_free_mib: this.last_vram_free_mib,
+                vram_floor_mib: this.last_vram_floor_mib,
+                vram_shrink_chunks: this.turn_vram_shrink_chunks,
+                vram_grow_chunks: this.turn_vram_grow_chunks,
+                spec_steps_m1: this.turn_spec_steps_m1,
+                spec_steps_m2: this.turn_spec_steps_m2,
+                spec_steps_m4: this.turn_spec_steps_m4,
+                spec_proposed_drafts: this.turn_spec_proposed_drafts,
+                spec_accepted_drafts: this.turn_spec_accepted_drafts,
+                prefix_cache_hit_tokens: hit_toks,
+                finish_by_stop: false,
+                cancelled: true,
+            }
+        };
+
+        if hooks.poll_cancelled_and_progress() {
+            let _ = self.pending_extended_sampling.take();
+            let _ = self.reset_turn_state();
+            return Ok(early_cancelled_report(self, 0, 0, 0.0, 0));
+        }
+
         // Encode optional images via GPU-resident `VisionGpuModelRuntime` (`model.daehan-vis`),
         // with a 1-slot CRC32C vision-embed cache (`0 B` ViT VRAM retained during text generation,
         // even on miss or failure).
@@ -4703,17 +4573,27 @@ impl HeterogeneousInferenceEngine {
             let vis_hdr = *self.vision.as_ref().expect("vision loaded").header();
             vis_image_pad_id = vis_hdr.image_token_id;
             vis_hdr_opt = Some(vis_hdr);
+            let mut vision_cancelled = false;
             let encode_res: Result<(), String> = if images.len() == 1 {
-                let vis = self.vision.as_mut().expect("vision loaded");
-                vis.encode_image_and_unload(&mut *self.cortex, &images[0])
-                    .map(|enc| encoded_visions.push(enc))
-                    .map_err(|e| {
-                        format!("VisionGpuModelRuntime::encode_image_and_unload failed: {e}")
-                    })
+                if hooks.poll_cancelled_and_progress() {
+                    vision_cancelled = true;
+                    Ok(())
+                } else {
+                    let vis = self.vision.as_mut().expect("vision loaded");
+                    vis.encode_image_and_unload(&mut *self.cortex, &images[0])
+                        .map(|enc| encoded_visions.push(enc))
+                        .map_err(|e| {
+                            format!("VisionGpuModelRuntime::encode_image_and_unload failed: {e}")
+                        })
+                }
             } else {
                 let vis = self.vision.as_ref().expect("vision loaded");
                 let mut res = Ok(());
                 for img in images {
+                    if hooks.poll_cancelled_and_progress() {
+                        vision_cancelled = true;
+                        break;
+                    }
                     match vis.encode_image(&mut *self.cortex, img) {
                         Ok(enc) => encoded_visions.push(enc),
                         Err(e) => {
@@ -4725,6 +4605,12 @@ impl HeterogeneousInferenceEngine {
                 res
             };
             let release_res = self.release_vision_if_loaded();
+            if vision_cancelled {
+                let _ = release_res;
+                let _ = self.pending_extended_sampling.take();
+                let _ = self.reset_turn_state();
+                return Ok(early_cancelled_report(self, 0, 0, 0.0, 0));
+            }
             encode_res?;
             let _ = release_res?;
             if images.len() == 1 && encoded_visions.len() == 1 {
@@ -4866,11 +4752,22 @@ impl HeterogeneousInferenceEngine {
 
             let mut cursor = restored;
             for cp in checkpoints {
-                let last_b = self.prefill_text_slice(
+                let (last_b, prefill_cancelled) = self.prefill_text_slice(
                     &prefill_prefix_ids[cursor..cp],
                     &mut prefill_step,
                     total_prefill_tokens,
+                    &hooks,
                 )?;
+                if prefill_cancelled {
+                    let _ = self.reset_turn_state();
+                    return Ok(early_cancelled_report(
+                        self,
+                        text_prompt_tokens,
+                        vision_tokens_injected,
+                        t_prefill.elapsed().as_secs_f64() * 1000.0,
+                        prefix_cache_hit_tokens,
+                    ));
+                }
                 let _ = self.capture_prefix_snapshot(&prefill_prefix_ids[..cp], tainted, last_b);
                 // Bridge MTP across split boundary `cp - 1 -> prefill_prefix_ids[cp]`.
                 if self.mtp_enabled && self.mtp_gpu.is_some() && cp < prefill_prefix_ids.len() {
@@ -4879,11 +4776,22 @@ impl HeterogeneousInferenceEngine {
                 }
                 cursor = cp;
             }
-            let _ = self.prefill_text_slice(
+            let (_, prefill_cancelled) = self.prefill_text_slice(
                 &prefill_prefix_ids[cursor..],
                 &mut prefill_step,
                 total_prefill_tokens,
+                &hooks,
             )?;
+            if prefill_cancelled {
+                let _ = self.reset_turn_state();
+                return Ok(early_cancelled_report(
+                    self,
+                    text_prompt_tokens,
+                    vision_tokens_injected,
+                    t_prefill.elapsed().as_secs_f64() * 1000.0,
+                    prefix_cache_hit_tokens,
+                ));
+            }
         } else {
             let safe_image_pad_id = if (vis_image_pad_id as usize) < vocab_size {
                 vis_image_pad_id
@@ -5012,11 +4920,22 @@ impl HeterogeneousInferenceEngine {
                     seg0_cursor = restored;
 
                     if restored < sb {
-                        let last_b = self.prefill_text_slice(
+                        let (last_b, prefill_cancelled) = self.prefill_text_slice(
                             &text_segments[0][restored..sb],
                             &mut prefill_step,
                             total_prefill_tokens,
+                            &hooks,
                         )?;
+                        if prefill_cancelled {
+                            let _ = self.reset_turn_state();
+                            return Ok(early_cancelled_report(
+                                self,
+                                text_prompt_tokens,
+                                vision_tokens_injected,
+                                t_prefill.elapsed().as_secs_f64() * 1000.0,
+                                prefix_cache_hit_tokens,
+                            ));
+                        }
                         let _ = self.capture_prefix_snapshot(
                             &text_segments[0][..sb],
                             tainted,
@@ -5050,11 +4969,23 @@ impl HeterogeneousInferenceEngine {
                             };
                             self.advance_mtp_kv_step(seg_slice[0], src_m)?;
                         }
-                        prev_last_batch_len = self.prefill_text_slice(
+                        let (last_b, prefill_cancelled) = self.prefill_text_slice(
                             seg_slice,
                             &mut prefill_step,
                             total_prefill_tokens,
+                            &hooks,
                         )?;
+                        if prefill_cancelled {
+                            let _ = self.reset_turn_state();
+                            return Ok(early_cancelled_report(
+                                self,
+                                text_prompt_tokens,
+                                vision_tokens_injected,
+                                t_prefill.elapsed().as_secs_f64() * 1000.0,
+                                prefix_cache_hit_tokens,
+                            ));
+                        }
+                        prev_last_batch_len = last_b;
                         prev_from_snapshot = false;
                     }
                     if vis_out.merged_h.saturating_mul(vis_out.merged_w) > 0 {
@@ -5070,13 +5001,25 @@ impl HeterogeneousInferenceEngine {
                             };
                             self.advance_mtp_kv_step(safe_image_pad_id, src_m)?;
                         }
-                        prev_last_batch_len = self.inject_visual_grid(
+                        let (last_b, vis_cancelled) = self.inject_visual_grid(
                             vis_out,
                             vis_image_pad_id,
                             h_dim,
                             &mut prefill_step,
                             total_prefill_tokens,
+                            &hooks,
                         )?;
+                        if vis_cancelled {
+                            let _ = self.reset_turn_state();
+                            return Ok(early_cancelled_report(
+                                self,
+                                text_prompt_tokens,
+                                vision_tokens_injected,
+                                t_prefill.elapsed().as_secs_f64() * 1000.0,
+                                prefix_cache_hit_tokens,
+                            ));
+                        }
+                        prev_last_batch_len = last_b;
                         prev_from_snapshot = false;
                     }
                 }
@@ -5119,11 +5062,22 @@ impl HeterogeneousInferenceEngine {
                         };
                         self.advance_mtp_kv_step(tail_seg[0], src_m)?;
                     }
-                    let _ = self.prefill_text_slice(
+                    let (_, tail_cancelled) = self.prefill_text_slice(
                         tail_seg,
                         &mut prefill_step,
                         total_prefill_tokens,
+                        &hooks,
                     )?;
+                    if tail_cancelled {
+                        let _ = self.reset_turn_state();
+                        return Ok(early_cancelled_report(
+                            self,
+                            text_prompt_tokens,
+                            vision_tokens_injected,
+                            t_prefill.elapsed().as_secs_f64() * 1000.0,
+                            prefix_cache_hit_tokens,
+                        ));
+                    }
                 }
             }
         }
@@ -5169,54 +5123,12 @@ impl HeterogeneousInferenceEngine {
         let mut cancelled = false;
         let mut stop_truncated_text: Option<String> = None;
 
-        // B0: O(1)-per-token incremental UTF-8 streaming & stop-sequence check (0 O(N^2) re-decode).
-        let check_and_emit = |tokenizer: &TokenizerCodec,
-                              decoder: &mut IncrementalUtf8StreamDecoder,
-                              gen_count: usize,
-                              last_tok: u32,
-                              stop_seqs: &[String],
-                              emitted: &mut usize,
-                              cb: &mut Option<&mut dyn FnMut(u32, &str, usize, usize) -> bool>,
-                              trunc_out: &mut Option<String>|
-         -> (bool, bool) {
-            let Ok(cur_text) = decoder.push_token(tokenizer, last_tok) else {
-                return (false, false);
-            };
-            match check_stop_sequences(cur_text, stop_seqs) {
-                StopMatchOutcome::Continue { safe_emit_len } => {
-                    if safe_emit_len > *emitted {
-                        if let Some(f) = cb.as_mut() {
-                            let delta = safe_utf8_slice(cur_text, *emitted, safe_emit_len);
-                            if !delta.is_empty()
-                                && !f(last_tok, delta, total_prefill_tokens, gen_count)
-                            {
-                                *emitted = safe_emit_len;
-                                return (false, true);
-                            }
-                        }
-                        *emitted = safe_emit_len;
-                    }
-                    (false, false)
-                }
-                StopMatchOutcome::Matched { prefix_len, .. } => {
-                    if prefix_len > *emitted {
-                        if let Some(f) = cb.as_mut() {
-                            let delta = safe_utf8_slice(cur_text, *emitted, prefix_len);
-                            if !delta.is_empty() {
-                                let _ = f(last_tok, delta, total_prefill_tokens, gen_count);
-                            }
-                        }
-                        *emitted = prefix_len;
-                    }
-                    *trunc_out = Some(safe_utf8_slice(cur_text, 0, prefix_len).to_owned());
-                    (true, false)
-                }
-            }
-        };
-
         let t_decode = Instant::now();
         let mut ttft_ms = prefill_ms;
-        if gen_limit > 0 {
+        if hooks.poll_cancelled_and_progress() {
+            cancelled = true;
+        }
+        if gen_limit > 0 && !cancelled {
             for idx in 0..vocab_size {
                 self.masked_logits[idx] = if self.valid_vocab_mask[idx] {
                     self.logits[idx]
@@ -5301,11 +5213,11 @@ impl HeterogeneousInferenceEngine {
                     let _ = sampler.record_token(&mut *self.cortex, cur_tok);
                 }
                 if has_stream_or_stop {
-                    let (hit_u, canc) = check_and_emit(
+                    let (hit_u, canc) = stream_decoder.step_check_and_emit(
                         &self.tokenizer,
-                        &mut stream_decoder,
                         generated_ids.len(),
                         cur_tok,
+                        total_prefill_tokens,
                         opts.stop_sequences,
                         &mut emitted_bytes,
                         &mut on_token,
@@ -5329,6 +5241,10 @@ impl HeterogeneousInferenceEngine {
                         let mut last_committed_m: usize = 0;
 
                         while generated_ids.len() < gen_limit && self.pos < max_seq {
+                            if hooks.poll_cancelled_and_progress() {
+                                cancelled = true;
+                                break;
+                            }
                             // Clause 8: Re-check live free VRAM at decode start and every 16 steps.
                             if decode_iter == 0 || (decode_iter & 15) == 0 {
                                 let _ = self.sync_elastic_vq_cache_vram(4)?;
@@ -5514,11 +5430,11 @@ impl HeterogeneousInferenceEngine {
                                 accepted_tau = j + 1;
 
                                 if has_stream_or_stop {
-                                    let (hit_u, canc) = check_and_emit(
+                                    let (hit_u, canc) = stream_decoder.step_check_and_emit(
                                         &self.tokenizer,
-                                        &mut stream_decoder,
                                         generated_ids.len(),
                                         y_j,
+                                        total_prefill_tokens,
                                         opts.stop_sequences,
                                         &mut emitted_bytes,
                                         &mut on_token,
@@ -5663,6 +5579,10 @@ impl HeterogeneousInferenceEngine {
                         let mut last_committed_m: usize = 0;
 
                         while generated_ids.len() < gen_limit && self.pos < max_seq {
+                            if hooks.poll_cancelled_and_progress() {
+                                cancelled = true;
+                                break;
+                            }
                             if decode_iter > 0 && (decode_iter & 15) == 0 {
                                 let _ = self.sync_elastic_vq_cache_vram(4)?;
                             }
@@ -6001,11 +5921,11 @@ impl HeterogeneousInferenceEngine {
                                 cur_tok = next_tok;
 
                                 if has_stream_or_stop {
-                                    let (hit_u, canc) = check_and_emit(
+                                    let (hit_u, canc) = stream_decoder.step_check_and_emit(
                                         &self.tokenizer,
-                                        &mut stream_decoder,
                                         generated_ids.len(),
                                         next_tok,
+                                        total_prefill_tokens,
                                         opts.stop_sequences,
                                         &mut emitted_bytes,
                                         &mut on_token,
@@ -6144,11 +6064,11 @@ impl HeterogeneousInferenceEngine {
                                     self.sam.insert_token(y_j);
                                     cur_tok = y_j;
                                     if has_stream_or_stop {
-                                        let (hit_u, canc) = check_and_emit(
+                                        let (hit_u, canc) = stream_decoder.step_check_and_emit(
                                             &self.tokenizer,
-                                            &mut stream_decoder,
                                             generated_ids.len(),
                                             y_j,
+                                            total_prefill_tokens,
                                             opts.stop_sequences,
                                             &mut emitted_bytes,
                                             &mut on_token,
@@ -6330,14 +6250,16 @@ impl HeterogeneousInferenceEngine {
         } else {
             TaintLevel::Clean
         };
-        let _ = self.staging_ring.stage_persisted_micro_expert_checked(
-            ProviderOrigin::LocalAirGapped,
-            turn_taint,
-            (num_layers as u32).saturating_sub(1),
-            num_layers as u32,
-            self.turn_counter,
-            &episode_summary,
-        );
+        if !cancelled {
+            let _ = self.staging_ring.stage_persisted_micro_expert_checked(
+                ProviderOrigin::LocalAirGapped,
+                turn_taint,
+                (num_layers as u32).saturating_sub(1),
+                num_layers as u32,
+                self.turn_counter,
+                &episode_summary,
+            );
+        }
 
         let cold_simd_backend = self.last_cold_simd_backend.unwrap_or_else(|| {
             if self.lut_disp.avx512_available() {
@@ -6439,10 +6361,11 @@ impl HeterogeneousInferenceEngine {
         h_dim: usize,
         prefill_step: &mut usize,
         total_prefill_tokens: usize,
-    ) -> Result<usize, String> {
+        hooks: &TurnExecutionHooks<'_>,
+    ) -> Result<(usize, bool), String> {
         let total_patches = vis_out.merged_h.saturating_mul(vis_out.merged_w);
         if total_patches == 0 {
-            return Ok(0);
+            return Ok((0, false));
         }
         if vis_out.visual_embeds.len() < total_patches.saturating_mul(h_dim) {
             return Err(format!(
@@ -6464,6 +6387,9 @@ impl HeterogeneousInferenceEngine {
         let mut idx = 0usize;
         let mut last_batch_len = 0usize;
         while idx < total_patches {
+            if hooks.poll_cancelled_and_progress() {
+                return Ok((last_batch_len, true));
+            }
             let remaining_in_grid = total_patches - idx;
             let remaining_total = total_prefill_tokens.saturating_sub(*prefill_step);
             let (batch_len, head_mode) = if remaining_total <= 1 {
@@ -6533,7 +6459,7 @@ impl HeterogeneousInferenceEngine {
         }
         let stride = (vis_out.grid_t.max(vis_out.merged_h).max(vis_out.merged_w).max(1)) as u32;
         self.mrope_next_pos = start_pos.saturating_add(stride);
-        Ok(last_batch_len)
+        Ok((last_batch_len, false))
     }
 }
 

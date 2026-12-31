@@ -16,6 +16,7 @@ pub mod forward_oracle;
 pub mod general_90tps;
 pub mod host_planner;
 pub mod image_codec;
+pub mod jpeg_codec;
 pub mod json_mini;
 pub mod logprob_subspace;
 pub mod math;
@@ -83,7 +84,12 @@ pub use json_mini::{
     json_escape_str, parse_json, parse_json_strict_unique, JsonError, JsonValue,
 };
 pub use image_codec::{
-    decode_base64, encode_base64, MAX_CODEC_IMAGE_DIM, MAX_PNG_DECOMPRESSED_BYTES,
+    decode_base64, decode_bmp_to_rgb24, decode_data_uri_image, decode_data_uri_payload,
+    decode_image_auto, decode_image_bytes, decode_png_to_rgb24, encode_base64, encode_bmp_24,
+    encode_png_rgb8, MAX_CODEC_IMAGE_DIM, MAX_PNG_DECOMPRESSED_BYTES,
+};
+pub use jpeg_codec::{
+    decode_jpeg_rgb8, decode_jpeg_to_rgb24, encode_baseline_jpeg_rgb24, JPEG_SOI_MAGIC,
 };
 pub use safetensors::{
     bf16_le_to_f32, decode_tensor_bytes_to_f32, f16_le_to_f32, f32_to_bf16_le, fp8_e4m3fn_to_f32,

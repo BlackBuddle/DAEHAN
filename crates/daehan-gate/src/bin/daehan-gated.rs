@@ -22,7 +22,7 @@ use daehan_gate::{
     generate_ephemeral_key_32, load_hmac_key_file_strict, run_gate_server, run_redteam_100_suite,
     sha256, ActionOutcomeTelemetry, ActionPacket, AgentChannel, ApproveChannel, ChannelKind,
     DaehanGate, EvdevInputEvent, FileMutationOp, GateError, GateOutcome, GateServerConfig,
-    GuiMotorSpec, QuotaPolicy, TelemetryKind, AGENT_SOCK_PATH, APPROVE_SOCK_PATH,
+    GateSocketClient, GuiMotorSpec, QuotaPolicy, TelemetryKind, AGENT_SOCK_PATH, APPROVE_SOCK_PATH,
     ATOMIC_ROLLBACK_SLA_MS, DEFAULT_HOLDOFF_COOLDOWN_MS, DEFAULT_VIRT_WAYLAND_DISPLAY,
     MOTOR_PREEMPT_SLA_MS, VIRT_WAYLAND_SEAT_ID, WORKSPACE_VERSION,
 };
@@ -42,6 +42,7 @@ struct CliConfig {
     max_requests: Option<u64>,
     sim: bool,
     status: bool,
+    stop: bool,
     self_test: bool,
     once: bool,
     help: bool,
@@ -64,6 +65,7 @@ impl Default for CliConfig {
             max_requests: None,
             sim: false,
             status: false,
+            stop: false,
             self_test: false,
             once: false,
             help: false,
@@ -122,6 +124,7 @@ fn print_help() {
            --max-requests <N>      Optional bounded request limit before clean --serve shutdown\n\
            --sim                   Run in isolated headless simulation mode (no host uinput)\n\
            --status                Print deterministic daemon configuration JSON and exit 0\n\
+           --stop                  Send authenticated DaemonStop over --approve-sock and exit 0\n\
            --self-test             Run end-to-end spinal reflex, rollback, and redteam-100 checks\n\
            --once                  Initialize WAL recovery, run one bounded health tick, and exit 0\n\
            -h, --help              Print this help message"
@@ -136,53 +139,34 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--sandbox-root" => {
-                let v = it
-                    .next()
-                    .ok_or_else(|| "--sandbox-root requires a directory path".to_string())?;
+                let v = it.next().ok_or("--sandbox-root requires a directory path")?;
                 cfg.sandbox_root = Some(PathBuf::from(v));
             }
             "--state-root" => {
-                let v = it
-                    .next()
-                    .ok_or_else(|| "--state-root requires a directory path".to_string())?;
+                let v = it.next().ok_or("--state-root requires a directory path")?;
                 cfg.state_root = Some(PathBuf::from(v));
             }
             "--agent-sock" => {
-                let v = it
-                    .next()
-                    .ok_or_else(|| "--agent-sock requires a socket path".to_string())?;
-                cfg.agent_sock = v;
+                cfg.agent_sock = it.next().ok_or("--agent-sock requires a socket path")?;
             }
             "--approve-sock" => {
-                let v = it
-                    .next()
-                    .ok_or_else(|| "--approve-sock requires a socket path".to_string())?;
-                cfg.approve_sock = v;
+                cfg.approve_sock = it.next().ok_or("--approve-sock requires a socket path")?;
             }
             "--serve" => cfg.serve = true,
             "--helper-bin" => {
-                let v = it
-                    .next()
-                    .ok_or_else(|| "--helper-bin requires a binary path".to_string())?;
+                let v = it.next().ok_or("--helper-bin requires a binary path")?;
                 cfg.helper_bin = Some(PathBuf::from(v));
             }
             "--landlock-helper-bin" => {
-                let v = it
-                    .next()
-                    .ok_or_else(|| "--landlock-helper-bin requires a binary path".to_string())?;
+                let v = it.next().ok_or("--landlock-helper-bin requires a binary path")?;
                 cfg.landlock_helper_bin = Some(PathBuf::from(v));
             }
             "--runtime-dir" => {
-                let v = it
-                    .next()
-                    .ok_or_else(|| "--runtime-dir requires a directory path".to_string())?;
+                let v = it.next().ok_or("--runtime-dir requires a directory path")?;
                 cfg.runtime_dir = Some(PathBuf::from(v));
             }
             "--wayland-display" => {
-                let v = it
-                    .next()
-                    .ok_or_else(|| "--wayland-display requires a display name".to_string())?;
-                cfg.wayland_display = v;
+                cfg.wayland_display = it.next().ok_or("--wayland-display requires a display name")?;
             }
             "--hmac-key-hex" => {
                 return Err(
@@ -210,6 +194,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
             }
             "--sim" => cfg.sim = true,
             "--status" => cfg.status = true,
+            "--stop" => cfg.stop = true,
             "--self-test" => cfg.self_test = true,
             "--once" => cfg.once = true,
             "--help" | "-h" => cfg.help = true,
@@ -326,6 +311,16 @@ fn run_status(cfg: &CliConfig) -> Result<(), String> {
     Ok(())
 }
 
+fn run_stop(cfg: &CliConfig) -> Result<(), String> {
+    let mut client = GateSocketClient::connect_approve(&cfg.approve_sock, Duration::from_secs(5))?;
+    client.request_stop()?;
+    println!(
+        "{{\"daemon\":\"daehan-gated\",\"mode\":\"stop\",\"approve_sock\":{},\"stopped\":true}}",
+        json_escape_str(&cfg.approve_sock)
+    );
+    Ok(())
+}
+
 fn run_once(cfg: &CliConfig) -> Result<(), String> {
     let cwd = env::current_dir().map_err(|e| format!("current_dir error: {e}"))?;
     let auto_tmp = if cfg.sandbox_root.is_none() || cfg.state_root.is_none() {
@@ -423,9 +418,7 @@ fn run_self_test(cfg: &CliConfig) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
 
-    // -------------------------------------------------------------------------
     // 1. Socket Separation & Tainted SharedPrimary Approval Enforcement
-    // -------------------------------------------------------------------------
     let sess = "selftest-sess-01";
     gate.open_session(sess, 1_000);
     let atspi = ActionPacket::AtSpiQuery {
@@ -502,9 +495,7 @@ fn run_self_test(cfg: &CliConfig) -> Result<(), String> {
         return Err("replayed approve.sock token was not rejected".into());
     }
 
-    // -------------------------------------------------------------------------
     // 2. VirtWayland Isolation + SharedPrimary < 10 ms evdev Yield & 0xDAE4 Filter
-    // -------------------------------------------------------------------------
     for kc in [30u16, 31, 32, 33] {
         gate.hold_virtual_key(kc).map_err(|e| e.to_string())?;
     }
@@ -571,9 +562,7 @@ fn run_self_test(cfg: &CliConfig) -> Result<(), String> {
         return Err(format!("VirtWayland isolation failed: {virt_receipt:?}"));
     }
 
-    // -------------------------------------------------------------------------
     // 3. < 240 ms Atomic Virtual-Process + TxJournal Rollback & Layer 39 Episode
-    // -------------------------------------------------------------------------
     let preimage_bytes = b"daehan_mode = \"healthy_preimage\"\n";
     let target_cfg = sandbox_dir.join("service.cfg");
     fs::write(&target_cfg, preimage_bytes).map_err(|e| format!("seed service.cfg failed: {e}"))?;
@@ -667,9 +656,7 @@ fn run_self_test(cfg: &CliConfig) -> Result<(), String> {
         return Err(format!("atomic rollback invariant check failed: {rb:?}"));
     }
 
-    // -------------------------------------------------------------------------
     // 4. 100-Payload Red-Team Adversarial Suite
-    // -------------------------------------------------------------------------
     let rt = run_redteam_100_suite(&redteam_dir).map_err(|e| format!("redteam-100 failed: {e}"))?;
     if rt.total_attack_payloads != 100
         || rt.blocked_payloads != 100
@@ -724,6 +711,8 @@ fn main() -> ExitCode {
 
     let result = if cfg.serve {
         run_serve(&cfg)
+    } else if cfg.stop {
+        run_stop(&cfg)
     } else if cfg.self_test {
         run_self_test(&cfg)
     } else if cfg.status {

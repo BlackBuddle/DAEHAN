@@ -1,17 +1,31 @@
-use std::collections::{HashSet, VecDeque};
-use std::fs::{self, File};
-use std::io::Write;
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Required Notice: Copyright (c) 2026 BlackBuddle (https://github.com/BlackBuddle/DAEHAN)
+//! Two-phase `TxJournal` WAL manager backed by `AtomicCowDirDriver` (`#![forbid(unsafe_code)]`):
+//! - Immediate automatic reverse rollback on mid-batch mutation errors (`GATE-10`)
+//! - Fail-closed `journal_faulted` latch if mid-batch rollback itself encounters I/O corruption
+//! - Dual count (`<= 32`) + byte (`<= 256 MiB`) snapshot ring eviction AFTER free-disk guard
+//! - Durable `PINNED=1`, `OWNER_SESSION`, and `reverted.json` persistence (`GATE-24`)
+//! - Surgical single-transaction open recovery (`recover_one`) and corrupt WAL `.corrupt` quarantine
+
+mod codec;
+mod recovery;
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 use crate::cfg::FileMutationOp;
 use crate::confinement::{strip_suid_sgid, sync_dir, FileSecurityInfo, SandboxRoot};
-use crate::crypto::{crc32c, from_hex_32, sha256, to_hex};
+use crate::crypto::sha256;
 use crate::error::GateError;
 use crate::storage::{
     check_enospc_and_inode_guard, AtomicCowDirDriver, DiskQuotaSnapshot, QuotaPolicy,
-    RollbackStorage, SnapshotEntry, SnapshotEntryKind, SnapshotHandle, StagingCleanupGuard,
-    StorageDriverKind,
+    RollbackStorage, SnapshotEntry, StagingCleanupGuard,
+};
+
+use self::codec::{
+    deserialize_tx_record, serialize_post_images, serialize_tx_record, write_wal_file,
+    MAX_REVERTED_HISTORY,
 };
 
 /// Phase of a two-phase `TxJournal` transaction.
@@ -76,15 +90,17 @@ pub enum SimulatedCrashPoint {
 
 /// Two-phase `TxJournal` WAL manager backed by `AtomicCowDirDriver` (`#![forbid(unsafe_code)]`).
 pub struct TxJournal {
-    journal_dir: PathBuf,
-    driver: AtomicCowDirDriver,
-    policy: QuotaPolicy,
-    quota_telemetry: DiskQuotaSnapshot,
-    strict_fsync: bool,
-    ring: VecDeque<TxRecord>,
-    cumulative_snapshot_bytes: u64,
-    tx_counter: u64,
-    reverted_history: Vec<String>,
+    pub(super) journal_dir: PathBuf,
+    pub(super) driver: AtomicCowDirDriver,
+    pub(super) policy: QuotaPolicy,
+    pub(super) quota_telemetry: DiskQuotaSnapshot,
+    pub(super) strict_fsync: bool,
+    pub(super) ring: VecDeque<TxRecord>,
+    pub(super) tx_owners: HashMap<String, String>,
+    pub(super) cumulative_snapshot_bytes: u64,
+    pub(super) tx_counter: u64,
+    pub(super) reverted_history: VecDeque<String>,
+    pub(super) journal_faulted: bool,
 }
 
 impl TxJournal {
@@ -108,9 +124,11 @@ impl TxJournal {
             quota_telemetry: DiskQuotaSnapshot::healthy_default(),
             strict_fsync: true,
             ring: VecDeque::new(),
+            tx_owners: HashMap::new(),
             cumulative_snapshot_bytes: 0,
             tx_counter: 0,
-            reverted_history: Vec::new(),
+            reverted_history: VecDeque::new(),
+            journal_faulted: false,
         };
         let _ = j.recover_on_startup()?;
         Ok(j)
@@ -124,32 +142,53 @@ impl TxJournal {
         self.strict_fsync = strict;
     }
 
+    #[must_use]
+    pub fn is_faulted(&self) -> bool {
+        self.journal_faulted
+    }
+
+    #[must_use]
     pub fn sandbox(&self) -> &SandboxRoot {
         self.driver.sandbox()
     }
 
+    #[must_use]
     pub fn journal_dir(&self) -> &Path {
         &self.journal_dir
     }
 
+    #[must_use]
     pub fn active_snapshot_count(&self) -> usize {
         self.ring.len()
     }
 
+    #[must_use]
     pub fn pinned_snapshot_count(&self) -> usize {
         self.ring.iter().filter(|r| r.pinned).count()
     }
 
+    #[must_use]
     pub fn cumulative_snapshot_bytes(&self) -> u64 {
         self.cumulative_snapshot_bytes
     }
 
+    #[must_use]
     pub fn policy(&self) -> &QuotaPolicy {
         &self.policy
     }
 
-    /// Returns a cloned copy of recorded pre-image snapshot entries for a committed transaction,
-    /// enabling post-rollback SHA-256 and zero-tombstone parity verification.
+    /// Returns the recorded owning `session_id` for a committed or `.open` transaction, if any.
+    #[must_use]
+    pub fn tx_owner_session(&self, tx_id: &str) -> Option<String> {
+        if let Some(owner) = self.tx_owners.get(tx_id) {
+            return Some(owner.clone());
+        }
+        let open_path = self.journal_dir.join(format!("{tx_id}.open"));
+        let content = fs::read_to_string(open_path).ok()?;
+        let (_, owner_opt) = deserialize_tx_record(&content, TxPhase::Open).ok()?;
+        owner_opt
+    }
+
     #[must_use]
     pub fn find_committed_entries(
         &self,
@@ -162,12 +201,11 @@ impl TxJournal {
             .map(|r| r.entries.clone())
     }
 
-    /// Reads recorded pre-image snapshot entries for an `.open` WAL transaction on disk, if present.
     #[must_use]
     pub fn find_open_entries_on_disk(&self, tx_id: &str) -> Option<Vec<SnapshotEntry>> {
         let open_path = self.journal_dir.join(format!("{tx_id}.open"));
         let content = fs::read_to_string(&open_path).ok()?;
-        let rec = deserialize_tx_record(&content, TxPhase::Open).ok()?;
+        let (rec, _) = deserialize_tx_record(&content, TxPhase::Open).ok()?;
         Some(rec.entries)
     }
 
@@ -198,9 +236,14 @@ impl TxJournal {
             rec.pinned = true;
             rec.clone()
         };
+        let owner = self.tx_owners.get(tx_id).map(String::as_str);
         let committed_path = self.journal_dir.join(format!("{tx_id}.committed"));
         let tmp_path = self.journal_dir.join(format!("{tx_id}.committed.pin_tmp"));
-        write_wal_file(&tmp_path, &serialize_tx_record(&updated_rec), self.strict_fsync)?;
+        write_wal_file(
+            &tmp_path,
+            &serialize_tx_record(&updated_rec, owner),
+            self.strict_fsync,
+        )?;
         fs::rename(&tmp_path, &committed_path)?;
         if self.strict_fsync {
             sync_dir(&self.journal_dir)?;
@@ -208,9 +251,6 @@ impl TxJournal {
         Ok(())
     }
 
-    /// Executes a complete two-phase transactional mutation:
-    /// `prep` (`sync_all`+dir sync) -> snapshot pre-images -> `open` (`rename`+dir sync) ->
-    /// mutate + parent `sync_all` -> `committed` (`rename`+dir sync).
     pub fn execute_transaction(
         &mut self,
         ops: &[FileMutationOp],
@@ -219,22 +259,45 @@ impl TxJournal {
         self.execute_transaction_with_fault(ops, now_mono_ms, None)
     }
 
-    /// Executes a transaction with an optional simulated crash injection point for fault-isolation
-    /// testing (leaving `.prep` or `.open` WAL artifacts on disk for `recover_on_startup`).
+    pub fn execute_transaction_for_session(
+        &mut self,
+        owner_session_id: Option<&str>,
+        ops: &[FileMutationOp],
+        now_mono_ms: u64,
+    ) -> Result<CommitReceipt, GateError> {
+        self.execute_transaction_internal(owner_session_id, ops, now_mono_ms, None)
+    }
+
     pub fn execute_transaction_with_fault(
         &mut self,
         ops: &[FileMutationOp],
         now_mono_ms: u64,
         crash_at: Option<SimulatedCrashPoint>,
     ) -> Result<CommitReceipt, GateError> {
+        self.execute_transaction_internal(None, ops, now_mono_ms, crash_at)
+    }
+
+    fn execute_transaction_internal(
+        &mut self,
+        owner_session_id: Option<&str>,
+        ops: &[FileMutationOp],
+        now_mono_ms: u64,
+        crash_at: Option<SimulatedCrashPoint>,
+    ) -> Result<CommitReceipt, GateError> {
+        if self.is_faulted() {
+            return Err(GateError::JournalError(
+                "TxJournal is latched in faulted state after an unrecoverable rollback failure"
+                    .into(),
+            ));
+        }
         if ops.is_empty() {
             return Err(GateError::InvalidCfg("empty transaction ops".into()));
         }
 
-        // Deduplicate target relative paths in deterministic order while validating confinement.
         let mut seen = HashSet::new();
         let mut rel_targets = Vec::new();
-        let mut projected_bytes = 0u64;
+        let mut projected_pre_bytes = 0u64;
+        let mut projected_write_bytes = 0u64;
         for op in ops {
             let (rel, extra_bytes) = match op {
                 FileMutationOp::WriteFile {
@@ -244,24 +307,40 @@ impl TxJournal {
             };
             let confined = self.driver.sandbox().confine_relative(rel, true)?;
             if seen.insert(rel.to_string()) {
-                if confined.exists() {
-                    let meta = fs::symlink_metadata(&confined)?;
-                    projected_bytes = projected_bytes.saturating_add(meta.len());
+                if let Ok(meta) = fs::symlink_metadata(&confined) {
+                    projected_pre_bytes = projected_pre_bytes.saturating_add(meta.len());
                 }
                 rel_targets.push(rel.to_string());
             }
-            projected_bytes = projected_bytes.saturating_add(extra_bytes);
+            projected_write_bytes = projected_write_bytes.saturating_add(extra_bytes);
         }
 
-        // Enforce bounded ring (evicting oldest unpinned if full) BEFORE checking byte cap.
-        self.ensure_ring_capacity()?;
-
         let projected_inodes = (rel_targets.len() as u64).saturating_add(3);
-        // Check dual ENOSPC / inode / cumulative snapshot byte guard BEFORE creating staging files.
+        let peak_quota = DiskQuotaSnapshot {
+            free_bytes: self
+                .quota_telemetry
+                .free_bytes
+                .saturating_sub(projected_write_bytes),
+            ..self.quota_telemetry
+        };
+
+        // 1. Pre-check disk free bytes/inodes & single-tx snapshot cap BEFORE evicting ring entries!
         check_enospc_and_inode_guard(
-            &self.quota_telemetry,
+            &peak_quota,
+            0,
+            projected_pre_bytes,
+            projected_inodes,
+            &self.policy,
+        )?;
+
+        // 2. Evict oldest unpinned snapshots by BOTH count (`<= 32`) AND cumulative bytes (`<= 256 MiB`).
+        self.ensure_ring_capacity(projected_pre_bytes)?;
+
+        // 3. Verify combined ring + projected snapshot bytes & peak free disk space.
+        check_enospc_and_inode_guard(
+            &peak_quota,
             self.cumulative_snapshot_bytes,
-            projected_bytes,
+            projected_pre_bytes,
             projected_inodes,
             &self.policy,
         )?;
@@ -277,7 +356,6 @@ impl TxJournal {
 
         let mut prep_guard = StagingCleanupGuard::new(prep_path.clone());
 
-        // Phase 1a: Write initial .prep marker + sync_all + journal_dir sync_all.
         let initial_rec = TxRecord {
             tx_id: tx_id.clone(),
             snapshot_id: snapshot_id.clone(),
@@ -288,20 +366,22 @@ impl TxJournal {
             entries: Vec::new(),
             post_images: Vec::new(),
         };
-        write_wal_file(&prep_path, &serialize_tx_record(&initial_rec), self.strict_fsync)?;
+        write_wal_file(
+            &prep_path,
+            &serialize_tx_record(&initial_rec, owner_session_id),
+            self.strict_fsync,
+        )?;
         if self.strict_fsync {
             sync_dir(&self.journal_dir)?;
         }
 
         if crash_at == Some(SimulatedCrashPoint::AfterPrepBeforeOpen) {
-            // Simulate abrupt kill leaving .prep orphan behind.
             prep_guard.commit_keep();
             return Err(GateError::JournalError(
                 "SIMULATED_CRASH: AfterPrepBeforeOpen".into(),
             ));
         }
 
-        // Phase 1b: Capture pre-image snapshot (Existed + AbsentCreated tombstones).
         let snap_handle = self.driver.capture_snapshot(
             &tx_id,
             &snapshot_id,
@@ -310,7 +390,7 @@ impl TxJournal {
         )?;
         let mut snap_dir_guard = StagingCleanupGuard::new(snap_handle.storage_dir.clone());
 
-        // Re-check byte quota with exact captured snapshot bytes.
+        self.ensure_ring_capacity(snap_handle.total_bytes)?;
         check_enospc_and_inode_guard(
             &self.quota_telemetry,
             self.cumulative_snapshot_bytes,
@@ -330,13 +410,15 @@ impl TxJournal {
             post_images: Vec::new(),
         };
 
-        // Write full pre-images into .prep + sync_all, then atomically rename .prep -> .open + dir sync.
-        write_wal_file(&prep_path, &serialize_tx_record(&tx_rec), self.strict_fsync)?;
+        write_wal_file(
+            &prep_path,
+            &serialize_tx_record(&tx_rec, owner_session_id),
+            self.strict_fsync,
+        )?;
         fs::rename(&prep_path, &open_path)?;
         if self.strict_fsync {
             sync_dir(&self.journal_dir)?;
         }
-        // Disarm RAII guards: ownership now belongs to the durable .open WAL entry!
         prep_guard.commit_keep();
         snap_dir_guard.commit_keep();
 
@@ -346,9 +428,7 @@ impl TxJournal {
             ));
         }
 
-        // Phase 2: Apply mutations to confined target paths.
-        // GATE-10: On a genuine mid-batch I/O or confinement error (NOT a SimulatedCrashPoint),
-        // immediately roll back the `.open` transaction so zero dirty state lingers on disk!
+        // Phase 2: Apply mutations; on any genuine mid-batch error, automatically revert in reverse order!
         let half = (ops.len() / 2).max(1);
         for (idx, op) in ops.iter().enumerate() {
             let step_res: Result<(), GateError> = match op {
@@ -367,7 +447,9 @@ impl TxJournal {
                 })(),
                 FileMutationOp::DeleteFile { rel_path } => (|| {
                     let confined = self.driver.sandbox().confine_relative(rel_path, true)?;
-                    if confined.exists() {
+                    if let Ok(meta) = fs::symlink_metadata(&confined) {
+                        let sec = FileSecurityInfo::from_metadata(&meta);
+                        crate::confinement::verify_file_security_info(sec, rel_path)?;
                         fs::remove_file(&confined)?;
                         if self.strict_fsync {
                             if let Some(p) = confined.parent() {
@@ -379,17 +461,24 @@ impl TxJournal {
                 })(),
             };
             if let Err(err) = step_res {
-                let _ = self.driver.restore_snapshot(&snap_handle, self.strict_fsync);
-                self.record_reverted_tx(&tx_id);
-                let _ = self.write_reverted_json_atomic();
-                let _ = fs::remove_file(&open_path);
-                let _ = fs::remove_file(&post_path);
-                let _ = self.driver.delete_snapshot(&snap_handle);
-                if self.strict_fsync {
-                    let _ = sync_dir(&self.journal_dir);
+                match self.driver.restore_snapshot(&snap_handle, self.strict_fsync) {
+                    Ok(_) => {
+                        self.record_reverted_tx(&tx_id);
+                        let _ = self.write_reverted_json_atomic();
+                        let _ = fs::remove_file(&open_path);
+                        let _ = fs::remove_file(&post_path);
+                        let _ = self.driver.delete_snapshot(&snap_handle);
+                        if self.strict_fsync {
+                            let _ = sync_dir(&self.journal_dir);
+                        }
+                    }
+                    Err(_) => {
+                        self.journal_faulted = true;
+                    }
                 }
                 return Err(err);
             }
+
             if crash_at == Some(SimulatedCrashPoint::AfterHalfMutateBeforeCommit)
                 && idx + 1 == half
             {
@@ -405,7 +494,6 @@ impl TxJournal {
             ));
         }
 
-        // Record post-images for safe explicit user undo verification.
         let mut post_images = Vec::with_capacity(rel_targets.len());
         for rel in &rel_targets {
             let confined = self.driver.sandbox().confine_relative(rel, true)?;
@@ -417,7 +505,7 @@ impl TxJournal {
                     rel_path: rel.clone(),
                     existed_after: true,
                     post_sha256: Some(sha256(&data)),
-                    post_mode: Some(strip_suid_sgid(sec.mode)),
+                    post_mode: Some(strip_suid_sgid(sec.mode) & 0o777),
                 });
             } else {
                 post_images.push(PostImageRecord {
@@ -429,15 +517,21 @@ impl TxJournal {
             }
         }
 
-        // Persist post-images sidecar + atomic rename .open -> .committed + journal_dir sync_all.
         tx_rec.phase = TxPhase::Committed;
         tx_rec.post_images = post_images;
-        write_wal_file(&post_path, &serialize_post_images(&tx_rec.post_images), self.strict_fsync)?;
+        write_wal_file(
+            &post_path,
+            &serialize_post_images(&tx_rec.post_images),
+            self.strict_fsync,
+        )?;
         fs::rename(&open_path, &committed_path)?;
         if self.strict_fsync {
             sync_dir(&self.journal_dir)?;
         }
 
+        if let Some(owner) = owner_session_id {
+            self.tx_owners.insert(tx_id.clone(), owner.to_string());
+        }
         self.cumulative_snapshot_bytes = self
             .cumulative_snapshot_bytes
             .saturating_add(tx_rec.snapshot_bytes);
@@ -451,269 +545,30 @@ impl TxJournal {
         })
     }
 
-    /// Startup / `daehand`-disconnect crash recovery (`< 1 s` SLO):
-    /// 1. Removes orphaned `.prep` staging files and unused snapshot dirs.
-    /// 2. Restores every `.open` transaction (unlinking `AbsentCreated` first, restoring `Existed`
-    ///    with `0o6000` stripped, atomically updating `reverted.json` via `rename`).
-    /// 3. Reloads `.committed` transactions into the bounded ring.
-    pub fn recover_on_startup(&mut self) -> Result<RecoveryReport, GateError> {
-        let t0 = Instant::now();
-        let mut cleaned_prep = 0usize;
-        let mut reverted_open = 0usize;
-        let mut restored_existed = 0usize;
-        let mut unlinked_created = 0usize;
-        let mut loaded_committed = 0usize;
-
-        self.ring.clear();
-        self.cumulative_snapshot_bytes = 0;
-
-        // GATE-24: Reload persisted reverted.json instead of wiping history on restart.
-        for prev_id in load_reverted_history(&self.journal_dir.join("reverted.json")) {
-            if let Some((_, ctr)) = parse_tx_id_order(&prev_id) {
-                self.tx_counter = self.tx_counter.max(ctr);
-            }
-            self.record_reverted_tx(&prev_id);
-        }
-
-        let mut prep_files = Vec::new();
-        let mut open_files = Vec::new();
-        let mut committed_files = Vec::new();
-
-        for entry in fs::read_dir(&self.journal_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-                if let Some((_, ctr)) = parse_tx_filename_order(name) {
-                    self.tx_counter = self.tx_counter.max(ctr);
-                }
-                if name.ends_with(".prep") {
-                    prep_files.push(path);
-                } else if name.ends_with(".open") {
-                    open_files.push(path);
-                } else if name.ends_with(".committed") {
-                    committed_files.push(path);
-                }
-            }
-        }
-        // GATE-10: Sort `.open` numerically DESCENDING by (created_mono_ms, counter) so newer
-        // overlapping transactions revert before older ones; sort `.committed` numerically ASCENDING.
-        prep_files.sort();
-        open_files.sort_by(|a, b| {
-            let ka = parse_path_order(a);
-            let kb = parse_path_order(b);
-            kb.cmp(&ka).then_with(|| b.cmp(a))
-        });
-        committed_files.sort_by(|a, b| {
-            let ka = parse_path_order(a);
-            let kb = parse_path_order(b);
-            ka.cmp(&kb).then_with(|| a.cmp(b))
-        });
-
-        // 1. Clean orphaned .prep files and any half-created staging snapshot dirs.
-        for p in prep_files {
-            if let Ok(content) = fs::read_to_string(&p) {
-                if let Ok(rec) = deserialize_tx_record(&content, TxPhase::Prep) {
-                    let snap_dir = self.driver.snapshots_root().join(&rec.snapshot_id);
-                    if snap_dir.exists() {
-                        let _ = fs::remove_dir_all(&snap_dir);
-                    }
-                }
-            }
-            let _ = fs::remove_file(&p);
-            cleaned_prep += 1;
-        }
-
-        // 2. Revert every `.open` transaction atomically; quarantine corrupt `.open` files
-        // instead of bricking startup (`GATE-10`).
-        for p in open_files {
-            let content = match fs::read_to_string(&p) {
-                Ok(c) => c,
-                Err(_) => {
-                    quarantine_corrupt_wal(&p);
-                    continue;
-                }
-            };
-            let rec = match deserialize_tx_record(&content, TxPhase::Open) {
-                Ok(r) => r,
-                Err(_) => {
-                    quarantine_corrupt_wal(&p);
-                    continue;
-                }
-            };
-            if let Some((_, ctr)) = parse_tx_id_order(&rec.tx_id) {
-                self.tx_counter = self.tx_counter.max(ctr);
-            }
-            let snap_dir = self.driver.snapshots_root().join(&rec.snapshot_id);
-            let handle = SnapshotHandle {
-                snapshot_id: rec.snapshot_id.clone(),
-                tx_id: rec.tx_id.clone(),
-                driver: StorageDriverKind::AtomicCowDir,
-                storage_dir: snap_dir,
-                entries: rec.entries.clone(),
-                total_bytes: rec.snapshot_bytes,
-            };
-
-            let r = match self.driver.restore_snapshot(&handle, self.strict_fsync) {
-                Ok(rep) => rep,
-                Err(_) => {
-                    quarantine_corrupt_wal(&p);
-                    continue;
-                }
-            };
-            restored_existed += r.restored_existed;
-            unlinked_created += r.unlinked_created;
-            reverted_open += 1;
-
-            self.record_reverted_tx(&rec.tx_id);
-            self.write_reverted_json_atomic()?;
-
-            let _ = fs::remove_file(&p);
-            let stray_post = self.journal_dir.join(format!("{}.post", rec.tx_id));
-            let _ = fs::remove_file(&stray_post);
-            let _ = self.driver.delete_snapshot(&handle);
-        }
-
-        // 3. Reload .committed records into the bounded ring.
-        for p in committed_files {
-            let Ok(content) = fs::read_to_string(&p) else {
-                continue;
-            };
-            if let Ok(mut rec) = deserialize_tx_record(&content, TxPhase::Committed) {
-                if let Some((_, ctr)) = parse_tx_id_order(&rec.tx_id) {
-                    self.tx_counter = self.tx_counter.max(ctr);
-                }
-                let post_path = self.journal_dir.join(format!("{}.post", rec.tx_id));
-                if let Ok(post_text) = fs::read_to_string(&post_path) {
-                    if let Ok(posts) = deserialize_post_images(&post_text) {
-                        rec.post_images = posts;
-                    }
-                }
-                self.cumulative_snapshot_bytes = self
-                    .cumulative_snapshot_bytes
-                    .saturating_add(rec.snapshot_bytes);
-                self.ring.push_back(rec);
-                loaded_committed += 1;
-            }
-        }
-
-        if self.strict_fsync && (cleaned_prep > 0 || reverted_open > 0) {
-            sync_dir(&self.journal_dir)?;
-        }
-
-        Ok(RecoveryReport {
-            cleaned_prep,
-            reverted_open,
-            restored_existed,
-            unlinked_created,
-            loaded_committed,
-            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-        })
-    }
-
-    /// Explicit operator undo strictly verifying BOTH `(tx_id, snapshot_id)` AND that every
-    /// live target file still matches `post_sha256` & `post_mode` (refusing to silently overwrite
-    /// post-transaction user edits!).
-    pub fn undo_committed(
+    pub(super) fn ensure_ring_capacity(
         &mut self,
-        tx_id: &str,
-        snapshot_id: &str,
-    ) -> Result<crate::storage::RestoreReport, GateError> {
-        let pos = self
-            .ring
-            .iter()
-            .position(|r| r.tx_id == tx_id && r.snapshot_id == snapshot_id)
-            .ok_or_else(|| {
-                GateError::JournalError(format!(
-                    "undo rejected: no committed tx matching (tx_id='{tx_id}', snapshot_id='{snapshot_id}')"
-                ))
-            })?;
-
-        let rec = self.ring[pos].clone();
-
-        // GATE-10: Fail closed if post_images metadata is missing/corrupt so user-edit
-        // protection can never be bypassed!
-        if !rec.entries.is_empty() && rec.post_images.is_empty() {
-            return Err(GateError::JournalError(format!(
-                "undo refused: missing or corrupt post-image sidecar for tx '{tx_id}'"
-            )));
-        }
-
-        // Pre-flight verification: EVERY target must still match recorded post_sha256 & post_mode!
-        for post in &rec.post_images {
-            let confined = self.driver.sandbox().confine_relative(&post.rel_path, true)?;
-            if post.existed_after {
-                if !confined.exists() {
-                    return Err(GateError::PostTxModified(format!(
-                        "undo refused: '{}' was deleted after tx '{}'",
-                        post.rel_path, tx_id
-                    )));
+        incoming_snapshot_bytes: u64,
+    ) -> Result<(), GateError> {
+        while !self.ring.is_empty()
+            && (self.ring.len() >= self.policy.max_snapshots
+                || self
+                    .cumulative_snapshot_bytes
+                    .saturating_add(incoming_snapshot_bytes)
+                    > self.policy.max_cumulative_snapshot_bytes)
+        {
+            let Some(evict_pos) = self.ring.iter().position(|r| !r.pinned) else {
+                if self.ring.len() >= self.policy.max_snapshots {
+                    return Err(GateError::QuotaExceeded(
+                        "snapshot ring full and all active snapshots are pinned".into(),
+                    ));
                 }
-                let meta = fs::symlink_metadata(&confined)?;
-                let sec = FileSecurityInfo::from_metadata(&meta);
-                let live_mode = strip_suid_sgid(sec.mode);
-                let live_hash = sha256(&fs::read(&confined)?);
-
-                if post.post_sha256 != Some(live_hash) {
-                    return Err(GateError::PostTxModified(format!(
-                        "undo refused: '{}' live SHA-256 differs from post_sha256 (post-tx user edit detected)",
-                        post.rel_path
-                    )));
-                }
-                if let Some(expected_mode) = post.post_mode {
-                    if live_mode != expected_mode {
-                        return Err(GateError::PostTxModified(format!(
-                            "undo refused: '{}' live mode {:o} differs from post_mode {:o}",
-                            post.rel_path, live_mode, expected_mode
-                        )));
-                    }
-                }
-            } else if confined.exists() {
-                return Err(GateError::PostTxModified(format!(
-                    "undo refused: '{}' was recreated after tx '{}'",
-                    post.rel_path, tx_id
+                return Err(GateError::NoSpace(format!(
+                    "cumulative pinned snapshot bytes {} + incoming {} exceeds cap {}",
+                    self.cumulative_snapshot_bytes,
+                    incoming_snapshot_bytes,
+                    self.policy.max_cumulative_snapshot_bytes
                 )));
-            }
-        }
-
-        let handle = SnapshotHandle {
-            snapshot_id: rec.snapshot_id.clone(),
-            tx_id: rec.tx_id.clone(),
-            driver: StorageDriverKind::AtomicCowDir,
-            storage_dir: self.driver.snapshots_root().join(&rec.snapshot_id),
-            entries: rec.entries.clone(),
-            total_bytes: rec.snapshot_bytes,
-        };
-
-        let report = self.driver.restore_snapshot(&handle, self.strict_fsync)?;
-
-        self.record_reverted_tx(&rec.tx_id);
-        self.write_reverted_json_atomic()?;
-
-        let committed_path = self.journal_dir.join(format!("{}.committed", rec.tx_id));
-        let post_path = self.journal_dir.join(format!("{}.post", rec.tx_id));
-        let _ = fs::remove_file(&committed_path);
-        let _ = fs::remove_file(&post_path);
-        let _ = self.driver.delete_snapshot(&handle);
-        if self.strict_fsync {
-            sync_dir(&self.journal_dir)?;
-        }
-
-        if let Some(removed) = self.ring.remove(pos) {
-            self.cumulative_snapshot_bytes = self
-                .cumulative_snapshot_bytes
-                .saturating_sub(removed.snapshot_bytes);
-        }
-
-        Ok(report)
-    }
-
-    fn ensure_ring_capacity(&mut self) -> Result<(), GateError> {
-        while self.ring.len() >= self.policy.max_snapshots {
-            let evict_pos = self.ring.iter().position(|r| !r.pinned).ok_or_else(|| {
-                GateError::QuotaExceeded(
-                    "snapshot ring full and all active snapshots are pinned".into(),
-                )
-            })?;
+            };
             if let Some(evicted) = self.ring.remove(evict_pos) {
                 let committed_path = self
                     .journal_dir
@@ -725,6 +580,7 @@ impl TxJournal {
                 if snap_dir.exists() {
                     let _ = fs::remove_dir_all(&snap_dir);
                 }
+                self.tx_owners.remove(&evicted.tx_id);
                 self.cumulative_snapshot_bytes = self
                     .cumulative_snapshot_bytes
                     .saturating_sub(evicted.snapshot_bytes);
@@ -733,13 +589,16 @@ impl TxJournal {
         Ok(())
     }
 
-    fn record_reverted_tx(&mut self, tx_id: &str) {
+    pub(super) fn record_reverted_tx(&mut self, tx_id: &str) {
         if !self.reverted_history.iter().any(|existing| existing == tx_id) {
-            self.reverted_history.push(tx_id.to_owned());
+            if self.reverted_history.len() >= MAX_REVERTED_HISTORY {
+                self.reverted_history.pop_front();
+            }
+            self.reverted_history.push_back(tx_id.to_owned());
         }
     }
 
-    fn write_reverted_json_atomic(&self) -> Result<(), GateError> {
+    pub(super) fn write_reverted_json_atomic(&self) -> Result<(), GateError> {
         let mut json = String::from("{\"reverted_tx_ids\":[");
         for (i, id) in self.reverted_history.iter().enumerate() {
             if i > 0 {
@@ -760,236 +619,4 @@ impl TxJournal {
         }
         Ok(())
     }
-}
-
-fn parse_tx_id_order(tx_id: &str) -> Option<(u64, u64)> {
-    let rest = tx_id.strip_prefix("tx_")?;
-    let (ms_s, ctr_s) = rest.rsplit_once('_')?;
-    let ms = ms_s.parse::<u64>().ok()?;
-    let ctr = ctr_s.parse::<u64>().ok()?;
-    Some((ms, ctr))
-}
-
-fn parse_tx_filename_order(file_name: &str) -> Option<(u64, u64)> {
-    let stem = file_name.split('.').next()?;
-    parse_tx_id_order(stem)
-}
-
-fn parse_path_order(path: &Path) -> (u64, u64) {
-    path.file_name()
-        .and_then(|s| s.to_str())
-        .and_then(parse_tx_filename_order)
-        .unwrap_or((0, 0))
-}
-
-fn quarantine_corrupt_wal(path: &Path) {
-    let mut os = path.as_os_str().to_os_string();
-    os.push(".corrupt");
-    let target = PathBuf::from(os);
-    let _ = fs::rename(path, &target);
-}
-
-fn load_reverted_history(path: &Path) -> Vec<String> {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let Some(start) = raw.find('[') else {
-        return Vec::new();
-    };
-    let Some(end) = raw[start..].find(']') else {
-        return Vec::new();
-    };
-    let inner = &raw[start + 1..start + end];
-    let mut out = Vec::new();
-    for part in inner.split(',') {
-        let trimmed = part.trim().trim_matches('"');
-        if !trimmed.is_empty() {
-            out.push(trimmed.to_owned());
-        }
-    }
-    out
-}
-
-fn write_wal_file(path: &Path, text: &str, strict_fsync: bool) -> Result<(), GateError> {
-    let mut f = File::create(path)?;
-    f.write_all(text.as_bytes())?;
-    if strict_fsync {
-        f.sync_all()?;
-    }
-    Ok(())
-}
-
-fn serialize_tx_record(rec: &TxRecord) -> String {
-    let mut body = String::new();
-    body.push_str(&format!("TX_ID={}\n", rec.tx_id));
-    body.push_str(&format!("SNAPSHOT_ID={}\n", rec.snapshot_id));
-    body.push_str(&format!("PINNED={}\n", if rec.pinned { 1 } else { 0 }));
-    body.push_str(&format!("SNAPSHOT_BYTES={}\n", rec.snapshot_bytes));
-    body.push_str(&format!("CREATED_MS={}\n", rec.created_mono_ms));
-    for e in &rec.entries {
-        match &e.kind {
-            SnapshotEntryKind::Existed {
-                pre_sha256,
-                pre_mode,
-                backup_file_name,
-                byte_len,
-            } => {
-                body.push_str(&format!(
-                    "ENTRY=EXISTED|{}|{}|{:o}|{}|{}\n",
-                    e.rel_path,
-                    to_hex(pre_sha256),
-                    pre_mode,
-                    backup_file_name,
-                    byte_len
-                ));
-            }
-            SnapshotEntryKind::AbsentCreated => {
-                body.push_str(&format!("ENTRY=ABSENT|{}\n", e.rel_path));
-            }
-        }
-    }
-    let csum = crc32c(body.as_bytes());
-    body.push_str(&format!("CRC32C={csum:08x}\n"));
-    body
-}
-
-fn deserialize_tx_record(raw: &str, phase: TxPhase) -> Result<TxRecord, GateError> {
-    let mut body = String::new();
-    let mut expected_crc: Option<u32> = None;
-
-    let mut tx_id = String::new();
-    let mut snapshot_id = String::new();
-    let mut pinned = false;
-    let mut snapshot_bytes = 0u64;
-    let mut created_mono_ms = 0u64;
-    let mut entries = Vec::new();
-
-    for line in raw.lines() {
-        if let Some(hex) = line.strip_prefix("CRC32C=") {
-            expected_crc = u32::from_str_radix(hex.trim(), 16).ok();
-            continue;
-        }
-        body.push_str(line);
-        body.push('\n');
-
-        if let Some(v) = line.strip_prefix("TX_ID=") {
-            tx_id = v.to_string();
-        } else if let Some(v) = line.strip_prefix("SNAPSHOT_ID=") {
-            snapshot_id = v.to_string();
-        } else if let Some(v) = line.strip_prefix("PINNED=") {
-            pinned = v.trim() == "1";
-        } else if let Some(v) = line.strip_prefix("SNAPSHOT_BYTES=") {
-            snapshot_bytes = v.trim().parse().unwrap_or(0);
-        } else if let Some(v) = line.strip_prefix("CREATED_MS=") {
-            created_mono_ms = v.trim().parse().unwrap_or(0);
-        } else if let Some(v) = line.strip_prefix("ENTRY=EXISTED|") {
-            let parts: Vec<&str> = v.split('|').collect();
-            if parts.len() != 5 {
-                return Err(GateError::JournalError("corrupt EXISTED WAL entry".into()));
-            }
-            let pre_sha256 = from_hex_32(parts[1])
-                .ok_or_else(|| GateError::JournalError("invalid pre_sha256 hex".into()))?;
-            let pre_mode = u32::from_str_radix(parts[2], 8)
-                .map_err(|_| GateError::JournalError("invalid pre_mode octal".into()))?;
-            let byte_len: u64 = parts[4]
-                .parse()
-                .map_err(|_| GateError::JournalError("invalid byte_len".into()))?;
-            entries.push(SnapshotEntry {
-                rel_path: parts[0].to_string(),
-                kind: SnapshotEntryKind::Existed {
-                    pre_sha256,
-                    pre_mode,
-                    backup_file_name: parts[3].to_string(),
-                    byte_len,
-                },
-            });
-        } else if let Some(v) = line.strip_prefix("ENTRY=ABSENT|") {
-            entries.push(SnapshotEntry {
-                rel_path: v.to_string(),
-                kind: SnapshotEntryKind::AbsentCreated,
-            });
-        }
-    }
-
-    let got_crc = crc32c(body.as_bytes());
-    if expected_crc != Some(got_crc) {
-        return Err(GateError::JournalError(format!(
-            "WAL CRC32C mismatch (expected {expected_crc:?}, got {got_crc:08x})"
-        )));
-    }
-    if tx_id.is_empty() || snapshot_id.is_empty() {
-        return Err(GateError::JournalError("WAL missing TX_ID or SNAPSHOT_ID".into()));
-    }
-
-    Ok(TxRecord {
-        tx_id,
-        snapshot_id,
-        phase,
-        pinned,
-        snapshot_bytes,
-        created_mono_ms,
-        entries,
-        post_images: Vec::new(),
-    })
-}
-
-fn serialize_post_images(posts: &[PostImageRecord]) -> String {
-    let mut body = String::new();
-    for p in posts {
-        if p.existed_after {
-            let hex = p.post_sha256.map(|h| to_hex(&h)).unwrap_or_default();
-            let mode = p.post_mode.unwrap_or(0o644);
-            body.push_str(&format!("POST=EXISTED|{}|{}|{:o}\n", p.rel_path, hex, mode));
-        } else {
-            body.push_str(&format!("POST=DELETED|{}\n", p.rel_path));
-        }
-    }
-    let csum = crc32c(body.as_bytes());
-    body.push_str(&format!("CRC32C={csum:08x}\n"));
-    body
-}
-
-fn deserialize_post_images(raw: &str) -> Result<Vec<PostImageRecord>, GateError> {
-    let mut body = String::new();
-    let mut expected_crc: Option<u32> = None;
-    let mut out = Vec::new();
-
-    for line in raw.lines() {
-        if let Some(hex) = line.strip_prefix("CRC32C=") {
-            expected_crc = u32::from_str_radix(hex.trim(), 16).ok();
-            continue;
-        }
-        body.push_str(line);
-        body.push('\n');
-
-        if let Some(v) = line.strip_prefix("POST=EXISTED|") {
-            let parts: Vec<&str> = v.split('|').collect();
-            if parts.len() != 3 {
-                return Err(GateError::JournalError("corrupt POST=EXISTED line".into()));
-            }
-            let h = from_hex_32(parts[1])
-                .ok_or_else(|| GateError::JournalError("invalid post_sha256".into()))?;
-            let m = u32::from_str_radix(parts[2], 8)
-                .map_err(|_| GateError::JournalError("invalid post_mode".into()))?;
-            out.push(PostImageRecord {
-                rel_path: parts[0].to_string(),
-                existed_after: true,
-                post_sha256: Some(h),
-                post_mode: Some(m),
-            });
-        } else if let Some(v) = line.strip_prefix("POST=DELETED|") {
-            out.push(PostImageRecord {
-                rel_path: v.to_string(),
-                existed_after: false,
-                post_sha256: None,
-                post_mode: None,
-            });
-        }
-    }
-
-    let got_crc = crc32c(body.as_bytes());
-    if expected_crc != Some(got_crc) {
-        return Err(GateError::JournalError("POST sidecar CRC32C mismatch".into()));
-    }
-    Ok(out)
 }
