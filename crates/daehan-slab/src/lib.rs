@@ -24,6 +24,7 @@ pub mod fp8_stream;
 pub mod gguf_import;
 pub mod nocow_arena;
 pub mod ple_store;
+pub mod residency_guard;
 pub mod reuse_artifacts;
 pub mod sensory_multi_ring;
 pub mod simd_avx2;
@@ -89,6 +90,10 @@ pub use nocow_arena::{
 pub use ple_store::{
     write_dhple001_file, write_dhple001_file_generic, PleDirectStore, PleLookupStats,
     PleStoreError, PLE_MAX_BATCH_SECTORS,
+};
+pub use residency_guard::{
+    ArenaBackingKind, ExclusiveResidencyGuard, ExpertResidencyKey, HostAnonymousSlotPool,
+    HostRamSlot, ResidencyGuardError, ResidencySnapshot, ResidencyTier, VramSlot,
 };
 pub use reuse_artifacts::{
     hardlink_or_copy_verified, verify_and_reuse_dhple001, verify_and_reuse_dhslab02,

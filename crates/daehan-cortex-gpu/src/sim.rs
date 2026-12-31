@@ -138,6 +138,7 @@ struct SimLoadedModule {
 struct SimDeviceBuffer {
     id: DeviceBufferId,
     alive: bool,
+    is_host_mapped: bool,
     data: Vec<u8>,
 }
 
@@ -162,6 +163,7 @@ pub struct SimHotCortex {
     scratch: SimScratch,
     sim_alloc_limit_bytes: Option<usize>,
     sim_live_alloc_bytes: usize,
+    sim_host_mapped_alloc_bytes: usize,
 }
 
 impl Default for SimHotCortex {
@@ -209,6 +211,7 @@ impl SimHotCortex {
             scratch: SimScratch::default(),
             sim_alloc_limit_bytes: None,
             sim_live_alloc_bytes: 0,
+            sim_host_mapped_alloc_bytes: 0,
         };
         sim.load_module_image("__builtin_p0_wake", P0_WAKE_DUMMY_PTX, P0_WAKE_ENTRY_SYMBOL)?;
         sim.load_module_image(
@@ -5319,6 +5322,18 @@ impl HotCortexPort for SimHotCortex {
         self.sim_live_alloc_bytes as u64
     }
 
+    fn allocated_host_mapped_bytes(&self) -> u64 {
+        self.sim_host_mapped_alloc_bytes as u64
+    }
+
+    fn query_physical_vram_info(&mut self) -> (u64, u64, bool) {
+        let free = self
+            .caps
+            .free_vram_bytes
+            .saturating_sub(self.sim_live_alloc_bytes as u64);
+        (free, self.caps.total_vram_bytes, false)
+    }
+
     fn p0_kick_count(&self) -> u64 {
         self.p0_kick_count
     }
@@ -5487,10 +5502,42 @@ impl HotCortexPort for SimHotCortex {
         self.device_buffers.push(SimDeviceBuffer {
             id,
             alive: true,
+            is_host_mapped: false,
             data: vec![0u8; byte_len],
         });
         self.sim_live_alloc_bytes = self.sim_live_alloc_bytes.saturating_add(byte_len);
         Ok(id)
+    }
+
+    fn alloc_host_mapped_device_buffer(
+        &mut self,
+        byte_len: usize,
+    ) -> Result<DeviceBufferId, CortexError> {
+        if byte_len == 0 {
+            return Err(CortexError::DeviceBufferOutOfBounds {
+                buffer_id: DeviceBufferId(0),
+                offset: 0,
+                len: 0,
+                capacity: 0,
+            });
+        }
+        let id = DeviceBufferId(self.next_buf_id);
+        self.next_buf_id = self.next_buf_id.saturating_add(1);
+        self.device_buffers.push(SimDeviceBuffer {
+            id,
+            alive: true,
+            is_host_mapped: true,
+            data: vec![0u8; byte_len],
+        });
+        self.sim_host_mapped_alloc_bytes =
+            self.sim_host_mapped_alloc_bytes.saturating_add(byte_len);
+        Ok(id)
+    }
+
+    fn is_host_mapped_buffer(&self, buffer_id: DeviceBufferId) -> bool {
+        self.find_live_buffer(buffer_id)
+            .map(|b| b.is_host_mapped)
+            .unwrap_or(false)
     }
 
     fn upload_device_buffer(
@@ -5649,14 +5696,20 @@ impl HotCortexPort for SimHotCortex {
     }
 
     fn free_device_buffer(&mut self, buffer_id: DeviceBufferId) -> Result<(), CortexError> {
-        let freed_len = {
+        let (freed_len, was_host_mapped) = {
             let buf = self.find_live_buffer_mut(buffer_id)?;
             let len = buf.data.len();
+            let host_mapped = buf.is_host_mapped;
             buf.alive = false;
             buf.data.clear();
-            len
+            (len, host_mapped)
         };
-        self.sim_live_alloc_bytes = self.sim_live_alloc_bytes.saturating_sub(freed_len);
+        if was_host_mapped {
+            self.sim_host_mapped_alloc_bytes =
+                self.sim_host_mapped_alloc_bytes.saturating_sub(freed_len);
+        } else {
+            self.sim_live_alloc_bytes = self.sim_live_alloc_bytes.saturating_sub(freed_len);
+        }
         Ok(())
     }
 
