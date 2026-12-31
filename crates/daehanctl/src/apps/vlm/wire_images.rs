@@ -100,8 +100,27 @@ fn load_sensory_slot_image(
     Ok(img)
 }
 
+fn verify_mime_magic(mime: &str, raw: &[u8]) -> Result<(), WireImageError> {
+    let matches_magic = match mime {
+        "image/png" => raw.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+        "image/jpeg" | "image/jpg" => raw.starts_with(&[0xFF, 0xD8, 0xFF]),
+        "image/bmp" | "image/x-ms-bmp" => raw.starts_with(b"BM"),
+        "image/ppm" | "image/x-portable-pixmap" => {
+            raw.starts_with(b"P6") || raw.starts_with(b"P3")
+        }
+        _ => false,
+    };
+    if !matches_magic {
+        return Err(WireImageError::new(
+            OpenAiErrorCode::InvalidRequest,
+            format!("MIME-to-magic mismatch: declared '{mime}' does not match payload magic bytes"),
+        ));
+    }
+    Ok(())
+}
+
 /// Parse and decode a single OpenAI (`image_url` / `input_image`) URL string into [`RgbImage`].
-/// Accepts strictly `data:image/{png,bmp,ppm,x-ms-bmp,x-portable-pixmap};base64,...` or `sensory://<slot>`.
+/// Accepts strictly `data:image/{png,jpeg,jpg,bmp,ppm,x-ms-bmp,x-portable-pixmap};base64,...` or `sensory://<slot>`.
 pub fn decode_wire_image_url(
     raw_url: &str,
     supports_vision: bool,
@@ -147,21 +166,14 @@ pub fn decode_wire_image_url(
                 ),
             ));
         }
-        if matches!(mime, "image/jpeg" | "image/jpg") {
-            let raw = decode_base64(payload.trim()).map_err(|e| {
-                WireImageError::new(
-                    OpenAiErrorCode::InvalidRequest,
-                    format!("invalid base64 image payload: {e}"),
-                )
-            })?;
-            if raw.len() < 3 || raw[0] != 0xFF || raw[1] != 0xD8 || raw[2] != 0xFF {
-                return Err(WireImageError::new(
-                    OpenAiErrorCode::InvalidRequest,
-                    "MIME-to-magic mismatch: image/jpeg payload must begin with JPEG SOI (FF D8 FF)",
-                ));
-            }
-        }
-        return RgbImage::from_data_uri(trimmed).map_err(|e| {
+        let raw = decode_base64(payload.trim()).map_err(|e| {
+            WireImageError::new(
+                OpenAiErrorCode::InvalidRequest,
+                format!("invalid base64 image payload: {e}"),
+            )
+        })?;
+        verify_mime_magic(mime, &raw)?;
+        return RgbImage::from_image_bytes(&raw).map_err(|e| {
             WireImageError::new(
                 OpenAiErrorCode::InvalidRequest,
                 format!("invalid base64 image payload: {e}"),

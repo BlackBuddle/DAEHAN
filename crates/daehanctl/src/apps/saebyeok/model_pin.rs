@@ -292,10 +292,13 @@ impl ModelPinRegistry {
     /// Verify that `requested` (model ID or path) is allowlisted and matches its pinned SHA-256.
     pub fn verify_model_load(&self, requested: &str) -> Result<PinnedModel, ModelPinError> {
         let req_trimmed = requested.trim();
+        let req_path = Path::new(req_trimmed);
         let entry = self
             .models
             .iter()
-            .find(|m| m.id == req_trimmed || m.path.as_os_str() == req_trimmed)
+            .find(|m| {
+                m.id == req_trimmed || m.path.as_os_str() == req_trimmed || m.path == req_path
+            })
             .ok_or_else(|| ModelPinError::NotAllowlisted(req_trimmed.to_owned()))?;
         self.verify_pinned_entry(entry)
     }

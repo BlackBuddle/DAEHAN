@@ -152,15 +152,47 @@ pub fn is_allowed_origin_header(raw_origin: &str, allowed_hosts: &[String]) -> b
     is_allowed_host_authority(authority, allowed_hosts)
 }
 
-/// Detect forbidden credential query keys (`api_key`, `token`, `access_token`, `key`).
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_query_key(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                decode_hex_nibble(bytes[i + 1]),
+                decode_hex_nibble(bytes[i + 2]),
+            ) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).trim().to_ascii_lowercase()
+}
+
+/// Detect forbidden credential query keys (`api_key`, `token`, `access_token`, `key`),
+/// splitting on both `&` and `;` and percent-decoding (`%XX`) keys before lowercasing.
 #[must_use]
 pub fn query_contains_forbidden_secret_param(query: &str) -> bool {
-    query.split('&').any(|pair| {
-        let key = pair.split('=').next().unwrap_or("").trim();
-        key.eq_ignore_ascii_case("api_key")
-            || key.eq_ignore_ascii_case("token")
-            || key.eq_ignore_ascii_case("access_token")
-            || key.eq_ignore_ascii_case("key")
+    query.split(['&', ';']).any(|pair| {
+        let raw_key = pair.split('=').next().unwrap_or("").trim();
+        let decoded_key = percent_decode_query_key(raw_key);
+        matches!(
+            decoded_key.as_str(),
+            "api_key" | "token" | "access_token" | "key"
+        )
     })
 }
 

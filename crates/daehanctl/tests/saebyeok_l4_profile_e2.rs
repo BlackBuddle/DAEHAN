@@ -16,23 +16,37 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use daehan_core::{json_escape_str, parse_json, JsonValue};
+use daehan_contract::KvQuantMode;
+use daehan_core::{
+    encode_base64, json_escape_str, parse_json, BackendCapabilities, BackendError,
+    BackendFinishReason, BackendInferRequest, BackendInferResponse, BackendKind,
+    InferenceBackendPort, JsonValue, ModelDescriptor, RgbImage,
+};
 use daehan_gate::{hmac_sha256, to_hex};
+use daehan_slab::emit_synthetic_dense_hf_fixture;
 use daehanctl::apps::saebyeok::{
     build_initialize_result_json, candidate_ros2_state_paths,
     convert_acp_prompt_blocks_to_openai_content, ct_eq_32_xor_fold, generate_model_pin_toml_entry,
     is_saebyeok_model_alias, load_or_create_health_hmac_key, now_unix_secs,
-    read_ros2_state_http_response, resolve_wire_model_alias, scrub_token_secrets,
-    validate_device_label, validate_loopback_bind_addr, AuthFailure, AuthFailureLimiter,
-    GatewayProfile, ModelPinRegistry, ScopeMask, TokenStore, TokenStoreSnapshot,
-    ACP_CLI_VERSION_BANNER, MAX_ROS2_STATE_BYTES, SCOPE_ADMIN, SCOPE_INFER, SCOPE_READ,
-    TOKEN_PREFIX_DAEHAN, TOKEN_PREFIX_SAEBYEOK,
+    query_contains_forbidden_secret_param, read_ros2_state_http_response, resolve_wire_model_alias,
+    scrub_token_secrets, validate_device_label, validate_loopback_bind_addr, AuthFailure,
+    AuthFailureLimiter, GatewayProfile, ModelPinRegistry, PerTokenRateLimiter, ScopeMask,
+    TokenStore, TokenStoreSnapshot, ACP_CLI_VERSION_BANNER, MAX_ROS2_STATE_BYTES, SCOPE_ADMIN,
+    SCOPE_INFER, SCOPE_READ, TOKEN_PREFIX_DAEHAN, TOKEN_PREFIX_SAEBYEOK,
 };
+use daehanctl::apps::solace::SolaceBridgeState;
+use daehanctl::apps::vlm::decode_wire_image_url;
+use daehanctl::openai_server::{
+    handle_http_connection_v38, run_openai_server, OpenAiServerBackendMode, OpenAiServerConfig,
+    SaebyeokGatewaySecurity,
+};
+use daehanctl::openai_wire::GatewayAdmissionControl;
+use daehanctl::providers::CascadeRouter;
 
 struct TempDirGuard(PathBuf);
 
@@ -267,6 +281,28 @@ fn http_json(
     send_raw_http(addr, &req)
 }
 
+fn import_synthetic_native_model(root: &Path, tag: &str) -> PathBuf {
+    let hf_dir = root.join(format!("hf_{tag}"));
+    let out_dir = root.join(format!("native_{tag}"));
+    emit_synthetic_dense_hf_fixture(&hf_dir, false).expect("emit synthetic dense hf fixture");
+    let imp = Command::new(bin_path())
+        .args([
+            "import",
+            "--input",
+            hf_dir.to_str().unwrap(),
+            "--output",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run daehanctl import");
+    assert!(
+        imp.status.success(),
+        "daehanctl import failed: {}",
+        String::from_utf8_lossy(&imp.stderr)
+    );
+    out_dir
+}
+
 fn write_token_file_0600(path: &Path, token: &str) {
     fs::write(path, format!("{token}\n")).expect("write token file");
     #[cfg(unix)]
@@ -383,6 +419,16 @@ fn e2_saebyeok_profile_rbac_rate_limit_shutdown_404_ros2_models_pin_mcp_and_acp(
             now,
         )
         .expect("issue sbt infer token");
+    let (tok_parity_sbt, _) = store
+        .issue_token_with_prefix(
+            TOKEN_PREFIX_SAEBYEOK,
+            "robot-parity",
+            ScopeMask::parse("infer").unwrap(),
+            Some(30),
+            None,
+            now,
+        )
+        .expect("issue sbt parity token");
     let (tok_admin_dht, _) = store
         .issue_token_with_prefix(
             TOKEN_PREFIX_DAEHAN,
@@ -394,11 +440,8 @@ fn e2_saebyeok_profile_rbac_rate_limit_shutdown_404_ros2_models_pin_mcp_and_acp(
         )
         .expect("issue dht admin token");
 
-    // Prepare models.toml pin fixture + verify tampered startup fails closed
-    let model_dir = dir.0.join("pinned_model");
-    fs::create_dir_all(&model_dir).unwrap();
-    let artifact = model_dir.join("model.daehan-hot");
-    fs::write(&artifact, b"DHHOT002-PINNED-PAYLOAD-V38").unwrap();
+    // Import real synthetic native model + generate models.toml pin fixture
+    let model_dir = import_synthetic_native_model(&dir.0, "saebyeok_v38");
     let (pinned_meta, pin_toml) =
         generate_model_pin_toml_entry("resident-v38", &model_dir, Some("model.daehan-hot"))
             .expect("generate pin toml");
@@ -409,7 +452,6 @@ fn e2_saebyeok_profile_rbac_rate_limit_shutdown_404_ros2_models_pin_mcp_and_acp(
     let bad_pins_path = dir.0.join("bad_models.toml");
     let bad_toml = pin_toml.replace(&to_hex(&pinned_meta.sha256), &"0".repeat(64));
     fs::write(&bad_pins_path, &bad_toml).unwrap();
-    let (mock_url, _mock) = spawn_local_companion_upstream("saebyeok-native", "Saebyeok OK");
 
     let bad_start = Command::new(bin_path())
         .args([
@@ -418,14 +460,15 @@ fn e2_saebyeok_profile_rbac_rate_limit_shutdown_404_ros2_models_pin_mcp_and_acp(
             "127.0.0.1:0",
             "--profile",
             "saebyeok",
+            "--token-store",
+            store_path.to_str().unwrap(),
             "--models-pin",
             bad_pins_path.to_str().unwrap(),
-            "--backend",
-            "openai",
-            "--openai-endpoint",
-            &mock_url,
-            "--openai-model",
-            "saebyeok-native",
+            "--model-dir",
+            model_dir.to_str().unwrap(),
+            "--sim",
+            "--max-seq-len",
+            "256",
         ])
         .output()
         .expect("run bad models-pin");
@@ -444,7 +487,8 @@ fn e2_saebyeok_profile_rbac_rate_limit_shutdown_404_ros2_models_pin_mcp_and_acp(
     )
     .unwrap();
 
-    // Boot hardened --profile saebyeok gateway (even with --route-mode AutoCascade, cloud fallback MUST be hard-off!)
+    // Boot hardened --profile saebyeok gateway on real native --model-dir + --models-pin
+    // (even with --route-mode CloudPrimaryLocalFallback, cloud fallback MUST be hard-off!)
     let (addr, _gw_guard) = spawn_gateway(
         "serve-openai",
         &[
@@ -462,12 +506,11 @@ fn e2_saebyeok_profile_rbac_rate_limit_shutdown_404_ros2_models_pin_mcp_and_acp(
             "robot.local",
             "--route-mode",
             "CloudPrimaryLocalFallback",
-            "--backend",
-            "openai",
-            "--openai-endpoint",
-            &mock_url,
-            "--openai-model",
-            "saebyeok-native",
+            "--model-dir",
+            model_dir.to_str().unwrap(),
+            "--sim",
+            "--max-seq-len",
+            "256",
         ],
     );
 
@@ -522,7 +565,7 @@ fn e2_saebyeok_profile_rbac_rate_limit_shutdown_404_ros2_models_pin_mcp_and_acp(
         chat_req,
     );
     assert_eq!(c_inf1, 200, "sbt_ infer failed: {b_inf1}");
-    assert!(b_inf1.contains("Saebyeok OK"));
+    assert!(b_inf1.contains("\"choices\""), "unexpected chat reply: {b_inf1}");
 
     // Cloud escalation attempt MUST be hard-disabled (0 cloud escalation!)
     let cloud_req = r#"{"model":"cloud/openai:gpt-4o","explicit_cloud_prefix":true,"messages":[{"role":"user","content":"@cloud leak"}],"max_tokens":8,"stream":false}"#;
@@ -533,9 +576,9 @@ fn e2_saebyeok_profile_rbac_rate_limit_shutdown_404_ros2_models_pin_mcp_and_acp(
         &[("Authorization", &auth_infer)],
         cloud_req,
     );
-    assert!(
-        c_cld == 403 || c_cld == 422,
-        "cloud fallback MUST be hard-blocked in saebyeok profile (got {c_cld}: {b_cld})"
+    assert_eq!(
+        c_cld, 403,
+        "cloud fallback MUST be hard-blocked with 403 in saebyeok profile (got {c_cld}: {b_cld})"
     );
 
     // 3rd request allowed, 4th request exceeds per-token rate_limit_per_window=3 -> 429!
@@ -556,6 +599,46 @@ fn e2_saebyeok_profile_rbac_rate_limit_shutdown_404_ros2_models_pin_mcp_and_acp(
     );
     assert_eq!(c_rl, 429, "4th request must hit per-token 429 rate limit: {b_rl}");
     assert!(h_rl.contains("Retry-After:"), "429 must include Retry-After: {h_rl}");
+
+    // 6b. Major 2 parity: /v1/messages & /v1/responses enforce cloud/ 403 & saebyeok alias resolution!
+    let auth_parity = format!("Bearer {tok_parity_sbt}");
+    let msg_cloud = r#"{"model":"cloud/openai:gpt-4o","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#;
+    let (c_mc, _, b_mc) = http_json(
+        &addr,
+        "POST",
+        "/v1/messages",
+        &[("Authorization", &auth_parity)],
+        msg_cloud,
+    );
+    assert_eq!(c_mc, 403, "/v1/messages cloud/ must be 403 in saebyeok: {b_mc}");
+    let msg_alias = r#"{"model":"daehan-saebyeok","max_tokens":4,"messages":[{"role":"user","content":"hi"}]}"#;
+    let (c_ma, _, b_ma) = http_json(
+        &addr,
+        "POST",
+        "/v1/messages",
+        &[("Authorization", &auth_parity)],
+        msg_alias,
+    );
+    assert_eq!(c_ma, 200, "/v1/messages daehan-saebyeok alias failed: {b_ma}");
+
+    let resp_cloud = r#"{"model":"cloud/openai:gpt-4o","input":"hi","max_output_tokens":8}"#;
+    let (c_rc, _, b_rc) = http_json(
+        &addr,
+        "POST",
+        "/v1/responses",
+        &[("Authorization", &auth_parity)],
+        resp_cloud,
+    );
+    assert_eq!(c_rc, 403, "/v1/responses cloud/ must be 403 in saebyeok: {b_rc}");
+    let resp_alias = r#"{"model":"saebyeok-resident","input":"hi","max_output_tokens":4}"#;
+    let (c_ra, _, b_ra) = http_json(
+        &addr,
+        "POST",
+        "/v1/responses",
+        &[("Authorization", &auth_parity)],
+        resp_alias,
+    );
+    assert_eq!(c_ra, 200, "/v1/responses saebyeok-resident alias failed: {b_ra}");
 
     // 7. Admin token + models.toml unpinned load -> 403 without leaking digest
     let auth_admin = format!("Bearer {tok_admin_dht}");
@@ -663,8 +746,11 @@ fn e2_saebyeok_profile_rbac_rate_limit_shutdown_404_ros2_models_pin_mcp_and_acp(
     let init_v = parse_json(acp_lines[0]).unwrap();
     assert_eq!(init_v.get("result").and_then(|r| r.get("protocolVersion")).and_then(JsonValue::as_u64), Some(1));
     assert!(acp_stdout.contains("\"agent_message_chunk\""));
-    assert!(acp_stdout.contains("Saebyeok OK"));
-    assert!(acp_stdout.contains("\"stopReason\":\"end_turn\""));
+    assert!(
+        acp_stdout.contains("\"stopReason\":\"end_turn\"")
+            || acp_stdout.contains("\"stopReason\":\"max_tokens\""),
+        "unexpected acp stopReason: {acp_stdout}"
+    );
 }
 
 #[test]
@@ -767,4 +853,384 @@ fn e2_ros2_state_reader_token_store_model_pin_and_protocol_invariants() {
     let mm_prompt = parse_json(r#"[{"type":"text","text":"inspect"},{"type":"image","mimeType":"image/jpeg","data":"/9j/4AAQ"}]"#).unwrap();
     let mm_wire = convert_acp_prompt_blocks_to_openai_content(&mm_prompt).unwrap();
     assert!(mm_wire.contains("data:image/jpeg;base64,/9j/4AAQ"));
+}
+
+struct VisionStubBackend {
+    infer_calls: Arc<AtomicUsize>,
+}
+
+impl InferenceBackendPort for VisionStubBackend {
+    fn backend_kind(&self) -> BackendKind {
+        BackendKind::NativeDaehan
+    }
+    fn list_models(&self) -> Result<Vec<ModelDescriptor>, BackendError> {
+        Ok(vec![ModelDescriptor {
+            id: "vision-stub".to_owned(),
+            display_name: "Vision Stub".to_owned(),
+            backend: BackendKind::NativeDaehan,
+            arch_spec: None,
+            capabilities: self.capabilities(),
+            quantization_label: "test".to_owned(),
+        }])
+    }
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            supports_streaming: true,
+            supports_tools: true,
+            supports_vision: true,
+            supports_speculative: false,
+            supports_ple: false,
+            max_context_tokens: 4096,
+        }
+    }
+    fn infer(&self, req: &BackendInferRequest) -> Result<BackendInferResponse, BackendError> {
+        self.infer_calls.fetch_add(1, Ordering::AcqRel);
+        Ok(BackendInferResponse {
+            model_id: req.model_id.clone(),
+            content: "vision-ok".to_owned(),
+            tool_calls: Vec::new(),
+            finish_reason: BackendFinishReason::Stop,
+            prompt_tokens: 4,
+            completion_tokens: 2,
+            elapsed_ms: 1.0,
+            tokens_per_sec: 100.0,
+            first_token_logprobs: Vec::new(),
+        })
+    }
+    fn health_check(&self) -> Result<(), BackendError> {
+        Ok(())
+    }
+}
+
+fn dispatch_single_http_v38(
+    raw_req: &str,
+    backend: &dyn InferenceBackendPort,
+    security: &SaebyeokGatewaySecurity,
+) -> (u16, String, String) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local_addr");
+    let req_owned = raw_req.replace("{ADDR}", &addr.to_string());
+    let client_h = thread::spawn(move || {
+        let mut c = TcpStream::connect(addr).expect("connect");
+        let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
+        c.write_all(req_owned.as_bytes()).expect("write");
+        c.flush().expect("flush");
+        let mut resp = String::new();
+        c.read_to_string(&mut resp).expect("read");
+        resp
+    });
+    let (srv_stream, _) = listener.accept().expect("accept");
+    let def_model = RwLock::new("vision-stub".to_owned());
+    let req_counter = AtomicU64::new(1);
+    let shutdown = AtomicBool::new(false);
+    let solace = SolaceBridgeState::new(None, None, true);
+    let router = CascadeRouter::local_only();
+    let admission = GatewayAdmissionControl::new(1, KvQuantMode::RhtInt8);
+    handle_http_connection_v38(
+        srv_stream,
+        backend,
+        None,
+        None,
+        None,
+        &def_model,
+        &req_counter,
+        &shutdown,
+        &solace,
+        &router,
+        &admission,
+        Duration::from_secs(5),
+        security,
+    )
+    .expect("handle_http_connection_v38");
+    let resp = client_h.join().expect("join client");
+    let (head, body) = resp.split_once("\r\n\r\n").unwrap_or((resp.as_str(), ""));
+    let code = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    (code, head.to_owned(), body.to_owned())
+}
+
+#[test]
+fn e2_sec_redteam_regressions_blockers_majors_nit() {
+    let dir = tmp_dir("sec_redteam");
+    let model_a = import_synthetic_native_model(&dir.0, "model_a");
+    let model_b = import_synthetic_native_model(&dir.0, "model_b");
+    let store_path = dir.0.join("tokens.json");
+    let store = TokenStore::load_from_file(&store_path, true).expect("create token store");
+    let now = now_unix_secs();
+    let (tok_infer, _) = store
+        .issue_token_with_prefix(
+            TOKEN_PREFIX_DAEHAN,
+            "redteam-infer",
+            ScopeMask::new(SCOPE_INFER | SCOPE_READ),
+            None,
+            None,
+            now,
+        )
+        .expect("issue token");
+
+    // --- Blocker 1: --profile saebyeok without --token-store MUST fail closed in CLI, run_openai_server, AND HTTP handler ---
+    let cli_no_ts = Command::new(bin_path())
+        .args([
+            "serve-openai",
+            "--bind",
+            "127.0.0.1:0",
+            "--profile",
+            "saebyeok",
+            "--model-dir",
+            model_a.to_str().unwrap(),
+            "--sim",
+        ])
+        .output()
+        .expect("run saebyeok without token-store");
+    assert!(!cli_no_ts.status.success(), "CLI must reject saebyeok without --token-store");
+    let cli_no_ts_err = String::from_utf8_lossy(&cli_no_ts.stderr);
+    assert!(
+        cli_no_ts_err.contains("saebyeok profile requires --token-store"),
+        "unexpected stderr: {cli_no_ts_err}"
+    );
+
+    let cfg_no_ts = OpenAiServerConfig {
+        bind_addr: "127.0.0.1:0".to_owned(),
+        profile: GatewayProfile::Saebyeok,
+        token_store_path: None,
+        model_dir: Some(model_a.clone()),
+        prefer_sim: true,
+        ..OpenAiServerConfig::default()
+    };
+    let srv_no_ts = run_openai_server(&cfg_no_ts, Arc::new(AtomicBool::new(false)));
+    assert!(
+        srv_no_ts
+            .as_ref()
+            .is_err_and(|e| e.contains("saebyeok profile requires --token-store")),
+        "run_openai_server must reject saebyeok without token_store: {srv_no_ts:?}"
+    );
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let backend = VisionStubBackend {
+        infer_calls: Arc::clone(&calls),
+    };
+    let sec_no_store = SaebyeokGatewaySecurity {
+        profile: GatewayProfile::Saebyeok,
+        allowed_hosts: Vec::new(),
+        token_store: None,
+        auth_limiter: Arc::new(AuthFailureLimiter::default_config()),
+        token_rate_limiter: Arc::new(PerTokenRateLimiter::default_config()),
+        model_pins: None,
+        health_hmac_key: None,
+        ros2_state_file: None,
+        multimodal_stage_lock: Arc::new(Mutex::new(())),
+    };
+    let (c_def401, h_def401, _) = dispatch_single_http_v38(
+        "GET /v1/models HTTP/1.1\r\nHost: {ADDR}\r\nConnection: close\r\n\r\n",
+        &backend,
+        &sec_no_store,
+    );
+    assert_eq!(c_def401, 401, "defensive handler must return 401 when token_store is None");
+    assert!(h_def401.contains("WWW-Authenticate: Bearer"));
+
+    // --- Blocker 2: Startup models.toml verify_model_load() on cfg.model_dir & --backend openai rejection in saebyeok ---
+    let (_meta_a, pin_toml_a) =
+        generate_model_pin_toml_entry("model-a", &model_a, Some("model.daehan-hot"))
+            .expect("pin model_a");
+    let pins_a_path = dir.0.join("pins_a.toml");
+    fs::write(&pins_a_path, &pin_toml_a).unwrap();
+
+    // Unpinned model_b with pins_a.toml MUST fail closed at startup!
+    let cfg_unpinned = OpenAiServerConfig {
+        bind_addr: "127.0.0.1:0".to_owned(),
+        profile: GatewayProfile::Saebyeok,
+        token_store_path: Some(store_path.clone()),
+        models_pin_path: Some(pins_a_path.clone()),
+        model_dir: Some(model_b.clone()),
+        prefer_sim: true,
+        ..OpenAiServerConfig::default()
+    };
+    let err_unpinned = run_openai_server(&cfg_unpinned, Arc::new(AtomicBool::new(false)))
+        .expect_err("unpinned --model-dir MUST fail closed at startup");
+    assert!(
+        err_unpinned.contains("models-pin startup verification failed"),
+        "unexpected unpinned err: {err_unpinned}"
+    );
+
+    // --backend openai MUST be rejected fail-closed in saebyeok profile (both CLI and run_openai_server)!
+    let cli_openai = Command::new(bin_path())
+        .args([
+            "serve-openai",
+            "--bind",
+            "127.0.0.1:0",
+            "--profile",
+            "saebyeok",
+            "--token-store",
+            store_path.to_str().unwrap(),
+            "--backend",
+            "openai",
+            "--openai-endpoint",
+            "http://127.0.0.1:19999",
+            "--openai-model",
+            "gpt-external",
+        ])
+        .output()
+        .expect("run saebyeok with --backend openai");
+    assert!(
+        !cli_openai.status.success(),
+        "CLI must reject --backend openai in saebyeok profile"
+    );
+
+    let cfg_openai = OpenAiServerConfig {
+        bind_addr: "127.0.0.1:0".to_owned(),
+        profile: GatewayProfile::Saebyeok,
+        token_store_path: Some(store_path.clone()),
+        backend_mode: OpenAiServerBackendMode::LocalCompanion,
+        openai_endpoint: Some("http://127.0.0.1:19999".to_owned()),
+        openai_model: Some("gpt-external".to_owned()),
+        ..OpenAiServerConfig::default()
+    };
+    assert!(
+        run_openai_server(&cfg_openai, Arc::new(AtomicBool::new(false))).is_err(),
+        "run_openai_server must reject --backend openai in saebyeok profile"
+    );
+
+    // --- Major 2: Poisoned multimodal_stage_lock returns 503 across /v1/chat/completions, /v1/messages, AND /v1/responses ---
+    let poisoned_lock = Arc::new(Mutex::new(()));
+    let lock_clone = Arc::clone(&poisoned_lock);
+    let _ = thread::spawn(move || {
+        let _g = lock_clone.lock().unwrap();
+        panic!("intentional poison for regression test");
+    })
+    .join();
+    assert!(poisoned_lock.lock().is_err(), "mutex must be poisoned");
+
+    let sec_poisoned = SaebyeokGatewaySecurity {
+        profile: GatewayProfile::Saebyeok,
+        allowed_hosts: Vec::new(),
+        token_store: Some(Arc::new(TokenStore::load_from_file(&store_path, false).unwrap())),
+        auth_limiter: Arc::new(AuthFailureLimiter::default_config()),
+        token_rate_limiter: Arc::new(PerTokenRateLimiter::default_config()),
+        model_pins: None,
+        health_hmac_key: None,
+        ros2_state_file: None,
+        multimodal_stage_lock: poisoned_lock,
+    };
+
+    let img = RgbImage::deterministic_test_pattern(4, 4, 7);
+    let png_b64 = encode_base64(&img.to_png_rgb8_bytes());
+    let png_uri = format!("data:image/png;base64,{png_b64}");
+
+    let chat_mm_body = format!(
+        "{{\"model\":\"daehan-saebyeok\",\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"see\"}},{{\"type\":\"image_url\",\"image_url\":{{\"url\":{}}}}}]}}],\"max_tokens\":8}}",
+        json_escape_str(&png_uri)
+    );
+    let msg_mm_body = format!(
+        "{{\"model\":\"daehan-saebyeok\",\"max_tokens\":8,\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":{}}}}},{{\"type\":\"text\",\"text\":\"see\"}}]}}]}}",
+        json_escape_str(&png_b64)
+    );
+    let resp_mm_body = format!(
+        "{{\"model\":\"saebyeok-resident\",\"input\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"input_image\",\"image_url\":{}}},{{\"type\":\"input_text\",\"text\":\"see\"}}]}}],\"max_output_tokens\":8}}",
+        json_escape_str(&png_uri)
+    );
+
+    for (endpoint, body) in [
+        ("/v1/chat/completions", chat_mm_body),
+        ("/v1/messages", msg_mm_body),
+        ("/v1/responses", resp_mm_body),
+    ] {
+        let raw = format!(
+            "POST {endpoint} HTTP/1.1\r\nHost: {{ADDR}}\r\nAuthorization: Bearer {tok_infer}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let (code, _, resp_body) = dispatch_single_http_v38(&raw, &backend, &sec_poisoned);
+        assert_eq!(
+            code, 503,
+            "poisoned multimodal_stage_lock on {endpoint} MUST return 503: {resp_body}"
+        );
+    }
+    assert_eq!(
+        calls.load(Ordering::Acquire),
+        0,
+        "backend MUST NOT be invoked when multimodal_stage_lock is poisoned"
+    );
+
+    // --- Major 3: Strict MIME-to-magic verification for ALL allowed image MIMEs ---
+    let png_bytes = img.to_png_rgb8_bytes();
+    let bmp_bytes = img.to_bmp_24_bytes();
+    let ppm_p6_bytes = img.to_ppm_p6_bytes();
+    let ppm_p3_bytes = b"P3\n1 1\n255\n255 0 0\n".to_vec();
+    let jpeg_magic_bytes = vec![0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+
+    assert_eq!(
+        decode_wire_image_url(&format!("data:image/png;base64,{}", encode_base64(&png_bytes)), true, None).unwrap(),
+        img
+    );
+    assert_eq!(
+        decode_wire_image_url(&format!("data:image/bmp;base64,{}", encode_base64(&bmp_bytes)), true, None).unwrap(),
+        img
+    );
+    assert_eq!(
+        decode_wire_image_url(&format!("data:image/ppm;base64,{}", encode_base64(&ppm_p6_bytes)), true, None).unwrap(),
+        img
+    );
+    assert!(
+        decode_wire_image_url(&format!("data:image/ppm;base64,{}", encode_base64(&ppm_p3_bytes)), true, None).is_ok()
+    );
+
+    for (label, bad_uri) in [
+        ("ppm_with_png", format!("data:image/ppm;base64,{}", encode_base64(&png_bytes))),
+        ("ppm_with_jpeg", format!("data:image/ppm;base64,{}", encode_base64(&jpeg_magic_bytes))),
+        ("png_with_bmp", format!("data:image/png;base64,{}", encode_base64(&bmp_bytes))),
+        ("bmp_with_png", format!("data:image/bmp;base64,{}", encode_base64(&png_bytes))),
+        ("jpeg_with_png", format!("data:image/jpeg;base64,{}", encode_base64(&png_bytes))),
+    ] {
+        let err = decode_wire_image_url(&bad_uri, true, None)
+            .expect_err(&format!("{label} MUST fail closed with 400"));
+        assert_eq!(err.http_status, 400, "{label}: {err:?}");
+    }
+
+    // Also verify HTTP 400 end-to-end on data:image/ppm;base64,<png_bytes>
+    let sec_ok = SaebyeokGatewaySecurity {
+        profile: GatewayProfile::Saebyeok,
+        allowed_hosts: Vec::new(),
+        token_store: Some(Arc::new(TokenStore::load_from_file(&store_path, false).unwrap())),
+        auth_limiter: Arc::new(AuthFailureLimiter::default_config()),
+        token_rate_limiter: Arc::new(PerTokenRateLimiter::default_config()),
+        model_pins: None,
+        health_hmac_key: None,
+        ros2_state_file: None,
+        multimodal_stage_lock: Arc::new(Mutex::new(())),
+    };
+    let spoof_ppm_uri = format!("data:image/ppm;base64,{}", encode_base64(&png_bytes));
+    let spoof_body = format!(
+        "{{\"model\":\"daehan-saebyeok\",\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"image_url\",\"image_url\":{{\"url\":{}}}}}]}}],\"max_tokens\":4}}",
+        json_escape_str(&spoof_ppm_uri)
+    );
+    let spoof_raw = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {{ADDR}}\r\nAuthorization: Bearer {tok_infer}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{spoof_body}",
+        spoof_body.len()
+    );
+    let (c_spoof, _, b_spoof) = dispatch_single_http_v38(&spoof_raw, &backend, &sec_ok);
+    assert_eq!(c_spoof, 400, "spoofed image/ppm with PNG payload must return HTTP 400: {b_spoof}");
+
+    // --- Nit 1: Duplicate Sec-Fetch-Site -> 403 & Query secret ';' / '%XX' normalization -> 400 ---
+    let dup_sfs_req = "GET /v1/models HTTP/1.1\r\nHost: {ADDR}\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Site: none\r\nConnection: close\r\n\r\n";
+    let (c_dsfs, _, b_dsfs) = dispatch_single_http_v38(dup_sfs_req, &backend, &sec_ok);
+    assert_eq!(c_dsfs, 403, "duplicate Sec-Fetch-Site must return 403: {b_dsfs}");
+
+    for (target, sentinel) in [
+        ("/v1/models?foo=1;token=SEMI_SECRET_111", "SEMI_SECRET_111"),
+        ("/v1/models?%74oken=PCT_SECRET_222", "PCT_SECRET_222"),
+        ("/v1/models?a=1;api%5Fkey=API_SECRET_333", "API_SECRET_333"),
+        ("/v1/models?access%5ftoken=ACC_SECRET_444", "ACC_SECRET_444"),
+        ("/v1/models?x=1;%4B%45%59=KEY_SECRET_555", "KEY_SECRET_555"),
+    ] {
+        let q_req = format!("GET {target} HTTP/1.1\r\nHost: {{ADDR}}\r\nConnection: close\r\n\r\n");
+        let (c_q, _, b_q) = dispatch_single_http_v38(&q_req, &backend, &sec_ok);
+        assert_eq!(c_q, 400, "query secret '{target}' must return 400: {b_q}");
+        assert!(!b_q.contains(sentinel), "response MUST NOT echo secret: {b_q}");
+    }
+    assert!(query_contains_forbidden_secret_param("a=1;api%5fkey=secret"));
+    assert!(query_contains_forbidden_secret_param("%74%6f%6b%65%6e=secret"));
+    assert!(!query_contains_forbidden_secret_param("foo=1;bar=2&baz=3"));
 }

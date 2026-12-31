@@ -16,6 +16,7 @@
 
 #define _GNU_SOURCE
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -26,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -68,8 +70,9 @@
 
 #define DAEHAN_MAX_RO_PATHS    16
 #define DAEHAN_LANDLOCK_EXIT   126
+#define DAEHAN_MAX_SCAN_DEPTH  4
+#define DAEHAN_MAX_SCAN_NODES  8192
 
-struct daehan_landlock_ruleset_attr_v1 { uint64_t handled_access_fs; };
 struct daehan_landlock_ruleset_attr_v4 { uint64_t handled_access_fs; uint64_t handled_access_net; };
 struct daehan_landlock_path_beneath_attr {
     uint64_t allowed_access;
@@ -154,77 +157,79 @@ static size_t collect_real_homes(char homes[2][PATH_MAX]) {
     return count;
 }
 
-static bool validate_sandbox_dir(
-    const char *raw_path,
-    const char homes[][PATH_MAX],
-    size_t home_count,
-    char out_canon[PATH_MAX],
-    struct stat *out_st,
-    const char **out_reason
+static bool trim_abs_path(const char *raw, char out[PATH_MAX], const char **out_reason) {
+    if (raw == NULL || raw[0] != '/') { *out_reason = "path must be absolute"; return false; }
+    size_t n = strlen(raw);
+    if (n >= PATH_MAX) { *out_reason = "path exceeds PATH_MAX"; return false; }
+    memcpy(out, raw, n + 1);
+    while (n > 1 && out[n - 1] == '/') out[--n] = '\0';
+    return true;
+}
+
+static bool is_sensitive_entry_name(const char *name) {
+    static const char *const sens_names[] = {
+        ".git", ".env", "tokens.json", "tokens.toml", ".ssh", ".gnupg", ".aws",
+        "models.toml", "health_hmac.key", "gate_hmac.key",
+    };
+    for (size_t i = 0; i < sizeof(sens_names) / sizeof(sens_names[0]); ++i) {
+        if (strcasecmp(name, sens_names[i]) == 0) return true;
+    }
+    return false;
+}
+
+static bool scan_dir_sensitive_recursive(
+    const char *dir_path, int depth, size_t *visited, bool fail_on_unreadable
 ) {
-    if (raw_path == NULL || raw_path[0] != '/') {
-        *out_reason = "sandbox path must be absolute";
-        return false;
+    if (depth > DAEHAN_MAX_SCAN_DEPTH) return false;
+    DIR *dp = opendir(dir_path);
+    if (dp == NULL) return depth == 0 || fail_on_unreadable;
+    struct dirent *ent;
+    while ((ent = readdir(dp)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        if (++(*visited) > DAEHAN_MAX_SCAN_NODES || is_sensitive_entry_name(ent->d_name)) {
+            closedir(dp); return true;
+        }
+        char child[PATH_MAX];
+        int n = snprintf(child, sizeof(child), "%s/%s", dir_path, ent->d_name);
+        if (n <= 0 || (size_t)n >= sizeof(child)) { closedir(dp); return true; }
+        struct stat cst;
+        if (lstat(child, &cst) != 0) {
+            if (fail_on_unreadable) { closedir(dp); return true; }
+            continue;
+        }
+        if (S_ISLNK(cst.st_mode)) continue;
+        if (S_ISDIR(cst.st_mode) && depth < DAEHAN_MAX_SCAN_DEPTH &&
+            scan_dir_sensitive_recursive(child, depth + 1, visited, fail_on_unreadable)) {
+            closedir(dp); return true;
+        }
     }
-    /* Strip trailing slashes before lstat() so "/tmp/symlink/" cannot evade S_ISLNK. */
-    char trimmed[PATH_MAX];
-    size_t rlen = strlen(raw_path);
-    if (rlen >= sizeof(trimmed)) {
-        *out_reason = "sandbox path exceeds PATH_MAX";
-        return false;
-    }
-    memcpy(trimmed, raw_path, rlen + 1);
-    while (rlen > 1 && trimmed[rlen - 1] == '/') {
-        trimmed[--rlen] = '\0';
-    }
+    closedir(dp);
+    return false;
+}
 
-    struct stat lst;
-    if (lstat(trimmed, &lst) != 0) {
-        *out_reason = "lstat(sandbox dir) failed";
-        return false;
-    }
-    if (S_ISLNK(lst.st_mode) || !S_ISDIR(lst.st_mode)) {
-        *out_reason = "sandbox dir must be a real directory (symlinks forbidden)";
-        return false;
-    }
-    if (realpath(trimmed, out_canon) == NULL) {
-        *out_reason = "realpath(sandbox dir) failed";
-        return false;
-    }
-    struct stat st;
-    if (lstat(out_canon, &st) != 0 || !S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) {
-        *out_reason = "canonical sandbox dir invalid or symlink";
-        return false;
-    }
-    if (st.st_uid != geteuid()) {
-        *out_reason = "sandbox dir is not owned by geteuid()";
-        return false;
-    }
-    if ((st.st_mode & 0022) != 0) {
-        *out_reason = "sandbox dir has group/world-writable bits (& 0022 != 0)";
-        return false;
-    }
-
+static bool check_common_path_policy(
+    const char *trimmed, const char *canon, bool is_dir, bool fail_on_unreadable,
+    const char homes[][PATH_MAX], size_t home_count, const char **out_reason
+) {
     static const char *const forbidden_exact[] = {
         "/", "/home", "/root", "/etc", "/var", "/tmp", "/proc",
     };
     for (size_t i = 0; i < sizeof(forbidden_exact) / sizeof(forbidden_exact[0]); ++i) {
-        if (strcmp(out_canon, forbidden_exact[i]) == 0) {
-            *out_reason = "canonical sandbox dir equals forbidden system root";
+        if (strcmp(canon, forbidden_exact[i]) == 0) {
+            *out_reason = "canonical path equals forbidden system root";
             return false;
         }
     }
-    if (path_has_denied_token(trimmed) || path_has_denied_token(out_canon)) {
-        *out_reason = "sandbox dir overlaps denied credential/config token";
+    if (path_has_denied_token(trimmed) || path_has_denied_token(canon)) {
+        *out_reason = "path overlaps denied credential/config token";
         return false;
     }
-
     static const char *const sens_rels[] = {
         ".ssh", ".gnupg", ".aws", ".config/daehan", ".config/saebyeok",
     };
     for (size_t h = 0; h < home_count; ++h) {
-        if (strcmp(out_canon, homes[h]) == 0) {
-            *out_reason = "canonical sandbox dir equals real $HOME";
+        if (strcmp(canon, homes[h]) == 0) {
+            *out_reason = "canonical path equals real $HOME";
             return false;
         }
         for (size_t s = 0; s < sizeof(sens_rels) / sizeof(sens_rels[0]); ++s) {
@@ -234,31 +239,67 @@ static bool validate_sandbox_dir(
                 *out_reason = "sensitive path buffer overflow";
                 return false;
             }
-            if (paths_overlap(out_canon, sens) ||
-                (realpath(sens, sens_canon) != NULL && paths_overlap(out_canon, sens_canon))) {
-                *out_reason = "sandbox dir is ancestor or descendant of sensitive $HOME path";
+            if (paths_overlap(canon, sens) ||
+                (realpath(sens, sens_canon) != NULL && paths_overlap(canon, sens_canon))) {
+                *out_reason = "path is ancestor or descendant of sensitive $HOME path";
                 return false;
             }
         }
     }
-
-    static const char *const sens_children[] = {
-        ".git", ".env", "tokens.json", "tokens.toml", ".ssh", ".gnupg", ".aws",
-    };
-    for (size_t c = 0; c < sizeof(sens_children) / sizeof(sens_children[0]); ++c) {
-        char child[PATH_MAX];
-        int n = snprintf(child, sizeof(child), "%s/%s", out_canon, sens_children[c]);
-        struct stat cst;
-        if (n > 0 && (size_t)n < sizeof(child) && lstat(child, &cst) == 0) {
-            *out_reason = "sandbox dir is ancestor of sensitive workspace marker";
+    if (is_dir) {
+        size_t visited = 0;
+        if (scan_dir_sensitive_recursive(canon, 0, &visited, fail_on_unreadable)) {
+            *out_reason = "directory tree contains sensitive workspace marker (depth <= 4)";
             return false;
         }
     }
-
-    if (out_st != NULL) {
-        *out_st = st;
-    }
     return true;
+}
+
+static bool validate_sandbox_dir(
+    const char *raw_path, const char homes[][PATH_MAX], size_t home_count,
+    char out_canon[PATH_MAX], struct stat *out_st, const char **out_reason
+) {
+    char trimmed[PATH_MAX];
+    if (!trim_abs_path(raw_path, trimmed, out_reason)) return false;
+    struct stat lst, st;
+    if (lstat(trimmed, &lst) != 0) { *out_reason = "lstat(sandbox dir) failed"; return false; }
+    if (S_ISLNK(lst.st_mode) || !S_ISDIR(lst.st_mode)) {
+        *out_reason = "sandbox dir must be a real directory (symlinks forbidden)";
+        return false;
+    }
+    if (realpath(trimmed, out_canon) == NULL) {
+        *out_reason = "realpath(sandbox dir) failed";
+        return false;
+    }
+    if (lstat(out_canon, &st) != 0 || !S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) {
+        *out_reason = "canonical sandbox dir invalid or symlink";
+        return false;
+    }
+    if (st.st_uid != geteuid()) { *out_reason = "sandbox dir is not owned by geteuid()"; return false; }
+    if ((st.st_mode & 0022) != 0) {
+        *out_reason = "sandbox dir has group/world-writable bits (& 0022 != 0)";
+        return false;
+    }
+    if (!check_common_path_policy(trimmed, out_canon, true, true, homes, home_count, out_reason)) {
+        return false;
+    }
+    if (out_st != NULL) *out_st = st;
+    return true;
+}
+
+static bool validate_ro_path(
+    const char *raw_path, const char homes[][PATH_MAX], size_t home_count,
+    char out_canon[PATH_MAX], const char **out_reason
+) {
+    char trimmed[PATH_MAX];
+    if (!trim_abs_path(raw_path, trimmed, out_reason)) return false;
+    if (realpath(trimmed, out_canon) == NULL) { *out_reason = "realpath(--ro) failed"; return false; }
+    struct stat st;
+    if (lstat(out_canon, &st) != 0) { *out_reason = "lstat(canonical --ro) failed"; return false; }
+    return check_common_path_policy(
+        trimmed, out_canon, S_ISDIR(st.st_mode), false, homes, home_count, out_reason
+    );
 }
 
 static uint64_t query_landlock_fs_mask(long *out_abi) {
@@ -276,12 +317,12 @@ static uint64_t query_landlock_fs_mask(long *out_abi) {
 }
 
 static int create_landlock_ruleset(long abi, uint64_t fs_mask) {
-    if (abi >= 4) {
-        struct daehan_landlock_ruleset_attr_v4 attr4 = { fs_mask, DAEHAN_LL_NET_ABI_V4 };
-        return (int)syscall(__NR_landlock_create_ruleset, &attr4, sizeof(attr4), 0);
+    if (abi < 4) {
+        errno = EOPNOTSUPP;
+        return -1;
     }
-    struct daehan_landlock_ruleset_attr_v1 attr1 = { fs_mask };
-    return (int)syscall(__NR_landlock_create_ruleset, &attr1, sizeof(attr1), 0);
+    struct daehan_landlock_ruleset_attr_v4 attr4 = { fs_mask, DAEHAN_LL_NET_ABI_V4 };
+    return (int)syscall(__NR_landlock_create_ruleset, &attr4, sizeof(attr4), 0);
 }
 
 static int add_path_rule(
@@ -336,23 +377,46 @@ static int run_sim_selftest(void) {
         fail_setup("sim mkdtemp/chmod failed", errno);
     }
     char sim_home[PATH_MAX], sim_ssh[PATH_MAX], sim_ssh_sub[PATH_MAX];
-    char ok_dir[PATH_MAX], world_dir[PATH_MAX], sym_link[PATH_MAX], sym_nested[PATH_MAX];
+    char ok_dir[PATH_MAX], ok_file[PATH_MAX], world_dir[PATH_MAX];
+    char sym_link[PATH_MAX], sym_nested[PATH_MAX], sym_root[PATH_MAX];
     char git_holder[PATH_MAX], git_marker[PATH_MAX];
+    char deep_env[PATH_MAX], deep_env_l1[PATH_MAX], deep_env_l2[PATH_MAX], deep_env_file[PATH_MAX];
+    char deep_tok[PATH_MAX], deep_tok_l1[PATH_MAX], deep_tok_l2[PATH_MAX], deep_tok_file[PATH_MAX];
     snprintf(sim_home, sizeof(sim_home), "%s/fake_home", root_tpl);
     snprintf(sim_ssh, sizeof(sim_ssh), "%s/fake_home/.ssh", root_tpl);
     snprintf(sim_ssh_sub, sizeof(sim_ssh_sub), "%s/fake_home/.ssh/keys", root_tpl);
     snprintf(ok_dir, sizeof(ok_dir), "%s/safe_sandbox", root_tpl);
+    snprintf(ok_file, sizeof(ok_file), "%s/safe_sandbox/data.txt", root_tpl);
     snprintf(world_dir, sizeof(world_dir), "%s/world_0777", root_tpl);
     snprintf(sym_link, sizeof(sym_link), "%s/link_to_ssh", root_tpl);
     snprintf(sym_nested, sizeof(sym_nested), "%s/link_to_ssh/keys", root_tpl);
+    snprintf(sym_root, sizeof(sym_root), "%s/link_to_root", root_tpl);
     snprintf(git_holder, sizeof(git_holder), "%s/repo_dir", root_tpl);
     snprintf(git_marker, sizeof(git_marker), "%s/repo_dir/.git", root_tpl);
+    snprintf(deep_env, sizeof(deep_env), "%s/deep_env", root_tpl);
+    snprintf(deep_env_l1, sizeof(deep_env_l1), "%s/deep_env/a", root_tpl);
+    snprintf(deep_env_l2, sizeof(deep_env_l2), "%s/deep_env/a/b", root_tpl);
+    snprintf(deep_env_file, sizeof(deep_env_file), "%s/deep_env/a/b/.env", root_tpl);
+    snprintf(deep_tok, sizeof(deep_tok), "%s/deep_tok", root_tpl);
+    snprintf(deep_tok_l1, sizeof(deep_tok_l1), "%s/deep_tok/x", root_tpl);
+    snprintf(deep_tok_l2, sizeof(deep_tok_l2), "%s/deep_tok/x/y", root_tpl);
+    snprintf(deep_tok_file, sizeof(deep_tok_file), "%s/deep_tok/x/y/tokens.json", root_tpl);
 
     bool ok_setup = mkdir(sim_home, 0700) == 0 && mkdir(sim_ssh, 0700) == 0 &&
                     mkdir(sim_ssh_sub, 0700) == 0 && mkdir(ok_dir, 0700) == 0 &&
                     mkdir(world_dir, 0777) == 0 && chmod(world_dir, 0777) == 0 &&
-                    symlink(sim_ssh, sym_link) == 0 && mkdir(git_holder, 0700) == 0 &&
-                    mkdir(git_marker, 0700) == 0;
+                    symlink(sim_ssh, sym_link) == 0 && symlink("/", sym_root) == 0 &&
+                    mkdir(git_holder, 0700) == 0 && mkdir(git_marker, 0700) == 0 &&
+                    mkdir(deep_env, 0700) == 0 && mkdir(deep_env_l1, 0700) == 0 &&
+                    mkdir(deep_env_l2, 0700) == 0 && mkdir(deep_tok, 0700) == 0 &&
+                    mkdir(deep_tok_l1, 0700) == 0 && mkdir(deep_tok_l2, 0700) == 0;
+    int fd1 = ok_setup ? open(ok_file, O_CREAT | O_WRONLY | O_TRUNC, 0600) : -1;
+    int fd2 = ok_setup ? open(deep_env_file, O_CREAT | O_WRONLY | O_TRUNC, 0600) : -1;
+    int fd3 = ok_setup ? open(deep_tok_file, O_CREAT | O_WRONLY | O_TRUNC, 0600) : -1;
+    if (fd1 >= 0) close(fd1); else ok_setup = false;
+    if (fd2 >= 0) close(fd2); else ok_setup = false;
+    if (fd3 >= 0) close(fd3); else ok_setup = false;
+
     char homes[1][PATH_MAX], canon[PATH_MAX];
     if (!ok_setup || realpath(sim_home, homes[0]) == NULL) {
         fail_setup("sim fixture creation failed", errno);
@@ -364,26 +428,49 @@ static int run_sim_selftest(void) {
         fprintf(stderr, "SIM FAIL: safe_sandbox rejected: %s\n", reason);
         pass = false;
     }
-    const char *must_reject[] = {
-        root_tpl, sim_home, sim_ssh_sub, sym_link, sym_nested, world_dir, "/tmp", "/", git_holder,
+    const char *must_reject_dir[] = {
+        root_tpl, sim_home, sim_ssh_sub, sym_link, sym_nested, world_dir,
+        "/tmp", "/", git_holder, deep_env, deep_tok,
     };
-    for (size_t i = 0; i < sizeof(must_reject) / sizeof(must_reject[0]); ++i) {
-        if (validate_sandbox_dir(must_reject[i], homes, 1, canon, NULL, &reason)) {
-            fprintf(stderr, "SIM FAIL: '%s' was NOT rejected\n", must_reject[i]);
+    for (size_t i = 0; i < sizeof(must_reject_dir) / sizeof(must_reject_dir[0]); ++i) {
+        if (validate_sandbox_dir(must_reject_dir[i], homes, 1, canon, NULL, &reason)) {
+            fprintf(stderr, "SIM FAIL: sandbox dir '%s' was NOT rejected\n", must_reject_dir[i]);
             pass = false;
         }
+    }
+    if (!validate_ro_path(ok_dir, homes, 1, canon, &reason) ||
+        !validate_ro_path(ok_file, homes, 1, canon, &reason)) {
+        fprintf(stderr, "SIM FAIL: safe --ro rejected: %s\n", reason);
+        pass = false;
+    }
+    const char *must_reject_ro[] = {
+        "/", "/home", "/etc", "/var", "/tmp", "/proc",
+        sim_home, sim_ssh, sym_link, sym_root, root_tpl, deep_env, deep_tok,
+    };
+    for (size_t i = 0; i < sizeof(must_reject_ro) / sizeof(must_reject_ro[0]); ++i) {
+        if (validate_ro_path(must_reject_ro[i], homes, 1, canon, &reason)) {
+            fprintf(stderr, "SIM FAIL: --ro '%s' was NOT rejected\n", must_reject_ro[i]);
+            pass = false;
+        }
+    }
+    errno = 0;
+    if (create_landlock_ruleset(3, DAEHAN_LL_FS_ABI_V3_V4) != -1 || errno != EOPNOTSUPP) {
+        fprintf(stderr, "SIM FAIL: Landlock ABI < 4 did not fail closed\n");
+        pass = false;
     }
     if (DAEHAN_LL_NET_ABI_V4 != 3ULL) {
         fprintf(stderr, "SIM FAIL: invalid LANDLOCK_ACCESS_NET ABI v4 mask\n");
         pass = false;
     }
 
-    rmdir(git_marker); rmdir(git_holder); unlink(sym_link); rmdir(world_dir);
-    rmdir(ok_dir); rmdir(sim_ssh_sub); rmdir(sim_ssh); rmdir(sim_home); rmdir(root_tpl);
+    unlink(deep_tok_file); rmdir(deep_tok_l2); rmdir(deep_tok_l1); rmdir(deep_tok);
+    unlink(deep_env_file); rmdir(deep_env_l2); rmdir(deep_env_l1); rmdir(deep_env);
+    rmdir(git_marker); rmdir(git_holder); unlink(sym_root); unlink(sym_link); rmdir(world_dir);
+    unlink(ok_file); rmdir(ok_dir); rmdir(sim_ssh_sub); rmdir(sim_ssh); rmdir(sim_home); rmdir(root_tpl);
     if (!pass) {
         _exit(DAEHAN_LANDLOCK_EXIT);
     }
-    printf("DAEHAN_LANDLOCK_SIM_PASS (realpath+ancestor+symlink+0777+net_airgap)\n");
+    printf("DAEHAN_LANDLOCK_SIM_PASS (realpath+ro_guard+depth4+abi4_failclosed+net_airgap)\n");
     return 0;
 }
 
@@ -393,7 +480,10 @@ int main(int argc, char **argv) {
         if (query_landlock_fs_mask(&abi) == 0 || abi < 1) {
             fail_setup("kernel Landlock LSM unavailable", errno);
         }
-        printf("DAEHAN_LANDLOCK_ABI=%ld NET_TCP_AIRGAP=%d\n", abi, abi >= 4 ? 1 : 0);
+        if (abi < 4) {
+            fail_setup("kernel Landlock ABI < 4 lacks TCP air-gap; refusing fail-closed", EOPNOTSUPP);
+        }
+        printf("DAEHAN_LANDLOCK_ABI=%ld NET_TCP_AIRGAP=1\n", abi);
         return 0;
     }
     if (argc == 3 && strcmp(argv[1], "--mode") == 0 && strcmp(argv[2], "sim") == 0) {
@@ -436,9 +526,8 @@ int main(int argc, char **argv) {
     }
     char ro_canons[DAEHAN_MAX_RO_PATHS][PATH_MAX];
     for (size_t i = 0; i < ro_count; ++i) {
-        if (ro_paths[i][0] != '/' || realpath(ro_paths[i], ro_canons[i]) == NULL ||
-            path_has_denied_token(ro_paths[i]) || path_has_denied_token(ro_canons[i])) {
-            fail_setup("--ro path must be absolute, canonical, and non-denied", errno);
+        if (!validate_ro_path(ro_paths[i], real_homes, real_home_count, ro_canons[i], &reason)) {
+            fail_setup(reason, 0);
         }
     }
     for (int i = target_idx + 1; i < argc; ++i) {
@@ -450,6 +539,9 @@ int main(int argc, char **argv) {
     long abi = 0;
     uint64_t fs_mask = query_landlock_fs_mask(&abi);
     if (fs_mask == 0 || abi < 1) fail_setup("kernel Landlock LSM unavailable", errno);
+    if (abi < 4) {
+        fail_setup("kernel Landlock ABI < 4 lacks TCP air-gap (BIND_TCP|CONNECT_TCP); refusing fail-closed", EOPNOTSUPP);
+    }
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) fail_setup("prctl(NO_NEW_PRIVS) failed", errno);
     int ruleset_fd = create_landlock_ruleset(abi, fs_mask);
     if (ruleset_fd < 0) fail_setup("landlock_create_ruleset failed", errno);

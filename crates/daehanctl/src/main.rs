@@ -3054,6 +3054,23 @@ fn cmd_serve_openai(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
+    let effective_profile = if cfg.token_store_path.is_some() {
+        daehanctl::apps::saebyeok::GatewayProfile::Saebyeok
+    } else {
+        cfg.profile
+    };
+    if effective_profile.is_saebyeok() {
+        if cfg.token_store_path.is_none() {
+            return Err("saebyeok profile requires --token-store <PATH>".to_owned());
+        }
+        if cfg.backend_mode != openai_server::OpenAiServerBackendMode::Native {
+            return Err(
+                "saebyeok profile rejects external/companion --backend openai fail-closed; use local --model-dir or --ipc-ring"
+                    .to_owned(),
+            );
+        }
+    }
+
     let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (addr, served) = openai_server::run_openai_server(&cfg, shutdown)?;
     println!("daehanctl serve-openai clean shutdown (addr={addr}, requests_served={served})");

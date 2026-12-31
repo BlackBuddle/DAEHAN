@@ -80,8 +80,12 @@ impl OpenAiServerBackendMode {
     }
 }
 
-use crate::agent_compat::handle_anthropic_messages_routed;
-use crate::agent_compat_responses::handle_openai_responses_routed;
+use crate::agent_compat::{
+    handle_anthropic_messages_routed, parse_anthropic_messages_request_v36,
+};
+use crate::agent_compat_responses::{
+    handle_openai_responses_routed, parse_openai_responses_request_v36,
+};
 use crate::apps::solace::{
     handle_solace_route, query_live_vram_free_pct, read_linux_psi_10ms_pct, SolaceBridgeState,
     SolaceRuntimeContext,
@@ -675,6 +679,14 @@ fn build_backend_with_native(
     ),
     String,
 > {
+    if (cfg.profile.is_saebyeok() || cfg.token_store_path.is_some())
+        && cfg.backend_mode != OpenAiServerBackendMode::Native
+    {
+        return Err(
+            "saebyeok profile rejects external/companion --backend openai fail-closed; use local --model-dir or --ipc-ring"
+                .to_owned(),
+        );
+    }
     if cfg.backend_mode == OpenAiServerBackendMode::LocalCompanion {
         let ep = cfg
             .openai_endpoint
@@ -776,6 +788,7 @@ impl Read for DeadlineTcpReader {
 enum HttpHeadError {
     HeaderTooLarge(&'static str),
     BadRequest(String),
+    Forbidden(String),
     TimedOut,
     Io(String),
 }
@@ -955,6 +968,11 @@ fn read_http_request_head_envelope<R: BufRead>(
                 }
                 origin = Some(val.to_owned());
             } else if key.eq_ignore_ascii_case("sec-fetch-site") {
+                if sec_fetch_site.is_some() {
+                    return Err(HttpHeadError::Forbidden(
+                        "duplicate Sec-Fetch-Site header rejected".to_owned(),
+                    ));
+                }
                 sec_fetch_site = Some(val.to_owned());
             } else if key.eq_ignore_ascii_case("authorization") {
                 if authorization.is_some() {
@@ -1423,6 +1441,14 @@ pub fn handle_http_connection_v38(
             let _ = write_http_json(&mut stream, 400, "Bad Request", &json);
             return Ok(());
         }
+        Err(HttpHeadError::Forbidden(msg)) => {
+            let json = format!(
+                "{{\"error\":{{\"code\":\"cross_origin_rejected\",\"message\":{}}}}}",
+                json_escape_str(&msg),
+            );
+            let _ = write_http_json(&mut stream, 403, "Forbidden", &json);
+            return Ok(());
+        }
         Err(HttpHeadError::TimedOut) => {
             let _ = stream.set_write_timeout(Some(Duration::from_millis(BUSY_503_WRITE_TIMEOUT_MS)));
             let json = format_wire_error_json(
@@ -1522,48 +1548,46 @@ pub fn handle_http_connection_v38(
 
     // Pre-Body `dht_`/`sbt_` Bearer RBAC + per-token sliding-window rate limiter in `saebyeok` profile.
     if security.profile.is_saebyeok() {
-        if let Some(ref store) = security.token_store {
-            let req_scope = required_scope_for_route(method, path);
-            if req_scope != RouteScopeRequirement::Unauthenticated {
-                let now_s = now_unix_secs();
-                match store.authenticate_headers(
-                    &security.auth_limiter,
-                    env_head.authorization.as_deref(),
-                    env_head.x_api_key.as_deref(),
-                    env_head.x_goog_api_key.as_deref(),
-                    now_s,
-                ) {
-                    Ok(principal) => {
-                        if !req_scope.is_satisfied_by(principal.scope_mask) {
-                            let json = format!(
-                                "{{\"error\":{{\"code\":\"insufficient_scope\",\"message\":\"token lacks required 4-bit RBAC scope\",\"required_mask\":{},\"token_mask\":{}}}}}",
-                                req_scope.required_bits(),
-                                principal.scope_mask.bits()
-                            );
-                            let _ = write_http_json(&mut stream, 403, "Forbidden", &json);
-                            return Ok(());
-                        }
-                        if let Err(retry_after_s) = security.token_rate_limiter.check_and_record(
-                            &principal.token_id,
-                            principal.rate_limit_per_window,
-                            now_s,
-                        ) {
-                            let json = format!(
-                                "{{\"error\":{{\"code\":\"token_rate_limited\",\"retryable\":true,\"retry_after_s\":{retry_after_s},\"message\":\"per-token rate limit exceeded\"}}}}"
-                            );
-                            let _ = write_http_json_with_extra_headers(
-                                &mut stream,
-                                429,
-                                "Too Many Requests",
-                                &[("Retry-After", retry_after_s.to_string())],
-                                &json,
-                            );
-                            return Ok(());
-                        }
-                    }
-                    Err(AuthFailure::RateLimited { retry_after_s }) => {
+        let req_scope = required_scope_for_route(method, path);
+        if req_scope != RouteScopeRequirement::Unauthenticated {
+            let Some(ref store) = security.token_store else {
+                let _ = write_http_json_with_extra_headers(
+                    &mut stream,
+                    401,
+                    "Unauthorized",
+                    &[(
+                        "WWW-Authenticate",
+                        "Bearer realm=\"daehan-saebyeok\"".to_owned(),
+                    )],
+                    "{\"error\":{\"code\":\"token_store_unconfigured\",\"message\":\"authentication required: saebyeok profile has no token store configured\"}}",
+                );
+                return Ok(());
+            };
+            let now_s = now_unix_secs();
+            match store.authenticate_headers(
+                &security.auth_limiter,
+                env_head.authorization.as_deref(),
+                env_head.x_api_key.as_deref(),
+                env_head.x_goog_api_key.as_deref(),
+                now_s,
+            ) {
+                Ok(principal) => {
+                    if !req_scope.is_satisfied_by(principal.scope_mask) {
                         let json = format!(
-                            "{{\"error\":{{\"code\":\"auth_rate_limited\",\"retryable\":true,\"retry_after_s\":{retry_after_s},\"message\":\"too many failed authentication attempts\"}}}}"
+                            "{{\"error\":{{\"code\":\"insufficient_scope\",\"message\":\"token lacks required 4-bit RBAC scope\",\"required_mask\":{},\"token_mask\":{}}}}}",
+                            req_scope.required_bits(),
+                            principal.scope_mask.bits()
+                        );
+                        let _ = write_http_json(&mut stream, 403, "Forbidden", &json);
+                        return Ok(());
+                    }
+                    if let Err(retry_after_s) = security.token_rate_limiter.check_and_record(
+                        &principal.token_id,
+                        principal.rate_limit_per_window,
+                        now_s,
+                    ) {
+                        let json = format!(
+                            "{{\"error\":{{\"code\":\"token_rate_limited\",\"retryable\":true,\"retry_after_s\":{retry_after_s},\"message\":\"per-token rate limit exceeded\"}}}}"
                         );
                         let _ = write_http_json_with_extra_headers(
                             &mut stream,
@@ -1574,24 +1598,37 @@ pub fn handle_http_connection_v38(
                         );
                         return Ok(());
                     }
-                    Err(err) => {
-                        let (code, text) = err.http_status();
-                        let json = format!(
-                            "{{\"error\":{{\"code\":{},\"message\":\"authentication required\"}}}}",
-                            json_escape_str(err.error_code())
-                        );
-                        let _ = write_http_json_with_extra_headers(
-                            &mut stream,
-                            code,
-                            text,
-                            &[(
-                                "WWW-Authenticate",
-                                "Bearer realm=\"daehan-saebyeok\"".to_owned(),
-                            )],
-                            &json,
-                        );
-                        return Ok(());
-                    }
+                }
+                Err(AuthFailure::RateLimited { retry_after_s }) => {
+                    let json = format!(
+                        "{{\"error\":{{\"code\":\"auth_rate_limited\",\"retryable\":true,\"retry_after_s\":{retry_after_s},\"message\":\"too many failed authentication attempts\"}}}}"
+                    );
+                    let _ = write_http_json_with_extra_headers(
+                        &mut stream,
+                        429,
+                        "Too Many Requests",
+                        &[("Retry-After", retry_after_s.to_string())],
+                        &json,
+                    );
+                    return Ok(());
+                }
+                Err(err) => {
+                    let (code, text) = err.http_status();
+                    let json = format!(
+                        "{{\"error\":{{\"code\":{},\"message\":\"authentication required\"}}}}",
+                        json_escape_str(err.error_code())
+                    );
+                    let _ = write_http_json_with_extra_headers(
+                        &mut stream,
+                        code,
+                        text,
+                        &[(
+                            "WWW-Authenticate",
+                            "Bearer realm=\"daehan-saebyeok\"".to_owned(),
+                        )],
+                        &json,
+                    );
+                    return Ok(());
                 }
             }
         }
@@ -1890,9 +1927,8 @@ pub fn handle_http_connection_v38(
             }
         }
         ("POST", "/v1/messages") => {
-            if let Err(wire_err) =
-                validate_http_json_body_bounds(body_str, backend.capabilities().supports_vision)
-            {
+            let supports_vision = backend.capabilities().supports_vision;
+            if let Err(wire_err) = validate_http_json_body_bounds(body_str, supports_vision) {
                 let json = format!(
                     "{{\"type\":\"error\",\"error\":{{\"type\":\"invalid_request_error\",\"message\":{}}}}}",
                     json_escape_str(&wire_err.message),
@@ -1930,6 +1966,44 @@ pub fn handle_http_connection_v38(
                     return Ok(());
                 }
             };
+            let cur_default = default_model_id
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| "daehan".to_owned());
+            let (mut infer_req, want_stream) = match parse_anthropic_messages_request_v36(
+                body_str,
+                &cur_default,
+                supports_vision,
+                sensory_ring_path,
+            ) {
+                Ok(v) => v,
+                Err(wire_err) => {
+                    let json = format!(
+                        "{{\"type\":\"error\",\"error\":{{\"type\":\"invalid_request_error\",\"message\":{}}}}}",
+                        json_escape_str(&wire_err.message),
+                    );
+                    let _ = write_http_json(
+                        &mut stream,
+                        wire_err.http_status,
+                        http_status_text(wire_err.http_status),
+                        &json,
+                    );
+                    return Ok(());
+                }
+            };
+            let _multimodal_stage_guard =
+                match apply_saebyeok_infer_guards(security, &mut infer_req, &cur_default) {
+                    Ok(g) => g,
+                    Err((status, text, err_type, msg)) => {
+                        let json = format!(
+                            "{{\"type\":\"error\",\"error\":{{\"type\":{},\"message\":{}}}}}",
+                            json_escape_str(err_type),
+                            json_escape_str(msg),
+                        );
+                        let _ = write_http_json(&mut stream, status, text, &json);
+                        return Ok(());
+                    }
+                };
             return handle_anthropic_messages_routed(
                 &mut stream,
                 &head,
@@ -1939,13 +2013,12 @@ pub fn handle_http_connection_v38(
                 req_counter,
                 router,
                 sensory_ring_path,
-                None,
+                Some((infer_req, want_stream)),
             );
         }
         ("POST", "/v1/responses") => {
-            if let Err(wire_err) =
-                validate_http_json_body_bounds(body_str, backend.capabilities().supports_vision)
-            {
+            let supports_vision = backend.capabilities().supports_vision;
+            if let Err(wire_err) = validate_http_json_body_bounds(body_str, supports_vision) {
                 let _ = write_http_json(
                     &mut stream,
                     wire_err.http_status,
@@ -1975,6 +2048,40 @@ pub fn handle_http_connection_v38(
                     return Ok(());
                 }
             };
+            let cur_default = default_model_id
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| "daehan".to_owned());
+            let (mut infer_req, want_stream) = match parse_openai_responses_request_v36(
+                body_str,
+                &cur_default,
+                supports_vision,
+                sensory_ring_path,
+            ) {
+                Ok(v) => v,
+                Err(wire_err) => {
+                    let _ = write_http_json(
+                        &mut stream,
+                        wire_err.http_status,
+                        http_status_text(wire_err.http_status),
+                        &wire_err.to_json(),
+                    );
+                    return Ok(());
+                }
+            };
+            let _multimodal_stage_guard =
+                match apply_saebyeok_infer_guards(security, &mut infer_req, &cur_default) {
+                    Ok(g) => g,
+                    Err((status, text, code, msg)) => {
+                        let json = format!(
+                            "{{\"error\":{{\"code\":{},\"message\":{}}}}}",
+                            json_escape_str(code),
+                            json_escape_str(msg),
+                        );
+                        let _ = write_http_json(&mut stream, status, text, &json);
+                        return Ok(());
+                    }
+                };
             return handle_openai_responses_routed(
                 &mut stream,
                 &head,
@@ -1984,7 +2091,7 @@ pub fn handle_http_connection_v38(
                 req_counter,
                 router,
                 sensory_ring_path,
-                None,
+                Some((infer_req, want_stream)),
             );
         }
         ("POST", "/v1/chat/completions") => {
@@ -2042,30 +2149,22 @@ pub fn handle_http_connection_v38(
                 }
             };
             let mut infer_req = parsed.infer_req;
-            if security.profile.is_saebyeok()
-                && (infer_req.model_id.starts_with("cloud/")
-                    || infer_req.model_id.starts_with("sub/"))
-            {
-                let _ = write_http_json(
-                    &mut stream,
-                    403,
-                    "Forbidden",
-                    "{\"error\":{\"code\":\"cloud_fallback_disabled\",\"message\":\"cloud/external escalation is hard-disabled in saebyeok profile\"}}",
-                );
-                return Ok(());
-            }
-            infer_req.model_id =
-                resolve_wire_model_alias(&infer_req.model_id, &cur_default).to_owned();
             let want_stream = parsed.stream;
             let include_usage = parsed.include_usage;
             let extended_sampling = parsed.extended_sampling;
-            let _multimodal_stage_guard = if security.profile.is_saebyeok()
-                && infer_req.messages.iter().any(|m| !m.images.is_empty())
-            {
-                security.multimodal_stage_lock.lock().ok()
-            } else {
-                None
-            };
+            let _multimodal_stage_guard =
+                match apply_saebyeok_infer_guards(security, &mut infer_req, &cur_default) {
+                    Ok(g) => g,
+                    Err((status, text, code, msg)) => {
+                        let json = format!(
+                            "{{\"error\":{{\"code\":{},\"message\":{}}}}}",
+                            json_escape_str(code),
+                            json_escape_str(msg),
+                        );
+                        let _ = write_http_json(&mut stream, status, text, &json);
+                        return Ok(());
+                    }
+                };
             if let Err(err) = validate_gateway_infer_request(&infer_req) {
                 let (_, code, text, json) = map_backend_error_to_wire(&err);
                 let _ = write_http_json(&mut stream, code, text, &json);
@@ -2489,6 +2588,43 @@ pub fn handle_http_connection_v38(
     res
 }
 
+/// Enforce shared `saebyeok` profile inference guards across `/v1/chat/completions`,
+/// `/v1/messages`, and `/v1/responses`:
+/// 1. Hard-reject `cloud/` & `sub/` external escalation (`403 Forbidden`).
+/// 2. Resolve `"daehan-saebyeok"` / `"saebyeok-resident"` wire aliases to active resident model.
+/// 3. Acquire `multimodal_stage_lock` fail-closed (`503 Service Unavailable` on `PoisonError`).
+fn apply_saebyeok_infer_guards<'a>(
+    security: &'a SaebyeokGatewaySecurity,
+    infer_req: &mut BackendInferRequest,
+    cur_default: &str,
+) -> Result<Option<std::sync::MutexGuard<'a, ()>>, (u16, &'static str, &'static str, &'static str)> {
+    let low_model = infer_req.model_id.trim().to_ascii_lowercase();
+    if security.profile.is_saebyeok()
+        && (low_model.starts_with("cloud/") || low_model.starts_with("sub/"))
+    {
+        return Err((
+            403,
+            "Forbidden",
+            "cloud_fallback_disabled",
+            "cloud/external escalation is hard-disabled in saebyeok profile",
+        ));
+    }
+    infer_req.model_id = resolve_wire_model_alias(&infer_req.model_id, cur_default).to_owned();
+    if security.profile.is_saebyeok() && infer_req.messages.iter().any(|m| !m.images.is_empty()) {
+        match security.multimodal_stage_lock.lock() {
+            Ok(guard) => Ok(Some(guard)),
+            Err(_) => Err((
+                503,
+                "Service Unavailable",
+                "multimodal_stage_lock_poisoned",
+                "multimodal stage lock poisoned; failing closed",
+            )),
+        }
+    } else {
+        Ok(None)
+    }
+}
+
 /// Bind and serve OpenAI-compatible HTTP/1.1 requests on a bounded multi-threaded worker pool
 /// (`<= 16` concurrent worker threads) until `shutdown_flag` or `max_requests`.
 pub fn run_openai_server(
@@ -2502,12 +2638,30 @@ pub fn run_openai_server(
     };
     if effective_profile.is_saebyeok() {
         let _ = validate_loopback_bind_addr(&cfg.bind_addr)?;
+        if cfg.token_store_path.is_none() {
+            return Err("saebyeok profile requires --token-store <PATH>".to_owned());
+        }
+        if cfg.backend_mode != OpenAiServerBackendMode::Native {
+            return Err(
+                "saebyeok profile rejects external/companion --backend openai fail-closed; use local --model-dir or --ipc-ring"
+                    .to_owned(),
+            );
+        }
     }
 
     let model_pins = if let Some(ref pin_path) = cfg.models_pin_path {
         let reg = ModelPinRegistry::load_from_file(pin_path)?;
         reg.verify_all_pins()
             .map_err(|e| format!("models-pin startup verification failed: {e}"))?;
+        if let Some(ref model_dir) = cfg.model_dir {
+            let model_dir_str = model_dir.to_string_lossy();
+            reg.verify_model_load(&model_dir_str).map_err(|e| {
+                format!(
+                    "models-pin startup verification failed for --model-dir '{}': {e}",
+                    model_dir.display()
+                )
+            })?;
+        }
         Some(Arc::new(reg))
     } else {
         None
