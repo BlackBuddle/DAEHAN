@@ -13,7 +13,9 @@ pub mod gguf;
 pub mod host_profile;
 pub mod hot_format;
 pub mod ipc;
+pub mod layout_tag;
 pub mod logprob_wire;
+pub mod neural_graph;
 pub mod ple_format;
 pub mod provenance;
 pub mod routing;
@@ -48,26 +50,36 @@ pub use host_profile::{
     LINUX_BTRFS_SUPER_MAGIC, LINUX_FS_NOCOW_FL, MAX_MONITORS,
 };
 pub use hot_format::{
-    compute_hot_gpu_upload_end, compute_hot_tensor_payload_crc32c,
-    validate_cold_expert_vq_ffn_slice, validate_hot_weights_image, validate_hot_weights_metadata,
-    AttentionKind, ChatTemplateKind, ColdExpertVqFfnHeader, FfnKind, HotFormatError,
-    HotTensorDescriptor, HotTensorDtype, HotTensorDtypeV3, HotTensorRole, HotTensorRoleExt,
-    HotTensorRoleV3, HotWeightsHeader, ModelArchSpec, ResidualKind,
+    align_payload_offset_for_abi, compute_hot_gpu_upload_end, compute_hot_tensor_payload_crc32c,
+    hot_payload_align_for_abi, validate_cold_expert_vq_ffn_slice, validate_hot_weights_image,
+    validate_hot_weights_metadata, AttentionKind, ChatTemplateKind, ColdExpertVqFfnHeader,
+    FfnKind, HotFormatError, HotTensorDescriptor, HotTensorDtype, HotTensorDtypeV3, HotTensorRole,
+    HotTensorRoleExt, HotTensorRoleV3, HotWeightsHeader, ModelArchSpec, ResidualKind,
     COLD_EXPERT_VQ_FFN_HEADER_SIZE, COLD_EXPERT_VQ_FFN_MAGIC, DAEHAN_HOT_ABI_VERSION,
-    DAEHAN_HOT_ABI_VERSION_V3, DAEHAN_HOT_MAGIC, HOT_LAYER_GLOBAL, HOT_PAYLOAD_ALIGN,
-    HOT_TENSOR_DESCRIPTOR_SIZE, HOT_WEIGHTS_HEADER_SIZE, MAX_CONV_KERNEL_DIM, VQ165_CODEBOOK_BYTES,
+    DAEHAN_HOT_ABI_VERSION_V3, DAEHAN_HOT_ABI_VERSION_V4, DAEHAN_HOT_MAGIC, HOT_LAYER_GLOBAL,
+    HOT_PAYLOAD_ALIGN, HOT_PAYLOAD_ALIGN_V4_SECTOR, HOT_TENSOR_DESCRIPTOR_SIZE,
+    HOT_WEIGHTS_HEADER_SIZE, MAX_CONV_KERNEL_DIM, VQ165_CODEBOOK_BYTES,
+};
+pub use layout_tag::*;
+pub use neural_graph::{
+    checked_residency_bitmap_words, residency_bitmap_bit_slot, residency_bitmap_bytes,
+    residency_bitmap_words, residency_bitmap_words_per_layer, ChannelMixerKind, ChatDialect,
+    LayerDescriptor, NeuralGraphSpec, ResidualBusKind, RouterScoringKind, SequenceMixerKind,
+    MAX_GRAPH_EXPERTS_PER_LAYER, MAX_GRAPH_LAYERS, RESIDENCY_BITMAP_BITS_PER_WORD,
 };
 pub use ple_format::{
-    encode_ple_shard_table, finalize_ple_sector, ple_row_disk_location, validate_ple_image,
-    validate_ple_metadata, validate_ple_sector_bytes, PleFileHeader, PleFormatError, PleQuantKind,
-    PleRowDiskLocation, PleSectorTrailer, PleShardDescriptor, DAEHAN_PLE_ABI_VERSION,
-    DAEHAN_PLE_MAGIC, PLE_CANONICAL_ROWS_PER_SHARD, PLE_CANONICAL_TOTAL_ROWS, PLE_HEADER_BYTES,
-    PLE_HEAD_DIM, PLE_I8_ROWS_PER_SECTOR, PLE_I8_ROW_BYTES, PLE_MAX_ROW_BYTES,
-    PLE_NF4_CODEBOOK_F32, PLE_NF4_G32_ROWS_PER_SECTOR, PLE_NF4_G32_ROW_BYTES, PLE_NUM_SHARDS,
-    PLE_PAYLOAD_OFFSET_BYTES, PLE_QWEN4_HEAD_OFFSETS, PLE_QWEN4_HEAD_VOCAB_SIZES,
-    PLE_QWEN4_LAYER_MULTIPLIERS, PLE_SECTOR_BYTES, PLE_SECTOR_TRAILER_BYTES,
-    PLE_SECTOR_TRAILER_MAGIC, PLE_SECTOR_TRAILER_OFFSET, PLE_SHARD_DESCRIPTOR_SIZE,
-    PLE_SHARD_TABLE_BYTES, PLE_TOTAL_HEADS,
+    encode_ple_shard_table, finalize_ple_sector, finalize_ple_sector_for_head_dim,
+    ple_row_disk_location, validate_ple_image, validate_ple_metadata, validate_ple_sector_bytes,
+    validate_ple_sector_bytes_for_head_dim, PleFileHeader, PleFormatError, PleQuantKind,
+    PleRowDiskLocation, PleSectorTrailer, PleShardDescriptor, SparseTableKind,
+    DAEHAN_PLE_ABI_VERSION, DAEHAN_PLE_MAGIC, PLE_CANONICAL_ROWS_PER_SHARD,
+    PLE_CANONICAL_TOTAL_ROWS, PLE_HEADER_BYTES, PLE_HEAD_DIM, PLE_HEAD_DIM_ALIGN,
+    PLE_I8_ROWS_PER_SECTOR, PLE_I8_ROW_BYTES, PLE_MAX_HEAD_DIM, PLE_MAX_ROW_BYTES,
+    PLE_MAX_TOTAL_HEADS, PLE_MIN_HEAD_DIM, PLE_MIN_TOTAL_HEADS, PLE_NF4_CODEBOOK_F32,
+    PLE_NF4_G32_ROWS_PER_SECTOR, PLE_NF4_G32_ROW_BYTES, PLE_NUM_SHARDS, PLE_PAYLOAD_OFFSET_BYTES,
+    PLE_QWEN4_HEAD_OFFSETS, PLE_QWEN4_HEAD_VOCAB_SIZES, PLE_QWEN4_LAYER_MULTIPLIERS,
+    PLE_SECTOR_BYTES, PLE_SECTOR_TRAILER_BYTES, PLE_SECTOR_TRAILER_MAGIC,
+    PLE_SECTOR_TRAILER_OFFSET, PLE_SHARD_DESCRIPTOR_SIZE, PLE_SHARD_TABLE_BYTES, PLE_TOTAL_HEADS,
 };
 pub use ipc::{
     encode_message_frames, peek_ipc_magic, IpcControlOp, IpcControlPacket, IpcFrameAssembler,

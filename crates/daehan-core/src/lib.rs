@@ -12,6 +12,7 @@ pub use daehan_contract::WORKSPACE_VERSION;
 pub mod backend_port;
 pub mod cfg_validator;
 pub mod deflate;
+pub mod family_registry;
 pub mod forward_oracle;
 pub mod general_90tps;
 pub mod host_planner;
@@ -21,6 +22,7 @@ pub mod json_mini;
 pub mod logprob_subspace;
 pub mod math;
 pub mod motor_sleep;
+pub mod planner_geometry;
 pub mod prompt_lookup;
 pub mod provider_wire;
 pub mod qwen4_policy;
@@ -33,6 +35,7 @@ pub mod speculation_sampling;
 pub mod thinking_budget;
 pub mod thinking_split;
 pub mod tokenizer;
+pub mod tokenizer_universal;
 pub mod tool_call_codec;
 pub mod vision;
 
@@ -204,6 +207,12 @@ pub use thinking_budget::{
     DEFAULT_TOPK_ENTER_ENTROPY, DEFAULT_TOPK_ENTER_TOP1_BELOW, DEFAULT_TOPK_EXIT_ENTROPY,
     DEFAULT_TOPK_LATENCY_GUARD_MS, DEFAULT_TOPK_MAX_ESCALATED_PER_TURN,
     DEFAULT_TOPK_OVERRUN_COOLDOWN_TOKENS,
+};
+pub use family_registry::{format_chat_prompt, ChatDialect, FamilyRegistry};
+pub use planner_geometry::PlannerGeometry;
+pub use tokenizer_universal::{
+    encode_unigram, parse_sp_byte_token, SentencePieceUnigramCodec, TableBpeCodec,
+    UnigramViterbiOpts, UniversalTokenizer, UniversalTokenizerKind, SENTENCEPIECE_SPACE,
 };
 pub use thinking_split::{
     split_thinking_and_content, ThinkingSplitDelta, ThinkingStreamSplitter,
