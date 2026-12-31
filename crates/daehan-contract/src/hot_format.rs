@@ -16,12 +16,16 @@ pub const DAEHAN_HOT_ABI_VERSION: u32 = 2;
 /// Extended composable `.daehan-hot` ABI version (`3`, adds `HC4`, `QSA`, `DenseFfn`, `PLE`
 /// small projections, and `1L MTP` roles via [`HotTensorRoleExt`] / [`HotTensorRoleV3`]).
 pub const DAEHAN_HOT_ABI_VERSION_V3: u32 = 3;
+/// Sector-aligned `.daehan-hot` ABI version (`4`, enforces `4096 B` NVMe / `O_DIRECT` alignment).
+pub const DAEHAN_HOT_ABI_VERSION_V4: u32 = 4;
 /// Fixed serialized size of [`HotWeightsHeader`] in bytes.
 pub const HOT_WEIGHTS_HEADER_SIZE: usize = 64;
 /// Fixed serialized size of [`HotTensorDescriptor`] in bytes.
 pub const HOT_TENSOR_DESCRIPTOR_SIZE: usize = 64;
-/// Required `64 B` payload alignment for `.daehan-hot` tensor data and scales.
+/// Required `64 B` payload alignment for `.daehan-hot` v2/v3 tensor data and scales.
 pub const HOT_PAYLOAD_ALIGN: usize = 64;
+/// Required `4096 B` NVMe / `O_DIRECT` sector alignment for `.daehan-hot` v4 tensor payloads (`M02`).
+pub const HOT_PAYLOAD_ALIGN_V4_SECTOR: usize = 4096;
 /// Fixed serialized size of [`ColdExpertVqFfnHeader`] in bytes.
 pub const COLD_EXPERT_VQ_FFN_HEADER_SIZE: usize = 64;
 /// 4-byte magic for [`ColdExpertVqFfnHeader`] inside a `DHSLAB02` `ExpertSubSlice`.
@@ -49,6 +53,32 @@ const fn align_up_u32(val: u32, align: u32) -> Option<u32> {
         Some(val)
     } else {
         val.checked_add(align - rem)
+    }
+}
+
+/// Return the required payload byte alignment for `.daehan-hot` `abi_version`
+/// (`64 B` for v2/v3, `4096 B` sector alignment for v4+).
+#[inline]
+#[must_use]
+pub const fn hot_payload_align_for_abi(abi_version: u32) -> usize {
+    if abi_version >= DAEHAN_HOT_ABI_VERSION_V4 {
+        HOT_PAYLOAD_ALIGN_V4_SECTOR
+    } else {
+        HOT_PAYLOAD_ALIGN
+    }
+}
+
+/// Align `offset` upward to the required `.daehan-hot` payload alignment for `abi_version`
+/// (`64 B` for v2/v3, `4096 B` for v4+), returning `None` on `u64` overflow.
+#[inline]
+#[must_use]
+pub const fn align_payload_offset_for_abi(abi_version: u32, offset: u64) -> Option<u64> {
+    let align = hot_payload_align_for_abi(abi_version) as u64;
+    let rem = offset % align;
+    if rem == 0 {
+        Some(offset)
+    } else {
+        offset.checked_add(align - rem)
     }
 }
 
@@ -1411,13 +1441,14 @@ pub fn validate_hot_weights_metadata(
     }
     if header.abi_version != DAEHAN_HOT_ABI_VERSION
         && header.abi_version != DAEHAN_HOT_ABI_VERSION_V3
+        && header.abi_version != DAEHAN_HOT_ABI_VERSION_V4
     {
         return Err(HotFormatError::UnsupportedAbiVersion {
             got: header.abi_version,
             expected: DAEHAN_HOT_ABI_VERSION,
         });
     }
-    let is_v3 = header.abi_version == DAEHAN_HOT_ABI_VERSION_V3;
+    let is_v3 = header.abi_version >= DAEHAN_HOT_ABI_VERSION_V3;
     let computed_crc = header.compute_crc32c();
     if header.header_crc32c != computed_crc {
         return Err(HotFormatError::HeaderCrcMismatch {
@@ -1539,7 +1570,8 @@ pub fn validate_hot_weights_metadata(
         });
     }
 
-    let align_u64 = HOT_PAYLOAD_ALIGN as u64;
+    let payload_align = hot_payload_align_for_abi(header.abi_version);
+    let align_u64 = payload_align as u64;
     let tensor_count = header.tensor_count as usize;
     let mut descriptors = Vec::with_capacity(tensor_count);
     let mut seen_keys: BTreeSet<(u16, u16, u32)> = BTreeSet::new();
@@ -1676,7 +1708,7 @@ pub fn validate_hot_weights_metadata(
             return Err(HotFormatError::UnalignedPayload {
                 index: idx,
                 offset: desc.data_offset,
-                align: HOT_PAYLOAD_ALIGN,
+                align: payload_align,
             });
         }
         if desc.data_offset < meta_end {
@@ -1706,7 +1738,7 @@ pub fn validate_hot_weights_metadata(
                 return Err(HotFormatError::UnalignedPayload {
                     index: idx,
                     offset: desc.scale_offset,
-                    align: HOT_PAYLOAD_ALIGN,
+                    align: payload_align,
                 });
             }
             if desc.scale_offset < meta_end {

@@ -36,6 +36,48 @@ pub const PLE_SECTOR_TRAILER_OFFSET: usize = PLE_SECTOR_BYTES - PLE_SECTOR_TRAIL
 pub const PLE_TOTAL_HEADS: usize = 16;
 /// Canonical `Qwen4-35B-A3B` PLE head embedding dimension (`128`).
 pub const PLE_HEAD_DIM: usize = 128;
+/// Minimum allowed generalized `DHPLE001` head count (`M03`).
+pub const PLE_MIN_TOTAL_HEADS: u32 = 1;
+/// Maximum allowed generalized `DHPLE001` head count (`M03`).
+pub const PLE_MAX_TOTAL_HEADS: u32 = 128;
+/// Minimum allowed generalized `DHPLE001` head dimension (`M03`).
+pub const PLE_MIN_HEAD_DIM: u32 = 16;
+/// Maximum allowed generalized `DHPLE001` head dimension (`M03`).
+pub const PLE_MAX_HEAD_DIM: u32 = 1024;
+/// Required alignment divisor for generalized `DHPLE001` head dimensions (`M03`).
+pub const PLE_HEAD_DIM_ALIGN: u32 = 16;
+
+/// Sparse external embedding table family backed by `DHPLE001` `O_DIRECT` sectors (`M03`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SparseTableKind {
+    HashedNgramPle = 1,
+    DeepSeekEngram = 2,
+}
+
+impl SparseTableKind {
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::HashedNgramPle),
+            2 => Some(Self::DeepSeekEngram),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HashedNgramPle => "HashedNgramPle",
+            Self::DeepSeekEngram => "DeepSeekEngram",
+        }
+    }
+}
 /// Canonical `Qwen4-35B-A3B` PLE rows per shard (`1,250,028`).
 pub const PLE_CANONICAL_ROWS_PER_SHARD: u32 = 1_250_028;
 /// Canonical `Qwen4-35B-A3B` padded PLE vocabulary rows (`128 * 1,250,028 = 160,003,584`).
@@ -130,13 +172,45 @@ impl PleQuantKind {
         }
     }
 
-    /// Maximum complete rows stored in one `4 KiB` `O_DIRECT` sector.
+    /// Maximum complete rows stored in one `4 KiB` `O_DIRECT` sector (for canonical `head_dim = 128`).
     #[must_use]
     pub const fn rows_per_sector(self) -> usize {
         match self {
             Self::Nf4G32 => PLE_NF4_G32_ROWS_PER_SECTOR,
             Self::I8RowScale => PLE_I8_ROWS_PER_SECTOR,
         }
+    }
+
+    /// Exact packed byte length of one PLE/Engram row for arbitrary generalized `head_dim`
+    /// (`16..=1024`, `head_dim % 16 == 0`).
+    #[must_use]
+    pub const fn row_bytes_for_head_dim(self, head_dim: u32) -> Option<usize> {
+        if head_dim < PLE_MIN_HEAD_DIM
+            || head_dim > PLE_MAX_HEAD_DIM
+            || head_dim % PLE_HEAD_DIM_ALIGN != 0
+        {
+            return None;
+        }
+        let d = head_dim as usize;
+        match self {
+            Self::Nf4G32 => {
+                let nibbles = d / 2;
+                let groups = d.div_ceil(32);
+                let subscales = groups.div_ceil(2);
+                Some(nibbles + 2 + subscales)
+            }
+            Self::I8RowScale => Some(d + 4),
+        }
+    }
+
+    /// Maximum complete rows stored in one `4 KiB` `O_DIRECT` sector for generalized `head_dim`.
+    #[must_use]
+    pub const fn rows_per_sector_for_head_dim(self, head_dim: u32) -> Option<usize> {
+        let Some(rb) = self.row_bytes_for_head_dim(head_dim) else {
+            return None;
+        };
+        let rps = PLE_SECTOR_TRAILER_OFFSET / rb;
+        if rps == 0 { None } else { Some(rps) }
     }
 }
 
@@ -528,14 +602,20 @@ impl PleSectorTrailer {
     }
 }
 
-/// Stamp the `16 B` trailer and CRC32C (over bytes `0..4092`) into a `4 KiB` `DHPLE001` sector.
-pub fn finalize_ple_sector(
+/// Stamp the `16 B` trailer and CRC32C (over bytes `0..4092`) into a `4 KiB` `DHPLE001` sector
+/// for arbitrary generalized `head_dim`.
+pub fn finalize_ple_sector_for_head_dim(
     sector: &mut [u8; PLE_SECTOR_BYTES],
     sector_index: u32,
     valid_rows: u16,
     quant: PleQuantKind,
+    head_dim: u32,
 ) -> Result<u32, PleFormatError> {
-    let max_rows = quant.rows_per_sector() as u16;
+    let max_rows = quant
+        .rows_per_sector_for_head_dim(head_dim)
+        .ok_or(PleFormatError::InvalidTopology {
+            reason: "DHPLE001 head_dim must be in 16..=1024 and divisible by 16",
+        })? as u16;
     if valid_rows == 0 || valid_rows > max_rows {
         return Err(PleFormatError::SectorValidRowsInvalid {
             sector_index,
@@ -557,11 +637,22 @@ pub fn finalize_ple_sector(
     Ok(crc)
 }
 
-/// Fail-closed validation of one `4 KiB` `DHPLE001` sector buffer (`magic`, `sector_index`, `valid_rows`, `CRC32C`).
-pub fn validate_ple_sector_bytes(
+/// Stamp the `16 B` trailer and CRC32C (over bytes `0..4092`) into a canonical `128`-dim `DHPLE001` sector.
+pub fn finalize_ple_sector(
+    sector: &mut [u8; PLE_SECTOR_BYTES],
+    sector_index: u32,
+    valid_rows: u16,
+    quant: PleQuantKind,
+) -> Result<u32, PleFormatError> {
+    finalize_ple_sector_for_head_dim(sector, sector_index, valid_rows, quant, PLE_HEAD_DIM as u32)
+}
+
+/// Fail-closed validation of one `4 KiB` `DHPLE001` sector buffer for generalized `head_dim`.
+pub fn validate_ple_sector_bytes_for_head_dim(
     sector: &[u8; PLE_SECTOR_BYTES],
     expected_sector_index: u32,
     quant: PleQuantKind,
+    head_dim: u32,
 ) -> Result<PleSectorTrailer, PleFormatError> {
     let mut t_buf = [0u8; PLE_SECTOR_TRAILER_BYTES];
     t_buf.copy_from_slice(&sector[PLE_SECTOR_TRAILER_OFFSET..PLE_SECTOR_BYTES]);
@@ -577,7 +668,11 @@ pub fn validate_ple_sector_bytes(
             actual: trailer.sector_index,
         });
     }
-    let max_rows = quant.rows_per_sector() as u16;
+    let max_rows = quant
+        .rows_per_sector_for_head_dim(head_dim)
+        .ok_or(PleFormatError::InvalidTopology {
+            reason: "DHPLE001 head_dim must be in 16..=1024 and divisible by 16",
+        })? as u16;
     if trailer.valid_rows == 0 || trailer.valid_rows > max_rows {
         return Err(PleFormatError::SectorValidRowsInvalid {
             sector_index: expected_sector_index,
@@ -594,6 +689,20 @@ pub fn validate_ple_sector_bytes(
         });
     }
     Ok(trailer)
+}
+
+/// Fail-closed validation of one canonical `128`-dim `4 KiB` `DHPLE001` sector buffer.
+pub fn validate_ple_sector_bytes(
+    sector: &[u8; PLE_SECTOR_BYTES],
+    expected_sector_index: u32,
+    quant: PleQuantKind,
+) -> Result<PleSectorTrailer, PleFormatError> {
+    validate_ple_sector_bytes_for_head_dim(
+        sector,
+        expected_sector_index,
+        quant,
+        PLE_HEAD_DIM as u32,
+    )
 }
 
 /// Checked sector location for a `global_row` inside a `DHPLE001` file.
@@ -623,7 +732,16 @@ pub fn ple_row_disk_location(
         .ok_or(PleFormatError::UnknownQuantKind {
             raw: header.quant_kind,
         })?;
-    let rps = quant.rows_per_sector() as u64;
+    let row_bytes = quant
+        .row_bytes_for_head_dim(header.head_dim)
+        .ok_or(PleFormatError::InvalidTopology {
+            reason: "DHPLE001 head_dim must be in 16..=1024 and divisible by 16",
+        })?;
+    let rps = quant
+        .rows_per_sector_for_head_dim(header.head_dim)
+        .ok_or(PleFormatError::InvalidTopology {
+            reason: "DHPLE001 row does not fit in 4 KiB sector",
+        })? as u64;
     let sector_index = global_row / rps;
     if sector_index >= header.total_sectors {
         return Err(PleFormatError::RowOutOfBounds {
@@ -632,7 +750,6 @@ pub fn ple_row_disk_location(
         });
     }
     let row_slot = usize::try_from(global_row % rps).map_err(|_| PleFormatError::ArithmeticOverflow)?;
-    let row_bytes = quant.row_bytes();
     let row_byte_offset = row_slot
         .checked_mul(row_bytes)
         .ok_or(PleFormatError::ArithmeticOverflow)?;
@@ -692,9 +809,16 @@ pub fn validate_ple_metadata(
         .ok_or(PleFormatError::UnknownQuantKind {
             raw: header.quant_kind,
         })?;
-    if header.head_dim as usize != PLE_HEAD_DIM || header.total_heads as usize != PLE_TOTAL_HEADS {
+    if !(PLE_MIN_HEAD_DIM..=PLE_MAX_HEAD_DIM).contains(&header.head_dim)
+        || header.head_dim % PLE_HEAD_DIM_ALIGN != 0
+    {
         return Err(PleFormatError::InvalidTopology {
-            reason: "DHPLE001 requires head_dim == 128 and total_heads == 16",
+            reason: "DHPLE001 head_dim must be in 16..=1024 and divisible by 16",
+        });
+    }
+    if !(PLE_MIN_TOTAL_HEADS..=PLE_MAX_TOTAL_HEADS).contains(&header.total_heads) {
+        return Err(PleFormatError::InvalidTopology {
+            reason: "DHPLE001 total_heads must be in 1..=128",
         });
     }
     if header.num_shards == 0 || (header.num_shards as usize) > PLE_NUM_SHARDS {
@@ -723,7 +847,12 @@ pub fn validate_ple_metadata(
             align: PLE_SECTOR_BYTES,
         });
     }
-    let expected_sectors = header.total_rows.div_ceil(quant.rows_per_sector() as u64);
+    let rps = quant
+        .rows_per_sector_for_head_dim(header.head_dim)
+        .ok_or(PleFormatError::InvalidTopology {
+            reason: "DHPLE001 row does not fit in 4 KiB sector",
+        })? as u64;
+    let expected_sectors = header.total_rows.div_ceil(rps);
     if header.total_sectors != expected_sectors {
         return Err(PleFormatError::InvalidTopology {
             reason: "total_sectors does not match ceil(total_rows / rows_per_sector)",
@@ -836,7 +965,11 @@ pub fn validate_ple_image(
         .ok_or(PleFormatError::UnknownQuantKind {
             raw: header.quant_kind,
         })?;
-    let rps = quant.rows_per_sector() as u64;
+    let rps = quant
+        .rows_per_sector_for_head_dim(header.head_dim)
+        .ok_or(PleFormatError::InvalidTopology {
+            reason: "DHPLE001 row does not fit in 4 KiB sector",
+        })? as u64;
 
     for s_idx in 0..header.total_sectors {
         let sec_off_u64 = header
@@ -860,7 +993,8 @@ pub fn validate_ple_image(
         let mut sec_buf = [0u8; PLE_SECTOR_BYTES];
         sec_buf.copy_from_slice(&image[sec_off..sec_end]);
         let s_u32 = u32::try_from(s_idx).map_err(|_| PleFormatError::ArithmeticOverflow)?;
-        let trailer = validate_ple_sector_bytes(&sec_buf, s_u32, quant)?;
+        let trailer =
+            validate_ple_sector_bytes_for_head_dim(&sec_buf, s_u32, quant, header.head_dim)?;
         let expected_rows = if s_idx + 1 < header.total_sectors {
             rps as u16
         } else {
