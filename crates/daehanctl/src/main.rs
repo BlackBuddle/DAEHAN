@@ -80,8 +80,9 @@ fn main() -> ExitCode {
         "convert-checkpoint" => cmd_convert_checkpoint(&args[1..]),
         "convert-vision" => cmd_convert_vision(&args[1..]),
         "import" => cmd_import(&args[1..]),
-        "serve-openai" => cmd_serve_openai(&args[1..]),
+        "serve-openai" | "openai-serve" => cmd_serve_openai(&args[1..]),
         "mcp-serve" => mcp_server::cmd_mcp_serve(&args[1..]),
+        "acp" => daehanctl::apps::saebyeok::cmd_acp(&args[1..]),
         "connect" => agent_connect::cmd_connect(&args[1..]),
         "infer" => cmd_infer(&args[1..]),
         "chat" => cmd_chat(&args[1..]),
@@ -126,8 +127,9 @@ fn print_usage() {
            daehanctl convert-checkpoint [--safetensors-dir <DIR> | --emit-fixture-4l <DIR>] --out-dir <DIR> [--hot-ratio <FLOAT>] [--weight-quant iq4_xs|q4_k|i8] [--trunk-quant iq4_xs|q4_k|i8|mixed_q4k]\n  \
            daehanctl convert-vision [--safetensors-dir <DIR> | --emit-fixture-vis <DIR>] --out-dir <DIR>\n  \
            daehanctl import --input <HF_DIR> --output <OUT_DIR> [--hot-ratio <FLOAT>] [--ple-quant nf4|i8] [--weight-quant iq4_xs|q4_k|i8] [--trunk-quant iq4_xs|q4_k|i8|mixed_q4k] [--reuse-slab-ple-from <DIR>] [--emit-fixture-dense-llama <DIR> | --emit-fixture-dense-gemma <DIR> | --emit-fixture-qwen4 <DIR>]\n  \
-           daehanctl serve-openai [--bind 127.0.0.1:8088] [--model-dir <DIR> | --ipc-ring <PATH> | --backend openai --openai-endpoint <URL> --openai-model <NAME>] [--gate-sock <PATH>] [--hmac-key-file <PATH>] [--sim] [--max-seq-len <N>] [--max-requests <N>] [--kv-quant rht_int8|f32] [--queue-timeout <SECS>]\n  \
-           daehanctl mcp-serve [--bridge-url http://127.0.0.1:8080]\n  \
+           daehanctl serve-openai [--bind 127.0.0.1:8088] [--profile desktop|saebyeok] [--token-store <PATH>] [--models-pin <PATH>] [--ros2-state-file <PATH>] [--allow-host <HOST>] [--health-hmac-key-file <PATH>] [--model-dir <DIR> | --ipc-ring <PATH> | --backend openai --openai-endpoint <URL> --openai-model <NAME>] [--gate-sock <PATH>] [--hmac-key-file <PATH>] [--sim] [--max-seq-len <N>] [--max-requests <N>] [--kv-quant rht_int8|f32] [--queue-timeout <SECS>]\n  \
+           daehanctl mcp-serve [--bridge-url http://127.0.0.1:8080] [--profile desktop|saebyeok] [--token-file <0600 PATH>]\n  \
+           daehanctl acp [--endpoint http://127.0.0.1:8080] [--token-file <0600 PATH>] [--model daehan-saebyeok]\n  \
            daehanctl connect <antigravity|claude-code|codex|all> [--dry-run | --apply] [--endpoint http://127.0.0.1:8080] [--model qwen4-35b-a3b] [--daehanctl-bin <PATH>] [--ssh-host <HOST>] [--home-dir <DIR>]\n  \
            daehanctl infer [--model-dir <DIR> | --ipc-ring <PATH>] --prompt \"<TEXT>\" [--image <PATH>] [--use-sensory-ring] [--max-tokens <N>] [--temp <FLOAT>] [--sim] [--tainted] [--json-out <FILE>]\n  \
            daehanctl chat [--model-dir <DIR> | --ipc-ring <PATH>] --prompt \"<TEXT>\" [--image <PATH>] [--use-sensory-ring] [--max-tokens <N>] [--sim] [--tainted]\n  \
@@ -2992,6 +2994,60 @@ fn cmd_serve_openai(args: &[String]) -> Result<(), String> {
                 cfg.queue_timeout_secs = v
                     .parse::<u64>()
                     .map_err(|e| format!("invalid --queue-timeout '{v}': {e}"))?;
+            }
+            "--profile" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--profile requires 'desktop' or 'saebyeok'")?;
+                cfg.profile = daehanctl::apps::saebyeok::GatewayProfile::parse_str(v)?;
+            }
+            "--token-store" => {
+                i += 1;
+                cfg.token_store_path = Some(PathBuf::from(
+                    args.get(i).ok_or("--token-store requires a file path")?,
+                ));
+            }
+            "--models-pin" => {
+                i += 1;
+                cfg.models_pin_path = Some(PathBuf::from(
+                    args.get(i).ok_or("--models-pin requires a models.toml file path")?,
+                ));
+            }
+            "--ros2-state-file" => {
+                i += 1;
+                cfg.ros2_state_file = Some(PathBuf::from(
+                    args.get(i).ok_or("--ros2-state-file requires a file path")?,
+                ));
+            }
+            "--allow-host" => {
+                i += 1;
+                let h = args
+                    .get(i)
+                    .ok_or("--allow-host requires a hostname or host:port")?
+                    .trim()
+                    .to_owned();
+                if h.is_empty() {
+                    return Err("--allow-host must not be empty".to_owned());
+                }
+                cfg.allowed_hosts.push(h);
+            }
+            "--health-hmac-key-file" => {
+                i += 1;
+                cfg.health_hmac_key_file = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or("--health-hmac-key-file requires a file path")?,
+                ));
+            }
+            "--rate-limit-rpm" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--rate-limit-rpm requires a positive integer")?;
+                cfg.rate_limit_per_min = Some(
+                    v.parse::<usize>()
+                        .map_err(|e| format!("invalid --rate-limit-rpm '{v}': {e}"))?,
+                );
             }
             other => return Err(format!("unknown serve-openai option '{other}'")),
         }

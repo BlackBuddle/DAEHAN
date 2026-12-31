@@ -10,9 +10,14 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use daehan_core::{json_escape_str, parse_json, JsonValue};
+
+use crate::apps::saebyeok::{
+    resolve_acp_bearer_token, scrub_token_secrets, GatewayProfile,
+};
 
 pub const DEFAULT_BRIDGE_URL: &str = "http://127.0.0.1:8080";
 const MAX_MCP_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -31,6 +36,8 @@ pub struct LocalBridgeClient {
     base_url: String,
     host_header: String,
     addr: SocketAddr,
+    bearer_token: Option<String>,
+    profile: GatewayProfile,
 }
 
 impl LocalBridgeClient {
@@ -108,7 +115,21 @@ impl LocalBridgeClient {
             base_url,
             host_header,
             addr: SocketAddr::new(ip, port),
+            bearer_token: None,
+            profile: GatewayProfile::Desktop,
         })
+    }
+
+    #[must_use]
+    pub fn with_bearer_token(mut self, token: Option<String>) -> Self {
+        self.bearer_token = token;
+        self
+    }
+
+    #[must_use]
+    pub fn with_profile(mut self, profile: GatewayProfile) -> Self {
+        self.profile = profile;
+        self
     }
 
     #[must_use]
@@ -132,9 +153,15 @@ impl LocalBridgeClient {
         let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
         let body_str = body.unwrap_or("");
+        let auth_hdr = self
+            .bearer_token
+            .as_deref()
+            .map(|t| format!("Authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
         let req = format!(
             "{method} {path} HTTP/1.1\r\n\
              Host: {}\r\n\
+             {auth_hdr}\
              Content-Type: application/json\r\n\
              Content-Length: {}\r\n\
              Connection: close\r\n\r\n\
@@ -382,15 +409,24 @@ fn jsonrpc_err(id_json: &str, code: i32, message: &str) -> String {
 }
 
 fn mcp_tool_result(text: &str, is_error: bool) -> String {
+    let scrubbed = scrub_token_secrets(text);
     format!(
         "{{\"content\":[{{\"type\":\"text\",\"text\":{}}}],\"isError\":{is_error}}}",
-        json_escape_str(text)
+        json_escape_str(&scrubbed)
     )
 }
 
-fn tools_list_result_json() -> String {
+fn tools_list_result_json(include_saebyeok_ros2_tool: bool) -> String {
     let base = r#"{"tools":[{"name":"daehan_status","description":"Query DAEHAN local gateway health, loaded models, and Solace safety FSM status.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},{"name":"daehan_infer","description":"Run non-streaming inference against the local DAEHAN OpenAI-compatible bridge.","inputSchema":{"type":"object","properties":{"prompt":{"type":"string","description":"User prompt text"},"system":{"type":"string","description":"Optional system instruction"},"max_tokens":{"type":"integer","minimum":1,"maximum":16384,"default":256},"temperature":{"type":"number","minimum":0.0,"maximum":2.0,"default":0.0},"model":{"type":"string","description":"Optional model override"}},"required":["prompt"],"additionalProperties":false}},{"name":"daehan_solace_plan","description":"Generate a Solace desktop guidance or approval-gated action plan (fail-closed; defaults to GuideOnly).","inputSchema":{"type":"object","properties":{"goal":{"type":"string","description":"User goal description"},"mode":{"type":"string","enum":["GuideOnly","CoPilot","Autonomous"],"default":"GuideOnly"},"session_id":{"type":"string","default":"mcp-solace"},"motion_profile":{"type":"string","enum":["natural","fast","instant"],"default":"natural"},"monitors":{"type":"array","items":{"type":"object"}},"elements":{"type":"array","items":{"type":"object"}}},"required":["goal"],"additionalProperties":false}},{"name":"daehan_solace_cancel","description":"Preempt active Solace planning/actuation in <10 ms and emit ReleaseAll.","inputSchema":{"type":"object","properties":{"reason":{"type":"string","default":"mcp_cancel"}},"additionalProperties":false}},{"name":"daehan_solace_rollback","description":"Reset Solace FSM to Idle and dispatch ReleaseAll rollback hook.","inputSchema":{"type":"object","properties":{"session_id":{"type":"string","default":"mcp-solace"}},"additionalProperties":false}},{"name":"daehan_models_manage","description":"List, unload, or hot-swap models on the local DAEHAN bridge.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["list","unload","swap"]},"model_dir":{"type":"string","description":"Target model directory (required when action is swap)"}},"required":["action"],"additionalProperties":false}}"#;
-    format!("{base}{}]}}", crate::mcp_solace_tools::SOLACE_MCP_TOOLS_JSON_SUFFIX)
+    let ros2_suffix = if include_saebyeok_ros2_tool {
+        r#",{"name":"daehan_ros2_state","description":"Read latest local ROS 2 telemetry snapshot (/v1/ros2/state, O_NOFOLLOW bounded reader; alias: saebyeok_ros2_state).","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}"#
+    } else {
+        ""
+    };
+    format!(
+        "{base}{ros2_suffix}{}]}}",
+        crate::mcp_solace_tools::SOLACE_MCP_TOOLS_JSON_SUFFIX
+    )
 }
 
 fn raw_or_string_json(body: &str) -> String {
@@ -425,6 +461,12 @@ fn exec_tool_call(
                 json_escape_str(bridge.base_url())
             );
             Ok((combined, false))
+        }
+        "daehan_ros2_state" | "saebyeok_ros2_state" => {
+            match bridge.request_json("GET", "/v1/ros2/state", None, Duration::from_secs(5)) {
+                Ok((code, body)) => Ok((body, code >= 400)),
+                Err(e) => Ok((e, true)),
+            }
         }
         "daehan_infer" => {
             let prompt = args
@@ -661,7 +703,13 @@ fn dispatch_jsonrpc_request(raw: &str, bridge: &LocalBridgeClient) -> Option<Str
             ),
         ),
         "ping" => jsonrpc_ok(id_json, "{}"),
-        "tools/list" => jsonrpc_ok(id_json, &tools_list_result_json()),
+        "tools/list" => {
+            let include_ros2 = bridge.profile.is_saebyeok()
+                || bridge.bearer_token.is_some()
+                || std::env::var_os("DAEHAN_ROS2_STATE_FILE").is_some_and(|v| !v.is_empty())
+                || std::env::var_os("SAEBYEOK_ROS2_STATE_FILE").is_some_and(|v| !v.is_empty());
+            jsonrpc_ok(id_json, &tools_list_result_json(include_ros2))
+        }
         "tools/call" => {
             let tool_name = match params.and_then(|p| p.get("name")).and_then(JsonValue::as_str) {
                 Some(n) => n,
@@ -691,23 +739,45 @@ pub fn run_mcp_stdio_loop<R: BufRead, W: Write>(
     Ok(())
 }
 
-/// Entrypoint for `daehanctl mcp-serve [--bridge-url http://127.0.0.1:8080]`.
+/// Entrypoint for `daehanctl mcp-serve [--bridge-url http://127.0.0.1:8080] [--profile desktop|saebyeok] [--token-file <0600 PATH>]`.
 pub fn cmd_mcp_serve(args: &[String]) -> Result<(), String> {
     let mut bridge_url = DEFAULT_BRIDGE_URL.to_owned();
+    let mut profile = GatewayProfile::Desktop;
+    let mut token_file: Option<PathBuf> = None;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
-            "--bridge-url" => {
+            "--bridge-url" | "--endpoint" => {
                 i += 1;
                 bridge_url = args
                     .get(i)
                     .ok_or("--bridge-url requires an http://127.0.0.1:<port> URL")?
                     .clone();
             }
+            "--profile" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--profile requires 'desktop' or 'saebyeok'")?;
+                profile = GatewayProfile::parse_str(v)?;
+            }
+            "--token-file" => {
+                i += 1;
+                token_file = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or("--token-file requires a 0600 token file path")?,
+                ));
+            }
+            "--token" | "--api-key" => {
+                return Err(
+                    "plaintext token flag on CLI argv is forbidden; use --token-file <0600 PATH>"
+                        .to_owned(),
+                );
+            }
             "--help" | "-h" => {
                 println!(
-                    "Usage: daehanctl mcp-serve [--bridge-url {DEFAULT_BRIDGE_URL}]\n\
-                     Pure-Rust MCP JSON-RPC 2.0 stdio server exposing 6 local DAEHAN tools."
+                    "Usage: daehanctl mcp-serve [--bridge-url {DEFAULT_BRIDGE_URL}] [--profile desktop|saebyeok] [--token-file <0600 PATH>]\n\
+                     Pure-Rust MCP JSON-RPC 2.0 stdio server exposing local DAEHAN & ROS 2 tools."
                 );
                 return Ok(());
             }
@@ -716,7 +786,16 @@ pub fn cmd_mcp_serve(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let bridge = LocalBridgeClient::from_url(&bridge_url)?;
+    let token = if let Some(ref tf) = token_file {
+        resolve_acp_bearer_token(Some(tf.as_path()))?
+    } else if profile.is_saebyeok() {
+        resolve_acp_bearer_token(None)?
+    } else {
+        None
+    };
+    let bridge = LocalBridgeClient::from_url(&bridge_url)?
+        .with_profile(profile)
+        .with_bearer_token(token);
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = BufReader::new(stdin.lock());
