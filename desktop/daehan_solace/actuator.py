@@ -538,6 +538,8 @@ class SolaceActuator:
                         return ActuationReport("BLOCKED_INVALID", executed, error=f"잘못된 KeyTap 키코드: {exc}", effective_profile=eff_profile)
                     if not is_valid_keycode(kc):
                         return ActuationReport("BLOCKED_INVALID", executed, error=f"차단된 키코드: {kc}", effective_profile=eff_profile)
+                    if hasattr(backend, "restore_external_window_focus"):
+                        backend.restore_external_window_focus()
                     if self.overlay is not None:
                         self.overlay.send_cursor_event("key", coord=backend.query_pointer(), label=f"key:{kc}")
                     pressed = False
@@ -558,6 +560,8 @@ class SolaceActuator:
                         return ActuationReport("BLOCKED_INVALID", executed, error=f"잘못된 KeyHold 매개변수: {exc}", effective_profile=eff_profile)
                     if not is_valid_keycode(kc) or dur_ms <= 0 or dur_ms > SOLACE_MAX_KEY_HOLD_MS:
                         return ActuationReport("BLOCKED_INVALID", executed, error=f"허용 범위 초과 KeyHold (<= {SOLACE_MAX_KEY_HOLD_MS} ms)", effective_profile=eff_profile)
+                    if hasattr(backend, "restore_external_window_focus"):
+                        backend.restore_external_window_focus()
                     pressed = False
                     try:
                         if not backend.key_event(kc, True):
@@ -586,6 +590,8 @@ class SolaceActuator:
                         return ActuationReport("BLOCKED_INVALID", executed, error=f"잘못된 조합키 매개변수: {exc}", effective_profile=eff_profile)
                     if not mods or len(mods) > SOLACE_MAX_KEY_MODIFIERS or any(m not in ALLOWED_MODIFIER_KEYCODES for m in mods) or not is_valid_keycode(kc):
                         return ActuationReport("BLOCKED_INVALID", executed, error="허용되지 않은 조합키", effective_profile=eff_profile)
+                    if hasattr(backend, "restore_external_window_focus"):
+                        backend.restore_external_window_focus()
                     pressed_mods: list[int] = []
                     kc_pressed = False
                     try:
@@ -609,12 +615,14 @@ class SolaceActuator:
                     text, pw = str(p.get("text_utf8", "")), bool(p.get("password_field", False))
                     if len(text) > SOLACE_MAX_TYPE_TEXT_CHARS:
                         return ActuationReport("BLOCKED_INVALID", executed, error="TypeText 최대 길이(512) 초과", effective_profile=eff_profile)
+                    if hasattr(backend, "restore_external_window_focus"):
+                        backend.restore_external_window_focus()
                     if self.overlay is not None:
                         self.overlay.send_cursor_event("typing", coord=backend.query_pointer(), password=pw)
-                    if any(ord(ch) > 0x7E for ch in text) and not pw and hasattr(backend, "type_text"):
+                    if hasattr(backend, "type_text"):
                         if self._check_preemption_mid_action():
                             return ActuationReport("PREEMPTED", executed, self._abort_reason, effective_profile=eff_profile, release_all_invoked=True)
-                        if not backend.type_text(text, password_field=False):
+                        if not backend.type_text(text, password_field=pw):
                             return ActuationReport("FAILED", executed, error="문자 입력 실패", effective_profile=eff_profile)
                     else:
                         for ch in text:

@@ -241,6 +241,8 @@ def prepare_vlm_screen_attachment(
     max_height: int = 720,
     capture_fn: Callable[[], tuple[bytes, int, int, int] | None] | None = None,
     allow_blackout_instead_of_suppress: bool = False,
+    target_monitor_idx: int | None = None,
+    preserve_static_uri: bool = False,
 ) -> tuple[str | None, int | None, str]:
     """Fail-closed screen attachment gate for `PlanRequest.screen_image` (`27L ViT`)."""
     if not enabled:
@@ -256,11 +258,27 @@ def prepare_vlm_screen_attachment(
         return (None, None, "capture_unavailable")
     raw_pixels, width, height, channels = captured
 
-    if detector is not None and not detector.has_changed(raw_pixels, width, height, channels):
-        return (None, None, "unchanged_static_frame")
+    target_idx = (
+        target_monitor_idx
+        if (target_monitor_idx is not None and 0 <= target_monitor_idx < len(monitors))
+        else next((idx for idx, m in enumerate(monitors) if m.is_primary), 0)
+    )
 
-    primary_idx = next((idx for idx, m in enumerate(monitors) if m.is_primary), 0)
-    mon = monitors[primary_idx]
+    if detector is not None and not detector.has_changed(raw_pixels, width, height, channels):
+        cached_uri = getattr(detector, "last_vlm_uri", None)
+        if (sensory_dir is not None or preserve_static_uri) and cached_uri:
+            same_mon = getattr(detector, "last_vlm_monitor_idx", None) == target_idx
+            same_pw = getattr(detector, "last_pw_rects", None) == pw_rects
+            ring_ok = (cached_uri != "sensory://screen") or (
+                sensory_dir is not None and (sensory_dir / SENSORY_MULTI_RING_FILENAME).is_file()
+            )
+            if same_mon and same_pw and ring_ok:
+                status = "sensory://screen_cached" if cached_uri == "sensory://screen" else "attached_bmp_cached"
+                return (cached_uri, target_idx, status)
+        else:
+            return (None, None, "unchanged_static_frame")
+
+    mon = monitors[target_idx]
     rgb24 = _raw_frame_to_rgb24(raw_pixels, width, height, channels, is_bgrx=(not sim))
     rgb24, width, height, ox, oy = _crop_rgb24_to_monitor(rgb24, width, height, mon)
     if pw_rects:
@@ -272,7 +290,15 @@ def prepare_vlm_screen_attachment(
             origin_x=ox, origin_y=oy, max_width=max_width, max_height=max_height,
         )
         if ok:
-            return ("sensory://screen", primary_idx, "sensory://screen")
+            if detector is not None:
+                detector.last_vlm_uri = "sensory://screen"
+                detector.last_vlm_monitor_idx = target_idx
+                detector.last_pw_rects = list(pw_rects)
+            return ("sensory://screen", target_idx, "sensory://screen")
 
     data_uri = encode_rgb24_to_bmp_data_uri(width, height, rgb24, max_width=max_width, max_height=max_height)
-    return (data_uri, primary_idx, "attached_bmp_data_uri")
+    if detector is not None:
+        detector.last_vlm_uri = data_uri
+        detector.last_vlm_monitor_idx = target_idx
+        detector.last_pw_rects = list(pw_rects)
+    return (data_uri, target_idx, "attached_bmp_data_uri")

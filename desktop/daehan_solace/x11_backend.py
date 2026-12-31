@@ -17,6 +17,9 @@ from .models import ALLOWED_MODIFIER_KEYCODES, is_valid_keycode
 X11_EVDEV_KEYCODE_OFFSET: int = 8
 X11_ESC_KEYCODE: int = 9  # Linux KEY_ESC (1) + 8
 _SHIFTED_ASCII_SYMBOLS: frozenset[str] = frozenset('~!@#$%^&*()_+{}|:"<>?')
+_X_ERROR_HANDLER_TYPE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+_NOOP_X_ERROR_HANDLER = _X_ERROR_HANDLER_TYPE(lambda _dpy, _err: 0)
+_X_ERR_LOCK = threading.Lock()
 
 
 def probe_x11_libraries() -> dict[str, Any]:
@@ -66,6 +69,16 @@ class X11Backend:
             ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_uint),
         ]
         x11.XQueryPointer.restype = ctypes.c_int
+        x11.XInternAtom.argtypes, x11.XInternAtom.restype = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int], ctypes.c_ulong
+        x11.XGetWindowProperty.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_long, ctypes.c_long, ctypes.c_int, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_void_p)]
+        x11.XGetWindowProperty.restype = ctypes.c_int
+        x11.XGetInputFocus.argtypes, x11.XGetInputFocus.restype = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int)], ctypes.c_int
+        x11.XSetInputFocus.argtypes, x11.XSetInputFocus.restype = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong], ctypes.c_int
+        x11.XGetGeometry.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint)]
+        x11.XGetGeometry.restype = ctypes.c_int
+        x11.XTranslateCoordinates.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_ulong)]
+        x11.XTranslateCoordinates.restype = ctypes.c_int
+        x11.XSetErrorHandler.argtypes, x11.XSetErrorHandler.restype = [ctypes.c_void_p], ctypes.c_void_p
         xtst.XTestFakeMotionEvent.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_ulong]
         xtst.XTestFakeButtonEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
         xtst.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
@@ -76,6 +89,110 @@ class X11Backend:
         self._lock = threading.Lock()
         self._pressed_keys: set[int] = set()
         self._pressed_buttons: set[int] = set()
+        self._own_pid: int = os.getpid()
+        self._own_xids: set[int] = set()
+        self._last_external_window: int = 0
+        self._last_external_bounds: tuple[int, int, int, int] | None = None
+        self._atom_active_window: int = int(x11.XInternAtom(self._dpy, b"_NET_ACTIVE_WINDOW", 0))
+        self._atom_wm_pid: int = int(x11.XInternAtom(self._dpy, b"_NET_WM_PID", 0))
+
+    @contextmanager
+    def _ignore_x11_errors(self) -> Iterator[None]:
+        if not hasattr(self._x11, "XSetErrorHandler"):
+            yield
+            return
+        with _X_ERR_LOCK:
+            prev = self._x11.XSetErrorHandler(_NOOP_X_ERROR_HANDLER)
+            try:
+                yield
+            finally:
+                if self._dpy and hasattr(self._x11, "XSync"):
+                    self._x11.XSync(self._dpy, 0)
+                self._x11.XSetErrorHandler(prev)
+
+    def register_own_window_xid(self, xid: int) -> None:
+        if int(xid) > 0:
+            with self._lock:
+                self._own_xids.add(int(xid))
+
+    def _get_window_ulong_prop_locked(self, win: int, atom: int) -> int:
+        if not atom or win <= 0:
+            return 0
+        actual_type, actual_fmt = ctypes.c_ulong(), ctypes.c_int()
+        nitems, bytes_after, prop = ctypes.c_ulong(), ctypes.c_ulong(), ctypes.c_void_p()
+        rc = self._x11.XGetWindowProperty(
+            self._dpy, int(win), int(atom), 0, 1, 0, 0,
+            ctypes.byref(actual_type), ctypes.byref(actual_fmt),
+            ctypes.byref(nitems), ctypes.byref(bytes_after), ctypes.byref(prop),
+        )
+        val = 0
+        if rc == 0 and prop.value and actual_fmt.value == 32 and nitems.value >= 1:
+            val = int(ctypes.c_ulong.from_address(prop.value).value)
+        if prop.value:
+            self._x11.XFree(prop)
+        return val
+
+    def _query_active_window_locked(self) -> int:
+        win = self._get_window_ulong_prop_locked(self._root, getattr(self, "_atom_active_window", 0))
+        if win > 1:
+            return win
+        focus_win, revert = ctypes.c_ulong(), ctypes.c_int()
+        if self._x11.XGetInputFocus(self._dpy, ctypes.byref(focus_win), ctypes.byref(revert)):
+            return int(focus_win.value)
+        return 0
+
+    def _is_own_window_locked(self, win_id: int) -> bool:
+        if win_id in getattr(self, "_own_xids", set()):
+            return True
+        pid = self._get_window_ulong_prop_locked(win_id, getattr(self, "_atom_wm_pid", 0))
+        return pid > 0 and pid == getattr(self, "_own_pid", os.getpid())
+
+    def _query_window_root_bounds_locked(self, win_id: int) -> tuple[int, int, int, int] | None:
+        r_ret, child = ctypes.c_ulong(), ctypes.c_ulong()
+        gx, gy, rx, ry = ctypes.c_int(), ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
+        gw, gh, gb, gd = ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint()
+        if not self._x11.XGetGeometry(
+            self._dpy, int(win_id), ctypes.byref(r_ret), ctypes.byref(gx), ctypes.byref(gy),
+            ctypes.byref(gw), ctypes.byref(gh), ctypes.byref(gb), ctypes.byref(gd),
+        ):
+            return None
+        if gw.value <= 0 or gh.value <= 0:
+            return None
+        if not self._x11.XTranslateCoordinates(
+            self._dpy, int(win_id), self._root, 0, 0, ctypes.byref(rx), ctypes.byref(ry), ctypes.byref(child),
+        ):
+            return None
+        return (int(rx.value), int(ry.value), int(gw.value), int(gh.value))
+
+    def poll_external_active_window(self) -> tuple[int, tuple[int, int, int, int] | None]:
+        with self._lock:
+            if not self._dpy:
+                return (self._last_external_window, self._last_external_bounds)
+            with self._ignore_x11_errors():
+                win_id = self._query_active_window_locked()
+                if win_id > 1 and not self._is_own_window_locked(win_id):
+                    self._last_external_window = win_id
+                    bounds = self._query_window_root_bounds_locked(win_id)
+                    if bounds is not None:
+                        self._last_external_bounds = bounds
+            return (self._last_external_window, self._last_external_bounds)
+
+    def restore_external_window_focus(self) -> bool:
+        target_win, _bounds = self.poll_external_active_window()
+        if target_win <= 1:
+            return False
+        restored = False
+        with self._lock:
+            if self._dpy and target_win > 1:
+                with self._ignore_x11_errors():
+                    cur_win = self._query_active_window_locked()
+                    if cur_win > 1 and self._is_own_window_locked(cur_win):
+                        self._x11.XSetInputFocus(self._dpy, int(target_win), 2, 0)
+                        self._x11.XSync(self._dpy, 0)
+                        restored = True
+        if restored:
+            time.sleep(0.03)
+        return restored
 
     def query_pointer(self) -> tuple[int, int] | None:
         with self._lock:

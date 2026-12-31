@@ -18,7 +18,8 @@ from typing import Any, Callable
 from . import APP_ID, APP_SUBTITLE, APP_TITLE, DEFAULT_BRIDGE_URL, DEFAULT_HMAC_KEY_PATH
 from .client import inspect_hmac_key_status
 from .controller import SolaceAppController
-from .gtk_theme import NAJEON_GTK4_CSS, query_gtk4_window_bounds
+from .floating_bar import DaehanFloatingBar
+from .gtk_theme import NAJEON_GTK4_CSS, get_gtk4_window_xid, query_gtk4_window_bounds
 from .models import MotionProfile, SafetyState, SolaceMode, UiState
 from .motion_core import DEFAULT_YIELD_COOLDOWN_MS
 from .widgets import build_telemetry_deck_widget
@@ -74,6 +75,9 @@ class DaehanSolaceWindow:
         telemetry_lbl.add_css_class("numeric")
         telemetry_lbl.set_ellipsize(Pango.EllipsizeMode.END)
         telemetry_lbl.set_max_width_chars(30)
+        btn_collapse_bar = Gtk.Button(label="하단 바 ▾")
+        btn_collapse_bar.add_css_class("solace-secondary")
+        hb.pack_end(btn_collapse_bar)
         hb.pack_end(telemetry_lbl)
         win.set_titlebar(hb)
 
@@ -208,7 +212,11 @@ class DaehanSolaceWindow:
         think_summary_lbl.set_wrap(True)
         think_summary_lbl.set_visible(False)
 
-        for w in (status_head, progress, think_summary_lbl, status_scroll, approval_box):
+        btn_start_daemon = Gtk.Button(label="데몬 바로 시작")
+        btn_start_daemon.add_css_class("solace-daemon-cta")
+        btn_start_daemon.set_visible(bool(controller.is_daemon_offline()))
+
+        for w in (status_head, progress, think_summary_lbl, status_scroll, btn_start_daemon, approval_box):
             status_card.append(w)
         root_box.append(status_card)
 
@@ -263,20 +271,26 @@ class DaehanSolaceWindow:
         busy_lock = threading.Lock()
         busy_flag, refresh_inflight, closed_flag = [False], [False], [False]
         timeout_id: list[int | None] = [None]
+        cursor_timeout_id: list[int | None] = [None]
         verified_approve_ts = [0.0]
 
-        def _park_win() -> None:
-            GLib.idle_add(lambda: (win.set_visible(False), False)[1])
+        def _register_win_xid(target_win: Any) -> None:
+            xid = get_gtk4_window_xid(target_win)
+            backend = getattr(controller.actuator, "backend", None)
+            if xid is not None and backend is not None and hasattr(backend, "register_own_window_xid"):
+                try:
+                    backend.register_own_window_xid(xid)
+                except Exception as exc:
+                    _LOG.debug("Window XID registration skipped: %s", exc)
 
-        def _restore_win() -> None:
-            GLib.idle_add(lambda: (win.set_visible(True), False)[1])
-
-        controller.set_window_park_hooks(_park_win, _restore_win)
+        win.connect("map", lambda _w: _register_win_xid(win))
 
         def _set_sensitive(sensitive: bool) -> None:
-            for w in (btn_run, cmd_entry, btn_approve, btn_reject, btn_rollback, btn_marks):
+            for w in (btn_run, cmd_entry, btn_approve, btn_reject, btn_rollback, btn_marks, btn_start_daemon):
                 w.set_sensitive(sensitive)
             btn_estop.set_sensitive(True)
+            if hasattr(self, "floating_bar"):
+                self.floating_bar.set_sensitive(sensitive)
 
         def _sync_ui() -> None:
             if closed_flag[0]:
@@ -308,6 +322,7 @@ class DaehanSolaceWindow:
             hybrid_lbl.set_text(controller.diagnostics_summary())
             status_head.set_text(controller.status_headline_ko)
             status_detail.set_text(controller.status_detail_ko)
+            btn_start_daemon.set_visible(bool(controller.is_daemon_offline()))
             think_txt = controller.last_reasoning_summary.strip()
             think_summary_lbl.set_visible(bool(think_txt))
             if think_txt:
@@ -346,6 +361,8 @@ class DaehanSolaceWindow:
                 row.set_xalign(0.0)
                 row.set_ellipsize(Pango.EllipsizeMode.END)
                 log_list.append(row)
+            if hasattr(self, "floating_bar"):
+                self.floating_bar.sync_ui(studio_visible=bool(win.get_visible()))
 
         def _schedule_sync(restore: bool = False) -> None:
             def _on_idle() -> bool:
@@ -404,10 +421,31 @@ class DaehanSolaceWindow:
                 name="solace-estop-cancel", daemon=True,
             ).start()
 
-        def _on_voice_clicked(_b: Any) -> None:
+        def _on_voice_clicked(_b: Any = None) -> None:
             controller.toggle_voice_duplex()
             _sync_ui()
 
+        def _on_start_daemon(_b: Any = None) -> None:
+            _run_worker(
+                controller.start_daemon_service,
+                loading_headline="추론 데몬(daehand) 기동 및 VRAM 점검 중...",
+            )
+
+        def _on_collapse_to_bar(_b: Any = None) -> None:
+            win.set_visible(False)
+            self.floating_bar.present()
+            self.floating_bar.reposition_to_active_monitor(force=True)
+            _sync_ui()
+
+        def _on_toggle_studio() -> None:
+            show_studio = not bool(win.get_visible())
+            win.set_visible(show_studio)
+            if show_studio:
+                win.present()
+            _sync_ui()
+
+        btn_collapse_bar.connect("clicked", _on_collapse_to_bar)
+        btn_start_daemon.connect("clicked", _on_start_daemon)
         btn_estop.connect("clicked", _on_estop)
         btn_rollback.connect("clicked", lambda _b: _run_worker(controller.trigger_rollback, loading_headline="되돌리기 실행 중..."))
         btn_marks.connect("clicked", lambda _b: _run_worker(lambda: controller.toggle_marks(solace_window_bounds=query_gtk4_window_bounds(win))))
@@ -415,15 +453,45 @@ class DaehanSolaceWindow:
         btn_vlm.connect("clicked", lambda _b: (controller.set_vlm_grounding(not controller.vlm_grounding_enabled), _sync_ui()))
         btn_handoff_resume.connect("clicked", lambda _b: (controller.resume_from_password_handoff(), _sync_ui()))
 
-        def _on_submit_goal(_w: Any) -> None:
-            goal_text = cmd_entry.get_text()
+        def _submit_text_goal(goal_text: str) -> None:
             if not goal_text.strip():
                 return
-            bounds = query_gtk4_window_bounds(win)
-            _run_worker(lambda: controller.submit_goal(goal_text, solace_window_bounds=bounds), loading_headline="화면 요소 분석 및 계획 수립 중...")
+            bounds = query_gtk4_window_bounds(win) if win.get_visible() else query_gtk4_window_bounds(self.floating_bar.win)
+            _run_worker(
+                lambda: controller.submit_goal(goal_text, solace_window_bounds=bounds, source="text"),
+                loading_headline="화면 요소 분석 및 계획 수립 중...",
+            )
+
+        def _on_submit_goal(_w: Any) -> None:
+            _submit_text_goal(cmd_entry.get_text())
 
         btn_run.connect("clicked", _on_submit_goal)
         cmd_entry.connect("activate", _on_submit_goal)
+
+        self.floating_bar = DaehanFloatingBar(
+            app,
+            controller,
+            Gtk,
+            Gdk,
+            GLib,
+            Pango,
+            on_submit_goal=_submit_text_goal,
+            on_toggle_voice=_on_voice_clicked,
+            on_estop=lambda: _on_estop(None),
+            on_start_daemon=_on_start_daemon,
+            on_toggle_studio=_on_toggle_studio,
+        )
+
+        def _set_both_opacity(alpha: float) -> bool:
+            if not closed_flag[0]:
+                win.set_opacity(alpha)
+                self.floating_bar.set_opacity(alpha)
+            return False
+
+        controller.bind_window_park_hooks(
+            lambda: GLib.idle_add(_set_both_opacity, 0.0),
+            lambda: GLib.idle_add(_set_both_opacity, 1.0),
+        )
 
         approve_gesture = Gtk.GestureClick.new()
         approve_gesture.set_button(1)
@@ -506,20 +574,38 @@ class DaehanSolaceWindow:
 
         try:
             controller.overlay.start()
+            controller.overlay.set_hud(controller.mode.hud_tag(), visible=True)
+            controller.sync_cursor_overlay(force=True)
         except Exception as exc:
             controller.append_log(f"오버레이 비활성 상태로 계속합니다: {str(exc)[:80]}")
+
+        def _tick_cursor_and_bar() -> bool:
+            if closed_flag[0]:
+                return False
+            controller.sync_cursor_overlay()
+            self.floating_bar.reposition_to_active_monitor()
+            pt = controller.partial_transcript.strip()
+            partial_lbl.set_visible(bool(pt))
+            if pt:
+                partial_lbl.set_text(f"🎙 {pt}")
+            self.floating_bar.sync_ui(studio_visible=bool(win.get_visible()))
+            return True
+
         _sync_ui()
         _trigger_bg_refresh()
         timeout_id[0] = GLib.timeout_add(1500, _trigger_bg_refresh)
+        cursor_timeout_id[0] = GLib.timeout_add(150, _tick_cursor_and_bar)
 
         def _on_close(_w: Any) -> bool:
             closed_flag[0] = True
-            if timeout_id[0] is not None:
-                try:
-                    GLib.source_remove(timeout_id[0])
-                except Exception as exc:
-                    _LOG.debug("Timer removal skipped during close: %s", exc)
-                timeout_id[0] = None
+            for tid_box in (timeout_id, cursor_timeout_id):
+                if tid_box[0] is not None:
+                    try:
+                        GLib.source_remove(tid_box[0])
+                    except Exception as exc:
+                        _LOG.debug("Timer removal skipped during close: %s", exc)
+                    tid_box[0] = None
+            self.floating_bar.close()
             controller.close()
             return False
 
@@ -538,6 +624,8 @@ def run_gtk4_app(
     import gi  # type: ignore[import-not-found]
 
     gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("Pango", "1.0")
     from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # type: ignore[import-not-found]
 
     controller = SolaceAppController(bridge_url=bridge_url, hmac_key_file=hmac_key_file, sim=sim)
@@ -549,6 +637,7 @@ def run_gtk4_app(
     def _on_activate(gtk_app: Any) -> None:
         if active_win[0] is not None:
             active_win[0].win.present()
+            active_win[0].floating_bar.present()
             return
         provider = Gtk.CssProvider()
         provider.load_from_data(NAJEON_GTK4_CSS.encode("utf-8"))
@@ -556,9 +645,8 @@ def run_gtk4_app(
         if display is not None:
             Gtk.StyleContext.add_provider_for_display(display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         active_win[0] = DaehanSolaceWindow(gtk_app, controller, Gtk, Gdk, GLib, Pango)
-        _w = active_win[0].win
-        controller.bind_window_park_hooks(lambda: _w.set_opacity(0.0), lambda: _w.set_opacity(1.0))
-        _w.present()
+        active_win[0].win.present()
+        active_win[0].floating_bar.present()
 
     app.connect("activate", _on_activate)
     try:

@@ -14,23 +14,9 @@ import os
 from typing import Any
 
 from .models import (
-    ACCENT_FG,
-    ACCENT_GOLD,
-    ACCENT_JADE,
-    ACCENT_JADE_DEEP,
-    BG_0,
-    BG_1,
-    BG_2,
-    BG_3,
-    BORDER_HAIRLINE,
-    BORDER_INTERACTIVE,
-    FG_1,
-    FG_2,
-    SPECULAR_RIM,
-    STATUS_ERR,
-    STATUS_OK,
-    STATUS_STALE,
-    STATUS_WARN,
+    ACCENT_FG, ACCENT_GOLD, ACCENT_JADE, ACCENT_JADE_DEEP, BG_0, BG_1, BG_2, BG_3,
+    BORDER_HAIRLINE, BORDER_INTERACTIVE, FG_1, FG_2, MonitorRect, SPECULAR_RIM,
+    STATUS_ERR, STATUS_OK, STATUS_STALE, STATUS_WARN,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -247,6 +233,29 @@ progressbar.solace-progress progress {{
 
 .solace-log-row {{ color: {FG_2}; font-size: 11px; padding: 2px 4px; }}
 expander.solace-advanced title {{ background-color: {SURFACE_FROST_3}; color: {FG_1}; border-radius: 6px; padding: 6px 8px; }}
+
+window.solace-floating-bar {{
+    background-color: {BG_0};
+    color: {FG_1};
+    font-family: "Noto Sans CJK KR", "Ubuntu Sans", "Cantarell", sans-serif;
+    border-radius: 12px;
+}}
+
+.solace-floating-shell {{
+    background-color: {SURFACE_FROST_2};
+    border: 1px solid rgba(62, 201, 176, 0.35);
+    border-radius: 12px;
+    padding: 6px 10px;
+}}
+
+button.solace-daemon-cta {{
+    background-color: {STATUS_WARN};
+    color: {ACCENT_FG};
+    border: 1px solid {STATUS_WARN};
+    font-weight: 700;
+    border-radius: 6px;
+    padding: 5px 10px;
+}}
 """
 
 
@@ -267,12 +276,10 @@ def validate_gtk4_css() -> tuple[bool, list[str]]:
     return (len(errors) == 0, errors)
 
 
-def query_gtk4_window_bounds(win: Any) -> tuple[int, int, int, int] | None:
-    """Query the GTK4 window root-space rectangle (x, y, w, h) on X11 for self-click protection."""
+def get_gtk4_window_xid(win: Any) -> int | None:
+    """Return the X11 window ID (XID) of a realized GTK4 window, or None on Wayland/non-POSIX."""
     if os.name != "posix" or win is None:
         return None
-    dpy = None
-    x11 = None
     try:
         native = win.get_native() if hasattr(win, "get_native") else None
         surface = native.get_surface() if native is not None and hasattr(native, "get_surface") else None
@@ -286,15 +293,31 @@ def query_gtk4_window_bounds(win: Any) -> tuple[int, int, int, int] | None:
         if not isinstance(surface, GdkX11.X11Surface):
             return None
         xid = int(surface.get_xid())
-        if xid <= 0:
-            return None
+        return xid if xid > 0 else None
+    except Exception as exc:
+        _LOG.debug("Unable to resolve GTK4 X11 window XID: %s", exc)
+        return None
 
-        x11 = ctypes.CDLL("libX11.so.6")
-        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
-        x11.XOpenDisplay.restype = ctypes.c_void_p
-        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
-        x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
-        x11.XDefaultRootWindow.restype = ctypes.c_ulong
+
+def _open_x11_display() -> tuple[Any, Any] | tuple[None, None]:
+    x11 = ctypes.CDLL("libX11.so.6")
+    x11.XOpenDisplay.argtypes, x11.XOpenDisplay.restype = [ctypes.c_char_p], ctypes.c_void_p
+    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    x11.XDefaultRootWindow.argtypes, x11.XDefaultRootWindow.restype = [ctypes.c_void_p], ctypes.c_ulong
+    dpy = x11.XOpenDisplay(None)
+    return (x11, dpy) if dpy else (None, None)
+
+
+def query_gtk4_window_bounds(win: Any) -> tuple[int, int, int, int] | None:
+    """Query the GTK4 window root-space rectangle (x, y, w, h) on X11 for self-click protection."""
+    xid = get_gtk4_window_xid(win)
+    if xid is None:
+        return None
+    x11 = dpy = None
+    try:
+        x11, dpy = _open_x11_display()
+        if not dpy or x11 is None:
+            return None
         x11.XGetGeometry.argtypes = [
             ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
             ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
@@ -307,10 +330,6 @@ def query_gtk4_window_bounds(win: Any) -> tuple[int, int, int, int] | None:
             ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_ulong),
         ]
         x11.XTranslateCoordinates.restype = ctypes.c_int
-
-        dpy = x11.XOpenDisplay(None)
-        if not dpy:
-            return None
         root = x11.XDefaultRootWindow(dpy)
         r_ret, gx, gy = ctypes.c_ulong(), ctypes.c_int(), ctypes.c_int()
         gw, gh, gb, gd = ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint()
@@ -330,6 +349,60 @@ def query_gtk4_window_bounds(win: Any) -> tuple[int, int, int, int] | None:
     except Exception as exc:
         _LOG.debug("Unable to query GTK4 X11 window bounds: %s", exc)
         return None
+    finally:
+        if dpy and x11 is not None:
+            try:
+                x11.XCloseDisplay(dpy)
+            except Exception as exc:
+                _LOG.debug("Failed closing X11 display handle: %s", exc)
+
+
+class _XClientMessageEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p), ("window", ctypes.c_ulong), ("message_type", ctypes.c_ulong),
+        ("format", ctypes.c_int), ("data", ctypes.c_long * 5),
+    ]
+
+
+class _XEvent(ctypes.Union):
+    _fields_ = [("xclient", _XClientMessageEvent), ("pad", ctypes.c_long * 24)]
+
+
+def position_gtk4_floating_bar_on_x11(
+    win: Any, mon: MonitorRect, bar_width: int = 640, bar_height: int = 52, bottom_margin: int = 28,
+) -> bool:
+    """Move a GTK4 floating bar to bottom-center of `mon` and keep it above on X11."""
+    xid = get_gtk4_window_xid(win)
+    if xid is None:
+        return False
+    x11 = dpy = None
+    try:
+        x11, dpy = _open_x11_display()
+        if not dpy or x11 is None:
+            return False
+        x11.XMoveWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int]
+        x11.XInternAtom.argtypes, x11.XInternAtom.restype = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int], ctypes.c_ulong
+        x11.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.c_void_p]
+        x11.XSendEvent.restype = ctypes.c_int
+        x11.XFlush.argtypes = [ctypes.c_void_p]
+
+        tx = int(mon.x + max(0, (mon.width - bar_width) // 2))
+        ty = int(mon.y + max(0, mon.height - bar_height - bottom_margin))
+        x11.XMoveWindow(dpy, ctypes.c_ulong(xid), tx, ty)
+        wm_state = x11.XInternAtom(dpy, b"_NET_WM_STATE", 0)
+        wm_above = x11.XInternAtom(dpy, b"_NET_WM_STATE_ABOVE", 0)
+        if wm_state and wm_above:
+            ev = _XEvent()
+            ev.xclient.type, ev.xclient.send_event, ev.xclient.display = 33, 1, dpy
+            ev.xclient.window, ev.xclient.message_type, ev.xclient.format = ctypes.c_ulong(xid), wm_state, 32
+            ev.xclient.data[0], ev.xclient.data[1], ev.xclient.data[3] = 1, int(wm_above), 1
+            x11.XSendEvent(dpy, x11.XDefaultRootWindow(dpy), 0, (1 << 20) | (1 << 19), ctypes.byref(ev))
+        x11.XFlush(dpy)
+        return True
+    except Exception as exc:
+        _LOG.debug("Unable to position GTK4 floating bar on X11: %s", exc)
+        return False
     finally:
         if dpy and x11 is not None:
             try:

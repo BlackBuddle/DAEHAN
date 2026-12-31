@@ -18,7 +18,7 @@ import struct
 import subprocess
 import threading
 import time
-from typing import Callable
+from typing import Any, Callable
 
 from .voice_onnx_adapter import (
     PCM_CHANNELS,
@@ -161,12 +161,16 @@ class PipeWireVoicePipeline:
         self._lock = threading.Lock()
         self._active_play_proc: subprocess.Popen[bytes] | None = None
         self._active_record_proc: subprocess.Popen[bytes] | None = None
+        self._live_stream_proc: subprocess.Popen[bytes] | None = None
+        self._live_stream_thread: threading.Thread | None = None
+        self._live_stream_stop = threading.Event()
         self._tts_playing: bool = False
         self._barge_in_count: int = 0
         atexit.register(self.close)
 
     def close(self) -> None:
         atexit.unregister(self.close)
+        self.stop_live_stream()
         self.stop_recording()
         self.barge_in()
         self.webrtc_aec.unload()
@@ -190,11 +194,24 @@ class PipeWireVoicePipeline:
         pw_record = shutil.which("pw-record")
         pw_play = shutil.which("pw-play") or shutil.which("paplay")
         asr = shutil.which("whisper-cli") or shutil.which("whisper")
+        if asr is None:
+            stt_dir = os.environ.get("DAEHAN_STT_MODEL_DIR", "").strip()
+            sv_base = os.path.expanduser("~/.local/share/daehan/voice/sense-voice")
+            if (
+                (stt_dir and os.path.isdir(stt_dir))
+                or os.path.isfile(os.path.join(sv_base, "model.int8.onnx"))
+                or os.path.isfile(os.path.join(sv_base, "model.onnx"))
+            ):
+                asr = "sense-voice-onnx"
         tts: str | None = None
         piper_bin = shutil.which("piper")
-        piper_model = os.environ.get("DAEHAN_PIPER_MODEL", "").strip()
-        if piper_bin and pw_play and piper_model and os.path.isfile(piper_model):
-            tts = piper_bin
+        if "DAEHAN_PIPER_MODEL" in os.environ:
+            piper_model = os.environ.get("DAEHAN_PIPER_MODEL", "").strip()
+        else:
+            default_ko = os.path.expanduser("~/.local/share/daehan/voice/tts/ko/model.onnx")
+            piper_model = default_ko if os.path.isfile(default_ko) else ""
+        if pw_play and piper_model and os.path.isfile(piper_model):
+            tts = piper_bin or "snap-ko-onnx"
         else:
             espeak_bin = shutil.which("espeak-ng")
             tts = espeak_bin if (espeak_bin and pw_play) else shutil.which("spd-say")
@@ -232,6 +249,65 @@ class PipeWireVoicePipeline:
             self._active_record_proc = None
         if proc is not None:
             self._terminate_proc(proc)
+
+    def start_live_stream(self, on_frame: Callable[[bytes], Any], frame_samples: int = 320) -> bool:
+        """Spawn CPU-only `pw-record` and stream 16 kHz mono s16le frames to `on_frame`."""
+        caps = self.probe_capabilities()
+        if not caps.pw_record:
+            return False
+        self.stop_live_stream()
+        frame_bytes = max(64, int(frame_samples)) * PCM_SAMPLE_WIDTH
+        try:
+            proc = subprocess.Popen(
+                [caps.pw_record, "--rate", str(PCM_SAMPLE_RATE), "--channels", str(PCM_CHANNELS), "--format", "s16", "-"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=cpu_only_env(),
+            )
+        except OSError:
+            return False
+        self._live_stream_stop.clear()
+        with self._lock:
+            self._live_stream_proc = proc
+
+        def _reader() -> None:
+            buf = bytearray()
+            try:
+                stdout = proc.stdout
+                if stdout is None:
+                    return
+                while not self._live_stream_stop.is_set():
+                    chunk = stdout.read(frame_bytes - len(buf))
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if len(buf) >= frame_bytes:
+                        frame = bytes(buf[:frame_bytes])
+                        del buf[:frame_bytes]
+                        on_frame(frame)
+            except OSError:
+                pass
+            finally:
+                with self._lock:
+                    if self._live_stream_proc is proc:
+                        self._live_stream_proc = None
+                self._terminate_proc(proc)
+
+        th = threading.Thread(target=_reader, name="solace-pw-live-stream", daemon=True)
+        with self._lock:
+            self._live_stream_thread = th
+        th.start()
+        return True
+
+    def stop_live_stream(self) -> None:
+        self._live_stream_stop.set()
+        with self._lock:
+            proc = self._live_stream_proc
+            self._live_stream_proc = None
+            th = self._live_stream_thread
+            self._live_stream_thread = None
+        if proc is not None:
+            self._terminate_proc(proc)
+        if th is not None and th is not threading.current_thread():
+            th.join(timeout=0.5)
 
     @staticmethod
     def _terminate_proc(proc: subprocess.Popen[bytes]) -> None:

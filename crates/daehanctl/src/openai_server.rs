@@ -618,6 +618,15 @@ impl InferenceBackendPort for IpcRingOpenAiBackend {
                 "resident daehand not active".to_owned(),
             ));
         }
+        #[cfg(target_os = "linux")]
+        {
+            let pid = ring.daemon_pid();
+            if !Path::new(&format!("/proc/{pid}")).exists() {
+                return Err(BackendError::BackendUnavailable(
+                    "DAEMON_UNAVAILABLE: resident daehand process is not running".to_owned(),
+                ));
+            }
+        }
         Ok(())
     }
 }

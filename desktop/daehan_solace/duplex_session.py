@@ -46,7 +46,13 @@ class DuplexControllerPort(Protocol):
     safety_state: SafetyState
     pending_challenge: ApprovalChallenge | None
     def prewarm_current_screen(self) -> Any: ...
-    def submit_goal(self, goal: str, solace_window_bounds: tuple[int, int, int, int] | None = None) -> Any: ...
+    def submit_goal(
+        self,
+        goal: str,
+        solace_window_bounds: tuple[int, int, int, int] | None = None,
+        *,
+        source: str = "text",
+    ) -> Any: ...
     def trigger_estop(self, reason: str = "voice_barge_in") -> None: ...
     def approve_spoken_challenge(self, code: int, transcript: str) -> Any: ...
 
@@ -295,7 +301,7 @@ class DuplexVoiceSession:
             rec = DuplexEventRecord("goal_dispatched", cleaned_text)
             self.events.append(rec)
             emitted.append(rec)
-            self._controller.submit_goal(cleaned_text)
+            self._controller.submit_goal(cleaned_text, source="voice")
         return emitted
 
     def _filter_barge_in_and_echo(self, heard_text: str, emitted: list[DuplexEventRecord]) -> tuple[str, bool]:

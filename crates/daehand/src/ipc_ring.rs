@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use daehan_gate::crc32c;
-use daehan_slab::{SharedMemoryArena, CACHELINE_ALIGN};
+use daehan_slab::{SharedMemoryArena, SharedMemoryError, CACHELINE_ALIGN};
 
 /// Canonical runtime IPC ring path inside `systemd` `RuntimeDirectory=daehan` (`0750`).
 /// World-writable `/dev/shm` (`1777`) is strictly forbidden (`[SRE-M2]`).
@@ -141,6 +141,8 @@ pub enum IpcError {
     IntegrityFailure(String),
     /// Insecure IPC ring path (`/dev/shm`, `/tmp`).
     InsecurePath(String),
+    /// Resident `daehand` daemon is offline or still initializing its IPC ring.
+    DaemonUnavailable(String),
     /// Invalid slot index.
     InvalidSlot(usize),
 }
@@ -155,6 +157,7 @@ impl fmt::Display for IpcError {
             IpcError::EpochMismatch(m) => write!(f, "EPOCH_MISMATCH: {m}"),
             IpcError::IntegrityFailure(m) => write!(f, "INTEGRITY_FAILURE: {m}"),
             IpcError::InsecurePath(m) => write!(f, "INSECURE_PATH: {m}"),
+            IpcError::DaemonUnavailable(m) => write!(f, "DAEMON_UNAVAILABLE: {m}"),
             IpcError::InvalidSlot(i) => write!(f, "INVALID_SLOT: {i}"),
         }
     }
@@ -713,8 +716,41 @@ impl SharedIpcRing {
     pub fn open_client(path: &Path, num_slots: usize) -> Result<Self, IpcError> {
         let count = num_slots.max(1);
         let expected_bytes = shared_ipc_ring_byte_len(count);
-        let arena = SharedMemoryArena::open_existing(path, expected_bytes).map_err(|e| {
-            IpcError::InsecurePath(format!("SharedIpcRing::open_client failed: {e}"))
+        let arena = SharedMemoryArena::open_existing(path, expected_bytes).map_err(|e| match e {
+            SharedMemoryError::InsecurePath(_)
+            | SharedMemoryError::NotRegularFile { .. }
+            | SharedMemoryError::InsecurePermissions { .. } => {
+                IpcError::InsecurePath(format!("SharedIpcRing::open_client failed: {e}"))
+            }
+            SharedMemoryError::IoFailed {
+                path: ref io_path,
+                ref reason,
+            } => {
+                if reason.contains("Too many levels of symbolic links")
+                    || reason.contains("os error 40")
+                    || reason.contains("Permission denied")
+                    || reason.contains("Access is denied")
+                {
+                    IpcError::InsecurePath(format!("SharedIpcRing::open_client failed: {e}"))
+                } else {
+                    IpcError::DaemonUnavailable(format!(
+                        "daehand_offline: IPC ring '{io_path}' is not ready ({reason})"
+                    ))
+                }
+            }
+            SharedMemoryError::SizeMismatch { actual: 0, .. } => IpcError::DaemonUnavailable(
+                format!(
+                    "daehand_starting: IPC ring '{}' is initializing (0 bytes)",
+                    path.display()
+                ),
+            ),
+            SharedMemoryError::SizeMismatch { .. }
+            | SharedMemoryError::InvalidSize { .. }
+            | SharedMemoryError::MapFailed { .. }
+            | SharedMemoryError::UnalignedAccess { .. }
+            | SharedMemoryError::OutOfBounds { .. } => {
+                IpcError::IntegrityFailure(format!("SharedIpcRing::open_client failed: {e}"))
+            }
         })?;
         let mut magic = [0u8; 8];
         arena
@@ -1762,5 +1798,37 @@ mod tests {
 
         drop(daemon);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_client_distinguishes_daemon_unavailable_from_insecure_path() {
+        let missing = std::env::temp_dir().join(format!(
+            "daehan_missing_ipc_ring_{}.ring",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&missing);
+        let err = match SharedIpcRing::open_client(&missing, 4) {
+            Ok(_) => panic!("expected Err(IpcError::DaemonUnavailable) for missing ring"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, IpcError::DaemonUnavailable(_)));
+        let msg = err.to_string();
+        assert!(
+            msg.starts_with("DAEMON_UNAVAILABLE:"),
+            "expected DAEMON_UNAVAILABLE prefix, got: {msg}"
+        );
+        assert!(
+            !msg.contains("INSECURE_PATH"),
+            "missing ring must NOT report INSECURE_PATH, got: {msg}"
+        );
+
+        let forbidden = match SharedIpcRing::open_client(
+            Path::new("/dev/shm/forbidden_daehan_test.ring"),
+            4,
+        ) {
+            Ok(_) => panic!("expected Err(IpcError::InsecurePath) for /dev/shm"),
+            Err(e) => e,
+        };
+        assert!(matches!(forbidden, IpcError::InsecurePath(_)));
     }
 }
