@@ -15,6 +15,7 @@ pub mod hot_format;
 pub mod ipc;
 pub mod logprob_wire;
 pub mod ple_format;
+pub mod provenance;
 pub mod routing;
 pub mod slab_format;
 pub mod sleep_format;
@@ -93,6 +94,10 @@ pub use ipc::{
 };
 pub use logprob_wire::{
     IpcTokenLogprob, IPC_MAX_ALLOWED_TOKEN_IDS, IPC_MAX_TOKEN_BYTES, IPC_MAX_TOP_LOGPROBS,
+};
+pub use provenance::{
+    compute_contract_fingerprint_hex, compute_contract_fingerprint_sha256,
+    verify_contract_provenance, DAEHAN_FORMAT_WATERMARKS, DAEHAN_LINEAGE_ID, DAEHAN_ORIGIN_AUTHOR,
 };
 pub use routing::{CascadeRouteMode, EgressVerdict, ProviderKind, ProviderOrigin, TaintLevel};
 pub use slab_format::{

@@ -13,8 +13,10 @@ use std::thread;
 use std::time::Instant;
 
 use daehan_contract::{
-    compute_sol_pct, crc32c, encode_q16, EndocrineControlAction, GpuPowerState, KvQuantMode,
-    ModelTopologySpec, SuperSlabHeader, MAX_HOT_PTX_KERNEL_REGS,
+    compute_contract_fingerprint_hex, compute_contract_fingerprint_sha256, compute_sol_pct,
+    crc32c, encode_q16, verify_contract_provenance, EndocrineControlAction, GpuPowerState,
+    KvQuantMode, ModelTopologySpec, SuperSlabHeader, DAEHAN_FORMAT_WATERMARKS, DAEHAN_LINEAGE_ID,
+    DAEHAN_ORIGIN_AUTHOR, MAX_HOT_PTX_KERNEL_REGS,
 };
 use daehan_core::{
     vq165_dot_packed_scalar_i32, vq165_gemv_scalar_f32, vq165_pack_row_into,
@@ -194,6 +196,17 @@ pub fn cmd_self_verify(args: &[String]) -> Result<(), String> {
             "--verify-raw-roundtrip cannot be combined with --sim (requires real raw NVMe block device)"
                 .into(),
         );
+    }
+
+    // 0. Compile-time Contract Provenance Anchor & Watermark Verification
+    let provenance_digest = verify_contract_provenance()
+        .map_err(|e| format!("contract provenance verification failed: {e}"))?;
+    if provenance_digest != compute_contract_fingerprint_sha256() {
+        return Err("contract provenance SHA-256 digest mismatch".into());
+    }
+    let provenance_hex = compute_contract_fingerprint_hex();
+    if provenance_hex.len() != 64 {
+        return Err("contract provenance hex digest invalid length".into());
     }
 
     // =========================================================================
@@ -1347,6 +1360,13 @@ pub fn cmd_self_verify(args: &[String]) -> Result<(), String> {
     let kv_d256_savings_pct = kv_mode_byte_savings_fraction(KvQuantMode::RhtInt8, 256) * 100.0;
     let active_kv_savings_pct = kv_mode_byte_savings_fraction(kv_quant_mode, 256) * 100.0;
     println!(
+        "  v3.8 Provenance      : lineage={}, author={}, watermarks={}, contract_sha256={}",
+        DAEHAN_LINEAGE_ID,
+        DAEHAN_ORIGIN_AUTHOR,
+        DAEHAN_FORMAT_WATERMARKS.len(),
+        provenance_hex,
+    );
+    println!(
         "  v3.5 PTX 0-Spill Gate: kernels_audited={}, max_local_bytes={}, max_regs={}/{}, kv_quant={}, d256_savings={:.2}% ({}B vs {}B), queue_timeout={}s",
         ptx_audited_count,
         ptx_max_local_bytes,
@@ -1367,6 +1387,13 @@ pub fn cmd_self_verify(args: &[String]) -> Result<(), String> {
 
     let json_report = format!(
         "{{\n  \
+           \"provenance\": {{\n    \
+             \"origin_author\": \"{}\",\n    \
+             \"lineage_id\": \"{}\",\n    \
+             \"format_watermark_count\": {},\n    \
+             \"contract_fingerprint_sha256\": \"{}\",\n    \
+             \"verified\": true\n  \
+           }},\n  \
            \"hot_cortex\": {{\n    \
              \"backend\": \"{}\",\n    \
              \"device_name\": \"{}\",\n    \
@@ -1470,6 +1497,10 @@ pub fn cmd_self_verify(args: &[String]) -> Result<(), String> {
              \"zero_restored_verified\": {}\n  \
            }}\n\
          }}",
+        DAEHAN_ORIGIN_AUTHOR,
+        DAEHAN_LINEAGE_ID,
+        DAEHAN_FORMAT_WATERMARKS.len(),
+        provenance_hex,
         backend_name(cortex_kind),
         gpu_caps.device_name,
         gpu_caps.sm_arch(),
