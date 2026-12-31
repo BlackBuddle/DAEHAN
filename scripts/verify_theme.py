@@ -3,11 +3,11 @@
 
 Verifies the visual contracts of both phases, Pre-Dawn Dark and Daybreak Light:
   1. Brand SVGs and README banner (size caps, valid XML, embedded PNG pixels)
-  2. FreeDesktop icon theme (160 PNG = 40 icons x 4 sizes, 12 symbolic SVG)
+  2. FreeDesktop icon theme (276 PNG = 69 icons x 4 sizes, 12 symbolic SVG)
   3. Wallpapers, master emblem PNGs and Plymouth PNGs (zero purple, Dark DING zone)
   4. CSS files, terminal palettes and WCAG 2.2 AA contrast for Dark and Light
   5. Plymouth files and every shell script (LF, set -euo pipefail, bash -n)
-  6. Preview HTML (offline, asset links, 52 icons, dual tokens, privacy)
+  6. Preview HTML (offline, asset links, 81 icons, dual tokens, privacy)
 
 Every colour rule is measured from the shipped files. No palette is assumed.
 Exit code: 0 on full pass, 1 on any failure.
@@ -406,15 +406,15 @@ def check_icon_theme(c: Checker) -> None:
     png_inv, sym_inv = icon_inventory()
     for size, names in png_inv.items():
         counts = {cat: sum(1 for k in names if k[0] == cat) for cat in ICON_CATS}
-        c.check(len(names) == 40, f"{size} holds exactly 40 PNG icons", f"count={len(names)} {counts}")
+        c.check(len(names) == 69, f"{size} holds exactly 69 PNG icons", f"count={len(names)} {counts}")
         c.check(counts["apps"] >= 24, f"{size}/apps >= 24 PNG icons", f"count={counts['apps']}")
         c.check(counts["places"] >= 8, f"{size}/places >= 8 PNG icons", f"count={counts['places']}")
         c.check(counts["status"] >= 4, f"{size}/status >= 4 PNG icons", f"count={counts['status']}")
     total_png = sum(len(v) for v in png_inv.values())
-    c.check(total_png == 160, "Icon theme holds 160 PNG icons (40 x 4 resolutions)", f"count={total_png}")
+    c.check(total_png == 276, "Icon theme holds 276 PNG icons (69 x 4 resolutions)", f"count={total_png}")
     ref = png_inv["256x256"]
     drift = [f"{size}: missing {sorted(ref - names)} extra {sorted(names - ref)}" for size, names in png_inv.items() if names != ref]
-    c.check(not drift, "All 4 resolutions carry the same 40 icon names", "; ".join(drift))
+    c.check(not drift, "All 4 resolutions carry the same 69 icon names", "; ".join(drift))
     c.check(len(sym_inv) == 12, "symbolic/ holds exactly 12 SVG icons", f"count={len(sym_inv)}")
 
     aliases = base / "aliases.tsv"
@@ -852,7 +852,7 @@ def check_preview_html(c: Checker, term_ref: Dict[str, dict]) -> None:
     needed = [a for a in PREVIEW_ASSETS if a not in refs]
     c.check(not needed, "Preview HTML shows both phase wallpapers, the 3D banner and the 512px master", ", ".join(needed))
 
-    # 52 icon exposure: 40 colour PNG + 12 symbolic SVG, compared with the files on disk.
+    # 81 icon exposure: 69 colour PNG + 12 symbolic SVG, compared with the files on disk.
     png_inv, sym_inv = icon_inventory()
     disk = {("png", cat, name) for cat, name in png_inv.get("256x256", set())} | {("sym", cat, name) for cat, name in sym_inv}
     shown = set()
@@ -860,7 +860,7 @@ def check_preview_html(c: Checker, term_ref: Dict[str, dict]) -> None:
         m = re.search(r"icons/Daehan-Najeon/(\d+x\d+|symbolic)/(apps|places|status)/([^/]+)\.(png|svg)$", path)
         if m:
             shown.add(("sym" if m.group(1) == "symbolic" else "png", m.group(2), m.group(3)))
-    c.check(len(disk) == 52, "Icon theme exposes 52 icons on disk (40 PNG + 12 symbolic)", f"count={len(disk)}")
+    c.check(len(disk) == 81, "Icon theme exposes 81 icons on disk (69 PNG + 12 symbolic)", f"count={len(disk)}")
     c.check(disk <= shown, f"Preview HTML shows every icon of the theme ({len(disk & shown)}/{len(disk)})", ", ".join("/".join(k) for k in sorted(disk - shown)))
     c.check(shown <= disk, "Preview HTML shows no icon that is absent from the theme", ", ".join("/".join(k) for k in sorted(shown - disk)))
     grid = re.findall(r"""<button\b[^>]*\bclass=["']ic["'][^>]*>.*?</button>""", body, re.DOTALL)
@@ -869,7 +869,7 @@ def check_preview_html(c: Checker, term_ref: Dict[str, dict]) -> None:
         m = re.search(r"icons/Daehan-Najeon/(\d+x\d+|symbolic)/(apps|places|status)/([^/\"']+)\.(?:png|svg)", cell)
         if m:
             grid_keys.append(("sym" if m.group(1) == "symbolic" else "png", m.group(2), m.group(3)))
-    c.check(len(grid) == 52 and set(grid_keys) == disk and len(grid_keys) == 52, "Preview HTML icon inspector grid lists exactly the 52 icons, once each", f"cells={len(grid)}, matched={len(set(grid_keys) & disk)}")
+    c.check(len(grid) == 81 and set(grid_keys) == disk and len(grid_keys) == 81, "Preview HTML icon inspector grid lists exactly the 81 icons, once each", f"cells={len(grid)}, matched={len(set(grid_keys) & disk)}")
     cats = {"apps": 0, "places": 0, "status": 0, "symbolic": 0}
     for cell in grid:
         m = re.search(r"""data-cat=["']([a-z]+)["']""", cell)

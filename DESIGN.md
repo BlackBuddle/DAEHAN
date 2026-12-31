@@ -71,7 +71,7 @@
   - Atomically replaces `~/.config/gtk-4.0/gtk.css` and `~/.config/gtk-3.0/gtk.css` from installed `gtk-dark.css` / `gtk-light.css`, syncs GNOME `color-scheme` (`'prefer-dark'` / `'default'`), `picture-uri-dark` (`saebyeok-s3-dark-2560x1440.png`), `picture-uri` (`saebyeok-s3-light-2560x1440.png`), and Ubuntu Dock palette when `gsettings` is available.
 
 ### 3.3 FreeDesktop Icon Theme (`theme/icons/Daehan-Najeon/`)
-- `index.theme` (`Inherits=Adwaita,hicolor`), 4-resolution RGBA PNG icons (`48x48`, `64x64`, `128x128`, `256x256`) + `aliases.tsv` symlink materialization across all 4 sizes by `theme/install.sh`, plus **12 precision `currentColor` monochrome SVGs** (`< 4 KB` each) in `symbolic/{apps,status}` tuned to S3 CNC titanium & prism chamfer geometry.
+- `index.theme` (`Inherits=Adwaita,hicolor`), **69 4-resolution 3D RGBA PNG master icons** (`51 apps` + `14 places/drives` + `4 status` across `48x48`, `64x64`, `128x128`, `256x256` = **276 RGBA PNGs**) + `aliases.tsv` symlink materialization across all 4 sizes by `theme/install.sh`, plus **12 precision `currentColor` monochrome SVGs** (`< 4 KB` each) in `symbolic/{apps,status}` (**81 total icons**) tuned to S3 CNC titanium & prism chamfer geometry.
 
 ## 4. Internal Surfaces: `theme/` & `desktop/daehan_solace/`
 - **`theme/{gtk-4.0,gtk-3.0}`**: Complete dual-mode stylesheets (`gtk.css` = `gtk-dark.css`, plus `gtk-light.css`) with CNC titanium bevel rims, 5-state controls, DING/Solace transparency invariant, and GTK3/GTK4 `font-feature-settings: "tnum" 1;`.
