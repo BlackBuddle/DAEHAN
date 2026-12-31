@@ -11,7 +11,7 @@
 use std::path::Path;
 
 use daehan_contract::OpenAiErrorCode;
-use daehan_core::{JsonValue, RgbImage};
+use daehan_core::{decode_base64, JsonValue, RgbImage};
 use daehan_slab::parse_sensory_uri;
 use daehand::MultiSlotSensoryRing;
 
@@ -125,7 +125,7 @@ pub fn decode_wire_image_url(
         return load_sensory_slot_image(trimmed, sensory_ring_path);
     }
     if let Some(rest) = trimmed.strip_prefix("data:") {
-        let (meta, _payload) = rest.split_once(',').ok_or_else(|| {
+        let (meta, payload) = rest.split_once(',').ok_or_else(|| {
             WireImageError::new(
                 OpenAiErrorCode::InvalidRequest,
                 "malformed image data URI (missing ',' separator)",
@@ -146,6 +146,20 @@ pub fn decode_wire_image_url(
                     "unsupported image MIME type '{mime}' (supported: image/png, image/jpeg, image/jpg, image/bmp, image/ppm, image/x-ms-bmp, image/x-portable-pixmap)"
                 ),
             ));
+        }
+        if matches!(mime, "image/jpeg" | "image/jpg") {
+            let raw = decode_base64(payload.trim()).map_err(|e| {
+                WireImageError::new(
+                    OpenAiErrorCode::InvalidRequest,
+                    format!("invalid base64 image payload: {e}"),
+                )
+            })?;
+            if raw.len() < 3 || raw[0] != 0xFF || raw[1] != 0xD8 || raw[2] != 0xFF {
+                return Err(WireImageError::new(
+                    OpenAiErrorCode::InvalidRequest,
+                    "MIME-to-magic mismatch: image/jpeg payload must begin with JPEG SOI (FF D8 FF)",
+                ));
+            }
         }
         return RgbImage::from_data_uri(trimmed).map_err(|e| {
             WireImageError::new(
