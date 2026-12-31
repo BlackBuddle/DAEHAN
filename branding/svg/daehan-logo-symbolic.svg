@@ -1,20 +1,14 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" role="img" aria-label="DAEHAN BrainOS Symbolic Logo">
-  <title>DAEHAN BrainOS Symbolic</title>
-  <!-- 4 crisp outer phoenix feather islands (monochrome currentColor) -->
-  <g fill="currentColor">
-    <!-- Island 1: Phoenix head, crest & arched neck -->
-    <path d="M 6.0 1.6 C 6.4 2.7 7.6 3.1 8.8 3.6 C 9.3 3.9 9.6 4.4 9.6 5.0 C 8.8 4.6 7.8 4.6 7.0 4.9 C 6.0 5.3 5.5 6.4 5.5 7.9 C 5.5 8.8 5.8 9.6 6.3 10.2 C 5.1 9.5 4.4 8.2 4.5 6.6 C 4.6 4.9 5.5 3.7 6.8 3.2 C 6.3 2.8 6.0 2.2 6.0 1.6 Z"/>
-    <!-- Island 2: Outer sweeping left wing arc -->
-    <path d="M 5.4 3.4 C 3.3 4.6 2.1 6.9 2.3 9.4 C 2.6 12.1 4.8 14.0 7.7 14.2 C 6.0 13.3 4.6 11.7 4.2 9.7 C 3.8 7.4 4.3 5.2 5.4 3.4 Z"/>
-    <!-- Island 3: Right wing fan -->
-    <path d="M 9.8 2.8 C 12.0 3.6 13.7 5.7 13.9 8.3 C 14.0 9.6 13.7 10.9 13.1 11.9 C 12.8 10.4 12.6 9.1 12.0 7.8 C 11.4 6.5 10.6 5.5 9.6 4.9 C 10.1 4.2 10.1 3.4 9.8 2.8 Z"/>
-    <!-- Island 4: Flowing lower-right tail plume -->
-    <path d="M 11.4 8.9 C 12.7 10.2 12.6 12.4 10.9 13.6 C 9.7 14.4 8.1 14.6 6.6 14.3 C 8.6 13.8 10.2 12.8 10.9 11.3 C 11.3 10.5 11.5 9.7 11.4 8.9 Z"/>
-  </g>
-
-  <!-- Centered upright Korean Taegeuk at (8, 8) with top 1.0 / bottom 0.45 opacity contrast -->
-  <g>
-    <path d="M 5.2 8 A 2.8 2.8 0 0 1 10.8 8 A 1.4 1.4 0 0 0 8 8 A 1.4 1.4 0 0 1 5.2 8 Z" fill="currentColor" fill-opacity="1.0"/>
-    <path d="M 10.8 8 A 2.8 2.8 0 0 1 5.2 8 A 1.4 1.4 0 0 0 8 8 A 1.4 1.4 0 0 1 10.8 8 Z" fill="currentColor" fill-opacity="0.45"/>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" style="color:#EEF5FA" role="img" aria-label="DAEHAN-SAEBYEOK Symbolic Logo">
+  <title>DAEHAN-SAEBYEOK S3 — Dichroic Prism S-Ribbon &amp; Taegeuk Symbolic</title>
+  <style>:root { color: #EEF5FA; }</style>
+  <!-- Upper chamfered sapphire-prism S-ribbon wing -->
+  <path d="M 8.7 1.2 L 7.4 1.9 C 5.3 3.2 3.6 4.4 2.3 6.1 C 1.4 7.3 1.4 9.0 2.1 10.5 C 2.7 8.4 4.1 6.7 6.3 5.4 C 7.7 4.5 8.8 3.2 9.2 1.7 C 9.2 1.3 8.9 1.1 8.7 1.2 Z" fill="currentColor"/>
+  <!-- Lower chamfered sapphire-prism S-ribbon wing (180-deg symmetric) -->
+  <path d="M 7.3 14.8 L 8.6 14.1 C 10.7 12.8 12.4 11.6 13.7 9.9 C 14.6 8.7 14.6 7.0 13.9 5.5 C 13.3 7.6 11.9 9.3 9.7 10.6 C 8.3 11.5 7.2 12.8 6.8 14.3 C 6.8 14.7 7.1 14.9 7.3 14.8 Z" fill="currentColor"/>
+  <!-- Outer CNC titanium gimbal bevel arcs -->
+  <path d="M 10.3 3.3 C 12.2 3.3 13.7 4.4 14.2 6.2 L 13.4 5.7 C 12.6 4.8 11.5 4.4 10.0 4.5 Z" fill="currentColor" fill-opacity="0.52"/>
+  <path d="M 5.7 12.7 C 3.8 12.7 2.3 11.6 1.8 9.8 L 2.6 10.3 C 3.4 11.2 4.5 11.6 6.0 11.5 Z" fill="currentColor" fill-opacity="0.52"/>
+  <!-- Centered dual-core Taegeuk sphere at (8, 8) -->
+  <path d="M 5.4 8 A 2.6 2.6 0 0 1 10.6 8 A 1.3 1.3 0 0 0 8 8 A 1.3 1.3 0 0 1 5.4 8 Z" fill="currentColor"/>
+  <path d="M 10.6 8 A 2.6 2.6 0 0 1 5.4 8 A 1.3 1.3 0 0 0 8 8 A 1.3 1.3 0 0 1 10.6 8 Z" fill="currentColor" fill-opacity="0.42"/>
 </svg>

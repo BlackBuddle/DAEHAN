@@ -1,35 +1,33 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # Required Notice: Copyright (c) 2026 BlackBuddle (https://github.com/BlackBuddle/DAEHAN)
-"""Bounded X11/XTest GUI actuator driven strictly by PointerMotionPacer + HumanPointerGuard.
+"""L4-Adapter: Bounded X11/Wayland/AT-SPI GUI actuator driven by PointerMotionPacer + HumanPointerGuard.
 
-Safety invariants:
-- `0` raw shell commands anywhere.
-- `GuideOnly` mode unconditionally blocks all OS input actuation (`0` ops executed).
-- Actuation target coordinates MUST satisfy `point_in_monitor_union` and lie outside
-  `solace_window_bounds` (NEVER clamped; fail-closed).
-- Intermediate cross-monitor glide waypoints are clamped via `clamp_to_monitor_union`.
-- Physical preemption (`Double-Esc` or human pointer drift >= 12px) triggers `< 2 ms`
-  abort + `ReleaseAll` + `/v1/solace/cancel` callback.
-- `--sim` mode executes deterministically in memory with `0` OS input injection.
+v3.7 capabilities:
+- Semantic AT-SPI2 actuation (`atspi_dbus.py`) & GNOME Wayland portal (`wayland_portal.py`).
+- `PathStroke` (8 px smooth interpolation), bounded `KeyHold` (<= 5s + Esc/HumanGuard release),
+  `WindowManage`, and `PasswordHandoff`.
+- Pre-click `roi_diff` TOCTOU abort + 35 ms Solace-window overlap auto-park/restore hook.
+- Preserves all public symbols & fail-closed `GuideOnly` / monitor-union invariants.
 """
 from __future__ import annotations
 
-import ctypes
 from dataclasses import dataclass, field
 import math
-import os
 import shutil
 import subprocess
 import threading
 import time
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, Protocol, Sequence
 
+from .atspi_dbus import AtspiDbusActuator
+from .frame_diff import roi_diff
 from .models import (
     ALLOWED_MODIFIER_KEYCODES,
     DesktopExecOp,
     MonitorRect,
     MotionProfile,
     SOLACE_MAX_BOUNDED_OPS,
+    SOLACE_MAX_KEY_HOLD_MS,
     SOLACE_MAX_KEY_MODIFIERS,
     SOLACE_MAX_SCROLL_DELTA,
     SOLACE_MAX_TYPE_TEXT_CHARS,
@@ -40,12 +38,19 @@ from .models import (
     point_in_rect,
     virtual_bounds,
 )
+from .motion_core import HumanPointerGuard, PacerStatus, PointerMotionPacer
 from .overlay import OverlayController
-from .pointer_motion import HumanPointerGuard, PacerStatus, PointerMotionPacer
+from .overlay_math import should_park_window
+from .x11_backend import (
+    X11Backend,
+    X11_ESC_KEYCODE,
+    X11_EVDEV_KEYCODE_OFFSET,
+    probe_x11_libraries,
+)
 
-X11_EVDEV_KEYCODE_OFFSET: int = 8
-X11_ESC_KEYCODE: int = 9  # Linux KEY_ESC (1) + 8
 DOUBLE_ESC_WINDOW_MS: int = 450
+OVERLAP_PARK_SETTLE_MS: int = 35
+PATH_STROKE_STEP_PX: int = 8
 
 
 class ActuatorBackend(Protocol):
@@ -57,413 +62,6 @@ class ActuatorBackend(Protocol):
     def type_char(self, ch: str) -> bool: ...
     def release_all(self) -> None: ...
     def close(self) -> None: ...
-
-
-def probe_x11_libraries() -> dict[str, Any]:
-    """Check whether libX11.so.6 and libXtst.so.6 are loadable without injecting any input."""
-    if os.name != "posix":
-        return {"libX11": False, "libXtst": False, "display_openable": False, "platform": os.name}
-    libx11_ok = False
-    libxtst_ok = False
-    display_ok = False
-    try:
-        x11 = ctypes.CDLL("libX11.so.6")
-        libx11_ok = True
-        try:
-            ctypes.CDLL("libXtst.so.6")
-            libxtst_ok = True
-        except OSError:
-            libxtst_ok = False
-        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
-        x11.XOpenDisplay.restype = ctypes.c_void_p
-        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
-        dpy = x11.XOpenDisplay(None)
-        if dpy:
-            display_ok = True
-            x11.XCloseDisplay(dpy)
-    except OSError:
-        pass
-    return {
-        "libX11": libx11_ok,
-        "libXtst": libxtst_ok,
-        "display_openable": display_ok,
-        "platform": os.name,
-    }
-
-
-class X11Backend:
-    """ctypes libX11.so.6 + libXtst.so.6 backend (Linux X11 only)."""
-
-    def __init__(self) -> None:
-        self._x11 = ctypes.CDLL("libX11.so.6")
-        self._xtst = ctypes.CDLL("libXtst.so.6")
-        self._x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
-        self._x11.XOpenDisplay.restype = ctypes.c_void_p
-        self._x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
-        self._x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
-        self._x11.XDefaultRootWindow.restype = ctypes.c_ulong
-        self._x11.XFlush.argtypes = [ctypes.c_void_p]
-        self._x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        self._x11.XSync.restype = ctypes.c_int
-        self._x11.XFree.argtypes = [ctypes.c_void_p]
-        self._x11.XFree.restype = ctypes.c_int
-        self._x11.XDisplayKeycodes.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_int),
-            ctypes.POINTER(ctypes.c_int),
-        ]
-        self._x11.XDisplayKeycodes.restype = ctypes.c_int
-        self._x11.XGetKeyboardMapping.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_ubyte,
-            ctypes.c_int,
-            ctypes.POINTER(ctypes.c_int),
-        ]
-        self._x11.XGetKeyboardMapping.restype = ctypes.POINTER(ctypes.c_ulong)
-        self._x11.XChangeKeyboardMapping.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.POINTER(ctypes.c_ulong),
-            ctypes.c_int,
-        ]
-        self._x11.XChangeKeyboardMapping.restype = ctypes.c_int
-        self._x11.XQueryPointer.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_ulong,
-            ctypes.POINTER(ctypes.c_ulong),
-            ctypes.POINTER(ctypes.c_ulong),
-            ctypes.POINTER(ctypes.c_int),
-            ctypes.POINTER(ctypes.c_int),
-            ctypes.POINTER(ctypes.c_int),
-            ctypes.POINTER(ctypes.c_int),
-            ctypes.POINTER(ctypes.c_uint),
-        ]
-        self._x11.XQueryPointer.restype = ctypes.c_int
-        self._x11.XQueryKeymap.argtypes = [ctypes.c_void_p, ctypes.c_char * 32]
-        self._x11.XStringToKeysym.argtypes = [ctypes.c_char_p]
-        self._x11.XStringToKeysym.restype = ctypes.c_ulong
-        self._x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
-        self._x11.XKeysymToKeycode.restype = ctypes.c_ubyte
-
-        self._xtst.XTestFakeMotionEvent.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_ulong,
-        ]
-        self._xtst.XTestFakeButtonEvent.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint,
-            ctypes.c_int,
-            ctypes.c_ulong,
-        ]
-        self._xtst.XTestFakeKeyEvent.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint,
-            ctypes.c_int,
-            ctypes.c_ulong,
-        ]
-
-        self._dpy = self._x11.XOpenDisplay(None)
-        if not self._dpy:
-            raise RuntimeError("XOpenDisplay(None) failed")
-        self._root = self._x11.XDefaultRootWindow(self._dpy)
-        self._lock = threading.Lock()
-        self._pressed_keys: set[int] = set()
-        self._pressed_buttons: set[int] = set()
-
-    def query_pointer(self) -> tuple[int, int] | None:
-        with self._lock:
-            if not self._dpy:
-                return None
-            root_ret = ctypes.c_ulong()
-            child_ret = ctypes.c_ulong()
-            rx = ctypes.c_int()
-            ry = ctypes.c_int()
-            wx = ctypes.c_int()
-            wy = ctypes.c_int()
-            mask = ctypes.c_uint()
-            ok = self._x11.XQueryPointer(
-                self._dpy,
-                self._root,
-                ctypes.byref(root_ret),
-                ctypes.byref(child_ret),
-                ctypes.byref(rx),
-                ctypes.byref(ry),
-                ctypes.byref(wx),
-                ctypes.byref(wy),
-                ctypes.byref(mask),
-            )
-            return (int(rx.value), int(ry.value)) if ok else None
-
-    def is_escape_pressed(self) -> bool:
-        with self._lock:
-            if not self._dpy:
-                return False
-            keys = (ctypes.c_char * 32)()
-            self._x11.XQueryKeymap(self._dpy, keys)
-            byte_val = keys[X11_ESC_KEYCODE // 8][0]
-            return bool(byte_val & (1 << (X11_ESC_KEYCODE % 8)))
-
-    def move_pointer(self, x: int, y: int) -> bool:
-        with self._lock:
-            if not self._dpy:
-                return False
-            self._xtst.XTestFakeMotionEvent(self._dpy, -1, int(x), int(y), 0)
-            self._x11.XSync(self._dpy, 0)
-            return True
-
-    def mouse_button(self, button: int, is_press: bool) -> bool:
-        with self._lock:
-            if not self._dpy:
-                return False
-            b = int(button)
-            self._xtst.XTestFakeButtonEvent(self._dpy, b, 1 if is_press else 0, 0)
-            self._x11.XFlush(self._dpy)
-            if is_press:
-                self._pressed_buttons.add(b)
-            else:
-                self._pressed_buttons.discard(b)
-            return True
-
-    def key_event(self, linux_keycode: int, is_press: bool) -> bool:
-        if not is_valid_keycode(linux_keycode):
-            return False
-        x_kc = int(linux_keycode) + X11_EVDEV_KEYCODE_OFFSET
-        with self._lock:
-            if not self._dpy:
-                return False
-            self._xtst.XTestFakeKeyEvent(self._dpy, x_kc, 1 if is_press else 0, 0)
-            self._x11.XFlush(self._dpy)
-            if is_press:
-                self._pressed_keys.add(x_kc)
-            else:
-                self._pressed_keys.discard(x_kc)
-            return True
-
-    def _query_modifier_mask_locked(self) -> int:
-        if not self._dpy:
-            return 0
-        root_ret = ctypes.c_ulong()
-        child_ret = ctypes.c_ulong()
-        rx = ctypes.c_int()
-        ry = ctypes.c_int()
-        wx = ctypes.c_int()
-        wy = ctypes.c_int()
-        mask = ctypes.c_uint()
-        ok = self._x11.XQueryPointer(
-            self._dpy,
-            self._root,
-            ctypes.byref(root_ret),
-            ctypes.byref(child_ret),
-            ctypes.byref(rx),
-            ctypes.byref(ry),
-            ctypes.byref(wx),
-            ctypes.byref(wy),
-            ctypes.byref(mask),
-        )
-        return int(mask.value) if ok else 0
-
-    def _need_shift_for_keysym_locked(self, kc: int, keysym: int, ch: str) -> bool:
-        syms_per = ctypes.c_int(0)
-        mapping = self._x11.XGetKeyboardMapping(self._dpy, ctypes.c_ubyte(kc), 1, ctypes.byref(syms_per))
-        need_shift = False
-        if mapping:
-            try:
-                count = int(syms_per.value)
-                if count >= 2 and int(mapping[0]) != int(keysym) and int(mapping[1]) == int(keysym):
-                    need_shift = True
-                elif count >= 1 and int(mapping[0]) == int(keysym):
-                    need_shift = False
-                else:
-                    need_shift = ch.isupper()
-            finally:
-                self._x11.XFree(mapping)
-        else:
-            need_shift = ch.isupper()
-        # Respect active CapsLock (LockMask = 0x02) for alphabetic characters
-        if ch.isalpha():
-            mod_mask = self._query_modifier_mask_locked()
-            if mod_mask & 0x02:
-                need_shift = not need_shift
-        return need_shift
-
-    def _find_unused_keycode_locked(self) -> int:
-        min_kc = ctypes.c_int(0)
-        max_kc = ctypes.c_int(0)
-        self._x11.XDisplayKeycodes(self._dpy, ctypes.byref(min_kc), ctypes.byref(max_kc))
-        lo = max(8, int(min_kc.value))
-        hi = min(255, int(max_kc.value))
-        if hi < lo:
-            return 0
-        count = hi - lo + 1
-        syms_per = ctypes.c_int(0)
-        mapping = self._x11.XGetKeyboardMapping(self._dpy, ctypes.c_ubyte(lo), count, ctypes.byref(syms_per))
-        if not mapping:
-            return 0
-        try:
-            sp = max(1, int(syms_per.value))
-            for idx in range(count - 1, -1, -1):
-                base = idx * sp
-                if all(int(mapping[base + j]) == 0 for j in range(sp)):
-                    return lo + idx
-        finally:
-            self._x11.XFree(mapping)
-        return 0
-
-    def _type_keysym_temporary_locked(self, keysym: int) -> bool:
-        spare_kc = self._find_unused_keycode_locked()
-        if spare_kc == 0:
-            return False
-        sym_arr = (ctypes.c_ulong * 1)(ctypes.c_ulong(keysym))
-        zero_arr = (ctypes.c_ulong * 1)(ctypes.c_ulong(0))
-        try:
-            self._x11.XChangeKeyboardMapping(self._dpy, spare_kc, 1, sym_arr, 1)
-            self._x11.XSync(self._dpy, 0)
-            self._xtst.XTestFakeKeyEvent(self._dpy, spare_kc, 1, 0)
-            self._xtst.XTestFakeKeyEvent(self._dpy, spare_kc, 0, 0)
-            self._x11.XSync(self._dpy, 0)
-            return True
-        finally:
-            self._x11.XChangeKeyboardMapping(self._dpy, spare_kc, 1, zero_arr, 1)
-            self._x11.XSync(self._dpy, 0)
-
-    def type_char(self, ch: str) -> bool:
-        if not ch:
-            return False
-        cp = ord(ch)
-        if cp == 0x0A or cp == 0x0D:
-            sym_name = b"Return"
-        elif cp == 0x09:
-            sym_name = b"Tab"
-        elif cp == 0x20:
-            sym_name = b"space"
-        else:
-            sym_name = f"U{cp:04X}".encode("ascii")
-
-        with self._lock:
-            if not self._dpy:
-                return False
-            keysym = int(self._x11.XStringToKeysym(sym_name))
-            if not keysym:
-                if cp > 0x7E:
-                    keysym = 0x01000000 | cp
-                else:
-                    return False
-            kc = int(self._x11.XKeysymToKeycode(self._dpy, keysym))
-            if kc == 0:
-                return self._type_keysym_temporary_locked(keysym)
-            need_shift = self._need_shift_for_keysym_locked(kc, keysym, ch)
-            shift_kc = 42 + X11_EVDEV_KEYCODE_OFFSET
-            try:
-                if need_shift:
-                    self._xtst.XTestFakeKeyEvent(self._dpy, shift_kc, 1, 0)
-                self._xtst.XTestFakeKeyEvent(self._dpy, kc, 1, 0)
-                self._xtst.XTestFakeKeyEvent(self._dpy, kc, 0, 0)
-            finally:
-                if need_shift:
-                    self._xtst.XTestFakeKeyEvent(self._dpy, shift_kc, 0, 0)
-                self._x11.XSync(self._dpy, 0)
-            return True
-
-    def _paste_utf8_via_clipboard(self, text: str) -> bool:
-        """Inject UTF-8 / Korean text via X11 clipboard + Ctrl+V while preserving prior clipboard."""
-        xclip = shutil.which("xclip")
-        xsel = shutil.which("xsel")
-        if xclip:
-            read_cmd = [xclip, "-selection", "clipboard", "-o"]
-            write_cmd = [xclip, "-selection", "clipboard", "-i"]
-        elif xsel:
-            read_cmd = [xsel, "--clipboard", "--output"]
-            write_cmd = [xsel, "--clipboard", "--input"]
-        else:
-            return False
-
-        prior_clip: bytes | None = None
-        try:
-            prev = subprocess.run(read_cmd, capture_output=True, timeout=1.0, check=False)
-            if prev.returncode == 0:
-                prior_clip = prev.stdout
-        except (OSError, subprocess.SubprocessError):
-            prior_clip = None
-
-        try:
-            wr = subprocess.run(
-                write_cmd,
-                input=text.encode("utf-8"),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=1.5,
-                check=False,
-            )
-            if wr.returncode != 0:
-                return False
-            # Ctrl+V (Linux KEY_LEFTCTRL=29, KEY_V=47)
-            ctrl_pressed = False
-            v_pressed = False
-            try:
-                if not self.key_event(29, True):
-                    return False
-                ctrl_pressed = True
-                if not self.key_event(47, True):
-                    return False
-                v_pressed = True
-            finally:
-                if v_pressed:
-                    self.key_event(47, False)
-                if ctrl_pressed:
-                    self.key_event(29, False)
-            time.sleep(0.04)
-            return True
-        except (OSError, subprocess.SubprocessError):
-            return False
-        finally:
-            if prior_clip is not None:
-                try:
-                    subprocess.run(
-                        write_cmd,
-                        input=prior_clip,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=1.0,
-                        check=False,
-                    )
-                except (OSError, subprocess.SubprocessError):
-                    pass
-
-    def type_text(self, text: str, password_field: bool = False) -> bool:
-        """Type UTF-8 text; uses clipboard+Ctrl+V for non-ASCII when NOT a password field."""
-        if not text:
-            return True
-        has_non_ascii = any(ord(ch) > 0x7E for ch in text)
-        if has_non_ascii and not password_field:
-            if self._paste_utf8_via_clipboard(text):
-                return True
-        for ch in text:
-            if not self.type_char(ch):
-                return False
-        return True
-
-    def release_all(self) -> None:
-        with self._lock:
-            if not self._dpy:
-                return
-            for b in list(self._pressed_buttons) + [1, 2, 3]:
-                self._xtst.XTestFakeButtonEvent(self._dpy, int(b), 0, 0)
-            self._pressed_buttons.clear()
-            all_keys = set(self._pressed_keys) | {k + X11_EVDEV_KEYCODE_OFFSET for k in ALLOWED_MODIFIER_KEYCODES}
-            for kc in all_keys:
-                self._xtst.XTestFakeKeyEvent(self._dpy, int(kc), 0, 0)
-            self._pressed_keys.clear()
-            self._x11.XFlush(self._dpy)
-
-    def close(self) -> None:
-        with self._lock:
-            if self._dpy:
-                self._x11.XCloseDisplay(self._dpy)
-                self._dpy = None
 
 
 class SimBackend:
@@ -485,34 +83,24 @@ class SimBackend:
         return self.escape_pressed
 
     def move_pointer(self, x: int, y: int) -> bool:
-        self.cursor_x = int(x)
-        self.cursor_y = int(y)
+        self.cursor_x, self.cursor_y = int(x), int(y)
         self.events.append(("move", (self.cursor_x, self.cursor_y)))
         return True
 
     def mouse_button(self, button: int, is_press: bool) -> bool:
         b = int(button)
-        if is_press:
-            self.pressed_buttons.add(b)
-            self.events.append(("button_down", b))
-        else:
-            self.pressed_buttons.discard(b)
-            self.events.append(("button_up", b))
+        (self.pressed_buttons.add if is_press else self.pressed_buttons.discard)(b)
+        self.events.append(("button_down" if is_press else "button_up", b))
         return True
 
     def key_event(self, linux_keycode: int, is_press: bool) -> bool:
         if not is_valid_keycode(linux_keycode):
             return False
-        if is_press:
-            self.pressed_keys.add(linux_keycode)
-            self.events.append(("key_down", linux_keycode))
-        else:
-            self.pressed_keys.discard(linux_keycode)
-            self.events.append(("key_up", linux_keycode))
+        (self.pressed_keys.add if is_press else self.pressed_keys.discard)(linux_keycode)
+        self.events.append(("key_down" if is_press else "key_up", linux_keycode))
         return True
 
     def type_char(self, ch: str) -> bool:
-        # Never log raw characters in plain logs; record masked event count only
         self.events.append(("type_char", len(ch)))
         return True
 
@@ -538,8 +126,7 @@ class DoubleEscDetector:
         triggered = False
         if is_down and not self._was_down:
             if self._last_press_ms > 0 and (now_ms - self._last_press_ms) <= self._window_ms:
-                triggered = True
-                self._last_press_ms = 0
+                triggered, self._last_press_ms = True, 0
             else:
                 self._last_press_ms = now_ms
         self._was_down = bool(is_down)
@@ -561,25 +148,41 @@ def _coerce_int(val: Any) -> int:
 
 
 def _coerce_opt_int(val: Any, default: int) -> int:
-    if val is None:
-        return default
-    return _coerce_int(val)
+    return default if val is None else _coerce_int(val)
+
+
+def interpolate_stroke_points(points: Sequence[tuple[int, int]], spacing_px: int = PATH_STROKE_STEP_PX) -> list[tuple[int, int]]:
+    """Interpolate polyline into evenly spaced (~8 px) smooth stroke waypoints."""
+    if not points:
+        return []
+    step = max(2, int(spacing_px))
+    out: list[tuple[int, int]] = [(int(points[0][0]), int(points[0][1]))]
+    for i in range(1, len(points)):
+        x0, y0 = out[-1]
+        x1, y1 = int(points[i][0]), int(points[i][1])
+        dist = math.hypot(x1 - x0, y1 - y0)
+        n_segs = max(1, int(math.ceil(dist / float(step))))
+        for s in range(1, n_segs + 1):
+            u = s / float(n_segs)
+            out.append((int(round(x0 + (x1 - x0) * u)), int(round(y0 + (y1 - y0) * u))))
+    return out
 
 
 @dataclass
 class ActuationReport:
-    status: str  # "OK" | "BLOCKED_GUIDE_ONLY" | "BLOCKED_INVALID" | "PREEMPTED" | "FAILED"
+    status: str  # "OK" | "BLOCKED_GUIDE_ONLY" | "BLOCKED_INVALID" | "PREEMPTED" | "ABORTED_TOCTOU_STALE" | "PASSWORD_HANDOFF" | "FAILED"
     executed_ops: int = 0
     preempt_reason: str | None = None
     error: str | None = None
     effective_profile: MotionProfile = MotionProfile.NATURAL
     release_all_invoked: bool = False
+    parked_window_count: int = 0
     log_entries: list[str] = field(default_factory=list)
 
 
 class SolaceActuator:
     """High-level bounded GUI executor combining PointerMotionPacer, HumanPointerGuard,
-    double-Esc preemption, and OverlayController visual hooks.
+    double-Esc preemption, AT-SPI2 semantic actuation, ROI TOCTOU check, and overlap auto-parking.
     """
 
     def __init__(
@@ -589,21 +192,31 @@ class SolaceActuator:
         guard: HumanPointerGuard | None = None,
         pacer: PointerMotionPacer | None = None,
         overlay: OverlayController | None = None,
+        atspi_actuator: AtspiDbusActuator | None = None,
         sim: bool = False,
         on_preempt: Callable[[str], None] | None = None,
         clock_ms: Callable[[], int] | None = None,
+        sleeper_ms: Callable[[int], None] | None = None,
+        park_window_cb: Callable[[], None] | None = None,
+        restore_window_cb: Callable[[], None] | None = None,
     ) -> None:
         self.monitors: list[MonitorRect] = monitors if monitors else MonitorRect.reference_dual()
         self.sim: bool = bool(sim)
         self._backend_lock = threading.Lock()
         self._backend: ActuatorBackend | None = backend if backend is not None else (SimBackend() if self.sim else None)
         self._clock_ms = clock_ms if clock_ms is not None else (lambda: int(time.monotonic() * 1000.0))
+        self._sleeper_ms = sleeper_ms if sleeper_ms is not None else (
+            (lambda _ms: None) if self.sim else (lambda ms: time.sleep(ms / 1000.0) if ms > 0 else None)
+        )
         self.guard: HumanPointerGuard = guard if guard is not None else HumanPointerGuard(clock=self._clock_ms)
         self.pacer: PointerMotionPacer = pacer if pacer is not None else PointerMotionPacer(
             sleeper=(lambda _ms: None) if self.sim else None
         )
         self.overlay: OverlayController | None = overlay
+        self.atspi_actuator: AtspiDbusActuator | None = atspi_actuator
         self._on_preempt = on_preempt
+        self._park_window_cb = park_window_cb
+        self._restore_window_cb = restore_window_cb
         self._abort_event = threading.Event()
         self._abort_reason: str | None = None
         self._double_esc = DoubleEscDetector()
@@ -623,6 +236,12 @@ class SolaceActuator:
         with self._backend_lock:
             self._backend = value
 
+    def set_window_park_hooks(
+        self, park_cb: Callable[[], None] | None, restore_cb: Callable[[], None] | None
+    ) -> None:
+        self._park_window_cb = park_cb
+        self._restore_window_cb = restore_cb
+
     def _ensure_backend(self) -> ActuatorBackend:
         with self._backend_lock:
             if self._backend is None:
@@ -641,6 +260,8 @@ class SolaceActuator:
             self._backend = None
         if b is not None:
             b.close()
+        if self.atspi_actuator is not None:
+            self.atspi_actuator.close()
 
     def set_solace_window_bounds(self, bounds: tuple[int, int, int, int] | None) -> None:
         self._solace_bounds = bounds
@@ -662,25 +283,24 @@ class SolaceActuator:
 
     def _to_norm(self, x: int, y: int) -> tuple[float, float]:
         vx, vy, vw, vh = virtual_bounds(self.monitors)
-        nx = (x - vx) / float(max(1, vw - 1))
-        ny = (y - vy) / float(max(1, vh - 1))
-        return (max(0.0, min(1.0, nx)), max(0.0, min(1.0, ny)))
+        return (max(0.0, min(1.0, (x - vx) / float(max(1, vw - 1)))), max(0.0, min(1.0, (y - vy) / float(max(1, vh - 1)))))
 
     def _from_norm_clamped(self, nx: float, ny: float) -> tuple[int, int]:
         vx, vy, vw, vh = virtual_bounds(self.monitors)
-        raw_x = vx + int(round(nx * max(1, vw - 1)))
-        raw_y = vy + int(round(ny * max(1, vh - 1)))
-        clamped = clamp_to_monitor_union(self.monitors, raw_x, raw_y)
-        if clamped is not None:
-            return (clamped[0], clamped[1])
-        return (raw_x, raw_y)
+        rx, ry = vx + int(round(nx * max(1, vw - 1))), vy + int(round(ny * max(1, vh - 1)))
+        clamped = clamp_to_monitor_union(self.monitors, rx, ry)
+        return (clamped[0], clamped[1]) if clamped is not None else (rx, ry)
 
-    def _validate_target_point(self, x: int, y: int) -> str | None:
+    def _validate_target_point(self, x: int, y: int) -> tuple[str | None, bool]:
+        """Return `(error_or_none, needs_park)`. Fail-closed if inside Solace window without park hooks."""
         if not point_in_monitor_union(self.monitors, x, y):
-            return f"좌표 ({x}, {y})가 활성 모니터 합집합 범위를 벗어났습니다"
-        if point_in_rect(self._solace_bounds, x, y):
-            return f"좌표 ({x}, {y})가 Solace 자체 창 내부여서 차단되었습니다"
-        return None
+            return (f"좌표 ({x}, {y})가 활성 모니터 합집합 범위를 벗어났습니다", False)
+        if should_park_window(self._solace_bounds, (x, y), margin=4):
+            if self._park_window_cb is not None and self._restore_window_cb is not None:
+                return (None, True)
+            if point_in_rect(self._solace_bounds, x, y):
+                return (f"좌표 ({x}, {y})가 Solace 자체 창 내부여서 차단되었습니다", False)
+        return (None, False)
 
     def _check_preemption_mid_action(self) -> bool:
         if self._abort_event.is_set():
@@ -701,36 +321,40 @@ class SolaceActuator:
                 return True
         return False
 
+    def _check_pre_click_roi_toctou(
+        self,
+        x: int,
+        y: int,
+        baseline_luma: Sequence[int] | None,
+        live_luma_fn: Callable[[], Sequence[int] | None] | None,
+    ) -> bool:
+        if baseline_luma is None or live_luma_fn is None:
+            return False
+        curr_luma = live_luma_fn()
+        if curr_luma is None:
+            return False
+        nx, ny = self._to_norm(x, y)
+        res = roi_diff(baseline_luma, curr_luma, int(round(nx * 1000)), int(round(ny * 1000)))
+        return res.stale
+
     def execute_ops(
         self,
         ops: list[DesktopExecOp],
         mode: SolaceMode,
         configured_profile: MotionProfile = MotionProfile.NATURAL,
+        *,
+        baseline_luma: Sequence[int] | None = None,
+        live_luma_fn: Callable[[], Sequence[int] | None] | None = None,
     ) -> ActuationReport:
-        """Execute validated SolaceDesktopExecOp sequence with strict safety & preemption checks."""
+        """Execute validated DesktopExecOp sequence with strict safety, TOCTOU, park/restore & preemption checks."""
         if mode is SolaceMode.GUIDE_ONLY:
-            return ActuationReport(
-                status="BLOCKED_GUIDE_ONLY",
-                executed_ops=0,
-                error="보기만 (안내) 모드에서는 OS 입력 조작이 구조적으로 차단됩니다",
-            )
-
+            return ActuationReport("BLOCKED_GUIDE_ONLY", 0, error="보기만 (안내) 모드에서는 OS 입력 조작이 구조적으로 차단됩니다")
         if len(ops) > SOLACE_MAX_BOUNDED_OPS:
-            return ActuationReport(
-                status="BLOCKED_INVALID",
-                executed_ops=0,
-                error=f"단일 실행 한도({SOLACE_MAX_BOUNDED_OPS}) 초과",
-            )
-
+            return ActuationReport("BLOCKED_INVALID", 0, error=f"단일 실행 한도({SOLACE_MAX_BOUNDED_OPS}) 초과")
         try:
             backend = self._ensure_backend()
         except (OSError, RuntimeError) as exc:
-            return ActuationReport(
-                status="FAILED",
-                executed_ops=0,
-                error=f"X11 백엔드 초기화 실패: {exc}",
-                effective_profile=configured_profile,
-            )
+            return ActuationReport("FAILED", 0, error=f"백엔드 초기화 실패: {exc}", effective_profile=configured_profile)
 
         self.clear_abort()
         now = self._clock_ms()
@@ -738,17 +362,12 @@ class SolaceActuator:
         if cur is not None:
             pre = self.guard.check_before_action(cur[0], cur[1], True, now_ms=now)
             if pre.yielded:
-                return ActuationReport(
-                    status="PREEMPTED",
-                    executed_ops=0,
-                    preempt_reason=pre.reason,
-                    effective_profile=MotionProfile.INSTANT,
-                    release_all_invoked=False,
-                )
+                return ActuationReport("PREEMPTED", 0, preempt_reason=pre.reason, effective_profile=MotionProfile.INSTANT)
             self.pacer.set_last_position(*self._to_norm(cur[0], cur[1]))
 
         eff_profile = self.guard.effective_profile(configured_profile, now_ms=now)
         executed = 0
+        parked_count = 0
         logs: list[str] = []
 
         def _move_norm(nx: float, ny: float) -> bool:
@@ -757,47 +376,68 @@ class SolaceActuator:
             px, py = self._from_norm_clamped(nx, ny)
             ok = backend.move_pointer(px, py)
             if ok:
-                observed = backend.query_pointer()
-                obs_x, obs_y = observed if observed is not None else (px, py)
-                self.guard.record_ai_move_observed(obs_x, obs_y, True)
+                obs = backend.query_pointer() or (px, py)
+                self.guard.record_ai_move_observed(obs[0], obs[1], True)
                 if self.overlay is not None:
-                    self.overlay.send_cursor_event("move", coord=(obs_x, obs_y))
+                    self.overlay.send_cursor_event("move", coord=obs)
             return ok
+
+        def _with_optional_park(needs_park: bool, fn: Callable[[], PacerStatus]) -> PacerStatus:
+            nonlocal parked_count
+            if not needs_park or self._park_window_cb is None or self._restore_window_cb is None:
+                return fn()
+            self._park_window_cb()
+            parked_count += 1
+            try:
+                self._sleeper_ms(OVERLAP_PARK_SETTLE_MS)
+                return fn()
+            finally:
+                self._restore_window_cb()
 
         self._actuating.set()
         try:
             for op in ops:
                 if self._check_preemption_mid_action():
-                    return ActuationReport(
-                        status="PREEMPTED",
-                        executed_ops=executed,
-                        preempt_reason=self._abort_reason or "human_pointer_yield",
-                        effective_profile=eff_profile,
-                        release_all_invoked=True,
-                        log_entries=logs,
-                    )
+                    return ActuationReport("PREEMPTED", executed, self._abort_reason or "human_pointer_yield", effective_profile=eff_profile, release_all_invoked=True, parked_window_count=parked_count, log_entries=logs)
                 kind = op.op
                 p = op.params if isinstance(op.params, dict) else {}
+
                 if kind == "ReleaseAll":
                     backend.release_all()
                     executed += 1
                     logs.append("모든 입력 해제 (ReleaseAll)")
+                elif kind == "PasswordHandoff":
+                    backend.release_all()
+                    reason = str(p.get("reason_ko") or "비밀번호 입력을 사용자에게 인계합니다.")
+                    return ActuationReport("PASSWORD_HANDOFF", executed, error=reason, effective_profile=eff_profile, release_all_invoked=True, parked_window_count=parked_count, log_entries=logs)
+                elif kind == "SemanticAtspi":
+                    if self.atspi_actuator is not None:
+                        act = str(p.get("action") or "do_action").strip().lower()
+                        svc, dpath = str(p.get("dbus_service") or ""), str(p.get("dbus_path") or "")
+                        if act == "set_text":
+                            sres = self.atspi_actuator.set_text_contents(svc, dpath, str(p.get("text_utf8") or ""))
+                        elif act == "set_value":
+                            sres = self.atspi_actuator.set_current_value(svc, dpath, float(p.get("value", 0.0)))
+                        else:
+                            sres = self.atspi_actuator.do_action(svc, dpath, _coerce_opt_int(p.get("action_index"), 0))
+                        if sres.ok:
+                            executed += 1
+                            logs.append(f"AT-SPI 의미 동작 ({act})")
+                            continue
+                    return ActuationReport("FAILED", executed, error="AT-SPI 의미 동작 실패", effective_profile=eff_profile, parked_window_count=parked_count, log_entries=logs)
                 elif kind == "PointerMove":
                     try:
-                        raw_x = p["x_px"] if "x_px" in p else p.get("x")
-                        raw_y = p["y_px"] if "y_px" in p else p.get("y")
-                        x, y = _coerce_int(raw_x), _coerce_int(raw_y)
+                        x = _coerce_int(p["x_px"] if "x_px" in p else p.get("x"))
+                        y = _coerce_int(p["y_px"] if "y_px" in p else p.get("y"))
                     except (TypeError, ValueError) as exc:
                         return ActuationReport("BLOCKED_INVALID", executed, error=f"잘못된 PointerMove 좌표: {exc}", effective_profile=eff_profile)
-                    err = self._validate_target_point(x, y)
+                    err, needs_park = self._validate_target_point(x, y)
                     if err:
                         return ActuationReport("BLOCKED_INVALID", executed, error=err, effective_profile=eff_profile)
                     tx, ty = self._to_norm(x, y)
-                    st = self.pacer.glide_to(eff_profile, tx, ty, _move_norm, self._check_preemption_mid_action)
-                    if st is PacerStatus.ABORTED:
-                        return ActuationReport("PREEMPTED", executed, self._abort_reason, effective_profile=eff_profile, release_all_invoked=True)
-                    if st is PacerStatus.FAILED:
-                        return ActuationReport("FAILED", executed, error="PointerMove 실패", effective_profile=eff_profile)
+                    st = _with_optional_park(needs_park, lambda: self.pacer.glide_to(eff_profile, tx, ty, _move_norm, self._check_preemption_mid_action))
+                    if st is not PacerStatus.OK:
+                        return ActuationReport("PREEMPTED" if st is PacerStatus.ABORTED else "FAILED", executed, self._abort_reason, error=None if st is PacerStatus.ABORTED else "PointerMove 실패", effective_profile=eff_profile, release_all_invoked=(st is PacerStatus.ABORTED), parked_window_count=parked_count)
                     executed += 1
                     logs.append(f"포인터 이동 ({x}, {y})")
                 elif kind in ("ButtonClick", "Click"):
@@ -806,30 +446,23 @@ class SolaceActuator:
                         taps = max(1, min(3, _coerce_opt_int(p.get("tap_count"), 1)))
                     except (TypeError, ValueError) as exc:
                         return ActuationReport("BLOCKED_INVALID", executed, error=f"잘못된 Click 매개변수: {exc}", effective_profile=eff_profile)
-                    has_explicit = (
-                        p.get("x_px") is not None
-                        or p.get("x") is not None
-                        or p.get("y_px") is not None
-                        or p.get("y") is not None
-                    )
+                    has_explicit = any(p.get(k) is not None for k in ("x_px", "x", "y_px", "y"))
                     if has_explicit:
                         try:
-                            raw_x = p["x_px"] if p.get("x_px") is not None else p.get("x")
-                            raw_y = p["y_px"] if p.get("y_px") is not None else p.get("y")
-                            x, y = _coerce_int(raw_x), _coerce_int(raw_y)
+                            x = _coerce_int(p["x_px"] if p.get("x_px") is not None else p.get("x"))
+                            y = _coerce_int(p["y_px"] if p.get("y_px") is not None else p.get("y"))
                         except (TypeError, ValueError) as exc:
                             return ActuationReport("BLOCKED_INVALID", executed, error=f"잘못된 Click 좌표: {exc}", effective_profile=eff_profile)
-                        err = self._validate_target_point(x, y)
-                        if err:
-                            return ActuationReport("BLOCKED_INVALID", executed, error=err, effective_profile=eff_profile)
                     else:
                         c = backend.query_pointer()
                         if c is None:
                             return ActuationReport("FAILED", executed, error="현재 포인터 좌표 조회 실패", effective_profile=eff_profile)
                         x, y = c
-                        err = self._validate_target_point(x, y)
-                        if err:
-                            return ActuationReport("BLOCKED_INVALID", executed, error=err, effective_profile=eff_profile)
+                    err, needs_park = self._validate_target_point(x, y)
+                    if err:
+                        return ActuationReport("BLOCKED_INVALID", executed, error=err, effective_profile=eff_profile)
+                    if self._check_pre_click_roi_toctou(x, y, baseline_luma, live_luma_fn):
+                        return ActuationReport("ABORTED_TOCTOU_STALE", executed, error=f"클릭 직전 화면 영역 변경(TOCTOU) 감지 ({x}, {y})", effective_profile=eff_profile, parked_window_count=parked_count, log_entries=logs)
                     tx, ty = self._to_norm(x, y)
 
                     def _on_down(tap_idx: int, _btn: int = btn, _x: int = x, _y: int = y) -> bool:
@@ -837,54 +470,67 @@ class SolaceActuator:
                             self.overlay.send_cursor_event("click", coord=(_x, _y))
                         return backend.mouse_button(_btn, True)
 
-                    st = self.pacer.click(
-                        eff_profile,
-                        tx,
-                        ty,
-                        taps,
-                        _move_norm,
-                        _on_down,
-                        lambda _btn=btn: backend.mouse_button(_btn, False),
-                        self._check_preemption_mid_action,
+                    st = _with_optional_park(
+                        needs_park,
+                        lambda: self.pacer.click(eff_profile, tx, ty, taps, _move_norm, _on_down, lambda _btn=btn: backend.mouse_button(_btn, False), self._check_preemption_mid_action),
                     )
-                    if st is PacerStatus.ABORTED:
-                        return ActuationReport("PREEMPTED", executed, self._abort_reason, effective_profile=eff_profile, release_all_invoked=True)
-                    if st is PacerStatus.FAILED:
-                        return ActuationReport("FAILED", executed, error="Click 실패", effective_profile=eff_profile)
+                    if st is not PacerStatus.OK:
+                        return ActuationReport("PREEMPTED" if st is PacerStatus.ABORTED else "FAILED", executed, self._abort_reason, error=None if st is PacerStatus.ABORTED else "Click 실패", effective_profile=eff_profile, release_all_invoked=(st is PacerStatus.ABORTED), parked_window_count=parked_count)
                     executed += 1
                     logs.append(f"클릭 ({x}, {y}) button={btn} x{taps}")
                 elif kind == "Drag":
                     try:
-                        sx = _coerce_int(p.get("start_x_px"))
-                        sy = _coerce_int(p.get("start_y_px"))
-                        ex = _coerce_int(p.get("end_x_px"))
-                        ey = _coerce_int(p.get("end_y_px"))
+                        sx, sy = _coerce_int(p.get("start_x_px")), _coerce_int(p.get("start_y_px"))
+                        ex, ey = _coerce_int(p.get("end_x_px")), _coerce_int(p.get("end_y_px"))
                         btn = max(1, min(3, _coerce_opt_int(p.get("button"), 1)))
                     except (TypeError, ValueError) as exc:
                         return ActuationReport("BLOCKED_INVALID", executed, error=f"잘못된 Drag 매개변수: {exc}", effective_profile=eff_profile)
-                    for coord_x, coord_y in ((sx, sy), (ex, ey)):
-                        err = self._validate_target_point(coord_x, coord_y)
+                    need_park_any = False
+                    for cx, cy in ((sx, sy), (ex, ey)):
+                        err, np_flag = self._validate_target_point(cx, cy)
                         if err:
                             return ActuationReport("BLOCKED_INVALID", executed, error=err, effective_profile=eff_profile)
+                        need_park_any = need_park_any or np_flag
                     nsx, nsy = self._to_norm(sx, sy)
                     nex, ney = self._to_norm(ex, ey)
-                    st = self.pacer.drag(
-                        eff_profile,
-                        nsx,
-                        nsy,
-                        nex,
-                        ney,
-                        _move_norm,
-                        lambda _btn=btn: backend.mouse_button(_btn, True),
-                        lambda _btn=btn: backend.mouse_button(_btn, False),
-                        self._check_preemption_mid_action,
+                    st = _with_optional_park(
+                        need_park_any,
+                        lambda: self.pacer.drag(eff_profile, nsx, nsy, nex, ney, _move_norm, lambda _b=btn: backend.mouse_button(_b, True), lambda _b=btn: backend.mouse_button(_b, False), self._check_preemption_mid_action),
                     )
-                    if st is PacerStatus.ABORTED:
-                        return ActuationReport("PREEMPTED", executed, self._abort_reason, effective_profile=eff_profile, release_all_invoked=True)
-                    if st is PacerStatus.FAILED:
-                        return ActuationReport("FAILED", executed, error="Drag 실패", effective_profile=eff_profile)
+                    if st is not PacerStatus.OK:
+                        return ActuationReport("PREEMPTED" if st is PacerStatus.ABORTED else "FAILED", executed, self._abort_reason, error=None if st is PacerStatus.ABORTED else "Drag 실패", effective_profile=eff_profile, release_all_invoked=(st is PacerStatus.ABORTED), parked_window_count=parked_count)
                     executed += 1
                     logs.append(f"드래그 ({sx},{sy}) -> ({ex},{ey})")
+                elif kind == "PathStroke":
+                    raw_pts = p.get("points")
+                    if not isinstance(raw_pts, (list, tuple)) or len(raw_pts) < 2:
+                        return ActuationReport("BLOCKED_INVALID", executed, error="PathStroke는 최소 2개 좌표 필요", effective_profile=eff_profile)
+                    try:
+                        pts = [(_coerce_int(pt[0]), _coerce_int(pt[1])) for pt in raw_pts]
+                        btn = max(1, min(3, _coerce_opt_int(p.get("button"), 1)))
+                        spacing = max(2, _coerce_opt_int(p.get("spacing_px"), PATH_STROKE_STEP_PX))
+                    except (TypeError, ValueError, IndexError) as exc:
+                        return ActuationReport("BLOCKED_INVALID", executed, error=f"잘못된 PathStroke 좌표: {exc}", effective_profile=eff_profile)
+                    for cx, cy in pts:
+                        err, _ = self._validate_target_point(cx, cy)
+                        if err:
+                            return ActuationReport("BLOCKED_INVALID", executed, error=err, effective_profile=eff_profile)
+                    dense = interpolate_stroke_points(pts, spacing_px=spacing)
+                    pressed = False
+                    try:
+                        if not _move_norm(*self._to_norm(dense[0][0], dense[0][1])):
+                            return ActuationReport("PREEMPTED", executed, self._abort_reason, effective_profile=eff_profile, release_all_invoked=True)
+                        if not backend.mouse_button(btn, True):
+                            return ActuationReport("FAILED", executed, error="PathStroke press 실패", effective_profile=eff_profile)
+                        pressed = True
+                        for px, py in dense[1:]:
+                            if not _move_norm(*self._to_norm(px, py)):
+                                return ActuationReport("PREEMPTED", executed, self._abort_reason, effective_profile=eff_profile, release_all_invoked=True)
+                    finally:
+                        if pressed:
+                            backend.mouse_button(btn, False)
+                    executed += 1
+                    logs.append(f"경로 스트로크 ({len(dense)} pts)")
                 elif kind == "KeyTap":
                     try:
                         kc = _coerce_int(p.get("keycode"))
@@ -892,18 +538,47 @@ class SolaceActuator:
                         return ActuationReport("BLOCKED_INVALID", executed, error=f"잘못된 KeyTap 키코드: {exc}", effective_profile=eff_profile)
                     if not is_valid_keycode(kc):
                         return ActuationReport("BLOCKED_INVALID", executed, error=f"차단된 키코드: {kc}", effective_profile=eff_profile)
+                    if hasattr(backend, "restore_external_window_focus"):
+                        backend.restore_external_window_focus()
                     if self.overlay is not None:
                         self.overlay.send_cursor_event("key", coord=backend.query_pointer(), label=f"key:{kc}")
-                    kc_pressed = False
+                    pressed = False
                     try:
                         if not backend.key_event(kc, True):
                             return ActuationReport("FAILED", executed, error="KeyTap 실패", effective_profile=eff_profile)
-                        kc_pressed = True
+                        pressed = True
                     finally:
-                        if kc_pressed:
+                        if pressed:
                             backend.key_event(kc, False)
                     executed += 1
                     logs.append(f"키 입력 (keycode={kc})")
+                elif kind == "KeyHold":
+                    try:
+                        kc = _coerce_int(p.get("keycode"))
+                        dur_ms = _coerce_int(p.get("duration_ms"))
+                    except (TypeError, ValueError) as exc:
+                        return ActuationReport("BLOCKED_INVALID", executed, error=f"잘못된 KeyHold 매개변수: {exc}", effective_profile=eff_profile)
+                    if not is_valid_keycode(kc) or dur_ms <= 0 or dur_ms > SOLACE_MAX_KEY_HOLD_MS:
+                        return ActuationReport("BLOCKED_INVALID", executed, error=f"허용 범위 초과 KeyHold (<= {SOLACE_MAX_KEY_HOLD_MS} ms)", effective_profile=eff_profile)
+                    if hasattr(backend, "restore_external_window_focus"):
+                        backend.restore_external_window_focus()
+                    pressed = False
+                    try:
+                        if not backend.key_event(kc, True):
+                            return ActuationReport("FAILED", executed, error="KeyHold 시작 실패", effective_profile=eff_profile)
+                        pressed = True
+                        rem = dur_ms
+                        while rem > 0:
+                            if self._check_preemption_mid_action():
+                                return ActuationReport("PREEMPTED", executed, self._abort_reason, effective_profile=eff_profile, release_all_invoked=True)
+                            step_ms = min(20, rem)
+                            self._sleeper_ms(step_ms)
+                            rem -= step_ms
+                    finally:
+                        if pressed:
+                            backend.key_event(kc, False)
+                    executed += 1
+                    logs.append(f"키 길게 누르기 (keycode={kc}, {dur_ms} ms)")
                 elif kind == "KeyCombo":
                     try:
                         raw_mods = p.get("modifiers")
@@ -913,13 +588,10 @@ class SolaceActuator:
                         kc = _coerce_int(p.get("keycode"))
                     except (TypeError, ValueError) as exc:
                         return ActuationReport("BLOCKED_INVALID", executed, error=f"잘못된 조합키 매개변수: {exc}", effective_profile=eff_profile)
-                    if (
-                        len(mods) == 0
-                        or len(mods) > SOLACE_MAX_KEY_MODIFIERS
-                        or any(m not in ALLOWED_MODIFIER_KEYCODES for m in mods)
-                        or not is_valid_keycode(kc)
-                    ):
+                    if not mods or len(mods) > SOLACE_MAX_KEY_MODIFIERS or any(m not in ALLOWED_MODIFIER_KEYCODES for m in mods) or not is_valid_keycode(kc):
                         return ActuationReport("BLOCKED_INVALID", executed, error="허용되지 않은 조합키", effective_profile=eff_profile)
+                    if hasattr(backend, "restore_external_window_focus"):
+                        backend.restore_external_window_focus()
                     pressed_mods: list[int] = []
                     kc_pressed = False
                     try:
@@ -940,18 +612,17 @@ class SolaceActuator:
                 elif kind == "TypeText":
                     if "text_utf8" in p and p["text_utf8"] is None:
                         return ActuationReport("BLOCKED_INVALID", executed, error="잘못된 TypeText 값: None", effective_profile=eff_profile)
-                    text = str(p.get("text_utf8", ""))
-                    pw = bool(p.get("password_field", False))
+                    text, pw = str(p.get("text_utf8", "")), bool(p.get("password_field", False))
                     if len(text) > SOLACE_MAX_TYPE_TEXT_CHARS:
                         return ActuationReport("BLOCKED_INVALID", executed, error="TypeText 최대 길이(512) 초과", effective_profile=eff_profile)
+                    if hasattr(backend, "restore_external_window_focus"):
+                        backend.restore_external_window_focus()
                     if self.overlay is not None:
-                        # S-01 & S-02: NEVER send raw text to overlay!
                         self.overlay.send_cursor_event("typing", coord=backend.query_pointer(), password=pw)
-                    has_non_ascii = any(ord(ch) > 0x7E for ch in text)
-                    if has_non_ascii and not pw and hasattr(backend, "type_text"):
+                    if hasattr(backend, "type_text"):
                         if self._check_preemption_mid_action():
                             return ActuationReport("PREEMPTED", executed, self._abort_reason, effective_profile=eff_profile, release_all_invoked=True)
-                        if not backend.type_text(text, password_field=False):
+                        if not backend.type_text(text, password_field=pw):
                             return ActuationReport("FAILED", executed, error="문자 입력 실패", effective_profile=eff_profile)
                     else:
                         for ch in text:
@@ -963,50 +634,52 @@ class SolaceActuator:
                     logs.append("비밀번호 입력 (••••)" if pw else f"텍스트 입력 ({len(text)}자)")
                 elif kind == "Scroll":
                     try:
-                        raw_x = p["x_px"] if "x_px" in p else p.get("x")
-                        raw_y = p["y_px"] if "y_px" in p else p.get("y")
-                        x = _coerce_int(raw_x)
-                        y = _coerce_int(raw_y)
-                        dx = _coerce_opt_int(p.get("delta_x"), 0)
-                        dy = _coerce_opt_int(p.get("delta_y"), 0)
+                        x = _coerce_int(p["x_px"] if "x_px" in p else p.get("x"))
+                        y = _coerce_int(p["y_px"] if "y_px" in p else p.get("y"))
+                        dx, dy = _coerce_opt_int(p.get("delta_x"), 0), _coerce_opt_int(p.get("delta_y"), 0)
                     except (TypeError, ValueError) as exc:
                         return ActuationReport("BLOCKED_INVALID", executed, error=f"잘못된 Scroll 매개변수: {exc}", effective_profile=eff_profile)
-                    err = self._validate_target_point(x, y)
+                    err, needs_park = self._validate_target_point(x, y)
                     if err:
                         return ActuationReport("BLOCKED_INVALID", executed, error=err, effective_profile=eff_profile)
                     if abs(dx) > SOLACE_MAX_SCROLL_DELTA or abs(dy) > SOLACE_MAX_SCROLL_DELTA:
                         return ActuationReport("BLOCKED_INVALID", executed, error="Scroll delta 한도(12) 초과", effective_profile=eff_profile)
                     tx, ty = self._to_norm(x, y)
-                    st = self.pacer.glide_to(eff_profile, tx, ty, _move_norm, self._check_preemption_mid_action)
+                    st = _with_optional_park(needs_park, lambda: self.pacer.glide_to(eff_profile, tx, ty, _move_norm, self._check_preemption_mid_action))
                     if st is not PacerStatus.OK:
                         return ActuationReport("PREEMPTED" if st is PacerStatus.ABORTED else "FAILED", executed, self._abort_reason, effective_profile=eff_profile)
-                    # XTest buttons: 4=up, 5=down, 6=left, 7=right
                     for button, count in ((4 if dy > 0 else 5, abs(dy)), (6 if dx < 0 else 7, abs(dx))):
                         for _ in range(count):
                             if self._check_preemption_mid_action():
                                 return ActuationReport("PREEMPTED", executed, self._abort_reason, effective_profile=eff_profile, release_all_invoked=True)
-                            btn_pressed = False
+                            pressed = False
                             try:
                                 if not backend.mouse_button(button, True):
                                     return ActuationReport("FAILED", executed, error="Scroll 실패", effective_profile=eff_profile)
-                                btn_pressed = True
+                                pressed = True
                             finally:
-                                if btn_pressed:
+                                if pressed:
                                     backend.mouse_button(button, False)
                     executed += 1
                     logs.append(f"스크롤 ({x}, {y}) dx={dx} dy={dy}")
+                elif kind == "WindowManage":
+                    act = str(p.get("action") or "").strip().lower()
+                    if act not in ("focus", "minimize", "maximize", "restore", "close", "move"):
+                        return ActuationReport("BLOCKED_INVALID", executed, error=f"알 수 없는 WindowManage 동작: {act}", effective_profile=eff_profile)
+                    if not self.sim:
+                        wmctrl = shutil.which("wmctrl")
+                        title = str(p.get("title_pattern") or "").strip()
+                        if wmctrl and title and act == "focus":
+                            subprocess.run([wmctrl, "-a", title], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0, check=False)
+                    executed += 1
+                    logs.append(f"창 제어 ({act})")
                 else:
                     return ActuationReport("BLOCKED_INVALID", executed, error=f"알 수 없는 동작: {kind}", effective_profile=eff_profile)
 
             end_cur = backend.query_pointer()
             if end_cur is not None:
                 self.guard.on_action_finished(end_cur[0], end_cur[1], True, yielded_by_human=False, now_ms=self._clock_ms())
-            return ActuationReport(
-                status="OK",
-                executed_ops=executed,
-                effective_profile=eff_profile,
-                log_entries=logs,
-            )
+            return ActuationReport("OK", executed, effective_profile=eff_profile, parked_window_count=parked_count, log_entries=logs)
         finally:
             self._actuating.clear()
             if self._abort_event.is_set():

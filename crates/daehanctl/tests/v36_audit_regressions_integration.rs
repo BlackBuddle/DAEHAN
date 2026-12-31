@@ -213,6 +213,7 @@ impl InferenceBackendPort for VisionTestBackend {
             completion_tokens: 4,
             elapsed_ms: 2.0,
             tokens_per_sec: 2000.0,
+            first_token_logprobs: Vec::new(),
         })
     }
 
@@ -537,6 +538,8 @@ fn test_ipc_ring_system_prefix_cache_and_tool_choice_roundtrip_parity_integratio
         tool_choice: tc,
         seed: Some(7),
         enable_thinking: false,
+        top_logprobs: 0,
+        allowed_token_ids: Vec::new(),
     };
 
     for (policy, expected_wire) in [
@@ -630,6 +633,8 @@ fn test_ipc_ring_system_prefix_cache_and_tool_choice_roundtrip_parity_integratio
         sensory_slots: Vec::new(),
         system_utf8: String::new(),
         tool_choice_utf8: "bogus_policy".to_owned(),
+        top_logprobs: 0,
+        allowed_token_ids: Vec::new(),
     };
     let (bad_resp, _) =
         send_large_prompt_over_shared_ipc(&ipc_ring_path, &bad_tc_payload, Duration::from_secs(10))

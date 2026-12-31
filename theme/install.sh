@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# DAEHAN-NAJEON-THEME: Safe Non-Destructive Installer
-# HPE-BrainOS (DAEHAN v3.6.0) — Ubuntu 24.04.5 LTS / GNOME Shell 46.0
+# DAEHAN-NAJEON-THEME | DAEHAN-SAEBYEOK-S3: Safe Non-Destructive Dual-Mode Installer
+# HPE-BrainOS (DAEHAN-SAEBYEOK S3) — Ubuntu 24.04.5 LTS / GNOME Shell 46.0
 # Default mode is --user-only (zero sudo required). System boot/login changes
 # (Plymouth + GDM3) require explicit --with-system opt-in.
 
@@ -11,10 +11,13 @@ STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/daehan-najeon"
 BACKUP_ENV="$STATE_DIR/backup.env"
 
 BG_DEST_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/backgrounds/daehan-najeon"
+BG_PROPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-background-properties"
 ICON_DEST_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/Daehan-Najeon"
 THEME_DEST_DIR="$HOME/.themes/Daehan-Najeon"
 GTK4_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/gtk-4.0"
 GTK3_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/gtk-3.0"
+BIN_DEST_DIR="$HOME/.local/bin"
+TERMINAL_DEST_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/daehan-saebyeok/terminal"
 
 PLYMOUTH_DEST="/usr/share/plymouth/themes/daehan-najeon"
 PLYMOUTH_BACKUP_DIR="/var/backups/daehan-najeon-plymouth"
@@ -22,18 +25,23 @@ PLYMOUTH_BACKUP_DIR="/var/backups/daehan-najeon-plymouth"
 DRY_RUN=0
 WITH_SYSTEM=0
 DING_TOP_LEFT=0
+PORTRAIT_MODE=0
+INITIAL_MODE="dark"
 
 usage() {
   cat <<'EOF'
 Usage: install.sh [OPTIONS]
 
-Installs the DAEHAN-Najeon Obsidian Lacquer & Jade Najeon desktop theme on
-Ubuntu 24.04 / GNOME Shell 46 safely and idempotently.
+Installs the DAEHAN-SAEBYEOK S3 dual-mode (Pre-Dawn Dark & Daybreak Light)
+desktop theme on Ubuntu 24.04 / GNOME Shell 46 safely and idempotently.
 
 Options:
   --dry-run        Print every planned file copy, symlink, gsettings/dconf change,
                    and optional system command without modifying the system
   --user-only      Install user-space assets only (default; no sudo required)
+  --portrait       Set the active GNOME wallpaper to the 9:16 vertical portrait
+                   edition (both landscape & portrait dual-mode XMLs are installed)
+  --light          Activate Daybreak Light (갓밝이) initially (default: Pre-Dawn Dark)
   --with-system    Opt-in system-level install for Plymouth boot & GDM3 login
                    (requires sudo; backs up original system files first)
   --ding-top-left  Also set Ubuntu Desktop Icons NG (DING) start-corner to
@@ -50,6 +58,14 @@ while [[ $# -gt 0 ]]; do
       ;;
     --user-only)
       WITH_SYSTEM=0
+      shift
+      ;;
+    --portrait)
+      PORTRAIT_MODE=1
+      shift
+      ;;
+    --light)
+      INITIAL_MODE="light"
       shift
       ;;
     --with-system)
@@ -99,7 +115,6 @@ uri_escape_path() {
     python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe="/:@-._~"))' "$raw"
     return 0
   fi
-  # Minimal pure-bash fallback escaping %, spaces, quotes, #, ?, &
   local out="$raw"
   out="${out//%/%25}"
   out="${out// /%20}"
@@ -221,7 +236,7 @@ snapshot_state() {
   trap 'rm -f "${tmp_backup:-}"' RETURN
 
   cat > "$tmp_backup" <<'EOF'
-# DAEHAN-NAJEON-THEME pre-install gsettings snapshot (auto-generated)
+# DAEHAN-SAEBYEOK-S3 pre-install gsettings snapshot (auto-generated)
 EOF
 
   if has_gsettings_schema "org.gnome.desktop.interface"; then
@@ -261,11 +276,58 @@ EOF
   log_ok "Saved pre-theme gsettings snapshot: $BACKUP_ENV"
 }
 
-# ── Step 2: Wallpapers & Dark Color Scheme ───────────────────────────────────
+# ── Step 2: Dual-Mode Dark+Light Wallpapers & GNOME XML Entries ──────────────
+write_gnome_bg_xml() {
+  local xml_path="$1"
+  local display_name="$2"
+  local light_img_path="$3"
+  local dark_img_path="$4"
+  local esc_name esc_light esc_dark
+  esc_name="$(xml_escape "$display_name")"
+  esc_light="$(xml_escape "$light_img_path")"
+  esc_dark="$(xml_escape "$dark_img_path")"
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    log_plan "Write GNOME dual-mode background entry $xml_path (light=$light_img_path, dark=$dark_img_path)"
+    return 0
+  fi
+
+  mkdir -p "$BG_PROPS_DIR"
+  cat > "$xml_path" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE wallpapers SYSTEM "gnome-wp-list.dtd">
+<wallpapers>
+  <wallpaper deleted="false">
+    <name>${esc_name}</name>
+    <filename>${esc_light}</filename>
+    <filename-dark>${esc_dark}</filename-dark>
+    <options>zoom</options>
+    <shade_type>solid</shade_type>
+    <pcolor>#06090E</pcolor>
+    <scolor>#EBF1F6</scolor>
+  </wallpaper>
+</wallpapers>
+EOF
+  chmod 0644 "$xml_path"
+}
+
 install_wallpapers() {
   local wp_src_dir="$SCRIPT_DIR/wallpapers"
-  local primary_name="daehan-najeon-dark-1920x1080.png"
-  local primary_dest="$BG_DEST_DIR/$primary_name"
+  local dark_landscape="saebyeok-s3-dark-2560x1440.png"
+  local light_landscape="saebyeok-s3-light-2560x1440.png"
+  local dark_portrait="daehan-najeon-dark-portrait-1080x1920.png"
+  local light_portrait="saebyeok-s3-light-portrait-1080x1920.png"
+
+  [[ -f "$wp_src_dir/$dark_landscape" ]] || dark_landscape="daehan-najeon-dark-1920x1080.png"
+  [[ -f "$wp_src_dir/$light_landscape" ]] || light_landscape="$dark_landscape"
+  [[ -f "$wp_src_dir/$light_portrait" ]] || light_portrait="$dark_portrait"
+
+  local active_dark="$BG_DEST_DIR/$dark_landscape"
+  local active_light="$BG_DEST_DIR/$light_landscape"
+  if [[ "$PORTRAIT_MODE" -eq 1 ]]; then
+    active_dark="$BG_DEST_DIR/$dark_portrait"
+    active_light="$BG_DEST_DIR/$light_portrait"
+  fi
   local wp_ready=0
 
   if [[ ! -d "$wp_src_dir" ]]; then
@@ -273,46 +335,53 @@ install_wallpapers() {
   else
     local copied=0
     if [[ "$DRY_RUN" -eq 1 ]]; then
-      log_plan "mkdir -p $BG_DEST_DIR"
+      log_plan "mkdir -p $BG_DEST_DIR $BG_PROPS_DIR"
       local f
-      for f in "$wp_src_dir"/daehan-najeon-dark-*.png; do
+      for f in "$wp_src_dir"/saebyeok-s3-*.png "$wp_src_dir"/daehan-najeon-dark-*.png; do
         [[ -f "$f" ]] || continue
         log_plan "cp $f -> $BG_DEST_DIR/$(basename "$f")"
         copied=$((copied + 1))
       done
     else
-      mkdir -p "$BG_DEST_DIR"
+      mkdir -p "$BG_DEST_DIR" "$BG_PROPS_DIR"
       local f
-      for f in "$wp_src_dir"/daehan-najeon-dark-*.png; do
+      for f in "$wp_src_dir"/saebyeok-s3-*.png "$wp_src_dir"/daehan-najeon-dark-*.png; do
         [[ -f "$f" ]] || continue
         install -m 0644 "$f" "$BG_DEST_DIR/$(basename "$f")"
         copied=$((copied + 1))
       done
       if (( copied > 0 )); then
-        log_ok "Installed wallpapers to $BG_DEST_DIR"
+        log_ok "Installed $copied Dark+Light landscape & portrait wallpapers to $BG_DEST_DIR"
       fi
     fi
 
-    if [[ ! -f "$wp_src_dir/$primary_name" ]]; then
-      local fallback
-      fallback="$(ls -1 "$wp_src_dir"/daehan-najeon-dark-*.png 2>/dev/null | head -n 1 || true)"
-      if [[ -n "$fallback" ]]; then
-        primary_dest="$BG_DEST_DIR/$(basename "$fallback")"
-      fi
+    if [[ -f "$wp_src_dir/$dark_landscape" ]]; then
+      write_gnome_bg_xml \
+        "$BG_PROPS_DIR/daehan-najeon.xml" \
+        "DAEHAN-SAEBYEOK S3 Dual-Mode (16:9)" \
+        "$BG_DEST_DIR/$light_landscape" \
+        "$BG_DEST_DIR/$dark_landscape"
+    fi
+    if [[ -f "$wp_src_dir/$dark_portrait" ]]; then
+      write_gnome_bg_xml \
+        "$BG_PROPS_DIR/daehan-najeon-portrait.xml" \
+        "DAEHAN-SAEBYEOK S3 Dual-Mode Portrait (9:16)" \
+        "$BG_DEST_DIR/$light_portrait" \
+        "$BG_DEST_DIR/$dark_portrait"
     fi
 
-    if (( copied > 0 )) && { [[ "$DRY_RUN" -eq 1 ]] || [[ -f "$primary_dest" ]]; }; then
+    if (( copied > 0 )) && { [[ "$DRY_RUN" -eq 1 ]] || [[ -f "$active_dark" ]]; }; then
       wp_ready=1
     fi
   fi
 
   if [[ "$wp_ready" -eq 1 ]]; then
     if has_gsettings_schema "org.gnome.desktop.background"; then
-      local escaped_uri gv_uri
-      escaped_uri="file://$(uri_escape_path "$primary_dest")"
-      gv_uri="$(gvariant_quote "$escaped_uri")"
-      set_gsetting org.gnome.desktop.background picture-uri-dark "$gv_uri"
-      set_gsetting org.gnome.desktop.background picture-uri "$gv_uri"
+      local gv_dark_uri gv_light_uri
+      gv_dark_uri="$(gvariant_quote "file://$(uri_escape_path "$active_dark")")"
+      gv_light_uri="$(gvariant_quote "file://$(uri_escape_path "$active_light")")"
+      set_gsetting org.gnome.desktop.background picture-uri-dark "$gv_dark_uri"
+      set_gsetting org.gnome.desktop.background picture-uri "$gv_light_uri"
       set_gsetting org.gnome.desktop.background picture-options "'zoom'"
     else
       log_info "gsettings schema org.gnome.desktop.background unavailable; skipped wallpaper gsettings."
@@ -322,11 +391,15 @@ install_wallpapers() {
   fi
 
   if has_gsettings_schema "org.gnome.desktop.interface"; then
-    set_gsetting org.gnome.desktop.interface color-scheme "'prefer-dark'"
+    if [[ "$INITIAL_MODE" == "light" ]]; then
+      set_gsetting org.gnome.desktop.interface color-scheme "'default'"
+    else
+      set_gsetting org.gnome.desktop.interface color-scheme "'prefer-dark'"
+    fi
   fi
 }
 
-# ── Step 3: FreeDesktop Icon Theme & aliases.tsv Symlinks ────────────────────
+# ── Step 3: FreeDesktop Icon Theme (4-Res PNGs + aliases.tsv Symlinks) ───────
 install_icons() {
   local icon_src_dir="$SCRIPT_DIR/icons/Daehan-Najeon"
   local aliases_file="$icon_src_dir/aliases.tsv"
@@ -337,17 +410,18 @@ install_icons() {
   fi
 
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    log_plan "Copy icon theme $icon_src_dir -> $ICON_DEST_DIR"
+    log_plan "Clean stale $ICON_DEST_DIR/scalable and copy icon theme $icon_src_dir -> $ICON_DEST_DIR"
   else
     mkdir -p "$ICON_DEST_DIR"
     chmod -R u+w "$ICON_DEST_DIR" 2>/dev/null || true
+    rm -rf "$ICON_DEST_DIR/scalable"
     cp -a "$icon_src_dir/." "$ICON_DEST_DIR/"
     chmod -R u+w "$ICON_DEST_DIR"
   fi
 
   if [[ -f "$aliases_file" ]]; then
     local link_count=0
-    local subdir alias_stem target_filename alias_file
+    local subdir alias_stem target_filename alias_file sz
     while IFS=$'\t' read -r subdir alias_stem target_filename || [[ -n "${subdir:-}" ]]; do
       subdir="${subdir%$'\r'}"
       alias_stem="${alias_stem%$'\r'}"
@@ -355,13 +429,29 @@ install_icons() {
       [[ -z "$subdir" || "$subdir" == \#* || "$subdir" == "subdir" ]] && continue
       [[ -z "$alias_stem" || -z "$target_filename" ]] && continue
 
-      alias_file="${alias_stem%.svg}.svg"
-      if [[ "$DRY_RUN" -eq 1 ]]; then
-        link_count=$((link_count + 1))
+      if [[ "$subdir" == "apps" || "$subdir" == "places" || "$subdir" == "status" ]]; then
+        alias_file="${alias_stem%.png}"
+        alias_file="${alias_file%.svg}.png"
+        [[ "$alias_file" == "$target_filename" ]] && continue
+        for sz in 48x48 64x64 128x128 256x256; do
+          if [[ "$DRY_RUN" -eq 1 ]]; then
+            link_count=$((link_count + 1))
+          else
+            mkdir -p "$ICON_DEST_DIR/$sz/$subdir"
+            ln -sf "$target_filename" "$ICON_DEST_DIR/$sz/$subdir/$alias_file"
+            link_count=$((link_count + 1))
+          fi
+        done
       else
-        mkdir -p "$ICON_DEST_DIR/$subdir"
-        ln -sf "$target_filename" "$ICON_DEST_DIR/$subdir/$alias_file"
-        link_count=$((link_count + 1))
+        alias_file="${alias_stem%.svg}.svg"
+        [[ "$alias_file" == "$target_filename" ]] && continue
+        if [[ "$DRY_RUN" -eq 1 ]]; then
+          link_count=$((link_count + 1))
+        else
+          mkdir -p "$ICON_DEST_DIR/$subdir"
+          ln -sf "$target_filename" "$ICON_DEST_DIR/$subdir/$alias_file"
+          link_count=$((link_count + 1))
+        fi
       fi
     done < "$aliases_file"
 
@@ -386,17 +476,19 @@ install_icons() {
   fi
 }
 
-# ── Step 4: GTK4 / libadwaita 1.5 & GTK3 CSS (Zero Env-Var Hacks) ────────────
-install_gtk_css_pair() {
+# ── Step 4: GTK4 / libadwaita 1.5 & GTK3 Dual-Mode CSS (Zero Env-Var Hacks) ──
+install_gtk_css_bundle() {
   local label="$1"
-  local src_css="$2"
+  local src_dir="$2"
   local dest_dir="$3"
   local backup_name="$4"
+  local active_src="$src_dir/gtk-${INITIAL_MODE}.css"
+  [[ -f "$active_src" ]] || active_src="$src_dir/gtk.css"
   local dest_css="$dest_dir/gtk.css"
   local backup_path="$STATE_DIR/$backup_name"
 
-  if [[ ! -f "$src_css" ]]; then
-    log_warn "Missing $label stylesheet: $src_css"
+  if [[ ! -f "$active_src" ]]; then
+    log_warn "Missing $label stylesheet: $active_src"
     return 0
   fi
 
@@ -404,7 +496,9 @@ install_gtk_css_pair() {
     if [[ -f "$dest_css" ]] && ! grep -q "DAEHAN-NAJEON-THEME" "$dest_css" && [[ ! -f "$backup_path" ]]; then
       log_plan "Backup existing $dest_css -> $backup_path"
     fi
-    log_plan "Install $src_css -> $dest_css"
+    [[ -f "$src_dir/gtk-dark.css" ]] && log_plan "Install $src_dir/gtk-dark.css -> $dest_dir/gtk-dark.css"
+    [[ -f "$src_dir/gtk-light.css" ]] && log_plan "Install $src_dir/gtk-light.css -> $dest_dir/gtk-light.css"
+    log_plan "Install $active_src -> $dest_css"
     return 0
   fi
 
@@ -413,11 +507,98 @@ install_gtk_css_pair() {
     cp -p "$dest_css" "$backup_path"
     log_ok "Backed up prior $label CSS: $backup_path"
   fi
-  install -m 0644 "$src_css" "$dest_css"
-  log_ok "Installed $label CSS: $dest_css"
+  [[ -f "$src_dir/gtk-dark.css" ]] && install -m 0644 "$src_dir/gtk-dark.css" "$dest_dir/gtk-dark.css"
+  [[ -f "$src_dir/gtk-light.css" ]] && install -m 0644 "$src_dir/gtk-light.css" "$dest_dir/gtk-light.css"
+  install -m 0644 "$active_src" "$dest_css"
+  log_ok "Installed $label dual-mode CSS (active=${INITIAL_MODE}): $dest_css"
 }
 
-# ── Step 5: GNOME Shell 46 Theme (~/.themes/Daehan-Najeon) ───────────────────
+# ── Step 5: Dual-Mode Switcher CLI (~/.local/bin/saebyeok-theme) ─────────────
+install_switcher_cli() {
+  local switcher_src="$SCRIPT_DIR/bin/saebyeok-theme"
+  local switcher_dest="$BIN_DEST_DIR/saebyeok-theme"
+
+  if [[ ! -f "$switcher_src" ]]; then
+    log_warn "Switcher script not found ($switcher_src); skipping."
+    return 0
+  fi
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    log_plan "install -d -m 0755 $BIN_DEST_DIR"
+    log_plan "install -m 0755 $switcher_src $switcher_dest"
+    log_plan "Record initial mode '$INITIAL_MODE' in $STATE_DIR/mode"
+    return 0
+  fi
+
+  mkdir -p "$BIN_DEST_DIR" "$STATE_DIR"
+  install -m 0755 "$switcher_src" "$switcher_dest"
+  printf '%s\n' "$INITIAL_MODE" > "$STATE_DIR/mode"
+  chmod 0644 "$STATE_DIR/mode"
+  log_ok "Installed dual-mode switcher CLI: $switcher_dest"
+}
+
+# ── Step 6: Terminal Dual-Mode Profiles (Ghostty, Kitty, Alacritty, GNOME) ───
+install_terminal_profiles() {
+  local term_src_dir="$SCRIPT_DIR/terminal"
+  if [[ ! -d "$term_src_dir" ]]; then
+    log_warn "Terminal profile directory not found ($term_src_dir); skipping terminal themes."
+    return 0
+  fi
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    log_plan "mkdir -p $TERMINAL_DEST_DIR"
+    local tf
+    for tf in "$term_src_dir"/saebyeok-s3-*; do
+      [[ -f "$tf" ]] || continue
+      log_plan "install -m 0644 $tf -> $TERMINAL_DEST_DIR/$(basename "$tf")"
+    done
+    if [[ -f "$term_src_dir/apply_gnome_terminal.sh" ]]; then
+      log_plan "install -m 0755 $term_src_dir/apply_gnome_terminal.sh -> $TERMINAL_DEST_DIR/apply_gnome_terminal.sh"
+      bash "$term_src_dir/apply_gnome_terminal.sh" --dry-run both || true
+    fi
+    return 0
+  fi
+
+  mkdir -p "$TERMINAL_DEST_DIR"
+  local tf
+  for tf in "$term_src_dir"/saebyeok-s3-*; do
+    [[ -f "$tf" ]] || continue
+    install -m 0644 "$tf" "$TERMINAL_DEST_DIR/$(basename "$tf")"
+  done
+  if [[ -f "$term_src_dir/apply_gnome_terminal.sh" ]]; then
+    install -m 0755 "$term_src_dir/apply_gnome_terminal.sh" "$TERMINAL_DEST_DIR/apply_gnome_terminal.sh"
+  fi
+
+  # Optional non-destructive copy into emulator theme directories if present
+  if [[ -d "${XDG_CONFIG_HOME:-$HOME/.config}/ghostty" ]]; then
+    mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/ghostty/themes"
+    for tf in "$term_src_dir"/saebyeok-s3-*.ghostty; do
+      [[ -f "$tf" ]] || continue
+      install -m 0644 "$tf" "${XDG_CONFIG_HOME:-$HOME/.config}/ghostty/themes/$(basename "$tf" .ghostty)"
+    done
+  fi
+  if [[ -d "${XDG_CONFIG_HOME:-$HOME/.config}/kitty" ]]; then
+    mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/kitty/themes"
+    for tf in "$term_src_dir"/saebyeok-s3-*.kitty.conf; do
+      [[ -f "$tf" ]] || continue
+      install -m 0644 "$tf" "${XDG_CONFIG_HOME:-$HOME/.config}/kitty/themes/$(basename "$tf")"
+    done
+  fi
+  if [[ -d "${XDG_CONFIG_HOME:-$HOME/.config}/alacritty" ]]; then
+    mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/alacritty/themes"
+    for tf in "$term_src_dir"/saebyeok-s3-*.alacritty.toml; do
+      [[ -f "$tf" ]] || continue
+      install -m 0644 "$tf" "${XDG_CONFIG_HOME:-$HOME/.config}/alacritty/themes/$(basename "$tf")"
+    done
+  fi
+
+  if [[ -f "$term_src_dir/apply_gnome_terminal.sh" ]] && command -v dconf >/dev/null 2>&1; then
+    bash "$term_src_dir/apply_gnome_terminal.sh" both || true
+  fi
+  log_ok "Installed S3 dual-mode terminal profiles to $TERMINAL_DEST_DIR"
+}
+
+# ── Step 7: GNOME Shell 46 Theme (~/.themes/Daehan-Najeon) ───────────────────
 install_gnome_shell_theme() {
   local gs_src_dir="$SCRIPT_DIR/gnome-shell"
 
@@ -427,14 +608,17 @@ install_gnome_shell_theme() {
   fi
 
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    log_plan "Install GNOME Shell theme -> $THEME_DEST_DIR/gnome-shell/ (plus index.theme, gtk-3.0, gtk-4.0)"
+    log_plan "Install GNOME Shell theme -> $THEME_DEST_DIR/gnome-shell/ (plus index.theme, gtk-3.0, gtk-4.0 dark+light)"
   else
     mkdir -p "$THEME_DEST_DIR/gnome-shell" "$THEME_DEST_DIR/gtk-3.0" "$THEME_DEST_DIR/gtk-4.0"
     install -m 0644 "$gs_src_dir/gnome-shell.css" "$THEME_DEST_DIR/gnome-shell/gnome-shell.css"
     install -m 0644 "$gs_src_dir/index.theme" "$THEME_DEST_DIR/gnome-shell/index.theme"
     install -m 0644 "$gs_src_dir/index.theme" "$THEME_DEST_DIR/index.theme"
-    [[ -f "$SCRIPT_DIR/gtk-3.0/gtk.css" ]] && install -m 0644 "$SCRIPT_DIR/gtk-3.0/gtk.css" "$THEME_DEST_DIR/gtk-3.0/gtk.css"
-    [[ -f "$SCRIPT_DIR/gtk-4.0/gtk.css" ]] && install -m 0644 "$SCRIPT_DIR/gtk-4.0/gtk.css" "$THEME_DEST_DIR/gtk-4.0/gtk.css"
+    local css_name
+    for css_name in gtk.css gtk-dark.css gtk-light.css; do
+      [[ -f "$SCRIPT_DIR/gtk-3.0/$css_name" ]] && install -m 0644 "$SCRIPT_DIR/gtk-3.0/$css_name" "$THEME_DEST_DIR/gtk-3.0/$css_name"
+      [[ -f "$SCRIPT_DIR/gtk-4.0/$css_name" ]] && install -m 0644 "$SCRIPT_DIR/gtk-4.0/$css_name" "$THEME_DEST_DIR/gtk-4.0/$css_name"
+    done
     log_ok "Installed GNOME Shell theme bundle to $THEME_DEST_DIR"
   fi
 
@@ -465,25 +649,34 @@ install_gnome_shell_theme() {
   fi
 }
 
-# ── Step 6: Ubuntu Dock dconf Sync (N-02) ────────────────────────────────────
+# ── Step 8: Ubuntu Dock dconf Sync ───────────────────────────────────────────
 configure_ubuntu_dock() {
   if ! has_gsettings_schema "org.gnome.shell.extensions.dash-to-dock"; then
     log_info "Schema org.gnome.shell.extensions.dash-to-dock not present; skipping Ubuntu Dock sync."
     return 0
   fi
 
+  local dock_bg="'#0C121B'"
+  local dock_dot="'#66ECE0'"
+  local dock_border="'#FFA46E'"
+  if [[ "$INITIAL_MODE" == "light" ]]; then
+    dock_bg="'#F3F7FA'"
+    dock_dot="'#0D6B68'"
+    dock_border="'#9A4E18'"
+  fi
+
   set_gsetting org.gnome.shell.extensions.dash-to-dock custom-background-color "true"
-  set_gsetting org.gnome.shell.extensions.dash-to-dock background-color "'#13181E'"
+  set_gsetting org.gnome.shell.extensions.dash-to-dock background-color "$dock_bg"
   set_gsetting org.gnome.shell.extensions.dash-to-dock transparency-mode "'FIXED'"
   set_gsetting org.gnome.shell.extensions.dash-to-dock background-opacity "0.86"
-  set_gsetting org.gnome.shell.extensions.dash-to-dock custom-theme-running-dots-color "'#3EC9B0'"
-  set_gsetting org.gnome.shell.extensions.dash-to-dock custom-theme-running-dots-border-color "'#C9B27C'"
+  set_gsetting org.gnome.shell.extensions.dash-to-dock custom-theme-running-dots-color "$dock_dot"
+  set_gsetting org.gnome.shell.extensions.dash-to-dock custom-theme-running-dots-border-color "$dock_border"
   if [[ "$DRY_RUN" -eq 0 ]]; then
-    log_ok "Synced Ubuntu Dock colors with DAEHAN-Najeon lacquer palette"
+    log_ok "Synced Ubuntu Dock colors with DAEHAN-SAEBYEOK S3 palette ($INITIAL_MODE)"
   fi
 }
 
-# ── Step 7: Optional DING Start-Corner (--ding-top-left) ─────────────────────
+# ── Step 9: Optional DING Start-Corner (--ding-top-left) ─────────────────────
 configure_ding() {
   if [[ "$DING_TOP_LEFT" -ne 1 ]]; then
     log_info "Preserving existing DING desktop icon layout (pass --ding-top-left to change)."
@@ -499,7 +692,7 @@ configure_ding() {
   fi
 }
 
-# ── Step 8: Opt-In System Install (Plymouth + GDM3, requires sudo) ───────────
+# ── Step 10: Opt-In System Install (Plymouth + GDM3, requires sudo) ──────────
 install_system_layer() {
   local plymouth_src="$SCRIPT_DIR/plymouth/daehan-najeon"
   local gdm_apply="$SCRIPT_DIR/gdm3/apply_gdm3.sh"
@@ -507,6 +700,7 @@ install_system_layer() {
   log_warn "System-level installation (--with-system) modifies Plymouth boot splash and GDM3 login theme."
 
   if [[ "$DRY_RUN" -eq 1 ]]; then
+    log_plan "sudo rm -rf /usr/share/icons/Daehan-Najeon /usr/share/themes/Daehan-Najeon"
     log_plan "sudo install -d -m 0755 $PLYMOUTH_DEST $PLYMOUTH_BACKUP_DIR"
     log_plan "sudo install -m 0644 $plymouth_src/* $PLYMOUTH_DEST/"
     log_plan "Record original default.plymouth alternative to $PLYMOUTH_BACKUP_DIR/original.txt"
@@ -528,6 +722,9 @@ install_system_layer() {
     fi
     SUDO="sudo"
   fi
+
+  $SUDO rm -rf /usr/share/icons/Daehan-Najeon /usr/share/themes/Daehan-Najeon
+  log_ok "Cleaned stale /usr/share/icons/Daehan-Najeon and /usr/share/themes/Daehan-Najeon (if present)"
 
   if [[ -d "$plymouth_src" ]]; then
     if ! command -v update-alternatives >/dev/null 2>&1; then
@@ -575,13 +772,15 @@ install_system_layer() {
 }
 
 # ── Main Execution Flow ──────────────────────────────────────────────────────
-log_info "DAEHAN-Najeon installer starting (dry-run=$DRY_RUN, with-system=$WITH_SYSTEM)"
+log_info "DAEHAN-SAEBYEOK S3 installer starting (dry-run=$DRY_RUN, mode=$INITIAL_MODE, portrait=$PORTRAIT_MODE, with-system=$WITH_SYSTEM)"
 
 snapshot_state
 install_wallpapers
 install_icons
-install_gtk_css_pair "GTK4/libadwaita" "$SCRIPT_DIR/gtk-4.0/gtk.css" "$GTK4_DIR" "gtk-4.0.gtk.css.bak"
-install_gtk_css_pair "GTK3" "$SCRIPT_DIR/gtk-3.0/gtk.css" "$GTK3_DIR" "gtk-3.0.gtk.css.bak"
+install_gtk_css_bundle "GTK4/libadwaita" "$SCRIPT_DIR/gtk-4.0" "$GTK4_DIR" "gtk-4.0.gtk.css.bak"
+install_gtk_css_bundle "GTK3" "$SCRIPT_DIR/gtk-3.0" "$GTK3_DIR" "gtk-3.0.gtk.css.bak"
+install_switcher_cli
+install_terminal_profiles
 install_gnome_shell_theme
 configure_ubuntu_dock
 configure_ding
@@ -593,5 +792,5 @@ fi
 if [[ "$DRY_RUN" -eq 1 ]]; then
   log_ok "Dry-run complete. Zero files or system settings were modified."
 else
-  log_ok "DAEHAN-Najeon theme installation complete. Log out/in (or restart apps) to see all changes."
+  log_ok "DAEHAN-SAEBYEOK S3 installation complete. Use 'saebyeok-theme dark|light|toggle|status' to switch modes."
 fi

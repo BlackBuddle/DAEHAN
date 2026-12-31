@@ -1,18 +1,18 @@
-# DAEHAN-NAJEON-THEME: Plymouth Boot Script
-# HPE-BrainOS (DAEHAN v3.6.0) — Obsidian Lacquer & Jade Najeon
-# Spec: DESIGN.md Section 4 (M-05: static crisp logo, zero alpha-breathing flicker,
-# 2px celadon-to-pale-gold progress bar on #0B0E11 solid obsidian canvas)
+# DAEHAN-NAJEON-THEME | DAEHAN-SAEBYEOK-S3: Plymouth Boot Script
+# HPE-BrainOS (DAEHAN-SAEBYEOK S3) — 5-Axis CNC Space-Black Titanium x Dichroic Sapphire Prism
+# Spec: DESIGN.md Section 4 (static crisp logo, zero alpha-breathing flicker,
+# 2px ice-cyan sapphire to sunrise peach-amber progress bar on #06090E titanium void)
 
-# ── 1. Solid Obsidian Lacquer Canvas (#0B0E11) ───────────────────────────────
-Window.SetBackgroundTopColor(0.0431, 0.0549, 0.0667);
-Window.SetBackgroundBottomColor(0.0431, 0.0549, 0.0667);
+# ── 1. Solid Space-Black Titanium Canvas (#06090E) ──────────────────────────
+Window.SetBackgroundTopColor(0.0235, 0.0353, 0.0549);
+Window.SetBackgroundBottomColor(0.0235, 0.0353, 0.0549);
 
 screen_w = Window.GetWidth();
 screen_h = Window.GetHeight();
 screen_x = Window.GetX();
 screen_y = Window.GetY();
 
-# ── 2. Helper: Crisp Flat-Color Rectangle via Pango Solid Glyph Crop ─────────
+# ── 2. Helper: Crisp Flat-Color Rectangle via Pango Solid Glyph Crop ────────
 fun make_solid_rect(r, g, b, a, w, h) {
     if (w < 1) w = 1;
     if (h < 1) h = 1;
@@ -30,7 +30,7 @@ fun make_solid_rect(r, g, b, a, w, h) {
     return tile.Scale(Math.Int(w), Math.Int(h));
 }
 
-# ── 3. Static Centered Phoenix-Taegeuk Emblem (daehan-logo.png) ──────────────
+# ── 3. Static Centered S3 Sculptural Emblem (daehan-logo.png) ───────────────
 logo_raw = Image("daehan-logo.png");
 logo_sprite = Sprite();
 logo_w = 0;
@@ -54,7 +54,7 @@ if (logo_raw && logo_raw.GetWidth() > 0 && logo_raw.GetHeight() > 0) {
     logo_sprite.SetPosition(logo_x, logo_y, 10);
 }
 
-# ── 4. Optional Bottom Watermark (watermark.png, static) ─────────────────────
+# ── 4. Optional Bottom Watermark (watermark.png, static) ────────────────────
 watermark_raw = Image("watermark.png");
 watermark_sprite = Sprite();
 
@@ -76,28 +76,28 @@ if (watermark_raw && watermark_raw.GetWidth() > 0 && watermark_raw.GetHeight() >
     );
 }
 
-# ── 5. Razor-Thin 2px Celadon-to-Pale-Gold Progress Bar ──────────────────────
-# Track: #26323D | Fill: #3EC9B0 | Leading Najeon Gold Tip: #C9B27C
+# ── 5. Razor-Thin 2px Sapphire-to-Sunrise Progress Bar ──────────────────────
+# Track: #223044 | Fill: #66ECE0 | Leading Sunrise Peach-Amber Tip: #FFA46E
 bar_w = Math.Int(Math.Min(360, screen_w * 0.28));
 if (bar_w < 160) bar_w = 160;
 bar_h = 2;
 bar_x = screen_x + Math.Int((screen_w - bar_w) / 2);
 bar_y = screen_y + Math.Int(screen_h / 2) + Math.Int(logo_h / 2) + 28;
 
-track_img = make_solid_rect(0.1490, 0.1961, 0.2392, 1.0, bar_w, bar_h);
+track_img = make_solid_rect(0.1333, 0.1882, 0.2667, 1.0, bar_w, bar_h);
 track_sprite = Sprite();
 if (track_img) {
     track_sprite.SetImage(track_img);
     track_sprite.SetPosition(bar_x, bar_y, 20);
 }
 
-jade_unit = make_solid_rect(0.2431, 0.7882, 0.6902, 1.0, 4, bar_h);
-gold_unit = make_solid_rect(0.7882, 0.6980, 0.4863, 1.0, 4, bar_h);
+sapphire_unit = make_solid_rect(0.4000, 0.9255, 0.8784, 1.0, 4, bar_h);
+sunrise_unit = make_solid_rect(1.0000, 0.6431, 0.4314, 1.0, 4, bar_h);
 
-progress_jade_sprite = Sprite();
-progress_gold_sprite = Sprite();
-progress_jade_sprite.SetPosition(bar_x, bar_y, 21);
-progress_gold_sprite.SetPosition(bar_x, bar_y, 22);
+progress_sapphire_sprite = Sprite();
+progress_sunrise_sprite = Sprite();
+progress_sapphire_sprite.SetPosition(bar_x, bar_y, 21);
+progress_sunrise_sprite.SetPosition(bar_x, bar_y, 22);
 
 last_fill_w = -1;
 
@@ -112,28 +112,28 @@ fun progress_callback(duration, progress) {
     last_fill_w = fill_w;
 
     if (fill_w < 1) {
-        progress_jade_sprite.SetOpacity(0);
-        progress_gold_sprite.SetOpacity(0);
+        progress_sapphire_sprite.SetOpacity(0);
+        progress_sunrise_sprite.SetOpacity(0);
         return;
     }
 
-    if (jade_unit) {
-        progress_jade_sprite.SetImage(jade_unit.Scale(fill_w, bar_h));
-        progress_jade_sprite.SetPosition(bar_x, bar_y, 21);
-        progress_jade_sprite.SetOpacity(1);
+    if (sapphire_unit) {
+        progress_sapphire_sprite.SetImage(sapphire_unit.Scale(fill_w, bar_h));
+        progress_sapphire_sprite.SetPosition(bar_x, bar_y, 21);
+        progress_sapphire_sprite.SetOpacity(1);
     }
 
-    if (gold_unit) {
+    if (sunrise_unit) {
         tip_w = Math.Int(Math.Min(fill_w, Math.Max(6, bar_w * 0.10)));
-        progress_gold_sprite.SetImage(gold_unit.Scale(tip_w, bar_h));
-        progress_gold_sprite.SetPosition(bar_x + fill_w - tip_w, bar_y, 22);
-        progress_gold_sprite.SetOpacity(1);
+        progress_sunrise_sprite.SetImage(sunrise_unit.Scale(tip_w, bar_h));
+        progress_sunrise_sprite.SetPosition(bar_x + fill_w - tip_w, bar_y, 22);
+        progress_sunrise_sprite.SetOpacity(1);
     }
 }
 
 Plymouth.SetBootProgressFunction(progress_callback);
 
-# ── 6. Subtle Status Message Line (#9AB0AC) ──────────────────────────────────
+# ── 6. Subtle Status Message Line (#9FB2C4) ─────────────────────────────────
 status_sprite = Sprite();
 
 fun message_callback(text) {
@@ -141,7 +141,7 @@ fun message_callback(text) {
         status_sprite.SetOpacity(0);
         return;
     }
-    msg_img = Image.Text(text, 0.6039, 0.6902, 0.6745, 1.0, "Ubuntu Sans 11");
+    msg_img = Image.Text(text, 0.6235, 0.6980, 0.7686, 1.0, "Ubuntu Sans 11");
     if (msg_img && msg_img.GetWidth() > 0) {
         status_sprite.SetImage(msg_img);
         status_sprite.SetPosition(
@@ -155,7 +155,7 @@ fun message_callback(text) {
 
 Plymouth.SetMessageFunction(message_callback);
 
-# ── 7. Clean LUKS Password / Question Dialog (#13181E / #26323D / #E6F2EE) ───
+# ── 7. Clean LUKS Password / Question Dialog (#121A26 / #223044 / #EEF5FA) ──
 dialog_w = Math.Int(Math.Min(420, screen_w * 0.45));
 if (dialog_w < 280) dialog_w = 280;
 dialog_h = 96;
@@ -168,9 +168,9 @@ dialog_prompt_sprite = Sprite();
 dialog_entry_sprite = Sprite();
 dialog_bullets_sprite = Sprite();
 
-border_img = make_solid_rect(0.1490, 0.1961, 0.2392, 1.0, dialog_w + 2, dialog_h + 2);
-panel_img = make_solid_rect(0.0745, 0.0941, 0.1176, 1.0, dialog_w, dialog_h);
-entry_img = make_solid_rect(0.0588, 0.0784, 0.1020, 1.0, dialog_w - 32, 30);
+border_img = make_solid_rect(0.1333, 0.1882, 0.2667, 1.0, dialog_w + 2, dialog_h + 2);
+panel_img = make_solid_rect(0.0706, 0.1020, 0.1490, 1.0, dialog_w, dialog_h);
+entry_img = make_solid_rect(0.0471, 0.0706, 0.1059, 1.0, dialog_w - 32, 30);
 
 if (border_img) {
     dialog_border_sprite.SetImage(border_img);
@@ -204,7 +204,7 @@ fun password_callback(prompt, bullets) {
     if (!label_text || label_text == "") {
         label_text = "Enter disk passphrase";
     }
-    prompt_img = Image.Text(label_text, 0.9020, 0.9490, 0.9333, 1.0, "Ubuntu Sans 11");
+    prompt_img = Image.Text(label_text, 0.9333, 0.9608, 0.9804, 1.0, "Ubuntu Sans 11");
     if (prompt_img && prompt_img.GetWidth() > 0) {
         dialog_prompt_sprite.SetImage(prompt_img);
         dialog_prompt_sprite.SetPosition(dialog_x + 16, dialog_y + 16, 33);
@@ -217,7 +217,7 @@ fun password_callback(prompt, bullets) {
         dots += "• ";
     }
     if (dots != "") {
-        bullets_img = Image.Text(dots, 0.2431, 0.7882, 0.6902, 1.0, "DejaVu Sans 12");
+        bullets_img = Image.Text(dots, 0.4000, 0.9255, 0.8784, 1.0, "DejaVu Sans 12");
         if (bullets_img && bullets_img.GetWidth() > 0) {
             dialog_bullets_sprite.SetImage(bullets_img);
             dialog_bullets_sprite.SetPosition(dialog_x + 24, dialog_y + 54, 34);
@@ -233,7 +233,7 @@ fun question_callback(prompt, entry_text) {
     dialog_panel_sprite.SetOpacity(1);
     dialog_entry_sprite.SetOpacity(1);
 
-    prompt_img = Image.Text(prompt, 0.9020, 0.9490, 0.9333, 1.0, "Ubuntu Sans 11");
+    prompt_img = Image.Text(prompt, 0.9333, 0.9608, 0.9804, 1.0, "Ubuntu Sans 11");
     if (prompt_img && prompt_img.GetWidth() > 0) {
         dialog_prompt_sprite.SetImage(prompt_img);
         dialog_prompt_sprite.SetPosition(dialog_x + 16, dialog_y + 16, 33);
@@ -241,7 +241,7 @@ fun question_callback(prompt, entry_text) {
     }
 
     if (entry_text && entry_text != "") {
-        ans_img = Image.Text(entry_text, 0.9020, 0.9490, 0.9333, 1.0, "Ubuntu Sans 11");
+        ans_img = Image.Text(entry_text, 0.9333, 0.9608, 0.9804, 1.0, "Ubuntu Sans 11");
         if (ans_img && ans_img.GetWidth() > 0) {
             dialog_bullets_sprite.SetImage(ans_img);
             dialog_bullets_sprite.SetPosition(dialog_x + 24, dialog_y + 54, 34);

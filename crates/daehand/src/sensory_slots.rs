@@ -21,8 +21,8 @@ pub use daehan_slab::{
 /// Default filename for the co-located multi-slot sensory ring alongside `ipc.ring`.
 pub const DEFAULT_MULTI_SENSORY_RING_FILENAME: &str = "sensory_multi.ring";
 
-/// Default per-slot RGB24 payload capacity (`512 KiB`, e.g. `<= 416x416x3`).
-pub const DEFAULT_MULTI_SENSORY_FRAME_CAPACITY: usize = 512 * 1024;
+/// Default per-slot RGB24 payload capacity (`2,764,800 B` = full `1280x720x3` HD frame).
+pub const DEFAULT_MULTI_SENSORY_FRAME_CAPACITY: usize = 1280 * 720 * 3;
 
 /// Derive the co-located `<DIR>/sensory_multi.ring` path from an `--ipc-ring <DIR>/ipc.ring` path.
 #[must_use]

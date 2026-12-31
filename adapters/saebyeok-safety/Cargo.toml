@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "saebyeok-safety"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Cleanroom no_std, 0-dependency, reject-first SI robotics safety envelope and 2-axis AoI gate for SAEBYEOK"
+
+[workspace]
+
+[dependencies]

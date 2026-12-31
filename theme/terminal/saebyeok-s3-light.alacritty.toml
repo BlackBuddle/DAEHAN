@@ -1,0 +1,41 @@
+# DAEHAN-SAEBYEOK S3 — Daybreak Light (갓밝이) for Alacritty
+# Machined Daylight Aluminum x Condensed Sapphire Teal
+# Zero Purple/Magenta: ANSI 5/13 mapped to Condensed Sunrise Terracotta/Rust (Hue < 16 deg)
+
+[colors.primary]
+background = "#F3F7FA"
+foreground = "#0E1722"
+dim_foreground = "#3D5063"
+bright_foreground = "#0E1722"
+
+[colors.cursor]
+text = "#FFFFFF"
+cursor = "#0D6B68"
+
+[colors.vi_mode_cursor]
+text = "#FFFFFF"
+cursor = "#9A4E18"
+
+[colors.selection]
+text = "#0E1722"
+background = "#C9E3E8"
+
+[colors.normal]
+black = "#0E1722"
+red = "#B82E26"
+green = "#0F6E52"
+yellow = "#8F5310"
+blue = "#1759A8"
+magenta = "#A83E24"
+cyan = "#0D6B68"
+white = "#52667A"
+
+[colors.bright]
+black = "#3D5063"
+red = "#9E221B"
+green = "#0A5942"
+yellow = "#78430A"
+blue = "#104587"
+magenta = "#8F311A"
+cyan = "#095452"
+white = "#243445"

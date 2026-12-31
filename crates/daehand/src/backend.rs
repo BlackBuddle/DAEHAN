@@ -17,7 +17,7 @@ use daehan_core::{
     split_thinking_and_content, BackendCapabilities, BackendChatMessage, BackendChatRole,
     BackendError, BackendFinishReason, BackendInferRequest, BackendInferResponse, BackendKind,
     BackendToolDef, ExtendedSamplingParams, InferenceBackendPort, ModelDescriptor, RgbImage,
-    StreamTokenChunk, ToolChoicePolicy, MIN_VRAM_HEADROOM_PCT,
+    StreamTokenChunk, ToolChoicePolicy, DEFAULT_VRAM_HEADROOM_PCT,
 };
 
 fn sanitize_backend_internal_err(raw: String) -> String {
@@ -224,9 +224,9 @@ impl NativeDaehanBackend {
     }
 
     /// Auto-detect `DHHOT002` ABI version (`2` vs `3`, Dense vs MoE) in `model_dir` and load
-    /// [`UnifiedComposableEngine`] cleanly with default `>= 12%` free-VRAM headroom.
+    /// [`UnifiedComposableEngine`] cleanly with default `50%` free-VRAM headroom (`<= 50%` active).
     pub fn load(model_dir: &Path, prefer_sim: bool, max_seq_len: usize) -> Result<Self, String> {
-        Self::load_with_headroom(model_dir, prefer_sim, max_seq_len, MIN_VRAM_HEADROOM_PCT)
+        Self::load_with_headroom(model_dir, prefer_sim, max_seq_len, DEFAULT_VRAM_HEADROOM_PCT)
     }
 
     /// Load with explicit proportional `--vram-headroom-pct` floor (`>= 12.0`).
@@ -507,6 +507,8 @@ impl NativeDaehanBackend {
             stop_sequences: &req.stop_sequences,
             seed: req.seed,
             enable_thinking: req.enable_thinking,
+            top_logprobs: req.top_logprobs,
+            allowed_token_ids: &req.allowed_token_ids,
         };
         let has_stream_cb = on_chunk.is_some();
         let mut stream_adapter =
@@ -605,6 +607,7 @@ impl NativeDaehanBackend {
             completion_tokens: rep.generated_tokens as u32,
             elapsed_ms,
             tokens_per_sec: tps,
+            first_token_logprobs: rep.first_token_logprobs,
         })
     }
 }

@@ -53,7 +53,8 @@ pub use ipc_server::{
     read_ipc_frame, run_gate_server, run_gate_server_with_shutdown, sd_notify_state,
     write_ipc_frame, GateRpcRequest, GateRpcResponse, GateServerConfig, GateServerSummary,
     GateSocketClient, RollbackExecutionReceipt, GATE_IPC_DEFAULT_TIMEOUT_MS, GATE_IPC_MAGIC,
-    GATE_IPC_MAX_PAYLOAD_BYTES, GATE_IPC_TICK_MS, GATE_IPC_WATCHDOG_INTERVAL_MS,
+    GATE_IPC_MAX_PAYLOAD_BYTES, GATE_IPC_SERVER_FRAME_DEADLINE_MS, GATE_IPC_TICK_MS,
+    GATE_IPC_WATCHDOG_INTERVAL_MS,
 };
 pub use journal::{
     CommitReceipt, PostImageRecord, RecoveryReport, SimulatedCrashPoint, TxJournal, TxPhase,
@@ -64,9 +65,9 @@ pub use motor::{
     ActuatorHelperStatus, EvdevInputEvent, GuiMotorSpec, MetacognitiveRollbackReport,
     MotorExecReceipt, MotorSpinalController, PreemptEventReceipt, ProcessReapReport,
     VirtualProcessRegistry, ATOMIC_ROLLBACK_SLA_MS, DEFAULT_HOLDOFF_COOLDOWN_MS,
-    DEFAULT_VIRT_WAYLAND_DISPLAY, MAX_GUI_MOTOR_OPS, MAX_HOLDOFF_COOLDOWN_MS,
-    MAX_TRACKED_PRESSED_KEYS, MOTOR_PREEMPT_SLA_MS, SHARED_PRIMARY_SEAT_ID,
-    VIRT_WAYLAND_DISPLAY_PREFIX, VIRT_WAYLAND_SEAT_ID,
+    DEFAULT_VIRT_WAYLAND_DISPLAY, HELPER_MAX_LINE_BYTES, HELPER_RPC_TIMEOUT, MAX_GUI_MOTOR_OPS,
+    MAX_HOLDOFF_COOLDOWN_MS, MAX_TRACKED_PRESSED_KEYS, MOTOR_PREEMPT_SLA_MS,
+    SHARED_PRIMARY_SEAT_ID, VIRT_WAYLAND_DISPLAY_PREFIX, VIRT_WAYLAND_SEAT_ID,
 };
 pub use redteam::{run_redteam_100_suite, RedTeamReport};
 pub use storage::{

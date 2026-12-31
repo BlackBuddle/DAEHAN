@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # Required Notice: Copyright (c) 2026 BlackBuddle (https://github.com/BlackBuddle/DAEHAN)
-# Idempotent user-space OS launcher & Najeon icon installer for DAEHAN Solace (撫民).
+# Idempotent user-space OS launcher & Najeon 3D RGBA PNG icon installer for DAEHAN Solace v3.7.0 (撫民).
 # Zero sudo, zero apt, zero pip, zero GTK_THEME exports.
 set -euo pipefail
+
+SOLACE_VERSION="3.7.0"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-SVG_SRC="${REPO_ROOT}/desktop/assets/daehan-solace.svg"
+PNG_SRC="${REPO_ROOT}/desktop/assets/daehan-solace.png"
+NAJEON_SRC_ROOT="${REPO_ROOT}/theme/icons/Daehan-Najeon"
 DESKTOP_SRC="${REPO_ROOT}/desktop/assets/daehan-solace.desktop"
 if [[ ! -f "${DESKTOP_SRC}" && -f "${REPO_ROOT}/desktop/daehan-solace.desktop" ]]; then
   DESKTOP_SRC="${REPO_ROOT}/desktop/daehan-solace.desktop"
@@ -17,12 +20,15 @@ fi
 BIN_DIR="${HOME}/.local/bin"
 BIN_DST="${BIN_DIR}/daehan-solace"
 
-HICOLOR_DIR="${HOME}/.local/share/icons/hicolor/scalable/apps"
-HICOLOR_ICON="${HICOLOR_DIR}/daehan-solace.svg"
+HICOLOR_ROOT="${HOME}/.local/share/icons/hicolor"
+HICOLOR_DIR="${HICOLOR_ROOT}/256x256/apps"
+HICOLOR_ICON="${HICOLOR_DIR}/daehan-solace.png"
+STALE_HICOLOR_SVG="${HICOLOR_ROOT}/scalable/apps/daehan-solace.svg"
 
 NAJEON_THEME_ROOT="${HOME}/.local/share/icons/Daehan-Najeon"
-NAJEON_ICON_DIR="${NAJEON_THEME_ROOT}/scalable/apps"
-NAJEON_ICON="${NAJEON_ICON_DIR}/daehan-solace.svg"
+NAJEON_ICON_DIR="${NAJEON_THEME_ROOT}/256x256/apps"
+NAJEON_ICON="${NAJEON_ICON_DIR}/daehan-solace.png"
+STALE_NAJEON_SVG="${NAJEON_THEME_ROOT}/scalable/apps/daehan-solace.svg"
 
 APP_DIR="${HOME}/.local/share/applications"
 APP_DESKTOP="${APP_DIR}/daehan-solace.desktop"
@@ -105,8 +111,8 @@ PY
 }
 
 do_install() {
-  if [[ ! -f "${SVG_SRC}" ]]; then
-    echo "[ERROR] Missing SVG asset: ${SVG_SRC}" >&2
+  if [[ ! -f "${PNG_SRC}" ]]; then
+    echo "[ERROR] Missing RGBA PNG asset: ${PNG_SRC}" >&2
     exit 1
   fi
   if [[ ! -f "${DESKTOP_SRC}" ]]; then
@@ -128,23 +134,70 @@ unset GTK_THEME || true
 REPO_ROOT=${escaped_repo}
 export PYTHONPATH="\${REPO_ROOT}:\${REPO_ROOT}/desktop\${PYTHONPATH:+:\${PYTHONPATH}}"
 export PYTHONUNBUFFERED=1
+
+# Preserve local CPU-only voice-venv & ONNX voice models dynamically via \${HOME}
+VOICE_VENV="\${HOME}/.local/share/daehan/voice-venv"
+VOICE_DIR="\${HOME}/.local/share/daehan/voice"
+if [[ -d "\${VOICE_VENV}/lib" ]]; then
+  for _sp in "\${VOICE_VENV}"/lib/python*/site-packages; do
+    if [[ -d "\${_sp}" ]]; then
+      export PYTHONPATH="\${PYTHONPATH}:\${_sp}"
+    fi
+  done
+fi
+export CUDA_VISIBLE_DEVICES=""
+export HIP_VISIBLE_DEVICES=""
+export ORT_DISABLE_CUDA="1"
+if [[ -z "\${DAEHAN_PIPER_MODEL:-}" ]]; then
+  if [[ -f "\${VOICE_DIR}/snap_female12_kind_22k.onnx" ]]; then
+    export DAEHAN_PIPER_MODEL="\${VOICE_DIR}/snap_female12_kind_22k.onnx"
+  elif [[ -f "\${VOICE_DIR}/tts/ko/model.onnx" ]]; then
+    export DAEHAN_PIPER_MODEL="\${VOICE_DIR}/tts/ko/model.onnx"
+  fi
+fi
+if [[ -z "\${DAEHAN_SHERPA_STT_DIR:-}" ]]; then
+  if [[ -d "\${VOICE_DIR}/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17" ]]; then
+    export DAEHAN_SHERPA_STT_DIR="\${VOICE_DIR}/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+  elif [[ -d "\${VOICE_DIR}/sense-voice" ]]; then
+    export DAEHAN_SHERPA_STT_DIR="\${VOICE_DIR}/sense-voice"
+  fi
+fi
+
 exec python3 -m desktop.daehan_solace.main "\$@"
 EOF
   chmod 0755 "${tmp_bin}"
   mv -f "${tmp_bin}" "${BIN_DST}"
   tmp_bin=""
 
-  install -m 0644 "${SVG_SRC}" "${HICOLOR_ICON}"
+  # Remove stale scalable SVGs and install multi-resolution RGBA PNGs
+  rm -f "${STALE_HICOLOR_SVG}" "${STALE_NAJEON_SVG}"
+  install -m 0644 "${PNG_SRC}" "${HICOLOR_ICON}"
+
+  local sz src_sz
+  for sz in 48x48 64x64 128x128; do
+    src_sz="${NAJEON_SRC_ROOT}/${sz}/apps/daehan-solace.png"
+    if [[ -f "${src_sz}" ]]; then
+      mkdir -p "${HICOLOR_ROOT}/${sz}/apps"
+      install -m 0644 "${src_sz}" "${HICOLOR_ROOT}/${sz}/apps/daehan-solace.png"
+    fi
+  done
 
   if [[ -d "${NAJEON_THEME_ROOT}" ]]; then
     mkdir -p "${NAJEON_ICON_DIR}"
-    install -m 0644 "${SVG_SRC}" "${NAJEON_ICON}"
+    install -m 0644 "${PNG_SRC}" "${NAJEON_ICON}"
+    for sz in 48x48 64x64 128x128; do
+      src_sz="${NAJEON_SRC_ROOT}/${sz}/apps/daehan-solace.png"
+      if [[ -f "${src_sz}" ]]; then
+        mkdir -p "${NAJEON_THEME_ROOT}/${sz}/apps"
+        install -m 0644 "${src_sz}" "${NAJEON_THEME_ROOT}/${sz}/apps/daehan-solace.png"
+      fi
+    done
     if command -v gtk-update-icon-cache >/dev/null 2>&1; then
       gtk-update-icon-cache -f -t "${NAJEON_THEME_ROOT}" >/dev/null 2>&1 || true
     fi
   fi
-  if command -v gtk-update-icon-cache >/dev/null 2>&1 && [[ -f "${HOME}/.local/share/icons/hicolor/index.theme" ]]; then
-    gtk-update-icon-cache -f -t "${HOME}/.local/share/icons/hicolor" >/dev/null 2>&1 || true
+  if command -v gtk-update-icon-cache >/dev/null 2>&1 && [[ -f "${HICOLOR_ROOT}/index.theme" ]]; then
+    gtk-update-icon-cache -f -t "${HICOLOR_ROOT}" >/dev/null 2>&1 || true
   fi
 
   render_desktop_file "${APP_DESKTOP}" 0644
@@ -159,7 +212,9 @@ EOF
     gio set "${DESKTOP_SHORTCUT}" metadata::trusted true >/dev/null 2>&1 || true
   fi
 
-  echo "[OK] Installed DAEHAN Solace launcher, Najeon icon, and desktop shortcut."
+  echo "[OK] Installed DAEHAN Solace v${SOLACE_VERSION} launcher, 3D Najeon RGBA PNG icon, and desktop shortcut."
+  echo "     Self-check: ${BIN_DST} --self-check --sim"
+  echo "     Live audit: python3 -m desktop.daehan_solace.main --self-check"
 }
 
 do_check() {
@@ -171,19 +226,29 @@ do_check() {
   fi
 
   if [[ ! -f "${HICOLOR_ICON}" ]]; then
-    echo "[FAIL] Missing hicolor icon: ${HICOLOR_ICON}" >&2
+    echo "[FAIL] Missing hicolor PNG icon: ${HICOLOR_ICON}" >&2
     errors=$((errors + 1))
   else
-    local sz
+    local sz png_sig
     sz="$(wc -c < "${HICOLOR_ICON}")"
-    if (( sz >= 12288 )); then
-      echo "[FAIL] Hicolor icon exceeds 12 KB (${sz} bytes)" >&2
+    if (( sz > 262144 )); then
+      echo "[FAIL] Hicolor PNG icon exceeds 256 KB (${sz} bytes)" >&2
+      errors=$((errors + 1))
+    fi
+    png_sig="$(od -An -tx1 -N4 "${HICOLOR_ICON}" 2>/dev/null | tr -d ' \n' || true)"
+    if [[ "${png_sig}" != "89504e47" ]]; then
+      echo "[FAIL] Hicolor icon is not a valid PNG file: ${HICOLOR_ICON}" >&2
       errors=$((errors + 1))
     fi
   fi
 
+  if [[ -f "${STALE_HICOLOR_SVG}" ]]; then
+    echo "[FAIL] Stale legacy SVG still present: ${STALE_HICOLOR_SVG}" >&2
+    errors=$((errors + 1))
+  fi
+
   if [[ -d "${NAJEON_THEME_ROOT}" && ! -f "${NAJEON_ICON}" ]]; then
-    echo "[FAIL] Daehan-Najeon theme directory present but icon missing: ${NAJEON_ICON}" >&2
+    echo "[FAIL] Daehan-Najeon theme directory present but PNG icon missing: ${NAJEON_ICON}" >&2
     errors=$((errors + 1))
   fi
 
@@ -214,19 +279,24 @@ do_check() {
     echo "[CHECK FAIL] ${errors} issue(s) found." >&2
     exit 1
   fi
-  echo "[CHECK PASS] DAEHAN Solace OS launcher & icon installation valid."
+  echo "[CHECK PASS] DAEHAN Solace v${SOLACE_VERSION} OS launcher & 3D PNG icon installation valid."
+  echo "             Verify v3.7.0 runtime & 27L ViT privacy guard via: ${BIN_DST} --self-check --sim"
 }
 
 do_uninstall() {
-  rm -f "${BIN_DST}" "${HICOLOR_ICON}" "${NAJEON_ICON}" "${APP_DESKTOP}" "${DESKTOP_SHORTCUT}"
+  rm -f "${BIN_DST}" "${HICOLOR_ICON}" "${NAJEON_ICON}" "${STALE_HICOLOR_SVG}" "${STALE_NAJEON_SVG}" "${APP_DESKTOP}" "${DESKTOP_SHORTCUT}"
+  local sz
+  for sz in 48x48 64x64 128x128; do
+    rm -f "${HICOLOR_ROOT}/${sz}/apps/daehan-solace.png" "${NAJEON_THEME_ROOT}/${sz}/apps/daehan-solace.png"
+  done
   if command -v update-desktop-database >/dev/null 2>&1 && [[ -d "${APP_DIR}" ]]; then
     update-desktop-database "${APP_DIR}" >/dev/null 2>&1 || true
   fi
   if command -v gtk-update-icon-cache >/dev/null 2>&1 && [[ -d "${NAJEON_THEME_ROOT}" ]]; then
     gtk-update-icon-cache -f -t "${NAJEON_THEME_ROOT}" >/dev/null 2>&1 || true
   fi
-  if command -v gtk-update-icon-cache >/dev/null 2>&1 && [[ -f "${HOME}/.local/share/icons/hicolor/index.theme" ]]; then
-    gtk-update-icon-cache -f -t "${HOME}/.local/share/icons/hicolor" >/dev/null 2>&1 || true
+  if command -v gtk-update-icon-cache >/dev/null 2>&1 && [[ -f "${HICOLOR_ROOT}/index.theme" ]]; then
+    gtk-update-icon-cache -f -t "${HICOLOR_ROOT}" >/dev/null 2>&1 || true
   fi
   echo "[OK] Uninstalled DAEHAN Solace user-space launcher & icons."
 }
@@ -242,7 +312,9 @@ case "${1:-}" in
     do_uninstall
     ;;
   -h|--help)
+    echo "DAEHAN Solace v${SOLACE_VERSION} user-space installer"
     echo "Usage: $0 [--check | --uninstall]"
+    echo "Post-install self-check: daehan-solace --self-check --sim"
     ;;
   *)
     echo "[ERROR] Unknown option: $1 (expected --check or --uninstall)" >&2

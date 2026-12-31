@@ -636,6 +636,7 @@ impl CascadeRouter {
                         completion_tokens: comp_tokens,
                         elapsed_ms: 1.0,
                         tokens_per_sec: f64::from(comp_tokens) * 1000.0,
+                        first_token_logprobs: Vec::new(),
                     },
                     provider_kind: provider,
                     origin,

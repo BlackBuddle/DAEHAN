@@ -1,67 +1,84 @@
-/* DAEHAN-NAJEON-THEME: GTK3 Dark Obsidian Lacquer Parity
- * HPE-BrainOS (DAEHAN v3.6.0) — Obsidian Lacquer & Jade Najeon
- * Spec: DESIGN.md Sections 1, 2 & 4 (B-01 WCAG AA, M-05)
+/* DAEHAN-NAJEON-THEME | DAEHAN-SAEBYEOK-S3: GTK3 Parity (Pre-Dawn Dark / 어슴새벽)
+ * HPE-BrainOS (DAEHAN-SAEBYEOK S3) — 5-Axis CNC Space-Black Titanium x Dichroic Sapphire Prism
+ * Spec: DESIGN.md Sections 1, 2 & 4 (WCAG 2.2 AA/AAA, Zero Purple/Magenta)
  */
 
-/* ── 1. GTK3 & Cross-Toolkit Named Colors ─────────────────────────────────── */
-@define-color theme_bg_color #0B0E11;
-@define-color theme_fg_color #E6F2EE;
-@define-color theme_base_color #13181E;
-@define-color theme_text_color #E6F2EE;
-@define-color theme_selected_bg_color #3EC9B0;
-@define-color theme_selected_fg_color #0B0E11;
+/* ── 1. GTK3 & Cross-Toolkit Named Colors ────────────────────────────────── */
+@define-color theme_bg_color #06090E;
+@define-color theme_fg_color #EEF5FA;
+@define-color theme_base_color #0C121B;
+@define-color theme_text_color #EEF5FA;
+@define-color theme_selected_bg_color #66ECE0;
+@define-color theme_selected_fg_color #06090E;
 
-@define-color insensitive_bg_color #0F141A;
-@define-color insensitive_fg_color #7E919B;
-@define-color insensitive_base_color #13181E;
+@define-color insensitive_bg_color #0C121B;
+@define-color insensitive_fg_color #7F94A8;
+@define-color insensitive_base_color #0C121B;
 
-@define-color theme_unfocused_bg_color #0B0E11;
-@define-color theme_unfocused_fg_color #9AB0AC;
-@define-color theme_unfocused_base_color #13181E;
-@define-color theme_unfocused_text_color #9AB0AC;
-@define-color theme_unfocused_selected_bg_color #2A9D8F;
-@define-color theme_unfocused_selected_fg_color #0B0E11;
+@define-color theme_unfocused_bg_color #06090E;
+@define-color theme_unfocused_fg_color #9FB2C4;
+@define-color theme_unfocused_base_color #0C121B;
+@define-color theme_unfocused_text_color #9FB2C4;
+@define-color theme_unfocused_selected_bg_color #35C8BC;
+@define-color theme_unfocused_selected_fg_color #06090E;
 
-@define-color borders #26323D;
-@define-color unfocused_borders #26323D;
+@define-color borders #223044;
+@define-color unfocused_borders #223044;
 
-@define-color sidebar_bg_color #0F141A;
-@define-color secondary_sidebar_bg_color #13181E;
+@define-color sidebar_bg_color #0C121B;
+@define-color secondary_sidebar_bg_color #121A26;
 
-@define-color accent_bg_color #3EC9B0;
-@define-color accent_fg_color #0B0E11;
-@define-color accent_color #3EC9B0;
+@define-color accent_bg_color #66ECE0;
+@define-color accent_fg_color #06090E;
+@define-color accent_color #66ECE0;
 
-@define-color success_color #3EC9B0;
-@define-color warning_color #E0B866;
-@define-color error_color #E26D67;
+@define-color success_color #5BE3B6;
+@define-color warning_color #F2B866;
+@define-color error_color #EB6A5E;
 
-@define-color daehan_bg_elevated #1B232C;
-@define-color daehan_fg_muted #9AB0AC;
-@define-color daehan_border_interactive #4A5D6E;
-@define-color daehan_gold #C9B27C;
+@define-color daehan_bg_surface #121A26;
+@define-color daehan_bg_elevated #1A2535;
+@define-color daehan_fg_secondary #9FB2C4;
+@define-color daehan_fg_muted #7F94A8;
+@define-color daehan_border_interactive #58728F;
+@define-color daehan_sunrise #FFA46E;
+@define-color daehan_gold #FFA46E;
 
-/* ── 2. Windows, Headerbars & Sidebars ────────────────────────────────────── */
+/* ── 2. Windows, Headerbars & Sidebars ───────────────────────────────────── */
 window,
 .background {
   background-color: @theme_bg_color;
   color: @theme_fg_color;
 }
 
+/* Keep Ubuntu Desktop Icons NG (DING) & Solace click-through overlays transparent */
+window.desktopwindow,
+window.background.desktopwindow,
+window.desktopwindow.background,
+window.solace-overlay,
+window.background.solace-overlay,
+window.solace-overlay.background {
+  background: transparent;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+}
+
 headerbar,
 .titlebar {
-  background-color: #13181E;
+  background-color: @daehan_bg_surface;
   background-image: none;
   color: @theme_fg_color;
-  border-bottom: 1px solid rgba(62, 201, 176, 0.20);
-  box-shadow: inset 0 -1px 0 rgba(38, 50, 61, 0.65);
+  border-bottom: 1px solid rgba(102, 236, 224, 0.24);
+  box-shadow: inset 0 1px 0 rgba(238, 245, 250, 0.11), inset 0 -1px 0 rgba(34, 48, 68, 0.78);
 }
 
 headerbar:backdrop,
 .titlebar:backdrop {
-  background-color: #0B0E11;
-  color: @daehan_fg_muted;
+  background-color: #06090E;
+  color: @daehan_fg_secondary;
   border-bottom-color: @borders;
+  box-shadow: none;
 }
 
 placessidebar,
@@ -75,58 +92,60 @@ stacksidebar {
 placessidebar row:selected,
 .sidebar row:selected,
 stacksidebar row:selected {
-  background-color: rgba(62, 201, 176, 0.14);
+  background-color: rgba(102, 236, 224, 0.14);
   color: @theme_fg_color;
-  box-shadow: inset 3px 0 0 #3EC9B0;
+  box-shadow: inset 3px 0 0 #66ECE0;
 }
 
-/* ── 3. Notebooks & Tabs ──────────────────────────────────────────────────── */
+/* ── 3. Notebooks & Tabs ─────────────────────────────────────────────────── */
 notebook > header {
-  background-color: #0F141A;
+  background-color: #0C121B;
   border-color: @borders;
 }
 
 notebook > header tab {
   background-color: transparent;
-  color: @daehan_fg_muted;
+  color: @daehan_fg_secondary;
   border: 1px solid transparent;
   padding: 6px 12px;
 }
 
 notebook > header tab:hover {
   color: @theme_fg_color;
-  box-shadow: inset 0 -1px 0 rgba(201, 178, 124, 0.55);
+  box-shadow: inset 0 -1px 0 rgba(255, 164, 110, 0.62);
 }
 
 notebook > header tab:checked {
   background-color: @daehan_bg_elevated;
   color: @theme_fg_color;
-  box-shadow: inset 0 -2px 0 #3EC9B0;
+  box-shadow: inset 0 1px 0 rgba(238, 245, 250, 0.11), inset 0 -2px 0 #66ECE0;
 }
 
 notebook > stack {
   background-color: @theme_base_color;
 }
 
-/* ── 4. Entries, Buttons & Interactive Controls ───────────────────────────── */
+/* ── 4. Entries, Buttons & Interactive Controls ──────────────────────────── */
 entry,
 spinbutton {
-  background-color: #0F141A;
+  background-color: #0C121B;
   color: @theme_fg_color;
   border: 1px solid @daehan_border_interactive;
   border-radius: 6px;
-  caret-color: #3EC9B0;
+  caret-color: #66ECE0;
 }
 
 entry:hover,
 spinbutton:hover {
-  border-color: #3EC9B0;
+  border-color: #66ECE0;
+  background-color: @daehan_bg_surface;
 }
 
 entry:focus,
 spinbutton:focus {
-  border-color: #3EC9B0;
-  box-shadow: inset 0 0 0 1px rgba(62, 201, 176, 0.45);
+  border-color: #66ECE0;
+  background-color: @daehan_bg_surface;
+  box-shadow: inset 0 0 0 1px rgba(102, 236, 224, 0.42);
 }
 
 entry:disabled,
@@ -137,41 +156,43 @@ spinbutton:disabled {
 }
 
 entry.error {
-  border-color: #E26D67;
+  border-color: #EB6A5E;
 }
 
 entry.warning {
-  border-color: #E0B866;
+  border-color: #F2B866;
 }
 
 button {
-  background-color: #13181E;
+  background-color: @daehan_bg_surface;
   background-image: none;
   color: @theme_fg_color;
   border: 1px solid @daehan_border_interactive;
   border-radius: 6px;
+  box-shadow: inset 0 1px 0 rgba(238, 245, 250, 0.11);
   transition: background-color 120ms ease-out, border-color 120ms ease-out;
 }
 
 button.flat {
   background-color: transparent;
   border-color: transparent;
+  box-shadow: none;
 }
 
 button:hover {
   background-color: @daehan_bg_elevated;
-  border-color: #3EC9B0;
+  border-color: #66ECE0;
 }
 
 button:active,
 button:checked {
-  background-color: rgba(62, 201, 176, 0.18);
-  border-color: #3EC9B0;
+  background-color: rgba(102, 236, 224, 0.18);
+  border-color: #66ECE0;
   color: @theme_fg_color;
 }
 
 button:focus {
-  outline-color: #3EC9B0;
+  outline-color: #66ECE0;
   outline-style: solid;
   outline-width: 2px;
   outline-offset: 2px;
@@ -181,104 +202,106 @@ button:disabled {
   background-color: @insensitive_bg_color;
   color: @insensitive_fg_color;
   border-color: @borders;
+  box-shadow: none;
 }
 
 button.suggested-action {
-  background-color: #3EC9B0;
+  background-color: #66ECE0;
   background-image: none;
-  color: #0B0E11;
-  border-color: #3EC9B0;
+  color: #06090E;
+  border-color: #66ECE0;
   font-weight: 600;
 }
 
 button.suggested-action:hover {
-  background-color: #54D6BF;
-  color: #0B0E11;
-  border-color: #C9B27C;
+  background-color: #84F3E9;
+  color: #06090E;
+  border-color: #FFA46E;
 }
 
 button.suggested-action:active {
-  background-color: #2A9D8F;
-  color: #0B0E11;
-  border-color: #2A9D8F;
+  background-color: #35C8BC;
+  color: #06090E;
+  border-color: #35C8BC;
 }
 
 button.destructive-action {
-  background-color: #E26D67;
+  background-color: #EB6A5E;
   background-image: none;
-  color: #0B0E11;
-  border-color: #E26D67;
+  color: #06090E;
+  border-color: #EB6A5E;
   font-weight: 600;
 }
 
 button.destructive-action:hover {
-  background-color: #EB8580;
-  color: #0B0E11;
-  border-color: #EB8580;
+  background-color: #F28B82;
+  color: #06090E;
+  border-color: #F28B82;
 }
 
 /* Checkbutton, Radiobutton & Switch */
 checkbutton check,
 radiobutton radio {
-  background-color: #0F141A;
+  background-color: #0C121B;
   border: 1px solid @daehan_border_interactive;
-  color: #0B0E11;
+  color: #06090E;
 }
 
 checkbutton:hover check,
 radiobutton:hover radio {
-  border-color: #3EC9B0;
+  border-color: #66ECE0;
 }
 
 checkbutton check:checked,
 radiobutton radio:checked {
-  background-color: #3EC9B0;
-  border-color: #3EC9B0;
-  color: #0B0E11;
+  background-color: #66ECE0;
+  border-color: #66ECE0;
+  color: #06090E;
 }
 
 switch {
   background-color: @daehan_bg_elevated;
   border: 1px solid @daehan_border_interactive;
   border-radius: 12px;
-  color: @daehan_fg_muted;
+  color: @daehan_fg_secondary;
 }
 
 switch:hover {
-  border-color: #3EC9B0;
+  border-color: #66ECE0;
 }
 
 switch:checked {
-  background-color: #3EC9B0;
-  border-color: #3EC9B0;
-  color: #0B0E11;
+  background-color: #66ECE0;
+  border-color: #66ECE0;
+  color: #06090E;
 }
 
 switch slider {
-  background-color: #E6F2EE;
+  background-color: #EEF5FA;
   border-radius: 10px;
 }
 
 switch:checked slider {
-  background-color: #0B0E11;
+  background-color: #06090E;
 }
 
-/* ── 5. TreeView, Menus, Tooltips, Progressbar & Scrollbars ───────────────── */
+/* ── 5. TreeView, Menus, Tooltips, Progressbar & Scrollbars ──────────────── */
 treeview.view {
   background-color: @theme_base_color;
   color: @theme_fg_color;
 }
 
 treeview.view:selected {
-  background-color: #3EC9B0;
-  color: #0B0E11;
+  background-color: #66ECE0;
+  color: #06090E;
 }
 
 treeview.view header button {
-  background-color: #0F141A;
-  color: @daehan_fg_muted;
+  background-color: #0C121B;
+  color: @daehan_fg_secondary;
   border-color: @borders;
   border-radius: 0;
+  box-shadow: none;
 }
 
 menu,
@@ -287,11 +310,12 @@ popover.background {
   background-color: @daehan_bg_elevated;
   color: @theme_fg_color;
   border: 1px solid @borders;
+  box-shadow: inset 0 1px 0 rgba(238, 245, 250, 0.11);
 }
 
 menu menuitem:hover,
 .menu menuitem:hover {
-  background-color: rgba(62, 201, 176, 0.18);
+  background-color: rgba(102, 236, 224, 0.18);
   color: @theme_fg_color;
 }
 
@@ -300,6 +324,7 @@ tooltip.background {
   background-color: @daehan_bg_elevated;
   color: @theme_fg_color;
   border: 1px solid @borders;
+  box-shadow: inset 0 1px 0 rgba(238, 245, 250, 0.11);
 }
 
 progressbar trough {
@@ -309,7 +334,7 @@ progressbar trough {
 }
 
 progressbar progress {
-  background-image: linear-gradient(90deg, #2A9D8F, #3EC9B0 78%, #C9B27C);
+  background-image: linear-gradient(90deg, #35C8BC, #66ECE0 76%, #FFA46E);
   border-radius: 4px;
 }
 
@@ -318,29 +343,29 @@ scale trough {
 }
 
 scale highlight {
-  background-image: linear-gradient(90deg, #2A9D8F, #3EC9B0);
+  background-image: linear-gradient(90deg, #35C8BC, #66ECE0);
 }
 
 scrollbar slider {
-  background-color: rgba(154, 176, 172, 0.35);
+  background-color: rgba(159, 178, 196, 0.35);
   border-radius: 6px;
 }
 
 scrollbar slider:hover {
-  background-color: rgba(62, 201, 176, 0.65);
+  background-color: rgba(102, 236, 224, 0.68);
 }
 
 scrollbar slider:active {
-  background-color: #3EC9B0;
+  background-color: #66ECE0;
 }
 
 selection {
-  background-color: rgba(62, 201, 176, 0.32);
+  background-color: rgba(102, 236, 224, 0.30);
   color: @theme_fg_color;
 }
 
 .numeric,
 spinbutton,
 progressbar text {
-  font-feature-settings: "tnum" 1;
+  font-feature-settings: "tnum";
 }

@@ -46,7 +46,8 @@ pub(crate) fn validate_gateway_infer_request(req: &BackendInferRequest) -> Resul
 }
 
 /// Classify backend error messages so `exceeds max_seq_len` returns HTTP `400`
-/// (`context_length_exceeded`) instead of HTTP `500`.
+/// (`context_length_exceeded`) and offline/starting daemon errors return HTTP `503`
+/// (`BackendUnavailable`) instead of HTTP `500`.
 pub(crate) fn classify_ipc_backend_error(raw: &str) -> BackendError {
     let cleaned = raw
         .strip_prefix("ERROR:")
@@ -59,6 +60,11 @@ pub(crate) fn classify_ipc_backend_error(raw: &str) -> BackendError {
         || lower.contains("context length")
     {
         BackendError::InvalidRequest(cleaned)
+    } else if lower.contains("daemon_unavailable")
+        || lower.contains("daehand_offline")
+        || lower.contains("daehand_starting")
+    {
+        BackendError::BackendUnavailable(cleaned)
     } else {
         BackendError::InferenceFailed(cleaned)
     }
@@ -416,4 +422,26 @@ pub(crate) fn build_routed_turn_request(
         sensitive_input_active: json_sensitive_ctx,
         caller_taint_hint: head.caller_taint.join(json_taint),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{classify_ipc_backend_error, map_backend_err_status};
+    use daehan_core::BackendError;
+
+    #[test]
+    fn classify_ipc_backend_error_maps_daemon_unavailable_to_503() {
+        for raw in [
+            "DAEMON_UNAVAILABLE: daehand_offline: IPC ring '/run/daehan/ipc.ring' is not ready",
+            "ERROR: daehand_offline: ring missing",
+            "ERROR: daehand_starting: IPC ring is initializing (0 bytes)",
+        ] {
+            let err = classify_ipc_backend_error(raw);
+            assert!(
+                matches!(err, BackendError::BackendUnavailable(_)),
+                "expected BackendUnavailable for '{raw}', got {err:?}"
+            );
+            assert_eq!(map_backend_err_status(&err).0, 503);
+        }
+    }
 }

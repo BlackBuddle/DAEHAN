@@ -503,6 +503,7 @@ fn parse_openai_completion_response(
         completion_tokens,
         elapsed_ms: safe_ms,
         tokens_per_sec: f64::from(completion_tokens) * 1000.0 / safe_ms,
+        first_token_logprobs: Vec::new(),
     })
 }
 

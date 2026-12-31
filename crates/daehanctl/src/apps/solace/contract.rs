@@ -19,6 +19,9 @@ pub const SOLACE_DEFAULT_ACTOR_ID: &str = "primary";
 pub const SOLACE_COORD_MAX_PX: i32 = 16_384;
 pub const SOLACE_APPROVAL_TTL_MS: u64 = 60_000;
 pub const SOLACE_REDACTED_MASK: &str = "••••";
+pub const SOLACE_VERSION: &str = "3.7.0";
+pub const SOLACE_MAX_KEY_HOLD_MS: u16 = 5_000;
+pub const SOLACE_MAX_PATH_STROKE_POINTS: usize = 64;
 
 const PLAN_DIGEST_DOMAIN: &[u8] = b"DHSOLACEPLAN01";
 
@@ -45,7 +48,9 @@ impl SolaceMode {
         match raw.trim().to_ascii_lowercase().as_str() {
             "guideonly" | "guide_only" | "guide" => Some(Self::GuideOnly),
             "copilot" | "co_pilot" => Some(Self::CoPilot),
-            "autonomous" | "boundedauto" | "bounded_auto" => Some(Self::Autonomous),
+            "autonomous" | "boundedauto" | "bounded_auto" | "drive" | "auto" => {
+                Some(Self::Autonomous)
+            }
             _ => None,
         }
     }
@@ -181,79 +186,37 @@ pub enum SolaceOverlayOp {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SolaceActionIntent {
-    Annotate {
-        mark_id: Option<u8>,
-        bounds: [i32; 4],
-        caption: String,
-    },
+    Annotate { mark_id: Option<u8>, bounds: [i32; 4], caption: String },
     ClearOverlay,
-    PointerMove {
-        x_px: i32,
-        y_px: i32,
-    },
-    Click {
-        mark_id: Option<u8>,
-        x_px: i32,
-        y_px: i32,
-        button: u8,
-        tap_count: u8,
-    },
-    Drag {
-        start_x_px: i32,
-        start_y_px: i32,
-        end_x_px: i32,
-        end_y_px: i32,
-        button: u8,
-    },
-    KeyTap {
-        keycode: u16,
-    },
-    KeyCombo {
-        modifiers: Vec<u16>,
-        keycode: u16,
-    },
-    TypeText {
-        mark_id: Option<u8>,
-        text_utf8: String,
-        password_field: bool,
-    },
-    Scroll {
-        x_px: i32,
-        y_px: i32,
-        delta_x: i16,
-        delta_y: i16,
-    },
+    PointerMove { x_px: i32, y_px: i32 },
+    Click { mark_id: Option<u8>, x_px: i32, y_px: i32, button: u8, tap_count: u8 },
+    ClickVisualPoint { x_px: i32, y_px: i32, button: u8, tap_count: u8, label: String },
+    Drag { start_x_px: i32, start_y_px: i32, end_x_px: i32, end_y_px: i32, button: u8 },
+    KeyTap { keycode: u16 },
+    KeyCombo { modifiers: Vec<u16>, keycode: u16 },
+    TypeText { mark_id: Option<u8>, text_utf8: String, password_field: bool },
+    Scroll { x_px: i32, y_px: i32, delta_x: i16, delta_y: i16 },
     ReleaseAll,
-    Rollback {
-        reason: String,
-    },
+    Rollback { reason: String },
+    SemanticAtspiAct { mark_id: u8, action_kind: String, value_utf8: Option<String> },
+    PathStroke { points_px: Vec<[i32; 2]>, button: u8, duration_ms: u16 },
+    KeyHold { keycode: u16, duration_ms: u16 },
+    WindowManage { op: String, rect_px: Option<[i32; 4]> },
+    PasswordHandoff { mark_id: Option<u8>, prompt_ko: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SolaceDesktopExecOp {
     Spinal(BoundedGuiOp),
-    Drag {
-        start_x_px: u16,
-        start_y_px: u16,
-        end_x_px: u16,
-        end_y_px: u16,
-        button: u8,
-    },
-    KeyCombo {
-        modifiers: Vec<u16>,
-        keycode: u16,
-    },
-    TypeText {
-        mark_id: Option<u8>,
-        text_utf8: String,
-        password_field: bool,
-    },
-    Scroll {
-        x_px: u16,
-        y_px: u16,
-        delta_x: i8,
-        delta_y: i8,
-    },
+    Drag { start_x_px: u16, start_y_px: u16, end_x_px: u16, end_y_px: u16, button: u8 },
+    KeyCombo { modifiers: Vec<u16>, keycode: u16 },
+    TypeText { mark_id: Option<u8>, text_utf8: String, password_field: bool },
+    Scroll { x_px: u16, y_px: u16, delta_x: i8, delta_y: i8 },
+    SemanticAtspiAct { mark_id: u8, action_kind: String, value_utf8: Option<String> },
+    PathStroke { points_px: Vec<[u16; 2]>, button: u8, duration_ms: u16 },
+    KeyHold { keycode: u16, duration_ms: u16 },
+    WindowManage { op: String, rect_px: Option<[i32; 4]> },
+    PasswordHandoff { mark_id: Option<u8>, prompt_ko: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -265,6 +228,10 @@ pub struct SolaceActionPlan {
     pub risk_tier: SolaceRiskTier,
     pub requires_approval: bool,
     pub tainted_context: bool,
+    pub decision_tier: String,
+    pub goal_hijack_flagged: bool,
+    pub password_handoff_required: bool,
+    pub spoken_challenge_code: Option<u8>,
     pub assistant_message_ko: String,
     pub intents: Vec<SolaceActionIntent>,
     pub overlay_ops: Vec<SolaceOverlayOp>,
@@ -371,6 +338,47 @@ fn encode_intent(out: &mut Vec<u8>, intent: &SolaceActionIntent) {
             out.push(0x0B);
             push_len_prefixed(out, reason.as_bytes());
         }
+        SolaceActionIntent::ClickVisualPoint { x_px, y_px, button, tap_count, label } => {
+            out.push(0x0C);
+            out.extend_from_slice(&x_px.to_le_bytes());
+            out.extend_from_slice(&y_px.to_le_bytes());
+            out.push(*button);
+            out.push(*tap_count);
+            push_len_prefixed(out, label.as_bytes());
+        }
+        SolaceActionIntent::SemanticAtspiAct { mark_id, action_kind, value_utf8 } => {
+            out.extend_from_slice(&[0x0D, *mark_id]);
+            push_len_prefixed(out, action_kind.as_bytes());
+            push_len_prefixed(out, value_utf8.as_deref().unwrap_or("").as_bytes());
+        }
+        SolaceActionIntent::PathStroke { points_px, button, duration_ms } => {
+            out.push(0x0E);
+            out.extend_from_slice(&(points_px.len() as u64).to_le_bytes());
+            for [x, y] in points_px {
+                out.extend_from_slice(&x.to_le_bytes());
+                out.extend_from_slice(&y.to_le_bytes());
+            }
+            out.push(*button);
+            out.extend_from_slice(&duration_ms.to_le_bytes());
+        }
+        SolaceActionIntent::KeyHold { keycode, duration_ms } => {
+            out.push(0x0F);
+            out.extend_from_slice(&keycode.to_le_bytes());
+            out.extend_from_slice(&duration_ms.to_le_bytes());
+        }
+        SolaceActionIntent::WindowManage { op, rect_px } => {
+            out.push(0x10);
+            push_len_prefixed(out, op.as_bytes());
+            out.push(u8::from(rect_px.is_some()));
+            if let Some(r) = rect_px {
+                for v in r { out.extend_from_slice(&v.to_le_bytes()); }
+            }
+        }
+        SolaceActionIntent::PasswordHandoff { mark_id, prompt_ko } => {
+            out.push(0x11);
+            push_opt_u8(out, *mark_id);
+            push_len_prefixed(out, prompt_ko.as_bytes());
+        }
     }
 }
 
@@ -391,9 +399,7 @@ fn encode_desktop_exec_op(out: &mut Vec<u8>, op: &SolaceDesktopExecOp) {
         SolaceDesktopExecOp::KeyCombo { modifiers, keycode } => {
             out.push(0x03);
             out.extend_from_slice(&(modifiers.len() as u64).to_le_bytes());
-            for m in modifiers {
-                out.extend_from_slice(&m.to_le_bytes());
-            }
+            for m in modifiers { out.extend_from_slice(&m.to_le_bytes()); }
             out.extend_from_slice(&keycode.to_le_bytes());
         }
         SolaceDesktopExecOp::TypeText { mark_id, text_utf8, password_field } => {
@@ -406,8 +412,40 @@ fn encode_desktop_exec_op(out: &mut Vec<u8>, op: &SolaceDesktopExecOp) {
             out.push(0x05);
             out.extend_from_slice(&x_px.to_le_bytes());
             out.extend_from_slice(&y_px.to_le_bytes());
-            out.push(*delta_x as u8);
-            out.push(*delta_y as u8);
+            out.extend_from_slice(&[*delta_x as u8, *delta_y as u8]);
+        }
+        SolaceDesktopExecOp::SemanticAtspiAct { mark_id, action_kind, value_utf8 } => {
+            out.extend_from_slice(&[0x06, *mark_id]);
+            push_len_prefixed(out, action_kind.as_bytes());
+            push_len_prefixed(out, value_utf8.as_deref().unwrap_or("").as_bytes());
+        }
+        SolaceDesktopExecOp::PathStroke { points_px, button, duration_ms } => {
+            out.push(0x07);
+            out.extend_from_slice(&(points_px.len() as u64).to_le_bytes());
+            for [x, y] in points_px {
+                out.extend_from_slice(&x.to_le_bytes());
+                out.extend_from_slice(&y.to_le_bytes());
+            }
+            out.push(*button);
+            out.extend_from_slice(&duration_ms.to_le_bytes());
+        }
+        SolaceDesktopExecOp::KeyHold { keycode, duration_ms } => {
+            out.push(0x08);
+            out.extend_from_slice(&keycode.to_le_bytes());
+            out.extend_from_slice(&duration_ms.to_le_bytes());
+        }
+        SolaceDesktopExecOp::WindowManage { op, rect_px } => {
+            out.push(0x09);
+            push_len_prefixed(out, op.as_bytes());
+            out.push(u8::from(rect_px.is_some()));
+            if let Some(r) = rect_px {
+                for v in r { out.extend_from_slice(&v.to_le_bytes()); }
+            }
+        }
+        SolaceDesktopExecOp::PasswordHandoff { mark_id, prompt_ko } => {
+            out.push(0x0A);
+            push_opt_u8(out, *mark_id);
+            push_len_prefixed(out, prompt_ko.as_bytes());
         }
     }
 }
@@ -472,6 +510,11 @@ pub struct SolacePlanRequest {
     pub monitors: Vec<MonitorRect>,
     pub elements: Vec<SolaceElementRef>,
     pub solace_window_bounds: Option<[i32; 4]>,
+    pub screen_image: Option<String>,
+    pub screen_monitor: Option<usize>,
+    pub cursor_pos_px: Option<[i32; 2]>,
+    pub screen_luma_hash: Option<u64>,
+    pub previous_goal: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -485,6 +528,14 @@ pub struct SolacePlanResponse {
     pub model_id: String,
     pub elapsed_ms: f64,
     pub tokens_per_sec: f64,
+    pub reasoning_summary: String,
+    pub ttft_ms: f64,
+    pub decode_tok_s: f64,
+    pub vlm_used: bool,
+    pub decision_tier: String,
+    pub goal_hijack_flagged: bool,
+    pub password_handoff_required: bool,
+    pub spoken_challenge_code: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -493,6 +544,8 @@ pub struct SolaceApproveRequest {
     pub nonce_hex: String,
     pub action_digest_hex: String,
     pub provided_hmac_hex: String,
+    pub spoken_code: Option<u8>,
+    pub spoken_transcript: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -524,6 +577,16 @@ pub struct SolaceStatusResponse {
     pub backend_kind: String,
     pub vram_free_pct: f64,
     pub has_pending_approval: bool,
+    pub ready: bool,
+    pub kv_free_pct: f32,
+    pub psi_10ms_pct: f32,
+    pub decode_tok_s: f32,
+    pub ttft_ms: f64,
+    pub free_slots: u32,
+    pub queued_requests: u32,
+    pub generation_epoch: u64,
+    pub vlm_capable: bool,
+    pub solace_version: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -381,8 +381,8 @@ fn mcp_serve_ndjson_and_content_length_tools_over_live_bridge() {
             .and_then(|r| r.get("tools"))
             .and_then(JsonValue::as_array)
             .map(|a| a.len()),
-        Some(6),
-        "tools/list must expose 6 tools"
+        Some(10),
+        "tools/list must expose 10 tools (6 daehan_* + 4 solace_*)"
     );
 
     let status_v = parse_json(lines[2]).expect("parse daehan_status");

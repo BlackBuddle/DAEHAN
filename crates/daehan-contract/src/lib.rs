@@ -13,6 +13,7 @@ pub mod gguf;
 pub mod host_profile;
 pub mod hot_format;
 pub mod ipc;
+pub mod logprob_wire;
 pub mod ple_format;
 pub mod routing;
 pub mod slab_format;
@@ -22,15 +23,16 @@ pub mod v35_telemetry;
 pub mod vision_format;
 
 pub use arch_spec::{
-    validate_cold_expert_q4_ffn_slice, ColdExpertQ4FfnHeader, NormKind, RopeKind, WeightQuantKind,
-    COLD_EXPERT_Q4_FFN_HEADER_SIZE, COLD_EXPERT_Q4_FFN_MAGIC,
-    IQ4_XS_CANONICAL_2048_512_EXPERT_BYTES, IQ4_XS_LUT_CENTROIDS_I8, IQ4_XS_SLOTS_PER_64MIB_CHUNK,
-    IQ4_XS_SUPERBLOCK_BYTES, Q4_EXPERT_CACHE_CHUNK_BYTES, Q4_K_CANONICAL_2048_512_EXPERT_BYTES,
-    Q4_K_SLOTS_PER_64MIB_CHUNK, Q4_K_SUPERBLOCK_BYTES, Q4_SUPERBLOCK_WEIGHTS,
+    validate_cold_expert_q4_ffn_slice, ColdExpertQ4FfnHeader, NormKind, Q1TrunkPrecisionPolicy,
+    RopeKind, TrunkPrecisionTier, WeightQuantKind, COLD_EXPERT_Q4_FFN_HEADER_SIZE,
+    COLD_EXPERT_Q4_FFN_MAGIC, IQ4_XS_CANONICAL_2048_512_EXPERT_BYTES, IQ4_XS_LUT_CENTROIDS_I8,
+    IQ4_XS_SLOTS_PER_64MIB_CHUNK, IQ4_XS_SUPERBLOCK_BYTES, Q4_EXPERT_CACHE_CHUNK_BYTES,
+    Q4_K_CANONICAL_2048_512_EXPERT_BYTES, Q4_K_SLOTS_PER_64MIB_CHUNK, Q4_K_SUPERBLOCK_BYTES,
+    Q4_SUPERBLOCK_WEIGHTS,
 };
 pub use crypto::{
-    crc32c, crc32c_update, ct_eq, hmac_sha256, hmac_sha256_hex, sha256, sha256_hex, to_hex_lower,
-    Sha256,
+    crc32c, crc32c_update, crc32c_update_scalar_1b, ct_eq, hmac_sha256, hmac_sha256_hex, sha256,
+    sha256_hex, to_hex_lower, Sha256,
 };
 pub use gguf::{
     validate_gguf_header_preamble, GgmlType, GgufArchFamily, GgufContractError, GgufFileSummary,
@@ -82,11 +84,15 @@ pub use ipc::{
     IPC_SLOT_HEADER_SIZE, IPC_SLOT_QUARANTINED, IPC_SLOT_READING, IPC_SLOT_READY, IPC_SLOT_WRITING,
     IPC_STREAM_CHUNK_MAGIC, IPC_STREAM_DELTA_HEADER_BYTES, IPC_STREAM_DELTA_MAX_BYTES,
     IPC_STREAM_FLAG_ERROR, IPC_STREAM_FLAG_HAS_TOKEN_ID, IPC_STREAM_FLAG_IS_FINAL,
-    IPC_STREAM_VALID_FLAGS_MASK, LARGE_PROMPT_FLAG_HAS_SENSORY_SLOTS,
-    LARGE_PROMPT_FLAG_HAS_SYSTEM_AND_TOOL_CHOICE, LARGE_PROMPT_VALID_FLAGS_MASK,
-    LARGE_RESPONSE_FLAG_ERROR,
-    LARGE_RESPONSE_FLAG_HAS_V35_TIMINGS, LARGE_RESPONSE_FLAG_TAINTED,
-    LARGE_RESPONSE_VALID_FLAGS_MASK, MAX_SLOT_PAYLOAD,
+    IPC_STREAM_VALID_FLAGS_MASK, LARGE_PROMPT_FLAG_HAS_LOGPROB_OPTS,
+    LARGE_PROMPT_FLAG_HAS_SENSORY_SLOTS, LARGE_PROMPT_FLAG_HAS_SYSTEM_AND_TOOL_CHOICE,
+    LARGE_PROMPT_VALID_FLAGS_MASK, LARGE_RESPONSE_FLAG_ERROR,
+    LARGE_RESPONSE_FLAG_HAS_FIRST_LOGPROBS, LARGE_RESPONSE_FLAG_HAS_V35_TIMINGS,
+    LARGE_RESPONSE_FLAG_TAINTED, LARGE_RESPONSE_VALID_FLAGS_MASK, MAX_SLOT_PAYLOAD,
+    SLOT_OFF_CANCEL_EPOCH,
+};
+pub use logprob_wire::{
+    IpcTokenLogprob, IPC_MAX_ALLOWED_TOKEN_IDS, IPC_MAX_TOKEN_BYTES, IPC_MAX_TOP_LOGPROBS,
 };
 pub use routing::{CascadeRouteMode, EgressVerdict, ProviderKind, ProviderOrigin, TaintLevel};
 pub use slab_format::{

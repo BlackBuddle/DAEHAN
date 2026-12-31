@@ -1,0 +1,41 @@
+# DAEHAN-SAEBYEOK S3 — Pre-Dawn Dark (어슴새벽) for Alacritty
+# 5-Axis CNC Space-Black Titanium x Dichroic Sapphire Prism
+# Zero Purple/Magenta: ANSI 5/13 mapped to Sunrise Coral/Peach (Hue < 16 deg)
+
+[colors.primary]
+background = "#06090E"
+foreground = "#EEF5FA"
+dim_foreground = "#9FB2C4"
+bright_foreground = "#EEF5FA"
+
+[colors.cursor]
+text = "#06090E"
+cursor = "#66ECE0"
+
+[colors.vi_mode_cursor]
+text = "#06090E"
+cursor = "#FFA46E"
+
+[colors.selection]
+text = "#EEF5FA"
+background = "#1E3648"
+
+[colors.normal]
+black = "#121A26"
+red = "#EB6A5E"
+green = "#5BE3B6"
+yellow = "#F2B866"
+blue = "#5FA8F5"
+magenta = "#F08264"
+cyan = "#66ECE0"
+white = "#C7D6E4"
+
+[colors.bright]
+black = "#7F94A8"
+red = "#FF8A7E"
+green = "#7CF0C8"
+yellow = "#FFD08A"
+blue = "#86C1FF"
+magenta = "#FFB094"
+cyan = "#94F7EE"
+white = "#EEF5FA"

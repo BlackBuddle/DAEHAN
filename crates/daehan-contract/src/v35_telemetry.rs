@@ -194,7 +194,7 @@ pub fn compute_sol_pct(
     }
 }
 
-/// Online cost-ratio EMA speculation width buckets (`M in {1, 2, 4}`).
+/// Online cost-ratio EMA speculation width buckets (`M in {1, 2, 4, 8, 12}`).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SpecWidthBucket {
@@ -202,36 +202,86 @@ pub enum SpecWidthBucket {
     M1 = 1,
     M2 = 2,
     M4 = 4,
+    M8 = 8,
+    M12 = 12,
 }
 
 impl SpecWidthBucket {
-    /// Ordered canonical bucket slice (`[M1, M2, M4]`).
-    pub const ALL: [Self; 3] = [Self::M1, Self::M2, Self::M4];
+    /// Total number of supported speculation width buckets (`{M1, M2, M4, M8, M12}`).
+    pub const NUM_BUCKETS: usize = 5;
 
-    /// Verification batch width `M in {1, 2, 4}`.
+    /// Ordered canonical bucket slice (`[M1, M2, M4, M8, M12]`).
+    pub const ALL: [Self; Self::NUM_BUCKETS] =
+        [Self::M1, Self::M2, Self::M4, Self::M8, Self::M12];
+
+    /// Verification batch width `M in {1, 2, 4, 8, 12}`.
     #[must_use]
     pub const fn as_width(self) -> usize {
         self as usize
     }
 
-    /// Dense array index `0..3` for EMA tables.
+    /// Dense array index `0..5` for EMA tables.
     #[must_use]
     pub const fn as_index(self) -> usize {
         match self {
             Self::M1 => 0,
             Self::M2 => 1,
             Self::M4 => 2,
+            Self::M8 => 3,
+            Self::M12 => 4,
         }
     }
 
-    /// Reverse map from EMA table index (`0 => M1`, `1 => M2`, `2 => M4`, out-of-range => `M1`).
+    /// Reverse map from EMA table index (`0..=4`, out-of-range => `M1`).
     #[must_use]
     pub const fn from_index(index: usize) -> Self {
         match index {
             0 => Self::M1,
             1 => Self::M2,
             2 => Self::M4,
+            3 => Self::M8,
+            4 => Self::M12,
             _ => Self::M1,
+        }
+    }
+
+    /// Map an arbitrary batch width `m` to the largest bucket `<= m` (fail-closed to `M1`).
+    #[must_use]
+    pub const fn from_width_floor(width: usize) -> Self {
+        if width >= 12 {
+            Self::M12
+        } else if width >= 8 {
+            Self::M8
+        } else if width >= 4 {
+            Self::M4
+        } else if width >= 2 {
+            Self::M2
+        } else {
+            Self::M1
+        }
+    }
+
+    /// Clamp this bucket to a runtime `max_batch_m` ceiling (`M1` when `max_batch_m <= 1`).
+    #[must_use]
+    pub const fn clamp_to_max_width(self, max_batch_m: usize) -> Self {
+        let w = self.as_width();
+        let capped = if w < max_batch_m { w } else { max_batch_m };
+        Self::from_width_floor(capped)
+    }
+
+    /// Count of active buckets whose width is `<= max_batch_m` (`1..=5`).
+    #[must_use]
+    pub const fn active_count_for_max_width(max_batch_m: usize) -> usize {
+        if max_batch_m >= 12 {
+            5
+        } else if max_batch_m >= 8 {
+            4
+        } else if max_batch_m >= 4 {
+            3
+        } else if max_batch_m >= 2 {
+            2
+        } else {
+            1
         }
     }
 }

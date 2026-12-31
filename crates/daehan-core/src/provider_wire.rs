@@ -744,6 +744,7 @@ impl ProviderSseDecoder {
             completion_tokens: self.completion_tokens,
             elapsed_ms,
             tokens_per_sec: tps,
+            first_token_logprobs: Vec::new(),
         }
     }
 }
@@ -782,6 +783,8 @@ mod tests {
             tool_choice: crate::backend_port::ToolChoicePolicy::Auto,
             seed: Some(7),
             enable_thinking: false,
+            top_logprobs: 0,
+            allowed_token_ids: Vec::new(),
         }
     }
 

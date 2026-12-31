@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # Required Notice: Copyright (c) 2026 BlackBuddle (https://github.com/BlackBuddle/DAEHAN)
-"""Domain models, constants, coordinate union guards, and DESIGN.md tokens for DAEHAN Solace."""
+"""L4-Contract: Pure domain models, DHSENS02 ABI constants, coordinate union guards,
+and DESIGN.md tokens for DAEHAN Solace v3.7 (0 OS/UI/HTTP/subprocess imports).
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -11,9 +13,8 @@ from typing import Any
 
 from . import REDACTED_MASK
 
-# ---------------------------------------------------------------------------
 # Layer-1 Contract Limits (mirroring crates/daehan-contract/src/solace.rs)
-# ---------------------------------------------------------------------------
+SOLACE_VERSION: str = "3.7.0"
 SOLACE_MAX_MONITORS: int = 8
 SOLACE_MAX_ELEMENTS: int = 64
 SOLACE_MAX_PLAN_STEPS: int = 16
@@ -24,65 +25,65 @@ SOLACE_MAX_TYPE_TEXT_CHARS: int = 512
 SOLACE_MAX_KEY_MODIFIERS: int = 4
 SOLACE_MAX_SCROLL_DELTA: int = 12
 SOLACE_MAX_ACTOR_ID_LEN: int = 24
+SOLACE_MAX_KEY_HOLD_MS: int = 5_000
 SOLACE_COORD_MAX_PX: int = 16_384
 SOLACE_APPROVAL_TTL_MS: int = 60_000
 SOLACE_REDACTED_MASK: str = REDACTED_MASK
+DEFAULT_MODEL_ID: str = "Qwen3.6-35B-A3B"
 
-# Linux input-event-codes.h keycode invariants
-FORBIDDEN_LINUX_KEYCODES: frozenset[int] = frozenset({99, 116, 142})  # SYSRQ, POWER, SLEEP
+# DHSENS02 Multi-Slot Sensory Ring ABI (crates/daehan-slab/src/sensory_multi_ring.rs)
+SENSORY_MULTI_MAGIC: bytes = b"DHSENS02"
+SENSORY_MULTI_VERSION: int = 2
+SENSORY_GLOBAL_HEADER_BYTES: int = 64
+SENSORY_SLOT_DESC_BYTES: int = 128
+SENSORY_SLOT_SCREEN: str = "screen"
+SENSORY_SLOT_NAME_MAX_BYTES: int = 64
+SENSORY_MULTI_MAX_SLOTS: int = 16
+SENSORY_MAX_SLOT_PAYLOAD_BYTES: int = 16 * 1024 * 1024
+SENSORY_OFF_VERSION: int = 8
+SENSORY_OFF_SLOT_COUNT: int = 12
+SENSORY_OFF_SLOT_PAYLOAD_CAP: int = 16
+SENSORY_OFF_KILL_SWITCH: int = 20
+SENSORY_OFF_GLOBAL_EPOCH: int = 24
+SENSORY_SLOT_OFF_SEQ: int = 0
+SENSORY_SLOT_OFF_WIDTH: int = 8
+SENSORY_SLOT_OFF_HEIGHT: int = 12
+SENSORY_SLOT_OFF_BYTE_LEN: int = 16
+SENSORY_SLOT_OFF_CRC32C: int = 20
+SENSORY_SLOT_OFF_TIMESTAMP_NS: int = 24
+SENSORY_SLOT_OFF_NAME_LEN: int = 32
+SENSORY_SLOT_OFF_FLAGS: int = 36
+SENSORY_SLOT_OFF_NAME_BYTES: int = 64
+
+FORBIDDEN_LINUX_KEYCODES: frozenset[int] = frozenset({99, 116, 142})
 ALLOWED_MODIFIER_KEYCODES: frozenset[int] = frozenset({29, 97, 42, 54, 56, 100, 125, 126})
-
 _ACTOR_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,24}$")
 
-# ---------------------------------------------------------------------------
-# Visual SSOT (DESIGN.md — DAEHAN-Najeon Obsidian Lacquer & Jade Najeon)
-# ---------------------------------------------------------------------------
-BG_0 = "#0B0E11"
-BG_1 = "#13181E"
-BG_2 = "#1B232C"
-SQUIRCLE_BG = "#141A21"
-SQUIRCLE_RIM = "#2A3B45"
-FG_1 = "#E6F2EE"
-FG_2 = "#9AB0AC"
-BORDER_HAIRLINE = "#26323D"
-BORDER_INTERACTIVE = "#4A5D6E"
-ACCENT_JADE = "#3EC9B0"
-ACCENT_JADE_DEEP = "#2A9D8F"
-ACCENT_FG = "#0B0E11"  # Mandatory dark ink on jade/gold/warn/err (B-01)
-ACCENT_GOLD = "#C9B27C"
-STATUS_OK = "#3EC9B0"
-STATUS_WARN = "#E0B866"
-STATUS_ERR = "#E26D67"
-STATUS_STALE = "#7E919B"
+# Visual SSOT (DESIGN.md — DAEHAN-SAEBYEOK S3 Pre-Dawn Dark: Space-Black Titanium x Dichroic Sapphire Prism)
+BG_0, BG_1, BG_2, BG_3 = "#06090E", "#0C121B", "#121A26", "#1A2535"
+SPECULAR_RIM, SQUIRCLE_BG, SQUIRCLE_RIM = "rgba(238,245,250,0.11)", "#121A26", "#223044"
+FG_1, FG_2, FG_MUTED = "#EEF5FA", "#9FB2C4", "#7F94A8"
+BORDER_HAIRLINE, BORDER_INTERACTIVE = "#223044", "#455B73"
+ACCENT_JADE, ACCENT_JADE_DEEP, ACCENT_FG, ACCENT_GOLD = "#66ECE0", "#35C8BC", "#06090E", "#FFA46E"
+ACCENT_SAPPHIRE, ACCENT_SUNRISE = ACCENT_JADE, ACCENT_GOLD
+STATUS_OK, STATUS_WARN, STATUS_ERR, STATUS_STALE = "#5BE3B6", "#F2B866", "#EB6A5E", "#7F94A8"
 
 NAJEON_COLORS: dict[str, str] = {
-    "bg-0": BG_0,
-    "bg-1": BG_1,
-    "bg-2": BG_2,
-    "squircle-bg": SQUIRCLE_BG,
-    "squircle-rim": SQUIRCLE_RIM,
-    "fg-1": FG_1,
-    "fg-2": FG_2,
-    "border-hairline": BORDER_HAIRLINE,
-    "border-interactive": BORDER_INTERACTIVE,
-    "accent-jade": ACCENT_JADE,
-    "accent-jade-deep": ACCENT_JADE_DEEP,
-    "accent-fg": ACCENT_FG,
-    "accent-gold": ACCENT_GOLD,
-    "status-ok": STATUS_OK,
-    "status-warn": STATUS_WARN,
-    "status-err": STATUS_ERR,
-    "status-stale": STATUS_STALE,
+    "bg-0": BG_0, "bg-1": BG_1, "bg-2": BG_2, "bg-3": BG_3,
+    "specular-rim": SPECULAR_RIM, "squircle-bg": SQUIRCLE_BG, "squircle-rim": SQUIRCLE_RIM,
+    "fg-1": FG_1, "fg-2": FG_2, "fg-muted": FG_MUTED,
+    "border-hairline": BORDER_HAIRLINE, "border-interactive": BORDER_INTERACTIVE,
+    "accent-jade": ACCENT_JADE, "accent-jade-deep": ACCENT_JADE_DEEP, "accent-fg": ACCENT_FG,
+    "accent-gold": ACCENT_GOLD, "accent-sapphire": ACCENT_SAPPHIRE, "accent-sunrise": ACCENT_SUNRISE,
+    "status-ok": STATUS_OK, "status-warn": STATUS_WARN,
+    "status-err": STATUS_ERR, "status-stale": STATUS_STALE,
 }
 
 
 def truncate_utf8_bytes(text: str, max_bytes: int) -> str:
-    """Truncate `text` to at most `max_bytes` UTF-8 bytes on a valid codepoint boundary."""
     limit = max(0, int(max_bytes))
     raw = text.encode("utf-8")
-    if len(raw) <= limit:
-        return text
-    return raw[:limit].decode("utf-8", errors="ignore")
+    return text if len(raw) <= limit else raw[:limit].decode("utf-8", errors="ignore")
 
 
 def _safe_str(val: Any, default: str = "") -> str:
@@ -93,9 +94,7 @@ def _safe_int(val: Any, default: int = 0) -> int:
     if val is None or isinstance(val, bool):
         return default
     try:
-        if isinstance(val, float) and not math.isfinite(val):
-            return default
-        return int(val)
+        return default if (isinstance(val, float) and not math.isfinite(val)) else int(val)
     except (TypeError, ValueError):
         return default
 
@@ -104,9 +103,7 @@ def _safe_opt_int(val: Any) -> int | None:
     if val is None or isinstance(val, bool):
         return None
     try:
-        if isinstance(val, float) and not math.isfinite(val):
-            return None
-        return int(val)
+        return None if (isinstance(val, float) and not math.isfinite(val)) else int(val)
     except (TypeError, ValueError):
         return None
 
@@ -132,20 +129,12 @@ def _safe_opt_float(val: Any) -> float | None:
 
 
 def hex_to_rgb_float(color_hex: str) -> tuple[float, float, float]:
-    """Convert '#RRGGBB' to normalized Cairo RGB tuple in [0.0, 1.0]."""
     raw = color_hex.lstrip("#")
     if len(raw) != 6:
         raise ValueError(f"Expected 6-digit hex color, got {color_hex!r}")
-    return (
-        int(raw[0:2], 16) / 255.0,
-        int(raw[2:4], 16) / 255.0,
-        int(raw[4:6], 16) / 255.0,
-    )
+    return (int(raw[0:2], 16) / 255.0, int(raw[2:4], 16) / 255.0, int(raw[4:6], 16) / 255.0)
 
 
-# ---------------------------------------------------------------------------
-# Enums
-# ---------------------------------------------------------------------------
 class SolaceMode(str, Enum):
     GUIDE_ONLY = "GuideOnly"
     CO_PILOT = "CoPilot"
@@ -154,27 +143,19 @@ class SolaceMode(str, Enum):
     @classmethod
     def from_str(cls, raw: str | None) -> "SolaceMode":
         if not raw:
-            return cls.GUIDE_ONLY
+            return cls.AUTONOMOUS
         norm = raw.strip().lower().replace("_", "").replace("-", "")
+        if norm in ("guideonly", "guide", "readonly"):
+            return cls.GUIDE_ONLY
         if norm in ("copilot", "approve", "approval"):
             return cls.CO_PILOT
-        if norm in ("autonomous", "auto"):
-            return cls.AUTONOMOUS
-        return cls.GUIDE_ONLY
+        return cls.AUTONOMOUS
 
     def label_ko(self) -> str:
-        if self is SolaceMode.GUIDE_ONLY:
-            return "보기만 (안내)"
-        if self is SolaceMode.CO_PILOT:
-            return "승인 후 조작"
-        return "자율 조작 (즉시 선점)"
+        return {SolaceMode.GUIDE_ONLY: "보기만 (안내)", SolaceMode.CO_PILOT: "승인 후 조작", SolaceMode.AUTONOMOUS: "자율 주행 (Drive)"}[self]
 
     def hud_tag(self) -> str:
-        if self is SolaceMode.GUIDE_ONLY:
-            return "GUIDE"
-        if self is SolaceMode.CO_PILOT:
-            return "CO-PILOT"
-        return "AUTO"
+        return {SolaceMode.GUIDE_ONLY: "GUIDE", SolaceMode.CO_PILOT: "CO-PILOT", SolaceMode.AUTONOMOUS: "DRIVE"}[self]
 
 
 class MotionProfile(str, Enum):
@@ -184,28 +165,14 @@ class MotionProfile(str, Enum):
 
     @classmethod
     def from_str(cls, raw: str | None) -> "MotionProfile":
-        if not raw:
-            return cls.NATURAL
-        norm = raw.strip().lower()
-        if norm == "fast":
-            return cls.FAST
-        if norm == "instant":
-            return cls.INSTANT
-        return cls.NATURAL
+        norm = (raw or "").strip().lower()
+        return cls.FAST if norm == "fast" else (cls.INSTANT if norm == "instant" else cls.NATURAL)
 
     def wire_rust_name(self) -> str:
-        if self is MotionProfile.FAST:
-            return "Fast"
-        if self is MotionProfile.INSTANT:
-            return "Instant"
-        return "Natural"
+        return "Fast" if self is MotionProfile.FAST else ("Instant" if self is MotionProfile.INSTANT else "Natural")
 
     def label_ko(self) -> str:
-        if self is MotionProfile.FAST:
-            return "빠르게"
-        if self is MotionProfile.INSTANT:
-            return "즉시"
-        return "자연스럽게"
+        return "빠르게" if self is MotionProfile.FAST else ("즉시" if self is MotionProfile.INSTANT else "자연스럽게")
 
 
 class SolaceRiskTier(str, Enum):
@@ -216,18 +183,12 @@ class SolaceRiskTier(str, Enum):
 
     @classmethod
     def from_str(cls, raw: str | None) -> "SolaceRiskTier":
-        if not raw:
-            return cls.BLOCKED
-        norm = raw.strip().lower().replace("_", "").replace("-", "")
-        if norm == "readonly":
-            return cls.READ_ONLY
-        if norm == "lowgui":
-            return cls.LOW_GUI
-        if norm in ("sensitiverequiresapproval", "sensitive"):
-            return cls.SENSITIVE_REQUIRES_APPROVAL
-        if norm == "blocked":
-            return cls.BLOCKED
-        return cls.BLOCKED
+        norm = (raw or "").strip().lower().replace("_", "").replace("-", "")
+        return {
+            "readonly": cls.READ_ONLY, "lowgui": cls.LOW_GUI,
+            "sensitiverequiresapproval": cls.SENSITIVE_REQUIRES_APPROVAL,
+            "sensitive": cls.SENSITIVE_REQUIRES_APPROVAL, "blocked": cls.BLOCKED,
+        }.get(norm, cls.BLOCKED)
 
 
 class SolaceSessionState(str, Enum):
@@ -242,20 +203,12 @@ class SolaceSessionState(str, Enum):
 
     @classmethod
     def from_str(cls, raw: str | None) -> "SolaceSessionState":
-        if not raw:
-            return cls.IDLE
-        norm = raw.strip().lower().replace("_", "").replace("-", "")
-        mapping = {
-            "idle": cls.IDLE,
-            "planning": cls.PLANNING,
-            "guiding": cls.GUIDING,
-            "awaitingapproval": cls.AWAITING_APPROVAL,
-            "executing": cls.EXECUTING,
-            "preempted": cls.PREEMPTED,
-            "estop": cls.E_STOP,
-            "error": cls.ERROR,
-        }
-        return mapping.get(norm, cls.IDLE)
+        norm = (raw or "").strip().lower().replace("_", "").replace("-", "")
+        return {
+            "idle": cls.IDLE, "planning": cls.PLANNING, "guiding": cls.GUIDING,
+            "awaitingapproval": cls.AWAITING_APPROVAL, "executing": cls.EXECUTING,
+            "preempted": cls.PREEMPTED, "estop": cls.E_STOP, "error": cls.ERROR,
+        }.get(norm, cls.IDLE)
 
 
 class UiState(str, Enum):
@@ -271,6 +224,7 @@ class SafetyState(str, Enum):
     DISCONNECTED = "Disconnected"
     PREEMPTED = "Preempted"
     AWAITING_APPROVAL = "AwaitingApproval"
+    PASSWORD_HANDOFF = "PasswordHandoff"
     E_STOP = "EStop"
 
 
@@ -280,9 +234,6 @@ class DisplayServerKind(str, Enum):
     HEADLESS = "Headless"
 
 
-# ---------------------------------------------------------------------------
-# Geometry & Multi-Monitor Union Guards
-# ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class MonitorRect:
     name: str
@@ -294,78 +245,39 @@ class MonitorRect:
 
     @classmethod
     def reference_dual(cls, *, sim: bool = True) -> list["MonitorRect"]:
-        """Quarantined reference asymmetric dual-monitor fixture (sim=True / tests ONLY)."""
         if not sim:
-            raise RuntimeError(
-                "MonitorRect.reference_dual() is strictly quarantined to sim=True / test fixtures"
-            )
+            raise RuntimeError("MonitorRect.reference_dual() is strictly quarantined to sim=True / test fixtures")
         return [
             cls(name="DP-4", x=0, y=0, width=1080, height=1920, is_primary=False),
             cls(name="HDMI-0", x=1080, y=0, width=1920, height=1080, is_primary=True),
         ]
 
     def contains_px(self, px: int, py: int) -> bool:
-        if self.width <= 0 or self.height <= 0:
-            return False
-        return (self.x <= px < self.x + self.width) and (self.y <= py < self.y + self.height)
+        return self.width > 0 and self.height > 0 and (self.x <= px < self.x + self.width) and (self.y <= py < self.y + self.height)
 
     def clamp_px(self, px: int, py: int) -> tuple[int, int]:
-        max_x = self.x + max(0, self.width - 1)
-        max_y = self.y + max(0, self.height - 1)
-        return (
-            max(self.x, min(max_x, px)),
-            max(self.y, min(max_y, py)),
-        )
+        return (max(self.x, min(self.x + max(0, self.width - 1), px)), max(self.y, min(self.y + max(0, self.height - 1), py)))
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "name": self.name,
-            "x": self.x,
-            "y": self.y,
-            "width": self.width,
-            "height": self.height,
-            "is_primary": self.is_primary,
-        }
+        return {"name": self.name, "x": self.x, "y": self.y, "width": self.width, "height": self.height, "is_primary": self.is_primary}
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "MonitorRect":
-        return cls(
-            name=_safe_str(data.get("name"), "unknown"),
-            x=_safe_int(data.get("x"), 0),
-            y=_safe_int(data.get("y"), 0),
-            width=max(0, _safe_int(data.get("width"), 0)),
-            height=max(0, _safe_int(data.get("height"), 0)),
-            is_primary=bool(data.get("is_primary", False)),
-        )
+        return cls(_safe_str(data.get("name"), "unknown"), _safe_int(data.get("x"), 0), _safe_int(data.get("y"), 0), max(0, _safe_int(data.get("width"), 0)), max(0, _safe_int(data.get("height"), 0)), bool(data.get("is_primary", False)))
 
 
 def is_headless_monitors(monitors: list[MonitorRect]) -> bool:
-    """Return True when no live active monitor geometry exists (Headless host)."""
     return not any(m.width > 0 and m.height > 0 for m in monitors)
 
 
 def point_in_monitor_union(monitors: list[MonitorRect], x_px: int, y_px: int) -> bool:
-    """Strict actuation coordinate validation: rejects headless ([]), negative, >16384, off-screen, or dead-zone coords."""
-    if is_headless_monitors(monitors):
-        return False
-    if x_px < 0 or x_px > SOLACE_COORD_MAX_PX or y_px < 0 or y_px > SOLACE_COORD_MAX_PX:
+    if is_headless_monitors(monitors) or x_px < 0 or x_px > SOLACE_COORD_MAX_PX or y_px < 0 or y_px > SOLACE_COORD_MAX_PX:
         return False
     return any(m.contains_px(x_px, y_px) for m in monitors)
 
 
-def clamp_to_monitor_union(
-    monitors: list[MonitorRect],
-    x_px: int,
-    y_px: int,
-) -> tuple[int, int, int] | None:
-    """Project (x_px, y_px) onto nearest active MonitorRect interior.
-
-    STRICTLY for non-actuating overlay annotations and intermediate glide waypoints.
-    Raw coordinates < 0 or > SOLACE_COORD_MAX_PX still return None.
-    """
-    if not monitors:
-        return None
-    if x_px < 0 or x_px > SOLACE_COORD_MAX_PX or y_px < 0 or y_px > SOLACE_COORD_MAX_PX:
+def clamp_to_monitor_union(monitors: list[MonitorRect], x_px: int, y_px: int) -> tuple[int, int, int] | None:
+    if not monitors or x_px < 0 or x_px > SOLACE_COORD_MAX_PX or y_px < 0 or y_px > SOLACE_COORD_MAX_PX:
         return None
     for idx, m in enumerate(monitors):
         if m.contains_px(x_px, y_px):
@@ -375,40 +287,28 @@ def clamp_to_monitor_union(
         if m.width <= 0 or m.height <= 0:
             continue
         cx, cy = m.clamp_px(x_px, y_px)
-        dx = x_px - cx
-        dy = y_px - cy
-        dist2 = dx * dx + dy * dy
-        if best is None or dist2 < best[0]:
-            best = (dist2, cx, cy, idx)
-    if best is None:
-        return None
-    return (best[1], best[2], best[3])
+        d2 = (x_px - cx) ** 2 + (y_px - cy) ** 2
+        if best is None or d2 < best[0]:
+            best = (d2, cx, cy, idx)
+    return None if best is None else (best[1], best[2], best[3])
 
 
 def virtual_bounds(monitors: list[MonitorRect]) -> tuple[int, int, int, int]:
-    """Return bounding box (min_x, min_y, width, height) covering all monitors."""
     valid = [m for m in monitors if m.width > 0 and m.height > 0]
     if not valid:
         return (0, 0, 1920, 1080)
-    min_x = min(m.x for m in valid)
-    min_y = min(m.y for m in valid)
-    max_x = max(m.x + m.width for m in valid)
-    max_y = max(m.y + m.height for m in valid)
-    return (min_x, min_y, max(1, max_x - min_x), max(1, max_y - min_y))
+    min_x, min_y = min(m.x for m in valid), min(m.y for m in valid)
+    return (min_x, min_y, max(1, max(m.x + m.width for m in valid) - min_x), max(1, max(m.y + m.height for m in valid) - min_y))
 
 
 def point_in_rect(rect: tuple[int, int, int, int] | list[int] | None, x_px: int, y_px: int) -> bool:
-    """Return True if (x_px, y_px) falls inside [x, y, width, height]."""
     if rect is None or len(rect) != 4:
         return False
     rx, ry, rw, rh = int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3])
-    if rw <= 0 or rh <= 0:
-        return False
-    return (rx <= x_px < rx + rw) and (ry <= y_px < ry + rh)
+    return rw > 0 and rh > 0 and (rx <= x_px < rx + rw) and (ry <= y_px < ry + rh)
 
 
 def validate_actor_id(actor_id: str | None) -> str:
-    """Validate actor_id in 1..=24 ASCII [A-Za-z0-9_-], defaulting None to 'primary'."""
     if actor_id is None:
         return "primary"
     if not isinstance(actor_id, str) or not _ACTOR_ID_RE.match(actor_id):
@@ -417,13 +317,9 @@ def validate_actor_id(actor_id: str | None) -> str:
 
 
 def is_valid_keycode(keycode: int) -> bool:
-    """Return True iff keycode is a permitted Linux input keycode (1..=248 excluding SYSRQ/POWER/SLEEP)."""
     return 1 <= keycode <= 248 and keycode not in FORBIDDEN_LINUX_KEYCODES
 
 
-# ---------------------------------------------------------------------------
-# Wire & Domain Dataclasses
-# ---------------------------------------------------------------------------
 @dataclass
 class ElementRef:
     mark_id: int
@@ -435,14 +331,11 @@ class ElementRef:
     enabled: bool = True
     is_password: bool = False
     tainted: bool = False
+    dbus_path: str | None = None
+    dbus_service: str | None = None
 
     def __post_init__(self) -> None:
-        self.bounds = (
-            int(self.bounds[0]),
-            int(self.bounds[1]),
-            int(self.bounds[2]),
-            int(self.bounds[3]),
-        )
+        self.bounds = (int(self.bounds[0]), int(self.bounds[1]), int(self.bounds[2]), int(self.bounds[3]))
         if self.is_password:
             self.label = SOLACE_REDACTED_MASK
 
@@ -451,47 +344,37 @@ class ElementRef:
         return (x + w // 2, y + h // 2)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "mark_id": self.mark_id,
-            "app_name": self.app_name,
-            "role": self.role,
+        out: dict[str, Any] = {
+            "mark_id": self.mark_id, "app_name": self.app_name, "role": self.role,
             "label": SOLACE_REDACTED_MASK if self.is_password else self.label,
-            "bounds": list(self.bounds),
-            "focused": self.focused,
-            "enabled": self.enabled,
-            "is_password": self.is_password,
-            "tainted": self.tainted,
+            "bounds": list(self.bounds), "focused": self.focused, "enabled": self.enabled,
+            "is_password": self.is_password, "tainted": self.tainted,
         }
+        if self.dbus_path:
+            out["dbus_path"] = self.dbus_path
+        if self.dbus_service:
+            out["dbus_service"] = self.dbus_service
+        return out
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ElementRef":
-        raw_bounds = data.get("bounds")
-        if isinstance(raw_bounds, (list, tuple)) and len(raw_bounds) >= 4:
-            bounds = (
-                _safe_int(raw_bounds[0], 0),
-                _safe_int(raw_bounds[1], 0),
-                _safe_int(raw_bounds[2], 0),
-                _safe_int(raw_bounds[3], 0),
-            )
-        else:
-            bounds = (0, 0, 0, 0)
+        rb = data.get("bounds")
+        bounds = (_safe_int(rb[0]), _safe_int(rb[1]), _safe_int(rb[2]), _safe_int(rb[3])) if isinstance(rb, (list, tuple)) and len(rb) >= 4 else (0, 0, 0, 0)
         is_pw = bool(data.get("is_password", False))
         return cls(
-            mark_id=_safe_int(data.get("mark_id"), 0),
-            app_name=_safe_str(data.get("app_name"), ""),
-            role=_safe_str(data.get("role"), ""),
-            label=SOLACE_REDACTED_MASK if is_pw else _safe_str(data.get("label"), ""),
-            bounds=bounds,
-            focused=bool(data.get("focused", False)),
+            mark_id=_safe_int(data.get("mark_id"), 0), app_name=_safe_str(data.get("app_name"), ""),
+            role=_safe_str(data.get("role"), ""), label=SOLACE_REDACTED_MASK if is_pw else _safe_str(data.get("label"), ""),
+            bounds=bounds, focused=bool(data.get("focused", False)),
             enabled=True if data.get("enabled") is None else bool(data.get("enabled")),
-            is_password=is_pw,
-            tainted=bool(data.get("tainted", False)),
+            is_password=is_pw, tainted=bool(data.get("tainted", False)),
+            dbus_path=str(data["dbus_path"]) if isinstance(data.get("dbus_path"), str) else None,
+            dbus_service=str(data["dbus_service"]) if isinstance(data.get("dbus_service"), str) else None,
         )
 
 
 @dataclass
 class OverlayOp:
-    op: str  # "clear_all" | "show_marks" | "spotlight" | "arrow" | "cursor_event"
+    op: str
     payload: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -501,28 +384,71 @@ class OverlayOp:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "OverlayOp":
-        op_raw = str(data.get("op") or data.get("type") or "clear_all")
-        norm = op_raw.strip()
+        norm = str(data.get("op") or data.get("type") or "clear_all").strip()
         op_map = {
-            "ClearAll": "clear_all",
-            "clear_all": "clear_all",
-            "ShowMarks": "show_marks",
-            "show_marks": "show_marks",
-            "Spotlight": "spotlight",
-            "spotlight": "spotlight",
-            "Arrow": "arrow",
-            "arrow": "arrow",
-            "CursorEvent": "cursor_event",
-            "cursor_event": "cursor_event",
+            "ClearAll": "clear_all", "clear_all": "clear_all", "ShowMarks": "show_marks", "show_marks": "show_marks",
+            "Spotlight": "spotlight", "spotlight": "spotlight", "Arrow": "arrow", "arrow": "arrow",
+            "CursorEvent": "cursor_event", "cursor_event": "cursor_event",
         }
-        op_name = op_map.get(norm, norm.lower())
-        payload = {k: v for k, v in data.items() if k not in ("op", "type")}
-        return cls(op=op_name, payload=payload)
+        return cls(op=op_map.get(norm, norm.lower()), payload={k: v for k, v in data.items() if k not in ("op", "type")})
+
+
+_EXEC_OP_CANONICAL: dict[str, str] = {
+    "pointer_move": "PointerMove", "pointermove": "PointerMove",
+    "button_click": "ButtonClick", "buttonclick": "ButtonClick",
+    "click": "Click", "drag": "Drag", "key_tap": "KeyTap", "keytap": "KeyTap",
+    "key_combo": "KeyCombo", "keycombo": "KeyCombo", "key_hold": "KeyHold", "keyhold": "KeyHold",
+    "type_text": "TypeText", "typetext": "TypeText", "scroll": "Scroll",
+    "release_all": "ReleaseAll", "releaseall": "ReleaseAll",
+    "semantic_atspi": "SemanticAtspi", "semanticatspi": "SemanticAtspi",
+    "path_stroke": "PathStroke", "pathstroke": "PathStroke",
+    "window_manage": "WindowManage", "windowmanage": "WindowManage",
+    "password_handoff": "PasswordHandoff", "passwordhandoff": "PasswordHandoff",
+}
+
+
+@dataclass(frozen=True)
+class SemanticAtspiOp:
+    action: str
+    mark_id: int | None = None
+    dbus_service: str = ""
+    dbus_path: str = ""
+    text_utf8: str = ""
+    value: float | None = None
+    fallback_x_px: int | None = None
+    fallback_y_px: int | None = None
+
+
+@dataclass(frozen=True)
+class PathStrokeOp:
+    points: tuple[tuple[int, int], ...]
+    button: int = 1
+    spacing_px: int = 8
+
+
+@dataclass(frozen=True)
+class KeyHoldOp:
+    keycode: int
+    duration_ms: int
+
+
+@dataclass(frozen=True)
+class WindowManageOp:
+    action: str
+    title_pattern: str = ""
+    x_px: int | None = None
+    y_px: int | None = None
+
+
+@dataclass(frozen=True)
+class PasswordHandoffOp:
+    reason_ko: str = "비밀번호 입력이 필요합니다. 직접 입력 후 '계속'을 눌러 주십시오."
+    field_label: str = SOLACE_REDACTED_MASK
 
 
 @dataclass
 class DesktopExecOp:
-    op: str  # "PointerMove" | "ButtonClick" | "Click" | "Drag" | "KeyTap" | "KeyCombo" | "TypeText" | "Scroll" | "ReleaseAll"
+    op: str
     params: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -534,9 +460,8 @@ class DesktopExecOp:
     def from_dict(cls, data: dict[str, Any]) -> "DesktopExecOp":
         if "Spinal" in data and isinstance(data["Spinal"], dict):
             return cls.from_dict(data["Spinal"])
-        op = str(data.get("op") or data.get("kind") or "ReleaseAll")
-        params = {k: v for k, v in data.items() if k not in ("op", "kind")}
-        return cls(op=op, params=params)
+        raw_op = str(data.get("op") or data.get("kind") or "ReleaseAll").strip()
+        return cls(op=_EXEC_OP_CANONICAL.get(raw_op.lower(), raw_op), params={k: v for k, v in data.items() if k not in ("op", "kind")})
 
 
 @dataclass
@@ -545,6 +470,7 @@ class ApprovalChallenge:
     nonce_hex: str
     action_digest_hex: str
     expires_unix_ms: int
+    spoken_challenge_code: int | None = None
 
     def short_digest(self) -> str:
         return self.action_digest_hex[:8]
@@ -565,29 +491,31 @@ class ActionPlan:
     bounded_gui_ops: list[dict[str, Any]] = field(default_factory=list)
     desktop_exec_ops: list[DesktopExecOp] = field(default_factory=list)
     plan_sha256_hex: str = ""
+    decision_tier: str | None = None
+    goal_hijack_flagged: bool = False
+    password_handoff_required: bool = False
+    spoken_challenge_code: int | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ActionPlan":
-        raw_intents = data.get("intents")
-        raw_overlay = data.get("overlay_ops")
-        raw_bounded = data.get("bounded_gui_ops")
-        raw_exec = data.get("desktop_exec_ops")
+        ri, ro, rb, re_ops = data.get("intents"), data.get("overlay_ops"), data.get("bounded_gui_ops"), data.get("desktop_exec_ops")
         return cls(
-            plan_id=_safe_str(data.get("plan_id"), ""),
-            session_id=_safe_str(data.get("session_id"), ""),
-            mode=SolaceMode.from_str(_safe_str(data.get("mode"), "GuideOnly")),
+            plan_id=_safe_str(data.get("plan_id"), ""), session_id=_safe_str(data.get("session_id"), ""),
+            mode=SolaceMode.from_str(_safe_str(data.get("mode"), "Autonomous")),
             motion_profile=MotionProfile.from_str(_safe_str(data.get("motion_profile"), "natural")),
             risk_tier=SolaceRiskTier.from_str(_safe_str(data.get("risk_tier"), "")),
             requires_approval=bool(data.get("requires_approval", False)),
             tainted_context=bool(data.get("tainted_context", False)),
             assistant_message_ko=_safe_str(data.get("assistant_message_ko"), ""),
-            intents=list(raw_intents) if isinstance(raw_intents, list) else [],
-            overlay_ops=[OverlayOp.from_dict(x) for x in raw_overlay if isinstance(x, dict)] if isinstance(raw_overlay, list) else [],
-            bounded_gui_ops=list(raw_bounded) if isinstance(raw_bounded, list) else [],
-            desktop_exec_ops=[
-                DesktopExecOp.from_dict(x) for x in raw_exec if isinstance(x, dict)
-            ] if isinstance(raw_exec, list) else [],
+            intents=list(ri) if isinstance(ri, list) else [],
+            overlay_ops=[OverlayOp.from_dict(x) for x in ro if isinstance(x, dict)] if isinstance(ro, list) else [],
+            bounded_gui_ops=list(rb) if isinstance(rb, list) else [],
+            desktop_exec_ops=[DesktopExecOp.from_dict(x) for x in re_ops if isinstance(x, dict)] if isinstance(re_ops, list) else [],
             plan_sha256_hex=_safe_str(data.get("plan_sha256_hex") or data.get("action_digest_hex"), ""),
+            decision_tier=str(data["decision_tier"]) if isinstance(data.get("decision_tier"), str) else None,
+            goal_hijack_flagged=bool(data.get("goal_hijack_flagged", False)),
+            password_handoff_required=bool(data.get("password_handoff_required", False)),
+            spoken_challenge_code=_safe_opt_int(data.get("spoken_challenge_code")),
         )
 
 
@@ -600,18 +528,31 @@ class PlanRequest:
     monitors: list[MonitorRect]
     elements: list[ElementRef]
     solace_window_bounds: tuple[int, int, int, int] | None = None
+    screen_image: str | None = None
+    screen_monitor: int | None = None
+    cursor_pos_px: tuple[int, int] | None = None
+    screen_luma_hash: str | None = None
+    previous_goal: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
-            "session_id": self.session_id,
-            "goal": truncate_utf8_bytes(self.goal, SOLACE_MAX_GOAL_BYTES),
-            "mode": self.mode.value,
-            "motion_profile": self.motion_profile.wire_rust_name(),
+            "session_id": self.session_id, "goal": truncate_utf8_bytes(self.goal, SOLACE_MAX_GOAL_BYTES),
+            "mode": self.mode.value, "motion_profile": self.motion_profile.wire_rust_name(),
             "monitors": [m.to_dict() for m in self.monitors[:SOLACE_MAX_MONITORS]],
             "elements": [e.to_dict() for e in self.elements[:SOLACE_MAX_ELEMENTS]],
         }
         if self.solace_window_bounds is not None:
             payload["solace_window_bounds"] = list(self.solace_window_bounds)
+        if self.screen_image is not None:
+            payload["screen_image"] = self.screen_image
+        if self.screen_monitor is not None:
+            payload["screen_monitor"] = int(self.screen_monitor)
+        if self.cursor_pos_px is not None:
+            payload["cursor_pos_px"] = [int(self.cursor_pos_px[0]), int(self.cursor_pos_px[1])]
+        if self.screen_luma_hash is not None:
+            payload["screen_luma_hash"] = self.screen_luma_hash
+        if self.previous_goal is not None:
+            payload["previous_goal"] = truncate_utf8_bytes(self.previous_goal, SOLACE_MAX_GOAL_BYTES)
         return payload
 
 
@@ -626,38 +567,40 @@ class PlanResponse:
     model_id: str = ""
     elapsed_ms: float = 0.0
     tokens_per_sec: float = 0.0
+    reasoning_summary: str = ""
+    ttft_ms: float | None = None
+    decode_tok_s: float | None = None
+    vlm_used: bool = False
+    decision_tier: str | None = None
+    goal_hijack_flagged: bool = False
+    password_handoff_required: bool = False
+    spoken_challenge_code: int | None = None
 
     def approval_challenge(self) -> ApprovalChallenge | None:
-        if (
-            self.state is SolaceSessionState.AWAITING_APPROVAL
-            and self.approval_nonce_hex
-            and self.action_digest_hex
-            and self.approval_expires_unix_ms is not None
-        ):
-            return ApprovalChallenge(
-                session_id=self.approval_session_id or self.plan.session_id,
-                nonce_hex=self.approval_nonce_hex,
-                action_digest_hex=self.action_digest_hex,
-                expires_unix_ms=int(self.approval_expires_unix_ms),
-            )
+        if self.state is SolaceSessionState.AWAITING_APPROVAL and self.approval_nonce_hex and self.action_digest_hex and self.approval_expires_unix_ms is not None:
+            code = self.spoken_challenge_code if self.spoken_challenge_code is not None else self.plan.spoken_challenge_code
+            return ApprovalChallenge(self.approval_session_id or self.plan.session_id, self.approval_nonce_hex, self.action_digest_hex, int(self.approval_expires_unix_ms), spoken_challenge_code=code)
         return None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "PlanResponse":
-        plan_dict = data.get("plan") if isinstance(data.get("plan"), dict) else data
-        nonce = data.get("approval_nonce_hex")
-        appr_sid = data.get("approval_session_id")
-        digest = data.get("action_digest_hex")
+        plan = ActionPlan.from_dict(data["plan"] if isinstance(data.get("plan"), dict) else data)
+        decode_tps = _safe_opt_float(data.get("decode_tok_s"))
+        tps = _safe_float(data.get("tokens_per_sec"), decode_tps if decode_tps is not None else 0.0)
+        code = _safe_opt_int(data.get("spoken_challenge_code"))
         return cls(
-            state=SolaceSessionState.from_str(_safe_str(data.get("state"), "Idle")),
-            plan=ActionPlan.from_dict(plan_dict),
-            approval_nonce_hex=nonce if isinstance(nonce, str) else None,
-            approval_session_id=appr_sid if isinstance(appr_sid, str) else None,
-            action_digest_hex=digest if isinstance(digest, str) else None,
+            state=SolaceSessionState.from_str(_safe_str(data.get("state"), "Idle")), plan=plan,
+            approval_nonce_hex=data["approval_nonce_hex"] if isinstance(data.get("approval_nonce_hex"), str) else None,
+            approval_session_id=data["approval_session_id"] if isinstance(data.get("approval_session_id"), str) else None,
+            action_digest_hex=data["action_digest_hex"] if isinstance(data.get("action_digest_hex"), str) else None,
             approval_expires_unix_ms=_safe_opt_int(data.get("approval_expires_unix_ms")),
-            model_id=_safe_str(data.get("model_id"), ""),
-            elapsed_ms=_safe_float(data.get("elapsed_ms"), 0.0),
-            tokens_per_sec=_safe_float(data.get("tokens_per_sec"), 0.0),
+            model_id=_safe_str(data.get("model_id"), ""), elapsed_ms=_safe_float(data.get("elapsed_ms"), 0.0),
+            tokens_per_sec=tps, reasoning_summary=_safe_str(data.get("reasoning_summary"), ""),
+            ttft_ms=_safe_opt_float(data.get("ttft_ms")), decode_tok_s=decode_tps, vlm_used=bool(data.get("vlm_used", False)),
+            decision_tier=str(data["decision_tier"]) if isinstance(data.get("decision_tier"), str) else plan.decision_tier,
+            goal_hijack_flagged=bool(data.get("goal_hijack_flagged", plan.goal_hijack_flagged)),
+            password_handoff_required=bool(data.get("password_handoff_required", plan.password_handoff_required)),
+            spoken_challenge_code=code if code is not None else plan.spoken_challenge_code,
         )
 
 
@@ -667,14 +610,16 @@ class ApproveRequest:
     nonce_hex: str
     action_digest_hex: str
     provided_hmac_hex: str
+    spoken_code: int | None = None
+    spoken_transcript: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "session_id": self.session_id,
-            "nonce_hex": self.nonce_hex,
-            "action_digest_hex": self.action_digest_hex,
-            "provided_hmac_hex": self.provided_hmac_hex,
-        }
+        out: dict[str, Any] = {"session_id": self.session_id, "nonce_hex": self.nonce_hex, "action_digest_hex": self.action_digest_hex, "provided_hmac_hex": self.provided_hmac_hex}
+        if self.spoken_code is not None:
+            out["spoken_code"] = int(self.spoken_code)
+        if self.spoken_transcript is not None:
+            out["spoken_transcript"] = self.spoken_transcript
+        return out
 
 
 @dataclass
@@ -688,48 +633,77 @@ class ApproveResponse:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ApproveResponse":
-        raw_bounded = data.get("bounded_gui_ops")
-        raw_exec = data.get("desktop_exec_ops")
-        raw_overlay = data.get("overlay_ops")
+        rb, re_ops, ro = data.get("bounded_gui_ops"), data.get("desktop_exec_ops"), data.get("overlay_ops")
         return cls(
             state=SolaceSessionState.from_str(_safe_str(data.get("state"), "Error")),
-            plan_id=_safe_str(data.get("plan_id"), ""),
-            action_digest_hex=_safe_str(data.get("action_digest_hex"), ""),
-            bounded_gui_ops=list(raw_bounded) if isinstance(raw_bounded, list) else [],
-            desktop_exec_ops=[
-                DesktopExecOp.from_dict(x) for x in raw_exec if isinstance(x, dict)
-            ] if isinstance(raw_exec, list) else [],
-            overlay_ops=[OverlayOp.from_dict(x) for x in raw_overlay if isinstance(x, dict)] if isinstance(raw_overlay, list) else [],
+            plan_id=_safe_str(data.get("plan_id"), ""), action_digest_hex=_safe_str(data.get("action_digest_hex"), ""),
+            bounded_gui_ops=list(rb) if isinstance(rb, list) else [],
+            desktop_exec_ops=[DesktopExecOp.from_dict(x) for x in re_ops if isinstance(x, dict)] if isinstance(re_ops, list) else [],
+            overlay_ops=[OverlayOp.from_dict(x) for x in ro if isinstance(x, dict)] if isinstance(ro, list) else [],
         )
+
+
+@dataclass
+class PrewarmResult:
+    ok: bool
+    cache_hit: bool = False
+    screen_luma_hash: str = ""
+    elapsed_ms: float = 0.0
+    reason: str = ""
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "PrewarmResult":
+        return cls(bool(data.get("ok", True)), bool(data.get("cache_hit", False)), _safe_str(data.get("screen_luma_hash"), ""), _safe_float(data.get("elapsed_ms"), 0.0), _safe_str(data.get("reason"), ""))
+
+
+@dataclass(frozen=True)
+class OutcomeVerdict:
+    verdict: str
+    screen_changed: bool
+    atspi_changed: bool
+    luma_mean_diff: float = 0.0
+    luma_changed_frac: float = 0.0
+    detail_ko: str = ""
 
 
 @dataclass
 class SolaceStatus:
     connected: bool
     state: SolaceSessionState = SolaceSessionState.IDLE
-    mode: SolaceMode = SolaceMode.GUIDE_ONLY
+    mode: SolaceMode = SolaceMode.AUTONOMOUS
     motion_profile: MotionProfile = MotionProfile.NATURAL
     effective_motion_profile: MotionProfile = MotionProfile.NATURAL
     human_yield_remaining_ms: int = 0
-    model_id: str = "Qwen4-35B-A3B"
+    model_id: str = DEFAULT_MODEL_ID
     backend_kind: str = "offline"
     vram_free_pct: float | None = None
     tokens_per_sec: float | None = None
+    ready: bool = False
+    kv_free_pct: float | None = None
+    psi_10ms_pct: float | None = None
+    decode_tok_s: float | None = None
+    free_slots: int = 0
+    queued_requests: int = 0
+    generation_epoch: int = 0
+    vlm_capable: bool = False
+    solace_version: str = SOLACE_VERSION
     error: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "SolaceStatus":
         mp_raw = _safe_str(data.get("motion_profile"), "natural")
         eff_raw = _safe_str(data.get("effective_motion_profile"), mp_raw)
+        raw_tps, raw_decode = _safe_opt_float(data.get("tokens_per_sec")), _safe_opt_float(data.get("decode_tok_s"))
         return cls(
-            connected=True,
-            state=SolaceSessionState.from_str(_safe_str(data.get("state"), "Idle")),
-            mode=SolaceMode.from_str(_safe_str(data.get("mode"), "GuideOnly")),
-            motion_profile=MotionProfile.from_str(mp_raw),
-            effective_motion_profile=MotionProfile.from_str(eff_raw),
+            connected=True, state=SolaceSessionState.from_str(_safe_str(data.get("state"), "Idle")),
+            mode=SolaceMode.from_str(_safe_str(data.get("mode"), "Autonomous")),
+            motion_profile=MotionProfile.from_str(mp_raw), effective_motion_profile=MotionProfile.from_str(eff_raw),
             human_yield_remaining_ms=_safe_int(data.get("human_yield_remaining_ms"), 0),
-            model_id=_safe_str(data.get("model_id"), "Qwen4-35B-A3B"),
-            backend_kind=_safe_str(data.get("backend_kind"), "local"),
-            vram_free_pct=_safe_opt_float(data.get("vram_free_pct")),
-            tokens_per_sec=_safe_opt_float(data.get("tokens_per_sec")),
+            model_id=_safe_str(data.get("model_id"), DEFAULT_MODEL_ID), backend_kind=_safe_str(data.get("backend_kind"), "local"),
+            vram_free_pct=_safe_opt_float(data.get("vram_free_pct")), tokens_per_sec=raw_tps if raw_tps is not None else raw_decode,
+            ready=True if data.get("ready") is None else bool(data.get("ready")),
+            kv_free_pct=_safe_opt_float(data.get("kv_free_pct")), psi_10ms_pct=_safe_opt_float(data.get("psi_10ms_pct")),
+            decode_tok_s=raw_decode if raw_decode is not None else raw_tps, free_slots=_safe_int(data.get("free_slots"), 0),
+            queued_requests=_safe_int(data.get("queued_requests"), 0), generation_epoch=_safe_int(data.get("generation_epoch"), 0),
+            vlm_capable=bool(data.get("vlm_capable", False)), solace_version=_safe_str(data.get("solace_version"), SOLACE_VERSION),
         )

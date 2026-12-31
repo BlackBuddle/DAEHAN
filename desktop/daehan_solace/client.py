@@ -23,13 +23,14 @@ MAX_RESPONSE_BYTES: int = 4 * 1024 * 1024
 MAX_ERROR_BYTES: int = 4 * 1024
 MAX_HMAC_KEY_FILE_BYTES: int = 4096
 
-from . import DEFAULT_BRIDGE_URL, DEFAULT_HMAC_KEY_PATH
+from . import DEFAULT_BRIDGE_URL, DEFAULT_HMAC_KEY_PATH, __version__
 from .models import (
     ApprovalChallenge,
     ApproveRequest,
     ApproveResponse,
     PlanRequest,
     PlanResponse,
+    PrewarmResult,
     SolaceStatus,
 )
 
@@ -229,7 +230,7 @@ class SolaceBridgeClient:
     ) -> dict[str, Any]:
         url = f"{self._bridge_url}{path}"
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
-        headers = {"Accept": "application/json"}
+        headers = {"Accept": "application/json", "X-Solace-Version": __version__}
         if data is not None:
             headers["Content-Type"] = "application/json"
         req = urlrequest.Request(url, data=data, headers=headers, method=method)
@@ -272,12 +273,62 @@ class SolaceBridgeClient:
         except Exception as exc:
             return SolaceStatus(connected=False, error=str(exc))
 
-    def post_plan(self, req: PlanRequest, timeout_sec: float = 30.0) -> PlanResponse:
-        data = self._request_json("POST", "/v1/solace/plan", req.to_dict(), timeout_sec=timeout_sec)
+    def post_plan(
+        self,
+        req: PlanRequest,
+        timeout_sec: float = 30.0,
+        *,
+        cursor_pos_px: tuple[int, int] | None = None,
+        screen_luma_hash: str | None = None,
+        previous_goal: str | None = None,
+    ) -> PlanResponse:
+        payload = req.to_dict()
+        if cursor_pos_px is not None:
+            payload["cursor_pos_px"] = [int(cursor_pos_px[0]), int(cursor_pos_px[1])]
+        if screen_luma_hash is not None:
+            payload["screen_luma_hash"] = screen_luma_hash
+        if previous_goal is not None:
+            payload["previous_goal"] = previous_goal
+        data = self._request_json("POST", "/v1/solace/plan", payload, timeout_sec=timeout_sec)
         return PlanResponse.from_dict(data)
 
-    def post_approve(self, req: ApproveRequest, timeout_sec: float = 5.0) -> ApproveResponse:
-        data = self._request_json("POST", "/v1/solace/approve", req.to_dict(), timeout_sec=timeout_sec)
+    def post_prewarm(
+        self,
+        session_id: str,
+        *,
+        screen_image: str | None = None,
+        screen_monitor: int | None = None,
+        screen_luma_hash: str | None = None,
+        elements_count: int = 0,
+        timeout_sec: float = 4.0,
+    ) -> PrewarmResult:
+        payload: dict[str, Any] = {
+            "session_id": session_id,
+            "elements_count": int(elements_count),
+        }
+        if screen_image is not None:
+            payload["screen_image"] = screen_image
+        if screen_monitor is not None:
+            payload["screen_monitor"] = int(screen_monitor)
+        if screen_luma_hash is not None:
+            payload["screen_luma_hash"] = screen_luma_hash
+        data = self._request_json("POST", "/v1/solace/prewarm", payload, timeout_sec=timeout_sec)
+        return PrewarmResult.from_dict(data)
+
+    def post_approve(
+        self,
+        req: ApproveRequest,
+        timeout_sec: float = 5.0,
+        *,
+        spoken_code: int | None = None,
+        spoken_transcript: str | None = None,
+    ) -> ApproveResponse:
+        payload = req.to_dict()
+        if spoken_code is not None:
+            payload["spoken_code"] = int(spoken_code)
+        if spoken_transcript is not None:
+            payload["spoken_transcript"] = spoken_transcript
+        data = self._request_json("POST", "/v1/solace/approve", payload, timeout_sec=timeout_sec)
         return ApproveResponse.from_dict(data)
 
     def post_cancel(self, session_id: str, reason: str = "user_button", timeout_sec: float = 1.5) -> dict[str, Any]:

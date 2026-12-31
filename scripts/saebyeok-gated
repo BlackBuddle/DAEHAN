@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Required Notice: Copyright (c) 2026 BlackBuddle (https://github.com/BlackBuddle/DAEHAN)
+# SAEBYEOK privileged spinal gate wrapper over unified v3.8 `daehan-gated`.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+
+for cand in \
+  "${SAEBYEOK_GATED_BIN:-}" \
+  "${SCRIPT_DIR}/daehan-gated" \
+  "${REPO_ROOT}/target/release/daehan-gated" \
+  "${REPO_ROOT}/target/debug/daehan-gated" \
+  "/opt/saebyeok/bin/daehan-gated"; do
+  if [[ -n "${cand}" && -x "${cand}" ]]; then
+    exec "${cand}" "$@"
+  fi
+done
+
+if BIN="$(command -v daehan-gated 2>/dev/null)"; then
+  exec "${BIN}" "$@"
+fi
+
+echo "[saebyeok-gated] ERROR: daehan-gated binary not found (run: cargo build --release -p daehan-gate)" >&2
+exit 127

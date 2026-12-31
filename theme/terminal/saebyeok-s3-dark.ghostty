@@ -1,0 +1,30 @@
+# DAEHAN-SAEBYEOK S3 — Pre-Dawn Dark (어슴새벽) for Ghostty
+# 5-Axis CNC Space-Black Titanium x Dichroic Sapphire Prism
+# Zero Purple/Magenta: ANSI 5/13 mapped to Sunrise Coral/Peach (Hue < 16 deg)
+
+background = #06090E
+foreground = #EEF5FA
+cursor-color = #66ECE0
+cursor-text = #06090E
+selection-background = #1E3648
+selection-foreground = #EEF5FA
+
+# Normal ANSI 0-7
+palette = 0=#121A26
+palette = 1=#EB6A5E
+palette = 2=#5BE3B6
+palette = 3=#F2B866
+palette = 4=#5FA8F5
+palette = 5=#F08264
+palette = 6=#66ECE0
+palette = 7=#C7D6E4
+
+# Bright ANSI 8-15
+palette = 8=#7F94A8
+palette = 9=#FF8A7E
+palette = 10=#7CF0C8
+palette = 11=#FFD08A
+palette = 12=#86C1FF
+palette = 13=#FFB094
+palette = 14=#94F7EE
+palette = 15=#EEF5FA

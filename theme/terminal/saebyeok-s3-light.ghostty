@@ -1,0 +1,30 @@
+# DAEHAN-SAEBYEOK S3 — Daybreak Light (갓밝이) for Ghostty
+# Machined Daylight Aluminum x Condensed Sapphire Teal
+# Zero Purple/Magenta: ANSI 5/13 mapped to Condensed Sunrise Terracotta/Rust (Hue < 16 deg)
+
+background = #F3F7FA
+foreground = #0E1722
+cursor-color = #0D6B68
+cursor-text = #FFFFFF
+selection-background = #C9E3E8
+selection-foreground = #0E1722
+
+# Normal ANSI 0-7
+palette = 0=#0E1722
+palette = 1=#B82E26
+palette = 2=#0F6E52
+palette = 3=#8F5310
+palette = 4=#1759A8
+palette = 5=#A83E24
+palette = 6=#0D6B68
+palette = 7=#52667A
+
+# Bright ANSI 8-15
+palette = 8=#3D5063
+palette = 9=#9E221B
+palette = 10=#0A5942
+palette = 11=#78430A
+palette = 12=#104587
+palette = 13=#8F311A
+palette = 14=#095452
+palette = 15=#243445

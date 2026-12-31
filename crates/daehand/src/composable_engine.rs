@@ -21,12 +21,13 @@ use daehan_contract::{
     validate_hot_weights_metadata, AttentionKind, ChatTemplateKind, FfnKind, GpuPowerState,
     HotTensorDescriptor, HotTensorDtype, HotTensorRole, HotTensorRoleExt, HotTensorRoleV3,
     HotWeightsHeader, KvQuantMode, ModelArchSpec, ResidualKind, SpecWidthBucket,
-    TurnTimingsReport, DAEHAN_HOT_ABI_VERSION, DAEHAN_HOT_ABI_VERSION_V3, DAEHAN_HOT_MAGIC,
+    TurnTimingsReport, VisionWeightsHeader, DAEHAN_HOT_ABI_VERSION, DAEHAN_HOT_ABI_VERSION_V3,
+    DAEHAN_HOT_MAGIC,
     HOT_LAYER_GLOBAL, HOT_TENSOR_DESCRIPTOR_SIZE, HOT_WEIGHTS_HEADER_SIZE, PLE_HEAD_DIM,
     PLE_TOTAL_HEADS,
 };
 use daehan_core::{
-    bf16_le_to_f32, build_universal_shortlist_for_tokenizer, check_stop_sequences,
+    build_universal_shortlist_for_tokenizer, check_stop_sequences,
     compute_free_vram_floor_mib_pct, compute_mrope_cos_sin_f32, deltanet_conv1d_silu_step_f32,
     f32_to_q24_40, format_chatml_prompt_with_thinking, gated_deltanet_step_f32,
     gated_deltanet_step_sigmoid_f32_with_scratch, moe_top_k_weights_f32,
@@ -35,8 +36,8 @@ use daehan_core::{
     swiglu_f32, BackendCapabilities, BackendKind, CausalSuffixAutomatonDrafter,
     ExtendedSamplingParams, HybridSamMtpGate, ModelDescriptor, OnlineCostRatioSpecGate,
     PleRamCachePolicy, PromptLookupRing, ReclaimDecision, RgbImage, ShortlistCap, SpecDraftMode,
-    StopMatchOutcome, TokenizerCodec, MIN_VRAM_HEADROOM_PCT, MTP_1L_SHORTLIST_16K_DRAFT_MS,
-    QWEN4_STEP_WCET_MS,
+    StopMatchOutcome, TokenizerCodec, DEFAULT_VRAM_HEADROOM_PCT, MIN_VRAM_HEADROOM_PCT,
+    MTP_1L_SHORTLIST_16K_DRAFT_MS, QWEN4_STEP_WCET_MS,
 };
 use daehan_cortex_gpu::{
     dense_ffn_elastic_headroom_bytes, launch_dense_ffn_i8_step,
@@ -51,7 +52,7 @@ use daehan_cortex_gpu::{
 use daehan_slab::{
     eval_cold_expert_vq_ffn_slice, eval_dense_ffn_i8_into, DenseFfnScratch, DenseI8MatrixView,
     EpochSlabStore, LoadedSleepGeneration, LoadedSuperSlabGeneration, ModelArchSidecar,
-    PleDirectStore, PleLookupStats, Vq165LutDispatcher, DEFAULT_PLE_FILENAME,
+    PleDirectStore, PleLookupStats, TokenEmbedCache, Vq165LutDispatcher, DEFAULT_PLE_FILENAME,
     MODEL_ARCH_SIDECAR_FILENAME,
 };
 
@@ -60,6 +61,7 @@ use crate::inference::{
     IncrementalUtf8StreamDecoder, InferenceTurnReport, PromptTurnOptions,
 };
 use crate::lm_head_lora::LmHeadLoraAdapter;
+use crate::spec_t_gt_0::CompactGpuSamplerProvider;
 
 /// Detailed runtime telemetry from [`ComposableV3Engine`] turns for verification and diagnostics.
 #[derive(Debug, Clone, Default)]
@@ -81,6 +83,8 @@ pub struct ComposableV3Telemetry {
     pub prefix_cache_hits: u64,
     pub prefix_cache_reused_tokens: u64,
     pub prefix_cache_taint_blocks: u64,
+    pub embed_cache_hit_rate: f64,
+    pub embed_cache_miss_rate: f64,
 }
 
 /// Result of one [`ComposableV3Engine::generate_turn`] execution.
@@ -92,6 +96,7 @@ pub struct ComposableTurnResult {
     pub elapsed_ms: f64,
     pub finish_by_stop: bool,
     pub telemetry: ComposableV3Telemetry,
+    pub first_token_logits: Vec<f32>,
 }
 
 #[derive(Clone)]
@@ -263,6 +268,14 @@ struct LayerRuntimeState {
     recurrent_state: Vec<f32>,
 }
 
+struct CompactVisionPrefixSnapshot {
+    tokens: Vec<u32>,
+    vis_tags: Vec<u64>,
+    states: Vec<LayerRuntimeState>,
+    ple: (u64, u64, usize),
+    tainted: bool,
+}
+
 /// Internal compact composable `DHHOT002` v3 sub-backend (Dense GQA & compact synthetic fixtures)
 /// owned exclusively inside [`UnifiedComposableEngine`].
 struct CompactComposableBackend {
@@ -271,7 +284,7 @@ struct CompactComposableBackend {
     tokenizer: TokenizerCodec,
     valid_vocab_mask: Vec<bool>,
     cortex: Box<dyn HotCortexPort + Send>,
-    token_embed_bf16: Vec<u8>,
+    token_embed_cache: TokenEmbedCache,
     final_norm: Vec<f32>,
     lm_head: HostI8Matrix,
     lm_head_lora: Option<LmHeadLoraAdapter>,
@@ -301,6 +314,7 @@ struct CompactComposableBackend {
     prompt_lookup_ring: PromptLookupRing,
     kv_quant_mode: KvQuantMode,
     pending_extended_sampling: Option<ExtendedSamplingParams>,
+    pending_allowed_token_ids: Vec<u32>,
     last_turn_timings: TurnTimingsReport,
     last_kv_free_pct: f32,
     speculative_enabled: bool,
@@ -315,6 +329,8 @@ struct CompactComposableBackend {
     cached_prefix_ple: (u64, u64, usize),
     cached_prefix_tainted: bool,
     cached_prefix_vis_tags: Vec<u64>,
+    cached_vision_embed: Option<(u32, VisionWeightsHeader, daehan_core::VisionEncodedOutput)>,
+    cached_vision_prefix: Option<CompactVisionPrefixSnapshot>,
 }
 
 impl Drop for CompactComposableBackend {
@@ -512,7 +528,7 @@ impl CompactComposableBackend {
             .map_err(|e| format!("load_builtin_hot_kernels failed: {e}"))?;
 
         let mut allocated_gpu_bufs: Vec<DeviceBufferId> = Vec::new();
-        let mut token_embed_bf16: Option<Vec<u8>> = None;
+        let mut token_embed_range: Option<(usize, usize)> = None;
         let mut final_norm: Option<Vec<f32>> = None;
         let mut lm_head: Option<HostI8Matrix> = None;
 
@@ -603,18 +619,25 @@ impl CompactComposableBackend {
             let role = d
                 .role_v3_enum()
                 .ok_or_else(|| format!("unknown DHHOT002 v3 role {}", d.role))?;
+            if d.layer_idx == HOT_LAYER_GLOBAL
+                && matches!(role, HotTensorRoleV3::Base(HotTensorRole::TokenEmbed))
+            {
+                if d.dtype_enum() != Some(HotTensorDtype::BF16) {
+                    return Err("TokenEmbed expected BF16".to_owned());
+                }
+                let off = usize::try_from(d.data_offset)
+                    .map_err(|_| "TokenEmbed data_offset overflow".to_owned())?;
+                let len = usize::try_from(d.data_len)
+                    .map_err(|_| "TokenEmbed data_len overflow".to_owned())?;
+                token_embed_range = Some((off, len));
+                continue;
+            }
             let (data, scales) = read_desc_payload(&mut hot_file, d)?;
             let rows = d.rows as usize;
             let cols = d.cols as usize;
 
             if d.layer_idx == HOT_LAYER_GLOBAL {
                 match role {
-                    HotTensorRoleV3::Base(HotTensorRole::TokenEmbed) => {
-                        if d.dtype_enum() != Some(HotTensorDtype::BF16) {
-                            return Err("TokenEmbed expected BF16".to_owned());
-                        }
-                        token_embed_bf16 = Some(data);
-                    }
                     HotTensorRoleV3::Base(HotTensorRole::FinalNorm) => {
                         final_norm = Some(bytes_to_f32_vec(&data));
                     }
@@ -747,7 +770,16 @@ impl CompactComposableBackend {
             }
         }
 
-        let token_embed_bf16 = token_embed_bf16.ok_or("DHHOT002 v3 missing TokenEmbed")?;
+        let (embed_off, embed_len) =
+            token_embed_range.ok_or("DHHOT002 v3 missing TokenEmbed")?;
+        let token_embed_cache = TokenEmbedCache::from_mmap_range(
+            &hot_path,
+            embed_off,
+            embed_len,
+            header.vocab_size as usize,
+            header.hidden_dim as usize,
+        )
+        .map_err(|e| format!("TokenEmbedCache::from_mmap_range failed: {e}"))?;
         let final_norm = final_norm.ok_or("DHHOT002 v3 missing FinalNorm")?;
         let lm_head = lm_head.ok_or("DHHOT002 v3 missing LmHead")?;
 
@@ -1011,7 +1043,7 @@ impl CompactComposableBackend {
             tokenizer,
             valid_vocab_mask,
             cortex,
-            token_embed_bf16,
+            token_embed_cache,
             final_norm,
             lm_head,
             lm_head_lora: None,
@@ -1047,6 +1079,7 @@ impl CompactComposableBackend {
             prompt_lookup_ring: PromptLookupRing::new(),
             kv_quant_mode: KvQuantMode::RhtInt8,
             pending_extended_sampling: None,
+            pending_allowed_token_ids: Vec::new(),
             last_turn_timings: TurnTimingsReport::default(),
             last_kv_free_pct: 100.0,
             speculative_enabled: true,
@@ -1061,6 +1094,8 @@ impl CompactComposableBackend {
             cached_prefix_ple: (0, 0, 0),
             cached_prefix_tainted: false,
             cached_prefix_vis_tags: Vec::new(),
+            cached_vision_embed: None,
+            cached_vision_prefix: None,
         })
     }
 
@@ -1077,6 +1112,8 @@ impl CompactComposableBackend {
     /// Explicitly free ALL tracked GPU device buffers (including `vision_runtime`) before
     /// unloading or cross-family hot-swap (`0 B` VRAM leak invariant).
     pub fn release_gpu_resources(&mut self) -> Result<u64, String> {
+        self.cached_vision_embed = None;
+        self.cached_vision_prefix = None;
         let mut first_err: Option<String> = None;
         if let Some(mut vis) = self.vision_runtime.take() {
             if let Err(e) = vis.release(&mut *self.cortex) {
@@ -1135,6 +1172,7 @@ impl CompactComposableBackend {
                 self.cached_prefix_logits.clear();
                 self.cached_prefix_tainted = false;
                 self.cached_prefix_vis_tags.clear();
+                self.cached_vision_prefix = None;
             }
         }
         if let Some(target_mib) = dec.ple_target_mib {
@@ -1181,6 +1219,8 @@ impl CompactComposableBackend {
         self.cached_prefix_states = None;
         self.cached_prefix_logits.clear();
         self.cached_prefix_vis_tags.clear();
+        self.cached_vision_embed = None;
+        self.cached_vision_prefix = None;
     }
 
     #[must_use]
@@ -1220,6 +1260,16 @@ impl CompactComposableBackend {
 
     pub fn set_pending_extended_sampling(&mut self, params: Option<ExtendedSamplingParams>) {
         self.pending_extended_sampling = params;
+    }
+
+    pub fn set_pending_allowed_token_ids(&mut self, allowed: &[u32]) {
+        self.pending_allowed_token_ids.clear();
+        self.pending_allowed_token_ids.extend_from_slice(allowed);
+    }
+
+    #[must_use]
+    pub fn tokenizer(&self) -> &TokenizerCodec {
+        &self.tokenizer
     }
 
     #[must_use]
@@ -1287,16 +1337,25 @@ impl CompactComposableBackend {
         }
     }
 
-    fn embed_token(&self, token_id: u32, out: &mut [f32]) {
-        let h = self.header.hidden_dim as usize;
+    /// Return `(hit_rate, miss_rate)` of the bounded `<= 64 MiB` `TokenEmbed` hot cache.
+    #[must_use]
+    pub fn embed_cache_rates(&self) -> (f64, f64) {
+        let st = self.token_embed_cache.stats();
+        (st.hit_rate(), st.miss_rate())
+    }
+
+    fn embed_token(&mut self, token_id: u32, out: &mut [f32]) {
         let clamped = (token_id as usize).min((self.header.vocab_size as usize).saturating_sub(1));
-        let base = clamped * h * 2;
-        for i in 0..h {
-            out[i] = bf16_le_to_f32([
-                self.token_embed_bf16[base + i * 2],
-                self.token_embed_bf16[base + i * 2 + 1],
-            ]);
+        if self
+            .token_embed_cache
+            .lookup_row_f32_into(clamped as u32, out)
+            .is_err()
+        {
+            out[..self.header.hidden_dim as usize].fill(0.0);
         }
+        let (hr, mr) = self.embed_cache_rates();
+        self.telemetry.embed_cache_hit_rate = hr;
+        self.telemetry.embed_cache_miss_rate = mr;
     }
 
     fn eval_layer_attention(
@@ -2203,9 +2262,9 @@ impl CompactComposableBackend {
     /// Execute GPU `1L MTP` (`launch_mtp_combine_hidden_embed_f32`) + `16K` Shortlist `dp4a` argmax
     /// (`launch_dp4a_lm_head_shortlist_argmax_f32`) to draft a speculative token.
     fn draft_mtp_shortlist_token(&mut self, committed_tok: u32) -> Result<Option<(u32, f32)>, String> {
-        let Some(ref mtp) = self.gpu_mtp else {
+        if self.gpu_mtp.is_none() {
             return Ok(None);
-        };
+        }
         let h_dim = self.header.hidden_dim as usize;
         let hc_count = usize::from(self.sidecar.spec.hc_count.max(1));
         let eps = self.header.rms_eps_f32();
@@ -2213,6 +2272,9 @@ impl CompactComposableBackend {
 
         let mut emb = vec![0.0f32; h_dim];
         self.embed_token(committed_tok, &mut emb);
+        let Some(ref mtp) = self.gpu_mtp else {
+            return Ok(None);
+        };
 
         self.cortex
             .upload_device_buffer(self.gpu_scratch.mtp_embed, 0, &f32_slice_to_le_bytes(&emb))
@@ -2401,6 +2463,11 @@ impl CompactComposableBackend {
         tainted: bool,
         mut on_token: Option<&mut dyn FnMut(u32, &str, usize, usize) -> bool>,
     ) -> Result<ComposableTurnResult, String> {
+        if images.is_empty() {
+            if let Some(mut vis) = self.vision_runtime.take() {
+                let _ = vis.release(&mut *self.cortex);
+            }
+        }
         let t0 = Instant::now();
         if self.ple_needs_wake_expand {
             if let Some(ple) = self.ple_store.as_mut() {
@@ -2438,24 +2505,72 @@ impl CompactComposableBackend {
         let mut vis_start_id = daehan_contract::QWEN36_VISION_START_TOKEN_ID;
         let mut vis_end_id = daehan_contract::QWEN36_VISION_END_TOKEN_ID;
         let mut image_pad_id = daehan_contract::QWEN36_IMAGE_TOKEN_ID;
-        if !images.is_empty() {
+        if images.len() == 1 {
+            if let Some((cached_crc, cached_hdr, ref cached_enc)) = self.cached_vision_embed {
+                if cached_crc == img_crcs[0] {
+                    vis_start_id = cached_hdr.vision_start_token_id;
+                    vis_end_id = cached_hdr.vision_end_token_id;
+                    image_pad_id = cached_hdr.image_token_id;
+                    encoded_visions.push(cached_enc.clone());
+                }
+            }
+        }
+        if !images.is_empty() && encoded_visions.is_empty() {
             self.ensure_vision_loaded()?;
-            let vis = self.vision_runtime.as_ref().expect("vision loaded");
-            let hdr = *vis.header();
+            let hdr = *self.vision_runtime.as_ref().expect("vision loaded").header();
             vis_start_id = hdr.vision_start_token_id;
             vis_end_id = hdr.vision_end_token_id;
             image_pad_id = hdr.image_token_id;
-            for img in images {
-                let enc = vis
-                    .encode_image(&mut *self.cortex, img)
-                    .map_err(|e| format!("ComposableV3Engine vision encode failed: {e}"))?;
-                if enc.out_hidden_size != h_dim {
-                    return Err(format!(
-                        "vision out_hidden_size {} != model hidden_dim {h_dim}",
-                        enc.out_hidden_size
-                    ));
+            let encode_res: Result<(), String> = if images.len() == 1 {
+                let vis = self.vision_runtime.as_mut().expect("vision loaded");
+                vis.encode_image_and_unload(&mut *self.cortex, &images[0])
+                    .map_err(|e| {
+                        format!("ComposableV3Engine vision encode_image_and_unload failed: {e}")
+                    })
+                    .and_then(|enc| {
+                        if enc.out_hidden_size != h_dim {
+                            Err(format!(
+                                "vision out_hidden_size {} != model hidden_dim {h_dim}",
+                                enc.out_hidden_size
+                            ))
+                        } else {
+                            encoded_visions.push(enc);
+                            Ok(())
+                        }
+                    })
+            } else {
+                let vis = self.vision_runtime.as_ref().expect("vision loaded");
+                let mut res = Ok(());
+                for img in images {
+                    match vis.encode_image(&mut *self.cortex, img) {
+                        Ok(enc) => {
+                            if enc.out_hidden_size != h_dim {
+                                res = Err(format!(
+                                    "vision out_hidden_size {} != model hidden_dim {h_dim}",
+                                    enc.out_hidden_size
+                                ));
+                                break;
+                            }
+                            encoded_visions.push(enc);
+                        }
+                        Err(e) => {
+                            res = Err(format!("ComposableV3Engine vision encode failed: {e}"));
+                            break;
+                        }
+                    }
                 }
-                encoded_visions.push(enc);
+                res
+            };
+            let release_res = if let Some(mut vis) = self.vision_runtime.take() {
+                vis.release(&mut *self.cortex)
+                    .map_err(|e| format!("ComposableV3Engine vision release failed: {e}"))
+            } else {
+                Ok(())
+            };
+            encode_res?;
+            release_res?;
+            if images.len() == 1 && encoded_visions.len() == 1 {
+                self.cached_vision_embed = Some((img_crcs[0], hdr, encoded_visions[0].clone()));
             }
         }
 
@@ -2690,7 +2805,19 @@ impl CompactComposableBackend {
         }
 
         let prompt_tokens = prompt_ids.len();
+        let vision_prefix_end_idx: Option<usize> = vis_slots
+            .iter()
+            .rposition(Option::is_some)
+            .map(|last_idx| {
+                if prompt_ids.get(last_idx + 1) == Some(&vis_end_id) {
+                    last_idx + 2
+                } else {
+                    last_idx + 1
+                }
+            })
+            .filter(|&end_idx| end_idx > 0 && end_idx < prompt_tokens);
         let ext_sampling = self.pending_extended_sampling.take();
+        let allowed_ids_turn = std::mem::take(&mut self.pending_allowed_token_ids);
         let has_ext_penalties = ext_sampling.is_some_and(|p| {
             p.min_p > 0.0
                 || p.presence_penalty != 0.0
@@ -2790,6 +2917,32 @@ impl CompactComposableBackend {
                 }
             }
         }
+        if lcp == 0 {
+            if let Some(ref snap) = self.cached_vision_prefix {
+                if snap.tainted == tainted
+                    && !snap.tokens.is_empty()
+                    && snap.tokens.len() < prompt_tokens
+                    && prompt_ids.starts_with(&snap.tokens)
+                    && prompt_vis_tags.starts_with(&snap.vis_tags)
+                {
+                    self.states = snap.states.clone();
+                    (self.prev_tok1, self.prev_tok2, self.seg_pos) = snap.ple;
+                    for k in 0..snap.tokens.len() {
+                        if prompt_vis_tags[k] == 0 {
+                            self.sam.insert_token(prompt_ids[k]);
+                        }
+                    }
+                    lcp = snap.tokens.len();
+                    self.pos = lcp;
+                    self.telemetry.prefix_cache_hits =
+                        self.telemetry.prefix_cache_hits.saturating_add(1);
+                    self.telemetry.prefix_cache_reused_tokens = self
+                        .telemetry
+                        .prefix_cache_reused_tokens
+                        .saturating_add(lcp as u64);
+                }
+            }
+        }
 
         // ENG-06: Reuse `cached_prefix_logits` ONLY on exact full-prompt match (`exact_match && lcp == prompt_tokens`).
         let mut last_logits =
@@ -2814,6 +2967,15 @@ impl CompactComposableBackend {
             self.advance_ple_history(tid);
             self.sam.insert_token(tid);
             self.pos += 1;
+            if Some(self.pos) == vision_prefix_end_idx {
+                self.cached_vision_prefix = Some(CompactVisionPrefixSnapshot {
+                    tokens: prompt_ids[..self.pos].to_vec(),
+                    vis_tags: prompt_vis_tags[..self.pos].to_vec(),
+                    states: self.states.clone(),
+                    ple: (self.prev_tok1, self.prev_tok2, self.seg_pos),
+                    tainted,
+                });
+            }
         }
         // Save updated prefix snapshot covering `[0..prompt_tokens]` tagged with `tainted` + `vis_tags`.
         if prompt_tokens > 0 && !last_logits.is_empty() {
@@ -2824,6 +2986,7 @@ impl CompactComposableBackend {
             self.cached_prefix_tainted = tainted;
             self.cached_prefix_vis_tags = prompt_vis_tags[..prompt_tokens].to_vec();
         }
+        let first_token_logits = last_logits.clone();
 
         let mut generated_ids: Vec<u32> = Vec::with_capacity(max_new_tokens);
         let mut finish_by_stop = false;
@@ -2934,7 +3097,17 @@ impl CompactComposableBackend {
                 &self.valid_vocab_mask,
                 &mut masked_logits[..logits_n],
             );
-            let (next_tok, top1_margin) = if has_ext_penalties {
+            let (next_tok, top1_margin) =
+                if generated_ids.is_empty() && max_new_tokens == 1 && !allowed_ids_turn.is_empty() {
+                    let constrained = crate::logprob_capture::pick_constrained_argmax(
+                        &masked_logits[..logits_n],
+                        &allowed_ids_turn,
+                    );
+                    match constrained {
+                        Some(tok) => (tok, 1.0),
+                        None => argmax_and_margin(&masked_logits[..logits_n]),
+                    }
+                } else if has_ext_penalties {
                 let p = ext_sampling.expect("checked");
                 (
                     sample_logits_extended_f32(
@@ -3218,6 +3391,7 @@ impl CompactComposableBackend {
             elapsed_ms,
             finish_by_stop,
             telemetry: self.telemetry.clone(),
+            first_token_logits,
         })
     }
 
@@ -3475,9 +3649,10 @@ impl UnifiedComposableEngine {
         }
     }
 
-    /// Auto-detect `DHHOT002` v2 / v3 (Dense or MoE) and load with default `>= 12%` headroom.
+    /// Auto-detect `DHHOT002` v2 / v3 (Dense or MoE) and load with default `50%` headroom
+    /// (`<= 50%` active VRAM).
     pub fn load(model_dir: &Path, prefer_sim: bool, max_seq_len: usize) -> Result<Self, String> {
-        Self::load_with_headroom(model_dir, prefer_sim, max_seq_len, MIN_VRAM_HEADROOM_PCT)
+        Self::load_with_headroom(model_dir, prefer_sim, max_seq_len, DEFAULT_VRAM_HEADROOM_PCT)
     }
 
     /// Load with explicit proportional `--vram-headroom-pct` floor (`>= 12.0`).
@@ -3723,6 +3898,22 @@ impl UnifiedComposableEngine {
         }
     }
 
+    /// Query live `(vram_free_mib, vram_total_mib)` for daemon telemetry (`(0.0, 0.0)` when unloaded).
+    #[must_use]
+    pub fn query_vram_free_and_total_mib(&mut self) -> (f64, f64) {
+        match &mut self.core {
+            UnifiedEngineCore::HeterogeneousGpu(eng) => {
+                let (tot, free, _) = eng.query_effective_free_vram_mib();
+                (free, tot)
+            }
+            UnifiedEngineCore::CompactComposable(eng) => (
+                eng.cortex.query_free_vram_bytes() as f64 / 1_048_576.0,
+                eng.cortex.device_caps().total_vram_bytes as f64 / 1_048_576.0,
+            ),
+            UnifiedEngineCore::Unloaded => (0.0, 0.0),
+        }
+    }
+
     #[must_use]
     pub fn total_hot_expert_evals(&self) -> u64 {
         match &self.core {
@@ -3760,6 +3951,16 @@ impl UnifiedComposableEngine {
         match &self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.vram_headroom_pct(),
             _ => self.vram_headroom_pct,
+        }
+    }
+
+    /// Install an optional compact `16 B` GPU sampler provider on the active heterogeneous engine.
+    pub fn set_compact_sampler_provider(
+        &mut self,
+        provider: Option<Box<dyn CompactGpuSamplerProvider>>,
+    ) {
+        if let UnifiedEngineCore::HeterogeneousGpu(eng) = &mut self.core {
+            eng.set_compact_sampler_provider(provider);
         }
     }
 
@@ -3998,6 +4199,8 @@ impl UnifiedComposableEngine {
                     stop_sequences,
                     seed,
                     enable_thinking: false,
+                    top_logprobs: 0,
+                    allowed_token_ids: &[],
                 };
                 let rep = eng.run_prompt_turn_with_options(
                     None,
@@ -4016,6 +4219,7 @@ impl UnifiedComposableEngine {
                     elapsed_ms: rep.prefill_ms + rep.decode_ms,
                     finish_by_stop: rep.finish_by_stop,
                     telemetry: ComposableV3Telemetry::default(),
+                    first_token_logits: rep.first_token_logits,
                 })
             }
             UnifiedEngineCore::Unloaded => Err("UnifiedComposableEngine is unloaded".to_owned()),
@@ -4054,6 +4258,8 @@ impl UnifiedComposableEngine {
                     stop_sequences,
                     seed,
                     enable_thinking: false,
+                    top_logprobs: 0,
+                    allowed_token_ids: &[],
                 };
                 let rep = eng.run_prompt_turn_multimodal(
                     None,
@@ -4072,6 +4278,7 @@ impl UnifiedComposableEngine {
                     elapsed_ms: rep.prefill_ms + rep.decode_ms,
                     finish_by_stop: rep.finish_by_stop,
                     telemetry: ComposableV3Telemetry::default(),
+                    first_token_logits: rep.first_token_logits,
                 })
             }
             UnifiedEngineCore::Unloaded => Err("UnifiedComposableEngine is unloaded".to_owned()),
@@ -4136,9 +4343,21 @@ impl UnifiedComposableEngine {
                 )?;
                 let timings = eng.last_turn_timings();
                 let kv_free_pct = eng.last_kv_free_pct();
-                Ok(UnifiedTurnReport::from_heterogeneous(rep, timings, kv_free_pct))
+                let first_token_logprobs = crate::logprob_capture::build_first_token_logprobs(
+                    &rep.first_token_logits,
+                    opts.allowed_token_ids,
+                    opts.top_logprobs,
+                    eng.tokenizer(),
+                );
+                Ok(UnifiedTurnReport::from_heterogeneous(
+                    rep,
+                    timings,
+                    kv_free_pct,
+                    first_token_logprobs,
+                ))
             }
             UnifiedEngineCore::CompactComposable(eng) => {
+                eng.set_pending_allowed_token_ids(opts.allowed_token_ids);
                 let full_prompt = match chat_template {
                     ChatTemplateKind::Qwen | ChatTemplateKind::ChatMl => {
                         format_chatml_prompt_with_thinking(
@@ -4183,6 +4402,12 @@ impl UnifiedComposableEngine {
                     tainted,
                     cb_opt,
                 )?;
+                let first_token_logprobs = crate::logprob_capture::build_first_token_logprobs(
+                    &res.first_token_logits,
+                    opts.allowed_token_ids,
+                    opts.top_logprobs,
+                    eng.tokenizer(),
+                );
                 Ok(UnifiedTurnReport {
                     prompt_tokens: res.prompt_tokens,
                     generated_tokens: res.generated_ids.len(),
@@ -4196,6 +4421,7 @@ impl UnifiedComposableEngine {
                     validated_tool_calls: Vec::new(),
                     timings: eng.last_turn_timings(),
                     kv_free_pct: eng.last_kv_free_pct(),
+                    first_token_logprobs,
                 })
             }
             UnifiedEngineCore::Unloaded => Err("UnifiedComposableEngine is unloaded".to_owned()),
@@ -4218,6 +4444,7 @@ pub struct UnifiedTurnReport {
     pub validated_tool_calls: Vec<String>,
     pub timings: TurnTimingsReport,
     pub kv_free_pct: f32,
+    pub first_token_logprobs: Vec<daehan_core::TokenLogprobEntry>,
 }
 
 impl UnifiedTurnReport {
@@ -4225,6 +4452,7 @@ impl UnifiedTurnReport {
         rep: InferenceTurnReport,
         timings: TurnTimingsReport,
         kv_free_pct: f32,
+        first_token_logprobs: Vec<daehan_core::TokenLogprobEntry>,
     ) -> Self {
         Self {
             prompt_tokens: rep.prompt_tokens + rep.vision_tokens_injected,
@@ -4239,6 +4467,7 @@ impl UnifiedTurnReport {
             validated_tool_calls: rep.validated_tool_calls,
             timings,
             kv_free_pct,
+            first_token_logprobs,
         }
     }
 }

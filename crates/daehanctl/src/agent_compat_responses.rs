@@ -221,6 +221,8 @@ pub fn parse_openai_responses_request_v36(
             tool_choice,
             seed: None,
             enable_thinking: false,
+            top_logprobs: 0,
+            allowed_token_ids: Vec::new(),
         },
         stream,
     ))

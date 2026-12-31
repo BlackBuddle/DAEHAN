@@ -16,8 +16,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use daehan_contract::{
@@ -35,7 +34,8 @@ use daehan_core::{
     endocrine_controller_step, evaluate_motor_reflex_step, json_escape_str, parse_json,
     parse_structured_tool_calls_with_policy, split_thinking_and_content, BackendFinishReason,
     BackendToolCall, BackendToolDef, BackgroundReclaimPolicy, JsonValue, LyapunovDeficitQueues,
-    ReclaimSignals, RgbImage, ToolChoicePolicy, MAX_VRAM_HEADROOM_PCT, MIN_VRAM_HEADROOM_PCT,
+    ReclaimSignals, RgbImage, ToolChoicePolicy, DEFAULT_VRAM_HEADROOM_PCT, MAX_VRAM_HEADROOM_PCT,
+    MIN_VRAM_HEADROOM_PCT,
 };
 use daehan_gate::{
     parse_safe_exec_request, sd_notify_state, to_hex, ActionPacket, ActionTier, FileMutationOp,
@@ -44,12 +44,13 @@ use daehan_gate::{
 };
 
 use crate::backend::{build_tools_system_prompt, DaemonBackendMode};
-use crate::composable_engine::UnifiedComposableEngine;
+use crate::composable_engine::{UnifiedComposableEngine, UnifiedTurnReport};
 use crate::inference::{
     read_host_meminfo_mib, validate_tool_calls_in_text, BackgroundReclaimReport, PromptTurnOptions,
 };
 use crate::ipc_ring::{
-    SharedIpcRing, StreamClientAction, DEFAULT_IPC_RING_PATH, DEFAULT_SHARED_RING_SLOTS,
+    is_ipc_client_pid_alive, next_logical_ipc_client_id, SharedIpcRing, StreamClientAction,
+    DEFAULT_IPC_RING_PATH, DEFAULT_SHARED_RING_SLOTS,
 };
 use crate::psi::read_live_linux_psi;
 use crate::sensory_slots::{derive_multi_sensory_ring_path, MultiSlotSensoryRing};
@@ -57,6 +58,8 @@ use crate::sentinel::{
     SensorySentinel, SentinelDecision, SharedSensoryRing, DEFAULT_SENSORY_FRAME_CAPACITY,
 };
 use crate::sleep_loop::{ClosedLoopSleepCoordinator, ROLLBACK_SLA_MS};
+use crate::turn_helpers::{evaluate_resident_idle_reclaim, TurnExecutionHooks};
+use crate::watchdog_progress::ProgressWatchdog;
 
 /// Configuration for running the air-gapped resident [`run_resident_daemon`] service loop.
 #[derive(Debug, Clone)]
@@ -103,7 +106,7 @@ impl Default for ResidentDaemonConfig {
             scanout_active: true,
             num_slots: DEFAULT_SHARED_RING_SLOTS,
             max_requests: None,
-            vram_headroom_pct: MIN_VRAM_HEADROOM_PCT,
+            vram_headroom_pct: DEFAULT_VRAM_HEADROOM_PCT,
             idle_reclaim_secs: 180,
             lm_head_lora_path: None,
             kv_quant_mode: KvQuantMode::RhtInt8,
@@ -922,6 +925,7 @@ struct UnifiedTurnOutcome {
     structured_tool_calls: Vec<BackendToolCall>,
     timings: TurnTimingsReport,
     kv_free_pct: f32,
+    first_token_logprobs: Vec<daehan_core::TokenLogprobEntry>,
 }
 
 fn ensure_slot_loaded(
@@ -986,6 +990,9 @@ fn run_unified_turn(
     seed: Option<u64>,
     enable_thinking: bool,
     tainted: bool,
+    top_logprobs: u8,
+    allowed_token_ids: &[u32],
+    hooks: TurnExecutionHooks<'_>,
     mut on_delta: Option<&mut dyn FnMut(Option<u32>, &str, u32, u32) -> bool>,
 ) -> Result<UnifiedTurnOutcome, String> {
     ensure_slot_loaded(slot, config, headroom_pct)?;
@@ -1003,9 +1010,14 @@ fn run_unified_turn(
                 stop_sequences,
                 seed,
                 enable_thinking,
+                top_logprobs,
+                allowed_token_ids,
             };
             let has_delta_cb = on_delta.is_some();
             let mut adapter = |tok_id: u32, delta: &str, p_toks: usize, g_toks: usize| -> bool {
+                if hooks.poll_cancelled_and_progress() {
+                    return false;
+                }
                 if let Some(cb) = on_delta.as_mut() {
                     cb(Some(tok_id), delta, p_toks as u32, g_toks as u32)
                 } else {
@@ -1018,16 +1030,53 @@ fn run_unified_turn(
                 } else {
                     None
                 };
-            let rep = engine.run_prompt_turn_multimodal_unified(
-                sys_with_tools.as_deref(),
-                prompt_utf8,
-                images,
-                max_new_tokens,
-                temperature,
-                tainted,
-                &opts,
-                cb_opt,
-            )?;
+            let rep = if let Some(hetero) = engine.as_heterogeneous_mut() {
+                let hrep = hetero.run_prompt_turn_multimodal_with_hooks(
+                    sys_with_tools.as_deref(),
+                    prompt_utf8,
+                    images,
+                    max_new_tokens,
+                    temperature,
+                    tainted,
+                    &opts,
+                    hooks,
+                    cb_opt,
+                )?;
+                let timings = hetero.last_turn_timings();
+                let kv_free_pct = hetero.last_kv_free_pct();
+                let first_token_logprobs = crate::logprob_capture::build_first_token_logprobs(
+                    &hrep.first_token_logits,
+                    opts.allowed_token_ids,
+                    opts.top_logprobs,
+                    hetero.tokenizer(),
+                );
+                UnifiedTurnReport {
+                    prompt_tokens: hrep.prompt_tokens + hrep.vision_tokens_injected,
+                    generated_tokens: hrep.generated_tokens,
+                    generated_token_ids: hrep.generated_ids,
+                    response_text: hrep.response_text,
+                    elapsed_ms: (hrep.prefill_ms + hrep.decode_ms).max(0.001),
+                    decode_ms: hrep.decode_ms,
+                    reflection_turns_used: hrep.reflection_turns,
+                    finish_by_stop: hrep.finish_by_stop,
+                    cancelled: hrep.cancelled,
+                    validated_tool_calls: hrep.validated_tool_calls,
+                    timings,
+                    kv_free_pct,
+                    first_token_logprobs,
+                }
+            } else {
+                engine.run_prompt_turn_multimodal_unified(
+                    sys_with_tools.as_deref(),
+                    prompt_utf8,
+                    images,
+                    max_new_tokens,
+                    temperature,
+                    tainted,
+                    &opts,
+                    cb_opt,
+                )?
+            };
             let validated_tools = if matches!(tool_choice, ToolChoicePolicy::None) {
                 Vec::new()
             } else if rep.validated_tool_calls.is_empty() && !engine.is_heterogeneous_gpu() {
@@ -1070,6 +1119,7 @@ fn run_unified_turn(
                 structured_tool_calls,
                 timings: rep.timings,
                 kv_free_pct: rep.kv_free_pct,
+                first_token_logprobs: rep.first_token_logprobs,
             })
         }
         DaemonRuntimeSlot::Unloaded { .. } => {
@@ -1155,58 +1205,11 @@ pub fn run_resident_daemon(
 
     let _ = sd_notify_state("READY=1");
 
-    // Watchdog keepalive helper: pings `sd_notify("WATCHDOG=1")` every 4s while the main loop is
-    // advancing OR executing a legitimate multi-second inference / `HotSwapModel` load so
-    // `systemd` `WatchdogSec=15s` never aborts long prefills or live 35B hot-swaps, while still
-    // letting `systemd` detect true main-loop deadlocks when idle.
-    struct WatchdogGuard {
-        stop: Arc<AtomicBool>,
-        handle: Option<std::thread::JoinHandle<()>>,
-    }
-    impl Drop for WatchdogGuard {
-        fn drop(&mut self) {
-            self.stop.store(true, Ordering::Release);
-            if let Some(h) = self.handle.take() {
-                let _ = h.join();
-            }
-        }
-    }
-
-    let wd_stop = Arc::new(AtomicBool::new(false));
-    let wd_in_long_op = Arc::new(AtomicBool::new(false));
-    let wd_beat = Arc::new(AtomicU64::new(1));
-    let wd_handle = {
-        let stop_c = Arc::clone(&wd_stop);
-        let long_c = Arc::clone(&wd_in_long_op);
-        let beat_c = Arc::clone(&wd_beat);
-        std::thread::spawn(move || {
-            let mut last_seen = 0u64;
-            let mut stale_secs = 0u64;
-            while !stop_c.load(Ordering::Acquire) {
-                for _ in 0..40 {
-                    if stop_c.load(Ordering::Acquire) {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                let cur = beat_c.load(Ordering::Acquire);
-                if long_c.load(Ordering::Acquire) || cur != last_seen {
-                    last_seen = cur;
-                    stale_secs = 0;
-                    let _ = sd_notify_state("WATCHDOG=1");
-                } else {
-                    stale_secs = stale_secs.saturating_add(4);
-                    if stale_secs < 10 {
-                        let _ = sd_notify_state("WATCHDOG=1");
-                    }
-                }
-            }
-        })
-    };
-    let _wd_guard = WatchdogGuard {
-        stop: wd_stop,
-        handle: Some(wd_handle),
-    };
+    // Progress-gated `sd_notify("WATCHDOG=1")` supervisor (`4 s` tick, `60 s` long-op stall cap):
+    // legitimate multi-minute prefills/generations advance `progress_epoch` continuously while
+    // genuine hangs cease pinging after the stall ceiling so `systemd` recovers the service.
+    let watchdog = ProgressWatchdog::spawn_default();
+    let wd_state = std::sync::Arc::clone(watchdog.state());
 
     let fallback_dir = if config.model_dir.as_os_str().is_empty() {
         config
@@ -1247,7 +1250,7 @@ pub fn run_resident_daemon(
         let now = Instant::now();
         let uptime_ms = now.duration_since(start_time).as_millis() as u64;
         ipc_ring.update_daemon_heartbeat(uptime_ms);
-        wd_beat.fetch_add(1, Ordering::Relaxed);
+        wd_state.record_loop_beat();
 
         // 1. 10 ms PSI + 4-Queue Lyapunov endocrine tick + 2-Stage GPU Sleep Power FSM
         if now.duration_since(last_tick) >= Duration::from_millis(10) {
@@ -1371,8 +1374,9 @@ pub fn run_resident_daemon(
             }
         }
 
-        // 2. Clause 13: Periodic 500 ms background PSI / MemAvailable / VRAM / Idle reclamation
-        //    + stale IPC frame state TTL eviction (runs even when `0` inference requests arrive!).
+        // 2. Clause 13: Periodic 500 ms pressure-gated PSI / MemAvailable / VRAM / Idle reclamation
+        //    + stale IPC frame state TTL eviction (preserves warm GPU VQ & PLE caches across
+        //    `180 s+` idle pauses whenever VRAM >= max(12%, 768 MiB) and host RAM are healthy).
         if now.duration_since(last_reclaim_check) >= Duration::from_millis(500) {
             last_reclaim_check = now;
             let _ = ipc_frame_state.evict_expired(now);
@@ -1380,15 +1384,22 @@ pub fn run_resident_daemon(
             match slot {
                 DaemonRuntimeSlot::Loaded { ref mut engine, .. } => {
                     if let Some(hetero) = engine.as_heterogeneous_mut() {
-                        let dec = hetero.evaluate_background_reclaim(&reclaim_policy, idle_secs);
+                        let dec =
+                            hetero.evaluate_resident_background_reclaim(&reclaim_policy, idle_secs, 0);
+                        let is_idle_slab = dec.reason == "idle_slab_reclaim";
                         let should_run = dec.release_vram_chunks
                             || (dec.reason != "healthy_steady_state"
-                                && (dec.reason != "idle_background_reclaim" || !already_idle_reclaimed));
+                                && (!is_idle_slab || !already_idle_reclaimed));
                         if should_run {
-                            if let Ok(rep) = hetero.apply_background_reclaim(&dec) {
+                            let rep_res = if is_idle_slab {
+                                hetero.reclaim_cold_slab_pages()
+                            } else {
+                                hetero.apply_background_reclaim(&dec)
+                            };
+                            if let Ok(rep) = rep_res {
                                 if rep.triggered {
                                     reclaim_events = reclaim_events.saturating_add(1);
-                                    if dec.reason == "idle_background_reclaim" {
+                                    if is_idle_slab {
                                         already_idle_reclaimed = true;
                                     }
                                 }
@@ -1406,14 +1417,15 @@ pub fn run_resident_daemon(
                             idle_secs,
                             headroom_pct,
                         };
-                        let dec = reclaim_policy.evaluate(&sig, 0);
+                        let dec = evaluate_resident_idle_reclaim(&reclaim_policy, &sig, 0, 0);
+                        let is_idle_slab = dec.reason == "idle_slab_reclaim";
                         let should_run = dec.reason != "healthy_steady_state"
-                            && (dec.reason != "idle_background_reclaim" || !already_idle_reclaimed);
+                            && (!is_idle_slab || !already_idle_reclaimed);
                         if should_run {
                             if let Ok(rep) = engine.apply_background_reclaim(&dec) {
                                 if rep.triggered {
                                     reclaim_events = reclaim_events.saturating_add(1);
-                                    if dec.reason == "idle_background_reclaim" {
+                                    if is_idle_slab {
                                         already_idle_reclaimed = true;
                                     }
                                 }
@@ -1428,7 +1440,7 @@ pub fn run_resident_daemon(
         // 3. Service incoming MAP_SHARED IPC request (`DHPR`, `DHCT`, or framed `DHFR`)
         match ipc_ring.daemon_try_consume_next() {
             Ok(Some(msg)) => {
-                wd_in_long_op.store(true, Ordering::Release);
+                let _op_guard = wd_state.enter_long_op();
                 let magic = peek_ipc_magic(&msg.payload).ok();
                 // Do not reset idle activity timer on passive ReclaimMemoryNow / Ping / UnloadModel.
                 let resets_idle = match magic {
@@ -1559,14 +1571,37 @@ pub fn run_resident_daemon(
                                                     let mut chunk_seq = 0u32;
                                                     let mut client_cancelled = false;
                                                     let req_id = large.request_id;
+                                                    let ipc_ring_ref = &ipc_ring;
+                                                    let wd_prog_fn = || {
+                                                        let _ = wd_state.record_progress();
+                                                    };
+                                                    let is_cancelled_fn = || -> bool {
+                                                        ipc_ring_ref
+                                                            .is_slot_cancelled(
+                                                                msg.slot_idx,
+                                                                msg.epoch,
+                                                            )
+                                                            .unwrap_or(false)
+                                                            || ipc_ring_ref.shutdown_requested()
+                                                            || (msg.client_pid != 0
+                                                                && !is_ipc_client_pid_alive(
+                                                                    msg.client_pid,
+                                                                    msg.pid_start_ticks,
+                                                                ))
+                                                    };
+                                                    let turn_hooks = TurnExecutionHooks {
+                                                        is_cancelled: Some(&is_cancelled_fn),
+                                                        on_progress: Some(&wd_prog_fn),
+                                                    };
                                                     let mut on_delta =
                                                         |tok_id: Option<u32>,
                                                          delta: &str,
                                                          p_toks: u32,
                                                          g_toks: u32|
                                                          -> bool {
+                                                            let _ = wd_state.record_progress();
                                                             if delta.is_empty() {
-                                                                return true;
+                                                                return !is_cancelled_fn();
                                                             }
                                                             // Split very large deltas to stay <= IPC_STREAM_DELTA_MAX_BYTES.
                                                             let mut start = 0usize;
@@ -1600,7 +1635,7 @@ pub fn run_resident_daemon(
                                                                     client_cancelled = true;
                                                                     return false;
                                                                 };
-                                                                match ipc_ring
+                                                                match ipc_ring_ref
                                                                     .daemon_publish_stream_chunk(
                                                                         msg.slot_idx,
                                                                         &mut stream_ep,
@@ -1635,6 +1670,9 @@ pub fn run_resident_daemon(
                                                             large.seed,
                                                             large.enable_thinking,
                                                             large.tainted,
+                                                            large.top_logprobs,
+                                                            &large.allowed_token_ids,
+                                                            turn_hooks,
                                                             Some(&mut on_delta),
                                                         )
                                                     });
@@ -1783,6 +1821,27 @@ pub fn run_resident_daemon(
                                                     Ok(Vec::new())
                                                 } else {
                                                     // Non-streaming framed large prompt -> framed large response!
+                                                    let wd_prog_fn = || {
+                                                        let _ = wd_state.record_progress();
+                                                    };
+                                                    let is_cancelled_fn = || -> bool {
+                                                        ipc_ring
+                                                            .is_slot_cancelled(
+                                                                msg.slot_idx,
+                                                                msg.epoch,
+                                                            )
+                                                            .unwrap_or(false)
+                                                            || ipc_ring.shutdown_requested()
+                                                            || (msg.client_pid != 0
+                                                                && !is_ipc_client_pid_alive(
+                                                                    msg.client_pid,
+                                                                    msg.pid_start_ticks,
+                                                                ))
+                                                    };
+                                                    let turn_hooks = TurnExecutionHooks {
+                                                        is_cancelled: Some(&is_cancelled_fn),
+                                                        on_progress: Some(&wd_prog_fn),
+                                                    };
                                                     let large_resp = match slot_images_res.and_then(|imgs| {
                                                         run_unified_turn(
                                                             &mut slot,
@@ -1800,6 +1859,9 @@ pub fn run_resident_daemon(
                                                             large.seed,
                                                             large.enable_thinking,
                                                             large.tainted,
+                                                            large.top_logprobs,
+                                                            &large.allowed_token_ids,
+                                                            turn_hooks,
                                                             None,
                                                         )
                                                     }) {
@@ -1851,6 +1913,10 @@ pub fn run_resident_daemon(
                                                                     ),
                                                                 timings: Some(out.timings),
                                                                 kv_free_pct: out.kv_free_pct,
+                                                                first_token_logprobs:
+                                                                    crate::logprob_capture::to_ipc_token_logprobs(
+                                                                        &out.first_token_logprobs,
+                                                                    ),
                                                             }
                                                         }
                                                         Err(err) => {
@@ -1994,7 +2060,7 @@ pub fn run_resident_daemon(
                             }
                         }
                     }
-                    wd_in_long_op.store(false, Ordering::Release);
+                    drop(_op_guard);
                     if stop_requested {
                         ipc_ring.request_shutdown();
                     }
@@ -2019,6 +2085,24 @@ pub fn run_resident_daemon(
                                 )
                             } else {
                                 let temp = f32::from(pkt.temperature_milli) / 1000.0;
+                                let wd_prog_fn = || {
+                                    let _ = wd_state.record_progress();
+                                };
+                                let is_cancelled_fn = || {
+                                    ipc_ring
+                                        .is_slot_cancelled(msg.slot_idx, msg.epoch)
+                                        .unwrap_or(false)
+                                        || ipc_ring.shutdown_requested()
+                                        || (msg.client_pid != 0
+                                            && !is_ipc_client_pid_alive(
+                                                msg.client_pid,
+                                                msg.pid_start_ticks,
+                                            ))
+                                };
+                                let turn_hooks = TurnExecutionHooks {
+                                    is_cancelled: Some(&is_cancelled_fn),
+                                    on_progress: Some(&wd_prog_fn),
+                                };
                                 match run_unified_turn(
                                     &mut slot,
                                     config,
@@ -2035,6 +2119,9 @@ pub fn run_resident_daemon(
                                     None,
                                     false,
                                     pkt.tainted,
+                                    0,
+                                    &[],
+                                    turn_hooks,
                                     None,
                                 ) {
                                     Ok(out) => {
@@ -2110,13 +2197,13 @@ pub fn run_resident_daemon(
                                         engine, model_id, ..
                                     } => {
                                         if let Some(hetero) = engine.as_heterogeneous_mut() {
-                                            let (_, vram_free_mib, _) =
+                                            let (vram_total_mib, vram_free_mib, _) =
                                                 hetero.query_effective_free_vram_mib();
                                             let timings = hetero.last_turn_timings();
                                             let kv_free_pct = hetero.last_kv_free_pct();
                                             let kv_q = hetero.kv_quant_mode().as_str();
                                             format!(
-                                                "{{\"status\":\"ok\",\"daemon_pid\":{},\"uptime_ms\":{},\"backend\":{},\"model\":{},\"loaded\":true,\"lm_head_lora_active\":{},\"vq_active_chunks\":{},\"vram_free_mib\":{:.1},\"mem_available_mib\":{:.1},\"vram_headroom_pct\":{:.1},\"idle_reclaim_secs\":{},\"reclaim_events\":{},\"vision_loaded\":{},\"vision_vram_bytes\":{},\"resident_vram_bytes\":{},\"power_state\":{},\"requests_served\":{},\"hot_expert_evals\":{},\"cold_expert_evals\":{},\"sentinel_suppressed\":{},\"sentinel_wakeups\":{},\"sensory_killed\":{},\"gate_connected\":{},\"gate_agent_sock\":{},\"kv_quant\":{},\"kv_free_pct\":{:.2},\"cached_prompt_tokens\":{},\"ttft_ms\":{:.3},\"decode_tok_s\":{:.2},\"spec_proposed\":{},\"spec_accepted\":{},\"gpu_hit_pct\":{:.2},\"sol_pct\":{:.2}}}",
+                                                "{{\"status\":\"ok\",\"daemon_pid\":{},\"uptime_ms\":{},\"backend\":{},\"model\":{},\"loaded\":true,\"lm_head_lora_active\":{},\"vq_active_chunks\":{},\"vram_free_mib\":{:.1},\"vram_total_mib\":{:.1},\"mem_available_mib\":{:.1},\"vram_headroom_pct\":{:.1},\"idle_reclaim_secs\":{},\"reclaim_events\":{},\"vision_loaded\":{},\"vision_vram_bytes\":{},\"resident_vram_bytes\":{},\"power_state\":{},\"requests_served\":{},\"hot_expert_evals\":{},\"cold_expert_evals\":{},\"sentinel_suppressed\":{},\"sentinel_wakeups\":{},\"sensory_killed\":{},\"gate_connected\":{},\"gate_agent_sock\":{},\"kv_quant\":{},\"kv_free_pct\":{:.2},\"cached_prompt_tokens\":{},\"ttft_ms\":{:.3},\"decode_tok_s\":{:.2},\"spec_proposed\":{},\"spec_accepted\":{},\"gpu_hit_pct\":{:.2},\"sol_pct\":{:.2}}}",
                                                 std::process::id(),
                                                 uptime_ms,
                                                 json_escape_str(&format!("{:?}", hetero.backend_kind())),
@@ -2124,6 +2211,7 @@ pub fn run_resident_daemon(
                                                 hetero.has_lm_head_lora(),
                                                 hetero.vq_cache_active_chunks(),
                                                 vram_free_mib,
+                                                vram_total_mib,
                                                 mem_avail_mib,
                                                 hetero.vram_headroom_pct(),
                                                 config.idle_reclaim_secs,
@@ -2154,15 +2242,19 @@ pub fn run_resident_daemon(
                                                 timings.sol_pct,
                                             )
                                         } else {
+                                            let (vram_free_mib, vram_total_mib) =
+                                                engine.query_vram_free_and_total_mib();
                                             let timings = engine.last_turn_timings();
                                             let kv_free_pct = engine.last_kv_free_pct();
                                             let kv_q = engine.kv_quant_mode().as_str();
                                             format!(
-                                                "{{\"status\":\"ok\",\"daemon_pid\":{},\"uptime_ms\":{},\"backend\":\"UnifiedComposable\",\"model\":{},\"loaded\":true,\"lm_head_lora_active\":{},\"vq_active_chunks\":0,\"mem_available_mib\":{:.1},\"vram_headroom_pct\":{:.1},\"idle_reclaim_secs\":{},\"reclaim_events\":{},\"requests_served\":{},\"sensory_killed\":{},\"gate_connected\":{},\"gate_agent_sock\":{},\"kv_quant\":{},\"kv_free_pct\":{:.2},\"cached_prompt_tokens\":{},\"ttft_ms\":{:.3},\"decode_tok_s\":{:.2},\"spec_proposed\":{},\"spec_accepted\":{},\"gpu_hit_pct\":{:.2},\"sol_pct\":{:.2}}}",
+                                                "{{\"status\":\"ok\",\"daemon_pid\":{},\"uptime_ms\":{},\"backend\":\"UnifiedComposable\",\"model\":{},\"loaded\":true,\"lm_head_lora_active\":{},\"vq_active_chunks\":0,\"vram_free_mib\":{:.1},\"vram_total_mib\":{:.1},\"mem_available_mib\":{:.1},\"vram_headroom_pct\":{:.1},\"idle_reclaim_secs\":{},\"reclaim_events\":{},\"requests_served\":{},\"sensory_killed\":{},\"gate_connected\":{},\"gate_agent_sock\":{},\"kv_quant\":{},\"kv_free_pct\":{:.2},\"cached_prompt_tokens\":{},\"ttft_ms\":{:.3},\"decode_tok_s\":{:.2},\"spec_proposed\":{},\"spec_accepted\":{},\"gpu_hit_pct\":{:.2},\"sol_pct\":{:.2}}}",
                                                 std::process::id(),
                                                 uptime_ms,
                                                 json_escape_str(model_id),
                                                 engine.has_lm_head_lora(),
+                                                vram_free_mib,
+                                                vram_total_mib,
                                                 mem_avail_mib,
                                                 headroom_pct,
                                                 config.idle_reclaim_secs,
@@ -2390,14 +2482,15 @@ pub fn run_resident_daemon(
                             }
                             IpcControlOp::StreamCancel => {
                                 requests_served += 1;
+                                let cancelled_slots = ipc_ring.cancel_active_request_slots();
                                 IpcResponsePacket {
                                     request_id: ctrl.request_id,
                                     tokens_generated: 0,
                                     reflection_turns: 0,
                                     tainted: false,
                                     text_utf8: format!(
-                                        "{{\"status\":\"ok\",\"cancelled\":true,\"request_id\":{}}}",
-                                        ctrl.request_id
+                                        "{{\"status\":\"ok\",\"cancelled\":true,\"request_id\":{},\"cancelled_slots\":{}}}",
+                                        ctrl.request_id, cancelled_slots
                                     ),
                                     tool_call_cmd: None,
                                 }
@@ -2567,6 +2660,24 @@ pub fn run_resident_daemon(
                                             Ok(None)
                                         };
                                     let temp = f32::from(ctrl.temperature_milli) / 1000.0;
+                                    let wd_prog_fn = || {
+                                        let _ = wd_state.record_progress();
+                                    };
+                                    let is_cancelled_fn = || {
+                                        ipc_ring
+                                            .is_slot_cancelled(msg.slot_idx, msg.epoch)
+                                            .unwrap_or(false)
+                                            || ipc_ring.shutdown_requested()
+                                            || (msg.client_pid != 0
+                                                && !is_ipc_client_pid_alive(
+                                                    msg.client_pid,
+                                                    msg.pid_start_ticks,
+                                                ))
+                                    };
+                                    let turn_hooks = TurnExecutionHooks {
+                                        is_cancelled: Some(&is_cancelled_fn),
+                                        on_progress: Some(&wd_prog_fn),
+                                    };
                                     match img_res.and_then(|opt_img| {
                                         let imgs: &[RgbImage] = match opt_img.as_ref() {
                                             Some(img) => std::slice::from_ref(img),
@@ -2588,6 +2699,9 @@ pub fn run_resident_daemon(
                                             None,
                                             false,
                                             ctrl.tainted,
+                                            0,
+                                            &[],
+                                            turn_hooks,
                                             None,
                                         )
                                     }) {
@@ -2679,7 +2793,7 @@ pub fn run_resident_daemon(
                         let _ = ipc_ring.daemon_recycle_req_slot(msg.slot_idx, msg.epoch);
                     }
                 }
-                wd_in_long_op.store(false, Ordering::Release);
+                drop(_op_guard);
 
                 if stop_requested {
                     ipc_ring.request_shutdown();
@@ -2703,7 +2817,7 @@ pub fn run_resident_daemon(
         }
     }
 
-    drop(_wd_guard);
+    drop(watchdog);
     let _ = sd_notify_state("STOPPING=1");
 
     let (hot_evals, cold_evals, vision_loaded, ring_killed, sleep_epoch, sleep_slots, sleep_hits) =
@@ -2763,7 +2877,7 @@ pub fn send_control_over_shared_ipc(
         .encode_into(&mut wire)
         .map_err(|e| format!("IpcControlPacket encode failed: {e}"))?;
     let resp_bytes = ring
-        .client_round_trip(&wire[..n], std::process::id(), timeout)
+        .client_round_trip(&wire[..n], next_logical_ipc_client_id(), timeout)
         .map_err(|e| format!("SharedIpcRing round-trip failed: {e}"))?;
     let resp = IpcResponsePacket::decode_from(&resp_bytes)
         .map_err(|e| format!("IpcResponsePacket decode failed: {e}"))?;
@@ -2785,7 +2899,7 @@ pub fn send_prompt_over_shared_ipc(
         .encode_into(&mut wire)
         .map_err(|e| format!("IpcPromptPacket encode failed: {e}"))?;
     let resp_bytes = ring
-        .client_round_trip(&wire[..n], std::process::id(), timeout)
+        .client_round_trip(&wire[..n], next_logical_ipc_client_id(), timeout)
         .map_err(|e| format!("SharedIpcRing round-trip failed: {e}"))?;
     let resp = IpcResponsePacket::decode_from(&resp_bytes)
         .map_err(|e| format!("IpcResponsePacket decode failed: {e}"))?;
@@ -2816,7 +2930,7 @@ pub fn send_large_prompt_over_shared_ipc(
     let frames = encode_message_frames(non_stream.request_id, IpcFrameKind::Prompt, flags, &raw)
         .map_err(|e| format!("encode_message_frames failed: {e}"))?;
 
-    let cid = std::process::id();
+    let cid = next_logical_ipc_client_id();
     let mut final_resp_bytes = Vec::new();
     for (idx, frame) in frames.iter().enumerate() {
         let wire = encode_frame_packet(frame)?;
@@ -2878,16 +2992,41 @@ pub fn send_large_prompt_over_shared_ipc(
 
 /// Client helper: send a streaming framed [`IpcLargePromptPayload`] (`<= 4 MiB`, `stream: true`)
 /// over `MAP_SHARED` `SharedIpcRing`, invoking `on_delta` on each live `DHST` token delta packet.
-/// Returning `false` from `on_delta` immediately signals `StreamCancel` (`flags = 1`) to `daehand`.
+/// Returning `false` from `on_delta` immediately signals `SLOT_OFF_CANCEL_EPOCH` to `daehand`.
 pub fn send_large_prompt_stream_over_shared_ipc<F>(
     ipc_ring_path: &Path,
     payload: &IpcLargePromptPayload,
     timeout: Duration,
+    on_delta: F,
+) -> Result<(), String>
+where
+    F: FnMut(&IpcStreamDeltaPacket) -> bool,
+{
+    send_large_prompt_stream_over_shared_ipc_cancellable(
+        ipc_ring_path,
+        payload,
+        timeout,
+        None,
+        on_delta,
+    )
+}
+
+/// Cancellable streaming client helper (`< 50 ms` disconnect abort via `SLOT_OFF_CANCEL_EPOCH`):
+/// when `cancel_flag` flips to `true`, writes `req_epoch` into `SLOT_OFF_CANCEL_EPOCH` on the
+/// active shared slot and exits cleanly without waiting for generation to finish.
+pub fn send_large_prompt_stream_over_shared_ipc_cancellable<F>(
+    ipc_ring_path: &Path,
+    payload: &IpcLargePromptPayload,
+    timeout: Duration,
+    cancel_flag: Option<&AtomicBool>,
     mut on_delta: F,
 ) -> Result<(), String>
 where
     F: FnMut(&IpcStreamDeltaPacket) -> bool,
 {
+    if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+        return Ok(());
+    }
     let ring = SharedIpcRing::open_client(ipc_ring_path, DEFAULT_SHARED_RING_SLOTS)
         .map_err(|e| format!("failed to attach to SharedIpcRing '{}': {e}", ipc_ring_path.display()))?;
     let mut stream_payload = payload.clone();
@@ -2903,8 +3042,11 @@ where
     let frames = encode_message_frames(stream_payload.request_id, IpcFrameKind::Prompt, flags, &raw)
         .map_err(|e| format!("encode_message_frames failed: {e}"))?;
 
-    let cid = std::process::id();
+    let cid = next_logical_ipc_client_id();
     for (idx, frame) in frames[..frames.len().saturating_sub(1)].iter().enumerate() {
+        if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+            return Ok(());
+        }
         let wire = encode_frame_packet(frame)?;
         let resp_bytes = ring
             .client_round_trip(&wire, cid, timeout)
@@ -2917,7 +3059,7 @@ where
     }
 
     let last_wire = encode_frame_packet(frames.last().expect("at least 1 frame"))?;
-    ring.client_stream_round_trip(&last_wire, cid, timeout, |pkt_bytes| {
+    ring.client_stream_round_trip_cancellable(&last_wire, cid, timeout, cancel_flag, |pkt_bytes| {
         if peek_ipc_magic(pkt_bytes).ok() != Some(IPC_STREAM_CHUNK_MAGIC) {
             return Err(crate::ipc_ring::IpcError::IntegrityFailure(
                 "expected DHST stream packet from daehand".to_owned(),
