@@ -36,3 +36,6 @@ scalable/places	folder-drag-accept	folder.svg
 scalable/places	folder-open	folder.svg
 symbolic/apps	start-here-symbolic	distributor-logo-symbolic.svg
 symbolic/apps	ubuntu-logo-icon-symbolic	distributor-logo-symbolic.svg
+scalable/apps	google-chrome-stable	google-chrome.svg
+scalable/apps	chromium	google-chrome.svg
+scalable/apps	chromium-browser	google-chrome.svg

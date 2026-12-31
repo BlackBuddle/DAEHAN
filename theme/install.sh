@@ -558,6 +558,7 @@ install_system_layer() {
   log_warn "System-level installation (--with-system) modifies Plymouth boot splash and GDM3 login theme."
 
   if [[ "$DRY_RUN" -eq 1 ]]; then
+    log_plan "sudo rm -rf /usr/share/icons/Daehan-Najeon /usr/share/themes/Daehan-Najeon"
     log_plan "sudo install -d -m 0755 $PLYMOUTH_DEST $PLYMOUTH_BACKUP_DIR"
     log_plan "sudo install -m 0644 $plymouth_src/* $PLYMOUTH_DEST/"
     log_plan "Record original default.plymouth alternative to $PLYMOUTH_BACKUP_DIR/original.txt"
@@ -579,6 +580,9 @@ install_system_layer() {
     fi
     SUDO="sudo"
   fi
+
+  $SUDO rm -rf /usr/share/icons/Daehan-Najeon /usr/share/themes/Daehan-Najeon
+  log_ok "Cleaned stale /usr/share/icons/Daehan-Najeon and /usr/share/themes/Daehan-Najeon (if present)"
 
   if [[ -d "$plymouth_src" ]]; then
     if ! command -v update-alternatives >/dev/null 2>&1; then
