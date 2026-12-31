@@ -3,6 +3,7 @@
 //! Cacheline-aligned (`64 B`) epoch-guarded IPC ring slot header (`[B5]`, `[M2]`).
 
 use core::fmt;
+use core::mem::{align_of, offset_of, size_of};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::crypto::{crc32c, crc32c_update};
@@ -124,13 +125,17 @@ pub const IPC_SLOT_QUARANTINED: u8 = 4;
 pub const MAX_SLOT_PAYLOAD: u32 = 65_536;
 /// Fixed cacheline size of [`IpcSlotHeader`].
 pub const IPC_SLOT_HEADER_SIZE: usize = 64;
+/// Reserved 8-byte aligned byte offset (`32..40`) inside each `64 B` shared IPC slot header
+/// carrying the asynchronous `AtomicU64` cancellation epoch (`req_epoch` match aborts prefill/decode).
+pub const SLOT_OFF_CANCEL_EPOCH: usize = 32;
 
 const EPOCH_U48_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 
 /// Cacheline-aligned (`#[repr(C, align(64))]`) lock-free IPC slot descriptor.
 ///
 /// Packs `(epoch_u48 << 16) | (state_u8 << 8) | flags_u8` into a single `AtomicU64`
-/// to prevent ABA races across slot reclamation and client restarts.
+/// to prevent ABA races across slot reclamation and client restarts, while exposing
+/// `cancel_epoch: AtomicU64` at exact byte offset [`SLOT_OFF_CANCEL_EPOCH`] (`32`).
 #[repr(C, align(64))]
 #[derive(Debug)]
 pub struct IpcSlotHeader {
@@ -139,8 +144,14 @@ pub struct IpcSlotHeader {
     pub client_pid: AtomicU32,
     pub payload_len: AtomicU32,
     pub payload_crc32c: AtomicU32,
-    pub _pad: [u8; 36],
+    pub _pad0: [u8; 4],
+    pub cancel_epoch: AtomicU64,
+    pub _pad: [u8; 24],
 }
+
+const _: () = assert!(size_of::<IpcSlotHeader>() == IPC_SLOT_HEADER_SIZE);
+const _: () = assert!(align_of::<IpcSlotHeader>() == 64);
+const _: () = assert!(offset_of!(IpcSlotHeader, cancel_epoch) == SLOT_OFF_CANCEL_EPOCH);
 
 impl Default for IpcSlotHeader {
     fn default() -> Self {
@@ -157,7 +168,9 @@ impl IpcSlotHeader {
             client_pid: AtomicU32::new(0),
             payload_len: AtomicU32::new(0),
             payload_crc32c: AtomicU32::new(0),
-            _pad: [0u8; 36],
+            _pad0: [0u8; 4],
+            cancel_epoch: AtomicU64::new(0),
+            _pad: [0u8; 24],
         }
     }
 

@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
+use daehan_contract::SLOT_OFF_CANCEL_EPOCH;
 use daehan_gate::crc32c;
 use daehan_slab::{SharedMemoryArena, SharedMemoryError, CACHELINE_ALIGN};
 
@@ -20,6 +21,59 @@ pub const SUBMIT_DEADLINE_NS: u64 = 250_000_000;
 /// Maximum time an unclaimed `Completed` response slot may sit in shared memory before
 /// daemon reaping recycles it to `Free` (`5 s`, preventing crashed/timed-out client deadlocks).
 pub const RESPONSE_TTL_NS: u64 = 5_000_000_000;
+
+static LOGICAL_IPC_CLIENT_SEQ: AtomicU32 = AtomicU32::new(1);
+
+/// Allocate a non-zero per-request logical `client_id` so concurrent requests originating from
+/// the same multi-threaded gateway process (`daehanctl`) do not self-throttle on the
+/// `max(1, num_slots / 4)` per-client slot quota while keeping the real OS `client_pid` intact
+/// for crash/liveness detection.
+#[must_use]
+pub fn next_logical_ipc_client_id() -> u32 {
+    let seq = LOGICAL_IPC_CLIENT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut x = std::process::id().wrapping_mul(0x9E37_79B1) ^ seq.wrapping_mul(0x85EB_CA6B);
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7FEB_352D);
+    x ^= x >> 15;
+    if x == 0 { 1 } else { x }
+}
+
+/// Strictly verify whether Linux process `pid` is still alive (non-zombie) with matching
+/// `/proc/<pid>/stat` field-22 `starttime` clock ticks.
+#[must_use]
+pub fn is_ipc_client_pid_alive(pid: u32, expected_ticks: u64) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some(rparen) = stat.rfind(')') else {
+            return false;
+        };
+        let Some(rest) = stat.get(rparen + 1..) else {
+            return false;
+        };
+        let mut fields = rest.split_ascii_whitespace();
+        let Some(state) = fields.next() else {
+            return false;
+        };
+        if matches!(state, "Z" | "X" | "x") {
+            return false;
+        }
+        let Some(live_ticks) = fields.nth(18).and_then(|t| t.parse::<u64>().ok()) else {
+            return false;
+        };
+        live_ticks > 0 && (expected_ticks <= 1 || live_ticks == expected_ticks)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = expected_ticks;
+        true
+    }
+}
 
 /// Read the immutable process start-time clock ticks (field 22 of `/proc/<pid>/stat`) on Linux
 /// to defeat PID-reuse races; returns `1` on non-Linux hosts or if unreadable.
@@ -101,8 +155,13 @@ pub struct IpcSlotHeader {
     pub client_pid: AtomicU32,
     pub client_id: AtomicU32,
     pub pid_start_ticks: AtomicU64,
-    _pad: [u8; 32],
+    pub cancel_epoch: AtomicU64,
+    _pad: [u8; 24],
 }
+
+const _: () = assert!(std::mem::size_of::<IpcSlotHeader>() == 64);
+const _: () = assert!(std::mem::align_of::<IpcSlotHeader>() == 64);
+const _: () = assert!(std::mem::offset_of!(IpcSlotHeader, cancel_epoch) == SLOT_OFF_CANCEL_EPOCH);
 
 impl IpcSlotHeader {
     pub fn new_free() -> Self {
@@ -113,7 +172,8 @@ impl IpcSlotHeader {
             client_pid: AtomicU32::new(0),
             client_id: AtomicU32::new(0),
             pid_start_ticks: AtomicU64::new(0),
-            _pad: [0u8; 32],
+            cancel_epoch: AtomicU64::new(0),
+            _pad: [0u8; 24],
         }
     }
 }
@@ -338,6 +398,7 @@ impl IpcRing {
                 hdr.pid_start_ticks.store(pid_start_ticks, Ordering::Release);
                 hdr.payload_len.store(0, Ordering::Release);
                 hdr.payload_crc32c.store(0, Ordering::Release);
+                hdr.cancel_epoch.store(0, Ordering::Release);
 
                 let lease = &mut self.leases[idx];
                 lease.active = true;
@@ -552,6 +613,42 @@ impl IpcRing {
                 cell.store(v ^ 0xFF, Ordering::Release);
             }
         }
+    }
+
+    /// Atomically read `SLOT_OFF_CANCEL_EPOCH` (`cancel_epoch`) for `slot_idx`.
+    pub fn read_slot_cancel_epoch(&self, slot_idx: usize) -> Result<u64, IpcError> {
+        let slot = self
+            .slots
+            .get(slot_idx)
+            .ok_or(IpcError::InvalidSlot(slot_idx))?;
+        Ok(slot.header.cancel_epoch.load(Ordering::Acquire))
+    }
+
+    /// Atomically write `cancel_epoch` into `SLOT_OFF_CANCEL_EPOCH` for `slot_idx`.
+    pub fn write_slot_cancel_epoch(
+        &self,
+        slot_idx: usize,
+        cancel_epoch: u64,
+    ) -> Result<(), IpcError> {
+        let slot = self
+            .slots
+            .get(slot_idx)
+            .ok_or(IpcError::InvalidSlot(slot_idx))?;
+        slot.header.cancel_epoch.store(cancel_epoch, Ordering::Release);
+        Ok(())
+    }
+
+    /// Atomically clear `SLOT_OFF_CANCEL_EPOCH` (`0`) on `slot_idx`.
+    pub fn clear_slot_cancel_epoch(&self, slot_idx: usize) -> Result<(), IpcError> {
+        self.write_slot_cancel_epoch(slot_idx, 0)
+    }
+
+    /// Check whether `slot_idx` has an active cancellation request matching `req_epoch` (`!= 0`).
+    pub fn is_slot_cancelled(&self, slot_idx: usize, req_epoch: u64) -> Result<bool, IpcError> {
+        if req_epoch == 0 {
+            return Ok(false);
+        }
+        Ok(self.read_slot_cancel_epoch(slot_idx)? == req_epoch)
     }
 
     fn quarantine_slot(&mut self, slot_idx: usize) {
@@ -898,6 +995,71 @@ impl SharedIpcRing {
             .unwrap_or(false)
     }
 
+    /// Atomically load the `u64` cancellation epoch at `SLOT_OFF_CANCEL_EPOCH` (`32`)
+    /// from request slot `slot_idx`.
+    pub fn read_slot_cancel_epoch(&self, slot_idx: usize) -> Result<u64, IpcError> {
+        if slot_idx >= self.num_slots {
+            return Err(IpcError::InvalidSlot(slot_idx));
+        }
+        let req_base = Self::req_slot_offset(slot_idx);
+        let atom = self
+            .arena
+            .atomic_u64(req_base + SLOT_OFF_CANCEL_EPOCH)
+            .map_err(|e| IpcError::IntegrityFailure(e.to_string()))?;
+        Ok(atom.load(Ordering::Acquire))
+    }
+
+    /// Atomically store `cancel_epoch` at `SLOT_OFF_CANCEL_EPOCH` (`32`) on request slot
+    /// `slot_idx` to signal immediate prefill/decode abort for the matching `req_epoch`.
+    pub fn write_slot_cancel_epoch(
+        &self,
+        slot_idx: usize,
+        cancel_epoch: u64,
+    ) -> Result<(), IpcError> {
+        if slot_idx >= self.num_slots {
+            return Err(IpcError::InvalidSlot(slot_idx));
+        }
+        let req_base = Self::req_slot_offset(slot_idx);
+        let atom = self
+            .arena
+            .atomic_u64(req_base + SLOT_OFF_CANCEL_EPOCH)
+            .map_err(|e| IpcError::IntegrityFailure(e.to_string()))?;
+        atom.store(cancel_epoch, Ordering::Release);
+        Ok(())
+    }
+
+    /// Atomically reset `SLOT_OFF_CANCEL_EPOCH` (`32`) to `0` on request slot `slot_idx`.
+    pub fn clear_slot_cancel_epoch(&self, slot_idx: usize) -> Result<(), IpcError> {
+        self.write_slot_cancel_epoch(slot_idx, 0)
+    }
+
+    /// Check whether request slot `slot_idx` has been signalled to cancel `req_epoch` (`!= 0`).
+    pub fn is_slot_cancelled(&self, slot_idx: usize, req_epoch: u64) -> Result<bool, IpcError> {
+        if req_epoch == 0 {
+            return Ok(false);
+        }
+        Ok(self.read_slot_cancel_epoch(slot_idx)? == req_epoch)
+    }
+
+    /// Signal immediate `SLOT_OFF_CANCEL_EPOCH` cancellation on every currently active
+    /// (`Submitted` or `Processing`) request slot (used by `IpcControlOp::StreamCancel`).
+    pub fn cancel_active_request_slots(&self) -> usize {
+        let mut cancelled = 0usize;
+        for idx in 0..self.num_slots {
+            let req_base = Self::req_slot_offset(idx);
+            let Ok(state_atom) = self.arena.atomic_u64(req_base + SLOT_OFF_STATE_EPOCH) else {
+                continue;
+            };
+            let (ep, state, _) = unpack_state_epoch(state_atom.load(Ordering::Acquire));
+            if matches!(state, Some(SlotState::Submitted | SlotState::Processing)) && ep != 0 {
+                if self.write_slot_cancel_epoch(idx, ep).is_ok() {
+                    cancelled += 1;
+                }
+            }
+        }
+        cancelled
+    }
+
     /// Client-side lock-free round-trip: claims a `Free` request slot via CAS, writes CRC32C-guarded
     /// payload, waits for daemon response matching the exact epoch, verifies response CRC32C, and
     /// recycles the response slot.
@@ -955,6 +1117,10 @@ impl SharedIpcRing {
                             .atomic_u32(req_base + SLOT_OFF_CLIENT_ID)
                             .map_err(|e| IpcError::IntegrityFailure(e.to_string()))?
                             .store(client_id, Ordering::Release);
+                        self.arena
+                            .atomic_u64(req_base + SLOT_OFF_CANCEL_EPOCH)
+                            .map_err(|e| IpcError::IntegrityFailure(e.to_string()))?
+                            .store(0, Ordering::Release);
                         break 'claim_loop (idx, next_ep);
                     }
                 }
@@ -1190,8 +1356,12 @@ impl SharedIpcRing {
             deadline_mono_ns: 0,
         };
 
-        // Recycle request slot to Free with bumped epoch.
+        // Recycle request slot to Free with bumped epoch and cleared cancel_epoch.
         let free_ep = next_u48_epoch(epoch);
+        self.arena
+            .atomic_u64(req_base + SLOT_OFF_CANCEL_EPOCH)
+            .map_err(|e| IpcError::IntegrityFailure(e.to_string()))?
+            .store(0, Ordering::Release);
         self.arena
             .atomic_u64(req_base + SLOT_OFF_STATE_EPOCH)
             .map_err(|e| IpcError::IntegrityFailure(e.to_string()))?
@@ -1205,10 +1375,10 @@ impl SharedIpcRing {
     /// Daemon-side intermediate streaming chunk publisher (`DHST`): writes `chunk_payload` into
     /// paired `resp[slot_idx]` at `*stream_epoch`, marks `Completed(*stream_epoch)`, and waits for
     /// client acknowledgement (`Free(next_ep, flags)`). Returns `Ok(true)` to continue streaming or
-    /// `Ok(false)` if the client requested instant cancellation (`flags & 1 != 0`), timed out, or
-    /// shutdown was requested.
+    /// `Ok(false)` if the client requested instant cancellation (`flags & 1 != 0` or
+    /// `SLOT_OFF_CANCEL_EPOCH` match), died (`< 15 ms`), timed out, or shutdown was requested.
     pub fn daemon_publish_stream_chunk(
-        &mut self,
+        &self,
         slot_idx: usize,
         stream_epoch: &mut u64,
         chunk_payload: &[u8],
@@ -1244,6 +1414,26 @@ impl SharedIpcRing {
             .map_err(|e| IpcError::IntegrityFailure(e.to_string()))?
             .store(csum, Ordering::Release);
 
+        let client_pid = self
+            .arena
+            .atomic_u32(req_base + SLOT_OFF_CLIENT_PID)
+            .map_err(|e| IpcError::IntegrityFailure(e.to_string()))?
+            .load(Ordering::Acquire);
+        let pid_ticks = self
+            .arena
+            .atomic_u64(req_base + SLOT_OFF_PID_TICKS)
+            .map_err(|e| IpcError::IntegrityFailure(e.to_string()))?
+            .load(Ordering::Acquire);
+        let req_state_atom = self
+            .arena
+            .atomic_u64(req_base + SLOT_OFF_STATE_EPOCH)
+            .map_err(|e| IpcError::IntegrityFailure(e.to_string()))?;
+        let (req_ep, _, _) = unpack_state_epoch(req_state_atom.load(Ordering::Acquire));
+        let cancel_atom = self
+            .arena
+            .atomic_u64(req_base + SLOT_OFF_CANCEL_EPOCH)
+            .map_err(|e| IpcError::IntegrityFailure(e.to_string()))?;
+
         let cur_ep = *stream_epoch;
         let resp_atom = self
             .arena
@@ -1255,6 +1445,7 @@ impl SharedIpcRing {
         );
 
         let deadline = Instant::now() + ack_timeout;
+        let mut last_pid_check = Instant::now();
         loop {
             let word = resp_atom.load(Ordering::Acquire);
             let (ep, state, flags) = unpack_state_epoch(word);
@@ -1262,8 +1453,22 @@ impl SharedIpcRing {
                 *stream_epoch = ep;
                 return Ok((flags & 1) == 0);
             }
-            if self.shutdown_requested() || Instant::now() >= deadline {
-                // Reclaim response slot so it never leaks on crashed stream client.
+            let cancel_ep = cancel_atom.load(Ordering::Acquire);
+            let slot_cancelled = cancel_ep != 0 && (req_ep == 0 || cancel_ep == req_ep);
+            let client_dead = if client_pid != 0
+                && last_pid_check.elapsed() >= Duration::from_millis(10)
+            {
+                last_pid_check = Instant::now();
+                !is_ipc_client_pid_alive(client_pid, pid_ticks)
+            } else {
+                false
+            };
+            if slot_cancelled
+                || client_dead
+                || self.shutdown_requested()
+                || Instant::now() >= deadline
+            {
+                // Reclaim response slot immediately (< 15 ms on client crash / < 1 ms on cancel_epoch).
                 let next_ep = next_u48_epoch(cur_ep);
                 resp_atom.store(
                     pack_state_epoch(next_ep, SlotState::Free, 0),
@@ -1337,6 +1542,10 @@ impl SharedIpcRing {
         let req_base = Self::req_slot_offset(slot_idx);
         let free_ep = next_u48_epoch(req_epoch);
         self.arena
+            .atomic_u64(req_base + SLOT_OFF_CANCEL_EPOCH)
+            .map_err(|e| IpcError::IntegrityFailure(e.to_string()))?
+            .store(0, Ordering::Release);
+        self.arena
             .atomic_u64(req_base + SLOT_OFF_STATE_EPOCH)
             .map_err(|e| IpcError::IntegrityFailure(e.to_string()))?
             .store(pack_state_epoch(free_ep, SlotState::Free, 0), Ordering::Release);
@@ -1348,19 +1557,31 @@ impl SharedIpcRing {
 
     /// Client-side streaming round-trip: submits `payload` into a claimed request slot and invokes
     /// `on_packet(&packet_bytes)` for each verified response packet in lockstep until `on_packet`
-    /// returns `Ok(false)` (terminal packet or client cancel). When `cancel_on_false` is signaled
-    /// via `on_packet` returning `Ok(None)` vs `Ok(Some(keep_going))`, `flags = 1` notifies the
-    /// daemon to abort generation immediately.
-    ///
-    /// `on_packet` returns:
-    /// - `Ok(StreamStep::Continue)` -> acknowledge chunk and wait for next chunk
-    /// - `Ok(StreamStep::Done)` -> acknowledge final chunk and finish cleanly
-    /// - `Ok(StreamStep::Cancel)` -> acknowledge with `cancel` flag (`flags = 1`) and stop immediately
+    /// returns terminal `Done` or `Cancel`.
     pub fn client_stream_round_trip<F>(
         &self,
         payload: &[u8],
         client_id: u32,
         timeout: Duration,
+        on_packet: F,
+    ) -> Result<(), IpcError>
+    where
+        F: FnMut(&[u8]) -> Result<StreamClientAction, IpcError>,
+    {
+        self.client_stream_round_trip_cancellable(payload, client_id, timeout, None, on_packet)
+    }
+
+    /// Cancellable client-side streaming round-trip (`SLOT_OFF_CANCEL_EPOCH`, `< 50 ms` abort):
+    /// monitors `cancel_flag` (`Option<&AtomicBool>`) while claiming and while awaiting stream
+    /// chunks (including multi-second prefills before chunk 0). The instant `cancel_flag` becomes
+    /// `true` (or if the caller unwinds/drops early), writes `req_epoch` into `SLOT_OFF_CANCEL_EPOCH`
+    /// on the claimed slot and returns cleanly without waiting for generation to finish.
+    pub fn client_stream_round_trip_cancellable<F>(
+        &self,
+        payload: &[u8],
+        client_id: u32,
+        timeout: Duration,
+        cancel_flag: Option<&AtomicBool>,
         mut on_packet: F,
     ) -> Result<(), IpcError>
     where
@@ -1369,12 +1590,18 @@ impl SharedIpcRing {
         if payload.len() > MAX_SLOT_PAYLOAD {
             return Err(IpcError::PayloadTooLarge(payload.len()));
         }
+        if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+            return Ok(());
+        }
         let pid = std::process::id();
         let pid_ticks = read_process_start_ticks(pid);
         let max_per_client = self.max_slots_per_client();
         let deadline = Instant::now() + timeout;
 
         let (slot_idx, epoch) = 'claim_loop: loop {
+            if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                return Ok(());
+            }
             if self.shutdown_requested() {
                 return Err(IpcError::Busy429(
                     "resident daehand is shutting down".to_owned(),
@@ -1412,6 +1639,10 @@ impl SharedIpcRing {
                             .atomic_u32(req_base + SLOT_OFF_CLIENT_ID)
                             .map_err(|e| IpcError::IntegrityFailure(e.to_string()))?
                             .store(client_id, Ordering::Release);
+                        self.arena
+                            .atomic_u64(req_base + SLOT_OFF_CANCEL_EPOCH)
+                            .map_err(|e| IpcError::IntegrityFailure(e.to_string()))?
+                            .store(0, Ordering::Release);
                         break 'claim_loop (idx, next_ep);
                     }
                 }
@@ -1468,9 +1699,43 @@ impl SharedIpcRing {
             .map_err(|e| IpcError::IntegrityFailure(e.to_string()))?;
         let mut cur_ep = epoch;
 
+        struct StreamCancelOnDrop<'a> {
+            ring: &'a SharedIpcRing,
+            slot_idx: usize,
+            req_epoch: u64,
+            armed: bool,
+        }
+        impl Drop for StreamCancelOnDrop<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = self
+                        .ring
+                        .write_slot_cancel_epoch(self.slot_idx, self.req_epoch);
+                }
+            }
+        }
+        let mut cancel_guard = StreamCancelOnDrop {
+            ring: self,
+            slot_idx,
+            req_epoch: epoch,
+            armed: true,
+        };
+
         loop {
             let target_resp_word = pack_state_epoch(cur_ep, SlotState::Completed, 0);
             loop {
+                if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                    let _ = self.write_slot_cancel_epoch(slot_idx, epoch);
+                    let next_ep = next_u48_epoch(cur_ep);
+                    let _ = resp_state_atom.compare_exchange(
+                        target_resp_word,
+                        pack_state_epoch(next_ep, SlotState::Free, 1),
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                    cancel_guard.armed = false;
+                    return Ok(());
+                }
                 let cur = resp_state_atom.load(Ordering::Acquire);
                 if cur == target_resp_word {
                     break;
@@ -1506,31 +1771,42 @@ impl SharedIpcRing {
             let actual_crc = crc32c(&resp_buf);
             let next_ep = next_u48_epoch(cur_ep);
             if actual_crc != expected_crc {
+                let _ = self.write_slot_cancel_epoch(slot_idx, epoch);
                 let _ = resp_state_atom.compare_exchange(
                     target_resp_word,
                     pack_state_epoch(next_ep, SlotState::Free, 1),
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 );
+                cancel_guard.armed = false;
                 return Err(IpcError::IntegrityFailure(format!(
                     "shared IPC stream chunk CRC32C mismatch (expected 0x{expected_crc:08x}, actual 0x{actual_crc:08x})"
                 )));
             }
 
             let step_res = on_packet(&resp_buf);
-            let cancel_flag = match &step_res {
-                Ok(StreamClientAction::Cancel) | Err(_) => 1u8,
-                Ok(StreamClientAction::Continue) | Ok(StreamClientAction::Done) => 0u8,
-            };
+            let is_cancel = matches!(&step_res, Ok(StreamClientAction::Cancel) | Err(_))
+                || cancel_flag.is_some_and(|f| f.load(Ordering::Acquire));
+            if is_cancel {
+                let _ = self.write_slot_cancel_epoch(slot_idx, epoch);
+            }
+            let cancel_bit = u8::from(is_cancel);
             let _ = resp_state_atom.compare_exchange(
                 target_resp_word,
-                pack_state_epoch(next_ep, SlotState::Free, cancel_flag),
+                pack_state_epoch(next_ep, SlotState::Free, cancel_bit),
                 Ordering::AcqRel,
                 Ordering::Acquire,
             );
             cur_ep = next_ep;
-            let step = step_res?;
-            if !matches!(step, StreamClientAction::Continue) {
+            let step = match step_res {
+                Ok(s) => s,
+                Err(e) => {
+                    cancel_guard.armed = false;
+                    return Err(e);
+                }
+            };
+            if is_cancel || !matches!(step, StreamClientAction::Continue) {
+                cancel_guard.armed = false;
                 return Ok(());
             }
         }
@@ -1600,6 +1876,40 @@ impl SharedIpcRing {
                     self.quarantine_shared_slot(idx);
                     rep.newly_quarantined += 1;
                 }
+            } else if matches!(state, Some(SlotState::Processing | SlotState::Submitted)) {
+                let cpid = self
+                    .arena
+                    .atomic_u32(req_base + SLOT_OFF_CLIENT_PID)
+                    .map(|a| a.load(Ordering::Acquire))
+                    .unwrap_or(0);
+                let cticks = self
+                    .arena
+                    .atomic_u64(req_base + SLOT_OFF_PID_TICKS)
+                    .map(|a| a.load(Ordering::Acquire))
+                    .unwrap_or(0);
+                let cancel_ep = self
+                    .arena
+                    .atomic_u64(req_base + SLOT_OFF_CANCEL_EPOCH)
+                    .map(|a| a.load(Ordering::Acquire))
+                    .unwrap_or(0);
+                let client_dead = cpid != 0 && !is_ipc_client_pid_alive(cpid, cticks);
+                let cancelled = cancel_ep != 0 && cancel_ep == ep;
+                if client_dead || (state == Some(SlotState::Processing) && cancelled) {
+                    self.quarantine_shared_slot(idx);
+                    rep.newly_quarantined += 1;
+                } else if state == Some(SlotState::Processing) {
+                    if !self.leases[idx].active || self.leases[idx].epoch != ep {
+                        self.leases[idx].active = true;
+                        self.leases[idx].epoch = ep;
+                        self.leases[idx].submit_deadline_mono_ns =
+                            now_mono_ns.saturating_add(RESPONSE_TTL_NS);
+                    } else if now_mono_ns > self.leases[idx].submit_deadline_mono_ns {
+                        self.quarantine_shared_slot(idx);
+                        rep.newly_quarantined += 1;
+                    }
+                }
+            } else {
+                self.leases[idx].active = false;
             }
         }
         rep
@@ -1607,6 +1917,9 @@ impl SharedIpcRing {
 
     fn quarantine_shared_slot(&mut self, slot_idx: usize) {
         let req_base = Self::req_slot_offset(slot_idx);
+        if let Ok(ca) = self.arena.atomic_u64(req_base + SLOT_OFF_CANCEL_EPOCH) {
+            ca.store(0, Ordering::Release);
+        }
         if let Ok(atom) = self.arena.atomic_u64(req_base + SLOT_OFF_STATE_EPOCH) {
             let (ep, _, _) = unpack_state_epoch(atom.load(Ordering::Acquire));
             let q_ep = next_u48_epoch(ep);
