@@ -90,6 +90,7 @@ extern "C" {
         offset: i64,
         len: i64,
     ) -> core::ffi::c_int;
+    fn gettid() -> core::ffi::c_int;
     fn mmap(
         addr: *mut core::ffi::c_void,
         length: usize,
@@ -116,6 +117,7 @@ extern "C" {
         cpusetsize: usize,
         mask: *const u8,
     ) -> core::ffi::c_int;
+    fn getpriority(which: core::ffi::c_int, who: core::ffi::c_uint) -> core::ffi::c_int;
     fn setpriority(
         which: core::ffi::c_int,
         who: core::ffi::c_uint,
@@ -2808,6 +2810,226 @@ impl fmt::Debug for ReadOnlyFileMmap {
     }
 }
 
+/// Parse a Linux `sysfs` CPU range list (e.g. `"0-15"`, `"8,10,0-6"`) into sorted unique logical CPU IDs.
+#[must_use]
+pub fn parse_linux_cpu_list(raw: &str) -> Vec<usize> {
+    let mut cpus = Vec::new();
+    for part in raw.trim().split(',') {
+        let tok = part.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        if let Some((a_str, b_str)) = tok.split_once('-') {
+            if let (Ok(start), Ok(end)) = (
+                a_str.trim().parse::<usize>(),
+                b_str.trim().parse::<usize>(),
+            ) {
+                if start <= end && end < 1024 {
+                    for c in start..=end {
+                        cpus.push(c);
+                    }
+                }
+            }
+        } else if let Ok(single) = tok.parse::<usize>() {
+            if single < 1024 {
+                cpus.push(single);
+            }
+        }
+    }
+    cpus.sort_unstable();
+    cpus.dedup();
+    cpus
+}
+
+/// Pure Intel Hybrid / SMT topology ranker: selects physical P-core primary logical CPU IDs
+/// (excluding Atom E-cores and deduplicating SMT siblings) ordered strictly by `cpuinfo_max_freq`
+/// descending then CPU ID ascending (e.g. `[8, 10, 0, 2, 4, 6, 12, 14]` on `i7-13700K`).
+#[must_use]
+pub fn rank_physical_p_cores_from_sysfs_inputs(
+    p_core_cpus: Option<&str>,
+    online_cpus: Option<&str>,
+    atom_cpus: Option<&str>,
+    thread_siblings: &[(usize, &str)],
+    max_freqs_khz: &[(usize, u64)],
+) -> Vec<usize> {
+    let p_candidates = p_core_cpus
+        .map(parse_linux_cpu_list)
+        .filter(|v| !v.is_empty());
+
+    let candidates = if let Some(p_list) = p_candidates {
+        p_list
+    } else {
+        let mut online = online_cpus.map(parse_linux_cpu_list).unwrap_or_default();
+        if let Some(atom_raw) = atom_cpus {
+            let atoms = parse_linux_cpu_list(atom_raw);
+            if !atoms.is_empty() && atoms.len() < online.len() {
+                online.retain(|c| !atoms.contains(c));
+            }
+        }
+        online
+    };
+
+    let mut primaries: Vec<usize> = Vec::with_capacity(candidates.len());
+    for &cpu in &candidates {
+        let primary = thread_siblings
+            .iter()
+            .find(|&&(id, _)| id == cpu)
+            .map(|&(_, s)| parse_linux_cpu_list(s))
+            .and_then(|sibs| {
+                sibs.iter()
+                    .copied()
+                    .filter(|s| candidates.contains(s))
+                    .min()
+                    .or_else(|| sibs.first().copied())
+            })
+            .unwrap_or(cpu);
+        if !primaries.contains(&primary) {
+            primaries.push(primary);
+        }
+    }
+
+    let mut scored: Vec<(usize, u64)> = primaries
+        .into_iter()
+        .map(|cpu| {
+            let freq = max_freqs_khz
+                .iter()
+                .find(|&&(id, _)| id == cpu)
+                .map_or(0, |&(_, f)| f);
+            (cpu, freq)
+        })
+        .collect();
+
+    scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    scored.into_iter().map(|(cpu, _)| cpu).collect()
+}
+
+#[cfg(target_os = "linux")]
+fn probe_linux_physical_p_cores_uncached() -> Vec<usize> {
+    let p_core_raw = std::fs::read_to_string("/sys/devices/cpu_core/cpus").ok();
+    let online_raw = std::fs::read_to_string("/sys/devices/system/cpu/online").ok();
+    let atom_raw = std::fs::read_to_string("/sys/devices/cpu_atom/cpus").ok();
+
+    let fallback_online: Option<String> = if p_core_raw.is_none() && online_raw.is_none() {
+        let n = std::thread::available_parallelism()
+            .map(|p| p.get().min(1024))
+            .unwrap_or(1);
+        Some(if n <= 1 {
+            "0".to_owned()
+        } else {
+            format!("0-{}", n - 1)
+        })
+    } else {
+        None
+    };
+
+    let candidate_ids = p_core_raw
+        .as_deref()
+        .map(parse_linux_cpu_list)
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            online_raw
+                .as_deref()
+                .or(fallback_online.as_deref())
+                .map(parse_linux_cpu_list)
+                .unwrap_or_default()
+        });
+
+    let sib_owned: Vec<(usize, String)> = candidate_ids
+        .iter()
+        .filter_map(|&cpu| {
+            let path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
+            std::fs::read_to_string(&path).ok().map(|s| (cpu, s))
+        })
+        .collect();
+    let sib_refs: Vec<(usize, &str)> = sib_owned.iter().map(|(c, s)| (*c, s.as_str())).collect();
+
+    let freqs: Vec<(usize, u64)> = candidate_ids
+        .iter()
+        .map(|&cpu| {
+            let max_freq_path = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq");
+            let scaling_max_path =
+                format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_max_freq");
+            let freq = std::fs::read_to_string(&max_freq_path)
+                .or_else(|_| std::fs::read_to_string(&scaling_max_path))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            (cpu, freq)
+        })
+        .collect();
+
+    rank_physical_p_cores_from_sysfs_inputs(
+        p_core_raw.as_deref(),
+        online_raw.as_deref().or(fallback_online.as_deref()),
+        atom_raw.as_deref(),
+        &sib_refs,
+        &freqs,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn cached_linux_physical_p_cores() -> &'static [usize] {
+    static P_CORES: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+    P_CORES
+        .get_or_init(probe_linux_physical_p_cores_uncached)
+        .as_slice()
+}
+
+/// Discover distinct physical P-core primary logical CPU IDs on Linux (`1` thread per physical
+/// P-core, excluding SMT siblings and Atom E-cores), ordered by `cpuinfo_max_freq` descending
+/// then CPU ID ascending (e.g. `[8, 10, 0, 2, 4, 6, 12, 14]` on `i7-13700K`).
+///
+/// Falls back cleanly to non-hybrid physical cores via `topology/thread_siblings_list` on AMD/Xeon
+/// or `available_parallelism()` when `sysfs` is unavailable; returns an empty `Vec` on non-Linux.
+#[must_use]
+pub fn discover_linux_physical_p_cores() -> Vec<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        cached_linux_physical_p_cores().to_vec()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Compute the default physical P-core worker count intersected with the calling process's
+/// `sched_getaffinity` mask and clamped to `1..=max_cap.max(1)`.
+#[must_use]
+pub fn default_physical_p_core_worker_count(max_cap: usize) -> usize {
+    let cap = max_cap.max(1);
+    #[cfg(target_os = "linux")]
+    {
+        const CPUSET_BYTES: usize = 128;
+        let p_cores = discover_linux_physical_p_cores();
+        let mut allowed_mask = [0u8; CPUSET_BYTES];
+        // SAFETY: `allowed_mask` is a valid stack buffer of `CPUSET_BYTES` bytes.
+        if unsafe { sched_getaffinity(0, CPUSET_BYTES, allowed_mask.as_mut_ptr()) } == 0 {
+            let allowed_p = p_cores
+                .iter()
+                .filter(|&&cpu| {
+                    cpu / 8 < CPUSET_BYTES && (allowed_mask[cpu / 8] & (1u8 << (cpu % 8))) != 0
+                })
+                .count();
+            if allowed_p > 0 {
+                return allowed_p.clamp(1, cap);
+            }
+            let allowed_any: usize = allowed_mask.iter().map(|b| b.count_ones() as usize).sum();
+            if allowed_any > 0 {
+                return allowed_any.clamp(1, cap);
+            }
+        }
+        if !p_cores.is_empty() {
+            return p_cores.len().clamp(1, cap);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = discover_linux_physical_p_cores();
+    std::thread::available_parallelism()
+        .map(|n| (n.get() / 2).clamp(1, cap))
+        .unwrap_or(1)
+}
+
 /// Best-effort result of [`apply_worker_thread_affinity_and_nice`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkerThreadControlReport {
@@ -2815,9 +3037,10 @@ pub struct WorkerThreadControlReport {
     pub nice_applied: bool,
 }
 
-/// Pin cold-pool worker `worker_idx` (`0..total_workers`) deterministically onto an allowed
-/// logical CPU from `sched_getaffinity(0, ...)` and apply unprivileged positive nice (`+5`) via
-/// `setpriority` on Linux (`0 B` heap allocation). Safe no-op on non-Linux.
+/// Pin cold-pool worker `worker_idx` (`0..total_workers`) deterministically 1:1 onto an allowed
+/// physical P-core primary thread (preferring highest-boost P-cores first and leaving SMT siblings
+/// & E-cores untouched) while preserving `nice <= 0` (`nice 0` default, zero `+5` demotion) on
+/// Linux (`0 B` steady-state heap allocation). Safe no-op on non-Linux.
 pub fn apply_worker_thread_affinity_and_nice(
     worker_idx: usize,
     total_workers: usize,
@@ -2825,38 +3048,64 @@ pub fn apply_worker_thread_affinity_and_nice(
     #[cfg(target_os = "linux")]
     {
         const CPUSET_BYTES: usize = 128; // covers 1024 logical CPUs on stack (0 B heap alloc)
+        let p_cores = cached_linux_physical_p_cores();
         let mut allowed_mask = [0u8; CPUSET_BYTES];
         let mut pinned_cpu = None;
 
         // SAFETY: `allowed_mask` is a valid stack buffer of `CPUSET_BYTES` bytes.
         if unsafe { sched_getaffinity(0, CPUSET_BYTES, allowed_mask.as_mut_ptr()) } == 0 {
-            let mut allowed_count = 0usize;
-            for &byte in &allowed_mask {
-                allowed_count += byte.count_ones() as usize;
+            let mut allowed_p_buf = [0usize; 256];
+            let mut allowed_p_len = 0usize;
+            for &cpu in p_cores {
+                if cpu / 8 < CPUSET_BYTES
+                    && (allowed_mask[cpu / 8] & (1u8 << (cpu % 8))) != 0
+                    && allowed_p_len < allowed_p_buf.len()
+                {
+                    allowed_p_buf[allowed_p_len] = cpu;
+                    allowed_p_len += 1;
+                }
             }
-            if allowed_count > 0 {
-                let target_ord = if total_workers > 0 && allowed_count > total_workers {
-                    (worker_idx.saturating_add(1)) % allowed_count
+
+            let chosen_cpu = if allowed_p_len > 0 {
+                let target_ord = if total_workers > 0 && allowed_p_len > total_workers {
+                    (worker_idx.saturating_add(1)) % allowed_p_len
                 } else {
-                    worker_idx % allowed_count
+                    worker_idx % allowed_p_len
                 };
-                let mut seen = 0usize;
-                let mut chosen_cpu = None;
-                'outer: for (byte_idx, &byte) in allowed_mask.iter().enumerate() {
-                    if byte == 0 {
-                        continue;
-                    }
-                    for bit in 0..8usize {
-                        if (byte & (1u8 << bit)) != 0 {
-                            if seen == target_ord {
-                                chosen_cpu = Some(byte_idx * 8 + bit);
-                                break 'outer;
+                Some(allowed_p_buf[target_ord])
+            } else {
+                let allowed_count: usize =
+                    allowed_mask.iter().map(|b| b.count_ones() as usize).sum();
+                if allowed_count > 0 {
+                    let target_ord = if total_workers > 0 && allowed_count > total_workers {
+                        (worker_idx.saturating_add(1)) % allowed_count
+                    } else {
+                        worker_idx % allowed_count
+                    };
+                    let mut seen = 0usize;
+                    let mut found = None;
+                    'outer: for (byte_idx, &byte) in allowed_mask.iter().enumerate() {
+                        if byte == 0 {
+                            continue;
+                        }
+                        for bit in 0..8usize {
+                            if (byte & (1u8 << bit)) != 0 {
+                                if seen == target_ord {
+                                    found = Some(byte_idx * 8 + bit);
+                                    break 'outer;
+                                }
+                                seen += 1;
                             }
-                            seen += 1;
                         }
                     }
+                    found
+                } else {
+                    None
                 }
-                if let Some(cpu) = chosen_cpu {
+            };
+
+            if let Some(cpu) = chosen_cpu {
+                if cpu / 8 < CPUSET_BYTES {
                     let mut pin_mask = [0u8; CPUSET_BYTES];
                     pin_mask[cpu / 8] = 1u8 << (cpu % 8);
                     // SAFETY: `pin_mask` is a valid stack buffer of `CPUSET_BYTES` bytes.
@@ -2867,9 +3116,20 @@ pub fn apply_worker_thread_affinity_and_nice(
             }
         }
 
-        // SAFETY: `setpriority(PRIO_PROCESS, 0, +5)` applies unprivileged positive niceness to
-        // the calling Linux thread (`0` root required, non-fatal if restricted).
-        let nice_applied = unsafe { setpriority(LINUX_PRIO_PROCESS, 0, 5) } == 0;
+        // Preserve privileged negative nice (`< 0`) if already active; otherwise keep `nice 0`.
+        let nice_applied = unsafe {
+            let err_ptr = __errno_location();
+            if !err_ptr.is_null() {
+                *err_ptr = 0;
+            }
+            let cur_nice = getpriority(LINUX_PRIO_PROCESS, 0);
+            let get_ok = !err_ptr.is_null() && *err_ptr == 0;
+            if get_ok && cur_nice < 0 {
+                true
+            } else {
+                setpriority(LINUX_PRIO_PROCESS, 0, 0) == 0
+            }
+        };
         WorkerThreadControlReport {
             pinned_cpu,
             nice_applied,
@@ -2881,6 +3141,129 @@ pub fn apply_worker_thread_affinity_and_nice(
         WorkerThreadControlReport {
             pinned_cpu: None,
             nice_applied: false,
+        }
+    }
+}
+
+/// Zero-allocation RAII guard pinning the calling inference thread onto the highest-boost physical
+/// P-core (`allowed_p[0]`) for the duration of an active turn and restoring its original
+/// `sched_getaffinity` mask on [`Drop`].
+#[must_use = "dropping CallerThreadAffinityGuard immediately restores the caller's previous CPU mask"]
+pub struct CallerThreadAffinityGuard {
+    #[cfg(target_os = "linux")]
+    owner_tid: core::ffi::c_int,
+    #[cfg(target_os = "linux")]
+    saved_mask: [u8; 128],
+    pinned_cpu: Option<usize>,
+    restorable: bool,
+}
+
+impl CallerThreadAffinityGuard {
+    #[inline]
+    #[must_use]
+    pub const fn pinned_cpu(&self) -> Option<usize> {
+        self.pinned_cpu
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn will_restore_on_drop(&self) -> bool {
+        self.restorable
+    }
+}
+
+impl fmt::Debug for CallerThreadAffinityGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CallerThreadAffinityGuard")
+            .field("pinned_cpu", &self.pinned_cpu)
+            .field("restorable", &self.restorable)
+            .finish()
+    }
+}
+
+impl Drop for CallerThreadAffinityGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if self.restorable && self.owner_tid > 0 {
+            // SAFETY: `self.saved_mask` was captured via `sched_getaffinity` on `self.owner_tid`.
+            unsafe {
+                let _ = sched_setaffinity(
+                    self.owner_tid,
+                    self.saved_mask.len(),
+                    self.saved_mask.as_ptr(),
+                );
+            }
+        }
+    }
+}
+
+/// Save the calling thread's current `sched_getaffinity` mask (`0 B` heap allocation) and pin it
+/// onto `allowed_p[0]` (highest-boost physical P-core), keeping `nice <= 0`.
+pub fn pin_caller_thread_to_primary_p_core() -> CallerThreadAffinityGuard {
+    #[cfg(target_os = "linux")]
+    {
+        const CPUSET_BYTES: usize = 128;
+        let p_cores = cached_linux_physical_p_cores();
+        // SAFETY: `gettid()` takes no arguments and returns the calling kernel thread ID.
+        let owner_tid = unsafe { gettid() };
+        let mut saved_mask = [0u8; CPUSET_BYTES];
+
+        // SAFETY: `saved_mask` is a valid stack buffer of `CPUSET_BYTES` bytes.
+        if owner_tid > 0
+            && unsafe { sched_getaffinity(owner_tid, CPUSET_BYTES, saved_mask.as_mut_ptr()) } == 0
+        {
+            let chosen_cpu = p_cores
+                .iter()
+                .copied()
+                .find(|&cpu| {
+                    cpu / 8 < CPUSET_BYTES && (saved_mask[cpu / 8] & (1u8 << (cpu % 8))) != 0
+                })
+                .or_else(|| {
+                    for (byte_idx, &byte) in saved_mask.iter().enumerate() {
+                        if byte != 0 {
+                            return Some(byte_idx * 8 + (byte.trailing_zeros() as usize));
+                        }
+                    }
+                    None
+                });
+
+            if let Some(cpu) = chosen_cpu {
+                if cpu / 8 < CPUSET_BYTES {
+                    let mut pin_mask = [0u8; CPUSET_BYTES];
+                    pin_mask[cpu / 8] = 1u8 << (cpu % 8);
+                    if saved_mask == pin_mask {
+                        return CallerThreadAffinityGuard {
+                            owner_tid,
+                            saved_mask,
+                            pinned_cpu: Some(cpu),
+                            restorable: false,
+                        };
+                    }
+                    // SAFETY: `pin_mask` is a valid stack buffer of `CPUSET_BYTES` bytes.
+                    if unsafe { sched_setaffinity(owner_tid, CPUSET_BYTES, pin_mask.as_ptr()) } == 0
+                    {
+                        return CallerThreadAffinityGuard {
+                            owner_tid,
+                            saved_mask,
+                            pinned_cpu: Some(cpu),
+                            restorable: true,
+                        };
+                    }
+                }
+            }
+        }
+        CallerThreadAffinityGuard {
+            owner_tid: 0,
+            saved_mask,
+            pinned_cpu: None,
+            restorable: false,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        CallerThreadAffinityGuard {
+            pinned_cpu: None,
+            restorable: false,
         }
     }
 }

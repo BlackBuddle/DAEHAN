@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use daehan_contract::crc32c;
 use daehan_core::{
     decode_trit_code, encode_trit, ternary_dot_packed_i32, vq165_dot_packed_scalar_i32,
-    vq165_gemv_scalar_f32, VQ165_BLOCK_BYTES, VQ165_BLOCK_WEIGHTS,
+    vq165_gemv_scalar_f32, vq165_packed_row_bytes, VQ165_BLOCK_BYTES, VQ165_BLOCK_WEIGHTS,
 };
 
 use crate::simd_avx512::{host_supports_avx512_vbmi_vnni, AVX512_SLICE_ALIGN_BYTES};
@@ -21,6 +21,77 @@ use crate::simd_avx512::{vq165_dot_packed_avx512, vq165_gemv_avx512};
 
 /// Required SIMD alignment (bytes) enforced by the checked AVX2 fast path.
 pub const AVX2_SLICE_ALIGN_BYTES: usize = 32;
+
+/// Runtime CPUID check verifying `AVX2` support (`x86` / `x86_64`).
+#[must_use]
+pub fn host_supports_avx2() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        std::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
+/// Runtime CPUID check verifying `AVX2 + AVX-VNNI` (`{vex} vpdpbusd`, `_mm256_dpbusd_avx_epi32`)
+/// on `x86_64` (e.g. Intel 12th/13th/14th-Gen hybrid P-cores).
+#[must_use]
+pub fn host_supports_avx2_vnni() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("avxvnni")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Horizontal signed `i8 -> i32` vector sum using `AVX-VNNI` `{vex} vpdpbusd(1u8, x_i8)`.
+///
+/// # Safety
+/// Caller MUST confirm [`host_supports_avx2_vnni`] returned `true`.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2,avxvnni")]
+pub(crate) unsafe fn sum_i8_slice_avx2_vnni(xs: &[i8]) -> i32 {
+    use core::arch::x86_64::*;
+
+    let ones_u8 = _mm256_set1_epi8(1);
+    let mut acc = _mm256_setzero_si256();
+    let mut off = 0usize;
+    let ptr = xs.as_ptr();
+    while off + 32 <= xs.len() {
+        let vx = _mm256_loadu_si256(ptr.add(off).cast::<__m256i>());
+        acc = _mm256_dpbusd_avx_epi32(acc, ones_u8, vx);
+        off += 32;
+    }
+    let mut total = hsum_epi32_avx2(acc);
+    while off < xs.len() {
+        total = total.wrapping_add(i32::from(*ptr.add(off)));
+        off += 1;
+    }
+    total
+}
+
+/// Compute `128 * sum(activations_i8)` using `AVX-VNNI` `{vex} vpdpbusd` when available, falling
+/// back to wrapping scalar `i32` accumulation (`0`-LSB exact).
+#[inline]
+#[must_use]
+pub fn sum_i8_x128_fast(activations_i8: &[i8]) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    if host_supports_avx2_vnni() {
+        // SAFETY: CPUID verified `avx2` + `avxvnni`.
+        return unsafe { sum_i8_slice_avx2_vnni(activations_i8).wrapping_mul(128) };
+    }
+    let mut s = 0i32;
+    for &x in activations_i8 {
+        s = s.wrapping_add(i32::from(x));
+    }
+    s.wrapping_mul(128)
+}
 
 /// Safely prefetch `bytes` into CPU L3 cache (`_MM_HINT_T2`) at 64-byte cacheline stride.
 ///
@@ -418,6 +489,98 @@ pub unsafe fn ternary_dot_packed_avx2(packed_weights: &[u8], activations_i8: &[i
     total
 }
 
+/// Real `x86_64` `AVX-VNNI` (`{vex} vpdpbusd`) overflow-safe 1.58-bit ternary dot product
+/// (`0`-LSB exact vs [`ternary_dot_packed_avx2`] and scalar `ternary_dot_packed_i32`).
+///
+/// # Safety
+/// Caller MUST confirm [`host_supports_avx2_vnni`] returned `true`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avxvnni")]
+pub unsafe fn ternary_dot_packed_avx2_vnni(packed_weights: &[u8], activations_i8: &[i8]) -> i32 {
+    use core::arch::x86_64::*;
+
+    let max_elems = packed_weights.len().saturating_mul(4);
+    let len = activations_i8.len().min(max_elems);
+    if len == 0 {
+        return 0;
+    }
+
+    let simd_len = len & !127;
+    let mut total = 0i32;
+    if simd_len > 0 {
+        let w_base = packed_weights.as_ptr();
+        let x_base = activations_i8.as_ptr();
+        let mask_03 = _mm256_set1_epi8(0x03);
+        // +1-biased unsigned trit decode LUT: 0b00->1, 0b01->2, 0b10->0, 0b11->1.
+        let trit_lut_u8 = _mm256_setr_epi8(
+            1, 2, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+            1, 2, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        );
+        let mut acc0 = _mm256_setzero_si256();
+        let mut acc1 = _mm256_setzero_si256();
+        let mut idx = 0usize;
+
+        while idx + 128 <= simd_len {
+            let p = _mm256_loadu_si256(w_base.add(idx >> 2).cast::<__m256i>());
+            let t0 = _mm256_and_si256(p, mask_03);
+            let t1 = _mm256_and_si256(_mm256_srli_epi16::<2>(p), mask_03);
+            let t2 = _mm256_and_si256(_mm256_srli_epi16::<4>(p), mask_03);
+            let t3 = _mm256_and_si256(_mm256_srli_epi16::<6>(p), mask_03);
+
+            let w0 = _mm256_shuffle_epi8(trit_lut_u8, t0);
+            let w1 = _mm256_shuffle_epi8(trit_lut_u8, t1);
+            let w2 = _mm256_shuffle_epi8(trit_lut_u8, t2);
+            let w3 = _mm256_shuffle_epi8(trit_lut_u8, t3);
+
+            let lo01 = _mm256_unpacklo_epi8(w0, w1);
+            let hi01 = _mm256_unpackhi_epi8(w0, w1);
+            let lo23 = _mm256_unpacklo_epi8(w2, w3);
+            let hi23 = _mm256_unpackhi_epi8(w2, w3);
+
+            let q0 = _mm256_unpacklo_epi16(lo01, lo23);
+            let q1 = _mm256_unpackhi_epi16(lo01, lo23);
+            let q2 = _mm256_unpacklo_epi16(hi01, hi23);
+            let q3 = _mm256_unpackhi_epi16(hi01, hi23);
+
+            let u0 = _mm256_permute2x128_si256::<0x20>(q0, q1);
+            let u1 = _mm256_permute2x128_si256::<0x20>(q2, q3);
+            let u2 = _mm256_permute2x128_si256::<0x31>(q0, q1);
+            let u3 = _mm256_permute2x128_si256::<0x31>(q2, q3);
+
+            let xp = x_base.add(idx);
+            acc0 = _mm256_dpbusd_avx_epi32(acc0, u0, _mm256_loadu_si256(xp.cast::<__m256i>()));
+            acc1 = _mm256_dpbusd_avx_epi32(
+                acc1,
+                u1,
+                _mm256_loadu_si256(xp.add(32).cast::<__m256i>()),
+            );
+            acc0 = _mm256_dpbusd_avx_epi32(
+                acc0,
+                u2,
+                _mm256_loadu_si256(xp.add(64).cast::<__m256i>()),
+            );
+            acc1 = _mm256_dpbusd_avx_epi32(
+                acc1,
+                u3,
+                _mm256_loadu_si256(xp.add(96).cast::<__m256i>()),
+            );
+
+            idx += 128;
+        }
+        let biased = hsum_epi32_avx2(_mm256_add_epi32(acc0, acc1));
+        let sum_x = sum_i8_slice_avx2_vnni(&activations_i8[..simd_len]);
+        total = biased.wrapping_sub(sum_x);
+    }
+
+    if simd_len < len {
+        total = total.wrapping_add(ternary_dot_packed_avx2(
+            &packed_weights[simd_len >> 2..],
+            &activations_i8[simd_len..len],
+        ));
+    }
+    total
+}
+
 /// Real `x86_64` `AVX2` overflow-safe `i16`-split `vpshufb` 1.58-bit ternary LUT GEMV.
 ///
 /// Splits each 4-weight byte into two 2-weight nibbles; each nibble indexes split `lut_lo`/`lut_hi`
@@ -550,8 +713,11 @@ pub unsafe fn ternary_gemv_lut_avx2(
 /// increments `fallback_count`.
 #[derive(Debug)]
 pub struct TernaryLutDispatcher {
+    avx2_vnni_available: bool,
     avx2_available: bool,
     force_scalar: AtomicBool,
+    force_pure_avx2: AtomicBool,
+    avx2_vnni_calls: AtomicU64,
     avx2_calls: AtomicU64,
     fallback_count: AtomicU64,
 }
@@ -565,17 +731,20 @@ impl Default for TernaryLutDispatcher {
 impl TernaryLutDispatcher {
     #[must_use]
     pub fn new() -> Self {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        let avx2_available = std::is_x86_feature_detected!("avx2");
-        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-        let avx2_available = false;
-
         Self {
-            avx2_available,
+            avx2_vnni_available: host_supports_avx2_vnni(),
+            avx2_available: host_supports_avx2(),
             force_scalar: AtomicBool::new(false),
+            force_pure_avx2: AtomicBool::new(false),
+            avx2_vnni_calls: AtomicU64::new(0),
             avx2_calls: AtomicU64::new(0),
             fallback_count: AtomicU64::new(0),
         }
+    }
+
+    #[must_use]
+    pub const fn avx2_vnni_available(&self) -> bool {
+        self.avx2_vnni_available
     }
 
     #[must_use]
@@ -585,6 +754,15 @@ impl TernaryLutDispatcher {
 
     pub fn set_force_scalar(&self, force: bool) {
         self.force_scalar.store(force, Ordering::Release);
+    }
+
+    pub fn set_force_pure_avx2(&self, force: bool) {
+        self.force_pure_avx2.store(force, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn avx2_vnni_calls(&self) -> u64 {
+        self.avx2_vnni_calls.load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -622,6 +800,15 @@ impl TernaryLutDispatcher {
         if !can_use_avx2 {
             self.fallback_count.fetch_add(1, Ordering::AcqRel);
             return (ternary_dot_packed_i32(packed_weights, activations_i8), false);
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        if self.avx2_vnni_available && !self.force_pure_avx2.load(Ordering::Acquire) {
+            self.avx2_vnni_calls.fetch_add(1, Ordering::AcqRel);
+            self.avx2_calls.fetch_add(1, Ordering::AcqRel);
+            // SAFETY: CPUID verified `avx2` + `avxvnni`.
+            let res = unsafe { ternary_dot_packed_avx2_vnni(packed_weights, activations_i8) };
+            return (res, true);
         }
 
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -1049,15 +1236,522 @@ pub unsafe fn vq165_gemv_avx2(
     }
 }
 
-/// Unified 3-Tier Runtime CPUID Dispatcher (`AVX-512 VBMI+VNNI` -> `AVX2` -> `Scalar`) for
+/// Shift-MSB `vpblendvb` 64-entry unsigned codebook lookup (`0` extra mask constants).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2,avxvnni")]
+unsafe fn lut64_u8_shift_blend_avx2(
+    ix: core::arch::x86_64::__m256i,
+    utbl0: core::arch::x86_64::__m256i,
+    utbl1: core::arch::x86_64::__m256i,
+    utbl2: core::arch::x86_64::__m256i,
+    utbl3: core::arch::x86_64::__m256i,
+    mask_0f: core::arch::x86_64::__m256i,
+) -> core::arch::x86_64::__m256i {
+    use core::arch::x86_64::*;
+
+    let lo = _mm256_and_si256(ix, mask_0f);
+    let r0 = _mm256_shuffle_epi8(utbl0, lo);
+    let r1 = _mm256_shuffle_epi8(utbl1, lo);
+    let m4 = _mm256_slli_epi16::<3>(ix);
+    let r01 = _mm256_blendv_epi8(r0, r1, m4);
+    let r2 = _mm256_shuffle_epi8(utbl2, lo);
+    let r3 = _mm256_shuffle_epi8(utbl3, lo);
+    let r23 = _mm256_blendv_epi8(r2, r3, m4);
+    let m5 = _mm256_slli_epi16::<2>(ix);
+    _mm256_blendv_epi8(r01, r23, m5)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2,avxvnni")]
+unsafe fn vq165_accum_one_block_1row_avx2_vnni(
+    wp: *const u8,
+    xp: *const i8,
+    utbl0: core::arch::x86_64::__m256i,
+    utbl1: core::arch::x86_64::__m256i,
+    utbl2: core::arch::x86_64::__m256i,
+    utbl3: core::arch::x86_64::__m256i,
+    mask_0f: core::arch::x86_64::__m256i,
+    mask_3f: core::arch::x86_64::__m256i,
+    acc0: &mut core::arch::x86_64::__m256i,
+    acc1: &mut core::arch::x86_64::__m256i,
+    acc2: &mut core::arch::x86_64::__m256i,
+    acc3: &mut core::arch::x86_64::__m256i,
+) {
+    use core::arch::x86_64::*;
+
+    for half in 0..2usize {
+        let h_off = half * 32;
+        let b0 = _mm256_loadu_si256(wp.add(h_off).cast::<__m256i>());
+        let b1 = _mm256_loadu_si256(wp.add(64 + h_off).cast::<__m256i>());
+        let b2 = _mm256_loadu_si256(wp.add(128 + h_off).cast::<__m256i>());
+
+        let i0 = _mm256_and_si256(b0, mask_3f);
+        let v0 = lut64_u8_shift_blend_avx2(i0, utbl0, utbl1, utbl2, utbl3, mask_0f);
+        *acc0 = _mm256_dpbusd_avx_epi32(
+            *acc0,
+            v0,
+            _mm256_loadu_si256(xp.add(h_off).cast::<__m256i>()),
+        );
+
+        let m03 = _mm256_and_si256(_mm256_srli_epi16::<4>(mask_3f), mask_0f);
+        let m3c = _mm256_andnot_si256(m03, mask_3f);
+        let i1 = _mm256_or_si256(
+            _mm256_and_si256(_mm256_srli_epi16::<6>(b0), m03),
+            _mm256_and_si256(_mm256_slli_epi16::<2>(b1), m3c),
+        );
+        let v1 = lut64_u8_shift_blend_avx2(i1, utbl0, utbl1, utbl2, utbl3, mask_0f);
+        *acc1 = _mm256_dpbusd_avx_epi32(
+            *acc1,
+            v1,
+            _mm256_loadu_si256(xp.add(64 + h_off).cast::<__m256i>()),
+        );
+
+        let m30 = _mm256_andnot_si256(mask_0f, mask_3f);
+        let i2 = _mm256_or_si256(
+            _mm256_and_si256(_mm256_srli_epi16::<4>(b1), mask_0f),
+            _mm256_and_si256(_mm256_slli_epi16::<4>(b2), m30),
+        );
+        let v2 = lut64_u8_shift_blend_avx2(i2, utbl0, utbl1, utbl2, utbl3, mask_0f);
+        *acc2 = _mm256_dpbusd_avx_epi32(
+            *acc2,
+            v2,
+            _mm256_loadu_si256(xp.add(128 + h_off).cast::<__m256i>()),
+        );
+
+        let i3 = _mm256_and_si256(_mm256_srli_epi16::<2>(b2), mask_3f);
+        let v3 = lut64_u8_shift_blend_avx2(i3, utbl0, utbl1, utbl2, utbl3, mask_0f);
+        *acc3 = _mm256_dpbusd_avx_epi32(
+            *acc3,
+            v3,
+            _mm256_loadu_si256(xp.add(192 + h_off).cast::<__m256i>()),
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2,avxvnni")]
+unsafe fn vq165_dot_prebiased_blocks_avx2_vnni(
+    w_base: *const u8,
+    full_blocks: usize,
+    tail_block_ptr: Option<*const i8>,
+    utbl0: core::arch::x86_64::__m256i,
+    utbl1: core::arch::x86_64::__m256i,
+    utbl2: core::arch::x86_64::__m256i,
+    utbl3: core::arch::x86_64::__m256i,
+    x_base: *const i8,
+    bias_128_sum_x: i32,
+) -> i32 {
+    use core::arch::x86_64::*;
+
+    let mask_0f = _mm256_set1_epi8(0x0F);
+    let mask_3f = _mm256_set1_epi8(0x3F);
+
+    let mut acc0 = _mm256_setzero_si256();
+    let mut acc1 = _mm256_setzero_si256();
+    let mut acc2 = _mm256_setzero_si256();
+    let mut acc3 = _mm256_setzero_si256();
+
+    for blk in 0..full_blocks {
+        vq165_accum_one_block_1row_avx2_vnni(
+            w_base.add(blk * VQ165_BLOCK_BYTES),
+            x_base.add(blk * VQ165_BLOCK_WEIGHTS),
+            utbl0,
+            utbl1,
+            utbl2,
+            utbl3,
+            mask_0f,
+            mask_3f,
+            &mut acc0,
+            &mut acc1,
+            &mut acc2,
+            &mut acc3,
+        );
+    }
+    if let Some(tp) = tail_block_ptr {
+        vq165_accum_one_block_1row_avx2_vnni(
+            w_base.add(full_blocks * VQ165_BLOCK_BYTES),
+            tp,
+            utbl0,
+            utbl1,
+            utbl2,
+            utbl3,
+            mask_0f,
+            mask_3f,
+            &mut acc0,
+            &mut acc1,
+            &mut acc2,
+            &mut acc3,
+        );
+    }
+
+    let sum01 = _mm256_add_epi32(acc0, acc1);
+    let sum23 = _mm256_add_epi32(acc2, acc3);
+    hsum_epi32_avx2(_mm256_add_epi32(sum01, sum23)).wrapping_sub(bias_128_sum_x)
+}
+
+/// Bit-exact `x86_64` `AVX-VNNI` (`{vex} vpdpbusd`) `1.65-bit` 64-entry VQ-LUT single-row dot product
+/// (`0`-LSB exact vs [`vq165_dot_packed_avx2`] and [`vq165_dot_packed_scalar_i32`]).
+///
+/// # Safety
+/// Caller MUST confirm [`host_supports_avx2_vnni`] returned `true`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avxvnni")]
+pub unsafe fn vq165_dot_packed_avx2_vnni(
+    packed_row: &[u8],
+    codebook_64: &[i8; 64],
+    activations_i8: &[i8],
+) -> i32 {
+    use core::arch::x86_64::*;
+
+    let cols = activations_i8.len();
+    if cols == 0 {
+        return 0;
+    }
+    let num_blocks = cols.div_ceil(VQ165_BLOCK_WEIGHTS);
+    let avail_blocks = packed_row.len() / VQ165_BLOCK_BYTES;
+    let blocks = num_blocks.min(avail_blocks);
+    if blocks == 0 {
+        return 0;
+    }
+
+    let mut lut_u8 = [0u8; 64];
+    for k in 0..64 {
+        lut_u8[k] = (codebook_64[k] as u8) ^ 0x80;
+    }
+    let lp = lut_u8.as_ptr();
+    let utbl0 = _mm256_broadcastsi128_si256(_mm_loadu_si128(lp.cast::<__m128i>()));
+    let utbl1 = _mm256_broadcastsi128_si256(_mm_loadu_si128(lp.add(16).cast::<__m128i>()));
+    let utbl2 = _mm256_broadcastsi128_si256(_mm_loadu_si128(lp.add(32).cast::<__m128i>()));
+    let utbl3 = _mm256_broadcastsi128_si256(_mm_loadu_si128(lp.add(48).cast::<__m128i>()));
+
+    let effective_cols = cols.min(blocks * VQ165_BLOCK_WEIGHTS);
+    let bias_128_sum_x = sum_i8_x128_fast(&activations_i8[..effective_cols]);
+    let full_blocks = effective_cols / VQ165_BLOCK_WEIGHTS;
+    let rem = effective_cols % VQ165_BLOCK_WEIGHTS;
+    let mut tail_i8 = [0i8; VQ165_BLOCK_WEIGHTS];
+    let tail_ptr = if rem > 0 && full_blocks < blocks {
+        let base = full_blocks * VQ165_BLOCK_WEIGHTS;
+        tail_i8[..rem].copy_from_slice(&activations_i8[base..base + rem]);
+        Some(tail_i8.as_ptr())
+    } else {
+        None
+    };
+
+    vq165_dot_prebiased_blocks_avx2_vnni(
+        packed_row.as_ptr(),
+        full_blocks,
+        tail_ptr,
+        utbl0,
+        utbl1,
+        utbl2,
+        utbl3,
+        activations_i8.as_ptr(),
+        bias_128_sum_x,
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2,avxvnni")]
+unsafe fn vq165_accum_one_block_2row_avx2_vnni(
+    w0_blk: *const u8,
+    w1_blk: *const u8,
+    xp: *const i8,
+    utbl0: core::arch::x86_64::__m256i,
+    utbl1: core::arch::x86_64::__m256i,
+    utbl2: core::arch::x86_64::__m256i,
+    utbl3: core::arch::x86_64::__m256i,
+    mask_0f: core::arch::x86_64::__m256i,
+    mask_3f: core::arch::x86_64::__m256i,
+    acc0_a: &mut core::arch::x86_64::__m256i,
+    acc0_b: &mut core::arch::x86_64::__m256i,
+    acc1_a: &mut core::arch::x86_64::__m256i,
+    acc1_b: &mut core::arch::x86_64::__m256i,
+) {
+    use core::arch::x86_64::*;
+
+    for half in 0..2usize {
+        let h_off = half * 32;
+        let wp0 = w0_blk.add(h_off);
+        let wp1 = w1_blk.add(h_off);
+
+        let x0 = _mm256_loadu_si256(xp.add(h_off).cast::<__m256i>());
+        let b0_0 = _mm256_loadu_si256(wp0.cast::<__m256i>());
+        let b1_0 = _mm256_loadu_si256(wp1.cast::<__m256i>());
+        *acc0_a = _mm256_dpbusd_avx_epi32(
+            *acc0_a,
+            lut64_u8_shift_blend_avx2(
+                _mm256_and_si256(b0_0, mask_3f),
+                utbl0,
+                utbl1,
+                utbl2,
+                utbl3,
+                mask_0f,
+            ),
+            x0,
+        );
+        *acc1_a = _mm256_dpbusd_avx_epi32(
+            *acc1_a,
+            lut64_u8_shift_blend_avx2(
+                _mm256_and_si256(b1_0, mask_3f),
+                utbl0,
+                utbl1,
+                utbl2,
+                utbl3,
+                mask_0f,
+            ),
+            x0,
+        );
+
+        let x1 = _mm256_loadu_si256(xp.add(64 + h_off).cast::<__m256i>());
+        let b0_1 = _mm256_loadu_si256(wp0.add(64).cast::<__m256i>());
+        let b1_1 = _mm256_loadu_si256(wp1.add(64).cast::<__m256i>());
+        let m03 = _mm256_and_si256(_mm256_srli_epi16::<4>(mask_3f), mask_0f);
+        let m3c = _mm256_andnot_si256(m03, mask_3f);
+        let i01 = _mm256_or_si256(
+            _mm256_and_si256(_mm256_srli_epi16::<6>(b0_0), m03),
+            _mm256_and_si256(_mm256_slli_epi16::<2>(b0_1), m3c),
+        );
+        let i11 = _mm256_or_si256(
+            _mm256_and_si256(_mm256_srli_epi16::<6>(b1_0), m03),
+            _mm256_and_si256(_mm256_slli_epi16::<2>(b1_1), m3c),
+        );
+        *acc0_b = _mm256_dpbusd_avx_epi32(
+            *acc0_b,
+            lut64_u8_shift_blend_avx2(i01, utbl0, utbl1, utbl2, utbl3, mask_0f),
+            x1,
+        );
+        *acc1_b = _mm256_dpbusd_avx_epi32(
+            *acc1_b,
+            lut64_u8_shift_blend_avx2(i11, utbl0, utbl1, utbl2, utbl3, mask_0f),
+            x1,
+        );
+
+        let x2 = _mm256_loadu_si256(xp.add(128 + h_off).cast::<__m256i>());
+        let b0_2 = _mm256_loadu_si256(wp0.add(128).cast::<__m256i>());
+        let b1_2 = _mm256_loadu_si256(wp1.add(128).cast::<__m256i>());
+        let m30 = _mm256_andnot_si256(mask_0f, mask_3f);
+        let i02 = _mm256_or_si256(
+            _mm256_and_si256(_mm256_srli_epi16::<4>(b0_1), mask_0f),
+            _mm256_and_si256(_mm256_slli_epi16::<4>(b0_2), m30),
+        );
+        let i12 = _mm256_or_si256(
+            _mm256_and_si256(_mm256_srli_epi16::<4>(b1_1), mask_0f),
+            _mm256_and_si256(_mm256_slli_epi16::<4>(b1_2), m30),
+        );
+        *acc0_a = _mm256_dpbusd_avx_epi32(
+            *acc0_a,
+            lut64_u8_shift_blend_avx2(i02, utbl0, utbl1, utbl2, utbl3, mask_0f),
+            x2,
+        );
+        *acc1_a = _mm256_dpbusd_avx_epi32(
+            *acc1_a,
+            lut64_u8_shift_blend_avx2(i12, utbl0, utbl1, utbl2, utbl3, mask_0f),
+            x2,
+        );
+
+        let x3 = _mm256_loadu_si256(xp.add(192 + h_off).cast::<__m256i>());
+        let i03 = _mm256_and_si256(_mm256_srli_epi16::<2>(b0_2), mask_3f);
+        let i13 = _mm256_and_si256(_mm256_srli_epi16::<2>(b1_2), mask_3f);
+        *acc0_b = _mm256_dpbusd_avx_epi32(
+            *acc0_b,
+            lut64_u8_shift_blend_avx2(i03, utbl0, utbl1, utbl2, utbl3, mask_0f),
+            x3,
+        );
+        *acc1_b = _mm256_dpbusd_avx_epi32(
+            *acc1_b,
+            lut64_u8_shift_blend_avx2(i13, utbl0, utbl1, utbl2, utbl3, mask_0f),
+            x3,
+        );
+    }
+}
+
+/// Zero-allocation register-tiled `x86_64` `AVX-VNNI` (`{vex} vpdpbusd`) `1.65-bit` VQ-LUT GEMV.
+///
+/// # Safety
+/// Caller MUST confirm [`host_supports_avx2_vnni`] returned `true`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avxvnni")]
+pub unsafe fn vq165_gemv_avx2_vnni(
+    packed_matrix: &[u8],
+    codebook_64: &[i8; 64],
+    row_scales: &[f32],
+    act_scale: f32,
+    activations_i8: &[i8],
+    rows: usize,
+    cols: usize,
+    out_f32: &mut [f32],
+) {
+    use core::arch::x86_64::*;
+
+    let max_rows = rows.min(out_f32.len());
+    if max_rows == 0 {
+        return;
+    }
+    let act_slice = &activations_i8[..cols.min(activations_i8.len())];
+    let eff_cols = act_slice.len();
+    if eff_cols == 0 {
+        out_f32[..max_rows].fill(0.0);
+        return;
+    }
+
+    let Some(row_bytes) = cols
+        .div_ceil(VQ165_BLOCK_WEIGHTS)
+        .checked_mul(VQ165_BLOCK_BYTES)
+    else {
+        out_f32[..max_rows].fill(0.0);
+        return;
+    };
+    let blocks = eff_cols.div_ceil(VQ165_BLOCK_WEIGHTS);
+    let Some(req_block_bytes) = blocks.checked_mul(VQ165_BLOCK_BYTES) else {
+        out_f32[..max_rows].fill(0.0);
+        return;
+    };
+    if row_bytes == 0 || row_bytes < req_block_bytes {
+        out_f32[..max_rows].fill(0.0);
+        return;
+    }
+
+    let mut lut_u8 = [0u8; 64];
+    for k in 0..64 {
+        lut_u8[k] = (codebook_64[k] as u8) ^ 0x80;
+    }
+    let lp = lut_u8.as_ptr();
+    let utbl0 = _mm256_broadcastsi128_si256(_mm_loadu_si128(lp.cast::<__m128i>()));
+    let utbl1 = _mm256_broadcastsi128_si256(_mm_loadu_si128(lp.add(16).cast::<__m128i>()));
+    let utbl2 = _mm256_broadcastsi128_si256(_mm_loadu_si128(lp.add(32).cast::<__m128i>()));
+    let utbl3 = _mm256_broadcastsi128_si256(_mm_loadu_si128(lp.add(48).cast::<__m128i>()));
+
+    let bias_128_sum_x = sum_i8_x128_fast(act_slice);
+    let mask_0f = _mm256_set1_epi8(0x0F);
+    let mask_3f = _mm256_set1_epi8(0x3F);
+
+    let full_blocks = eff_cols / VQ165_BLOCK_WEIGHTS;
+    let rem_cols = eff_cols % VQ165_BLOCK_WEIGHTS;
+    let mut tail_i8 = [0i8; VQ165_BLOCK_WEIGHTS];
+    let tail_ptr = if rem_cols > 0 {
+        let base = full_blocks * VQ165_BLOCK_WEIGHTS;
+        tail_i8[..rem_cols].copy_from_slice(&act_slice[base..base + rem_cols]);
+        Some(tail_i8.as_ptr())
+    } else {
+        None
+    };
+
+    let m_base = packed_matrix.as_ptr();
+    let x_base = act_slice.as_ptr();
+    let mut r = 0usize;
+
+    while r + 2 <= max_rows
+        && r.checked_add(2)
+            .and_then(|r2| r2.checked_mul(row_bytes))
+            .is_some_and(|end2| end2 <= packed_matrix.len())
+    {
+        let mut acc0_a = _mm256_setzero_si256();
+        let mut acc0_b = _mm256_setzero_si256();
+        let mut acc1_a = _mm256_setzero_si256();
+        let mut acc1_b = _mm256_setzero_si256();
+
+        let w0_row = m_base.add(r * row_bytes);
+        let w1_row = w0_row.add(row_bytes);
+
+        for blk in 0..full_blocks {
+            if blk + 2 < blocks {
+                let pf_t0 = (blk + 2) * VQ165_BLOCK_BYTES;
+                _mm_prefetch(w0_row.add(pf_t0).cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(w1_row.add(pf_t0).cast::<i8>(), _MM_HINT_T0);
+            }
+            if blk + 4 < blocks {
+                let pf_t1 = (blk + 4) * VQ165_BLOCK_BYTES;
+                _mm_prefetch(w0_row.add(pf_t1).cast::<i8>(), _MM_HINT_T1);
+                _mm_prefetch(w1_row.add(pf_t1).cast::<i8>(), _MM_HINT_T1);
+            }
+            let blk_off = blk * VQ165_BLOCK_BYTES;
+            vq165_accum_one_block_2row_avx2_vnni(
+                w0_row.add(blk_off),
+                w1_row.add(blk_off),
+                x_base.add(blk * VQ165_BLOCK_WEIGHTS),
+                utbl0,
+                utbl1,
+                utbl2,
+                utbl3,
+                mask_0f,
+                mask_3f,
+                &mut acc0_a,
+                &mut acc0_b,
+                &mut acc1_a,
+                &mut acc1_b,
+            );
+        }
+        if let Some(tp) = tail_ptr {
+            let blk_off = full_blocks * VQ165_BLOCK_BYTES;
+            vq165_accum_one_block_2row_avx2_vnni(
+                w0_row.add(blk_off),
+                w1_row.add(blk_off),
+                tp,
+                utbl0,
+                utbl1,
+                utbl2,
+                utbl3,
+                mask_0f,
+                mask_3f,
+                &mut acc0_a,
+                &mut acc0_b,
+                &mut acc1_a,
+                &mut acc1_b,
+            );
+        }
+
+        let d0 = hsum_epi32_avx2(_mm256_add_epi32(acc0_a, acc0_b)).wrapping_sub(bias_128_sum_x);
+        let d1 = hsum_epi32_avx2(_mm256_add_epi32(acc1_a, acc1_b)).wrapping_sub(bias_128_sum_x);
+
+        out_f32[r] = (d0 as f32) * row_scales.get(r).copied().unwrap_or(1.0) * act_scale;
+        out_f32[r + 1] = (d1 as f32) * row_scales.get(r + 1).copied().unwrap_or(1.0) * act_scale;
+        r += 2;
+    }
+
+    while r < max_rows {
+        let valid_bounds = r.checked_mul(row_bytes).and_then(|r_off| {
+            r_off
+                .checked_add(row_bytes)
+                .filter(|&r_end| r_end <= packed_matrix.len())
+                .map(|_| r_off)
+        });
+        if let Some(r_off) = valid_bounds {
+            let dot = vq165_dot_prebiased_blocks_avx2_vnni(
+                m_base.add(r_off),
+                full_blocks,
+                tail_ptr,
+                utbl0,
+                utbl1,
+                utbl2,
+                utbl3,
+                x_base,
+                bias_128_sum_x,
+            );
+            let r_scale = row_scales.get(r).copied().unwrap_or(1.0);
+            out_f32[r] = (dot as f32) * r_scale * act_scale;
+        } else {
+            out_f32[r] = 0.0;
+        }
+        r += 1;
+    }
+}
+
+/// Unified Runtime CPUID Dispatcher (`AVX-512 VBMI+VNNI` -> `AVX-VNNI` -> `AVX2` -> `Scalar`) for
 /// `DHSLAB02` `1.65-bit` cold-cortex experts.
 #[derive(Debug)]
 pub struct Vq165LutDispatcher {
     avx512_vbmi_vnni_available: bool,
+    avx2_vnni_available: bool,
     avx2_available: bool,
     force_scalar: AtomicBool,
     force_avx2_max: AtomicBool,
+    force_pure_avx2: AtomicBool,
     avx512_calls: AtomicU64,
+    avx2_vnni_calls: AtomicU64,
     avx2_calls: AtomicU64,
     fallback_count: AtomicU64,
 }
@@ -1071,18 +1765,15 @@ impl Default for Vq165LutDispatcher {
 impl Vq165LutDispatcher {
     #[must_use]
     pub fn new() -> Self {
-        let avx512_vbmi_vnni_available = host_supports_avx512_vbmi_vnni();
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        let avx2_available = std::is_x86_feature_detected!("avx2");
-        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-        let avx2_available = false;
-
         Self {
-            avx512_vbmi_vnni_available,
-            avx2_available,
+            avx512_vbmi_vnni_available: host_supports_avx512_vbmi_vnni(),
+            avx2_vnni_available: host_supports_avx2_vnni(),
+            avx2_available: host_supports_avx2(),
             force_scalar: AtomicBool::new(false),
             force_avx2_max: AtomicBool::new(false),
+            force_pure_avx2: AtomicBool::new(false),
             avx512_calls: AtomicU64::new(0),
+            avx2_vnni_calls: AtomicU64::new(0),
             avx2_calls: AtomicU64::new(0),
             fallback_count: AtomicU64::new(0),
         }
@@ -1093,12 +1784,26 @@ impl Vq165LutDispatcher {
         self.avx512_vbmi_vnni_available
     }
 
+    #[must_use]
+    pub const fn avx2_vnni_available(&self) -> bool {
+        self.avx2_vnni_available
+    }
+
     #[inline]
     #[must_use]
     pub(crate) fn can_use_avx512(&self) -> bool {
         self.avx512_vbmi_vnni_available
             && !self.force_scalar.load(Ordering::Acquire)
             && !self.force_avx2_max.load(Ordering::Acquire)
+            && !self.force_pure_avx2.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn can_use_avx2_vnni(&self) -> bool {
+        self.avx2_vnni_available
+            && !self.force_scalar.load(Ordering::Acquire)
+            && !self.force_pure_avx2.load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -1114,9 +1819,18 @@ impl Vq165LutDispatcher {
         self.force_avx2_max.store(force, Ordering::Release);
     }
 
+    pub fn set_force_pure_avx2(&self, force: bool) {
+        self.force_pure_avx2.store(force, Ordering::Release);
+    }
+
     #[must_use]
     pub fn avx512_calls(&self) -> u64 {
         self.avx512_calls.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn avx2_vnni_calls(&self) -> u64 {
+        self.avx2_vnni_calls.load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -1139,10 +1853,7 @@ impl Vq165LutDispatcher {
         expected_crc32c: Option<u32>,
         activation_scale: f32,
     ) -> (i32, SimdLutBackend) {
-        let needed_opt = activations_i8
-            .len()
-            .div_ceil(VQ165_BLOCK_WEIGHTS)
-            .checked_mul(VQ165_BLOCK_BYTES);
+        let needed = vq165_packed_row_bytes(activations_i8.len());
         let ptr_addr = packed_row.as_ptr() as usize;
         let crc_ok = match expected_crc32c {
             Some(exp) => crc32c(packed_row) == exp,
@@ -1150,20 +1861,28 @@ impl Vq165LutDispatcher {
         };
         let valid = !self.force_scalar.load(Ordering::Acquire)
             && activation_scale.is_finite()
-            && needed_opt.is_some_and(|needed| packed_row.len() >= needed)
+            && packed_row.len() >= needed
             && crc_ok;
 
-        if valid
-            && self.avx512_vbmi_vnni_available
-            && !self.force_avx2_max.load(Ordering::Acquire)
-            && ptr_addr % AVX512_SLICE_ALIGN_BYTES == 0
-        {
+        if valid && self.can_use_avx512() && ptr_addr % AVX512_SLICE_ALIGN_BYTES == 0 {
             #[cfg(target_arch = "x86_64")]
             {
                 self.avx512_calls.fetch_add(1, Ordering::AcqRel);
                 // SAFETY: `self.avx512_vbmi_vnni_available` verified all 5 AVX-512 flags via CPUID.
                 let res = unsafe { vq165_dot_packed_avx512(packed_row, codebook_64, activations_i8) };
                 return (res, SimdLutBackend::Avx512VbmiVnni);
+            }
+        }
+
+        if valid && self.can_use_avx2_vnni() && ptr_addr % AVX2_SLICE_ALIGN_BYTES == 0 {
+            #[cfg(target_arch = "x86_64")]
+            {
+                self.avx2_vnni_calls.fetch_add(1, Ordering::AcqRel);
+                self.avx2_calls.fetch_add(1, Ordering::AcqRel);
+                // SAFETY: CPUID verified `avx2` + `avxvnni`.
+                let res =
+                    unsafe { vq165_dot_packed_avx2_vnni(packed_row, codebook_64, activations_i8) };
+                return (res, SimdLutBackend::Avx2);
             }
         }
 
@@ -1217,11 +1936,7 @@ impl Vq165LutDispatcher {
             && out_f32.len() >= rows
             && crc_ok;
 
-        if valid
-            && self.avx512_vbmi_vnni_available
-            && !self.force_avx2_max.load(Ordering::Acquire)
-            && ptr_addr % AVX512_SLICE_ALIGN_BYTES == 0
-        {
+        if valid && self.can_use_avx512() && ptr_addr % AVX512_SLICE_ALIGN_BYTES == 0 {
             #[cfg(target_arch = "x86_64")]
             {
                 self.avx512_calls.fetch_add(1, Ordering::AcqRel);
@@ -1239,6 +1954,28 @@ impl Vq165LutDispatcher {
                     );
                 }
                 return SimdLutBackend::Avx512VbmiVnni;
+            }
+        }
+
+        if valid && self.can_use_avx2_vnni() && ptr_addr % AVX2_SLICE_ALIGN_BYTES == 0 {
+            #[cfg(target_arch = "x86_64")]
+            {
+                self.avx2_vnni_calls.fetch_add(1, Ordering::AcqRel);
+                self.avx2_calls.fetch_add(1, Ordering::AcqRel);
+                // SAFETY: CPUID verified `avx2` + `avxvnni` and bounds checked above.
+                unsafe {
+                    vq165_gemv_avx2_vnni(
+                        packed_matrix,
+                        codebook_64,
+                        row_scales,
+                        act_scale,
+                        activations_i8,
+                        rows,
+                        cols,
+                        out_f32,
+                    );
+                }
+                return SimdLutBackend::Avx2;
             }
         }
 
@@ -1505,11 +2242,207 @@ unsafe fn q4_k_row_dot_q24_40_avx2_inner(
     acc_q24_40
 }
 
-/// Safe checked wrapper executing [`iq4_xs_block_weighted_dot_avx2`] when the host supports `AVX2`.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2,avxvnni")]
+unsafe fn build_iq4_xs_lut_u8_256() -> core::arch::x86_64::__m256i {
+    use core::arch::x86_64::*;
+    let mut lut16 = [0u8; 16];
+    for k in 0..16 {
+        lut16[k] = (daehan_contract::IQ4_XS_LUT_CENTROIDS_I8[k] as u8) ^ 0x80;
+    }
+    _mm256_broadcastsi128_si256(_mm_loadu_si128(lut16.as_ptr().cast::<__m128i>()))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2,avxvnni")]
+unsafe fn iq4_xs_block_weighted_dot_avx2_vnni_with_lut(
+    block: &[u8; 136],
+    x_i8: &[i8; 256],
+    lut256_u8: core::arch::x86_64::__m256i,
+) -> i32 {
+    use core::arch::x86_64::*;
+
+    let sc = decode_iq4_xs_subscales_i32(block);
+    let mask_0f = _mm256_set1_epi8(0x0F);
+    let bias128_u8 = _mm256_set1_epi8(-128i8);
+    let zero = _mm256_setzero_si256();
+    let qs_ptr = block.as_ptr().add(8);
+    let x_ptr = x_i8.as_ptr();
+    let mut acc = _mm256_setzero_si256();
+
+    for g in 0..4usize {
+        let raw32 = _mm256_loadu_si256(qs_ptr.add(g * 32).cast::<__m256i>());
+        let lo_256 = _mm256_and_si256(raw32, mask_0f);
+        let hi_256 = _mm256_and_si256(_mm256_srli_epi16::<4>(raw32), mask_0f);
+        let w_lo_both = _mm256_shuffle_epi8(lut256_u8, lo_256);
+        let w_hi_both = _mm256_shuffle_epi8(lut256_u8, hi_256);
+        let w_ib0 = _mm256_permute2x128_si256::<0x20>(w_lo_both, w_hi_both);
+        let w_ib1 = _mm256_permute2x128_si256::<0x31>(w_lo_both, w_hi_both);
+
+        let xp = x_ptr.add(g * 64);
+        let x0 = _mm256_loadu_si256(xp.cast::<__m256i>());
+        let x1 = _mm256_loadu_si256(xp.add(32).cast::<__m256i>());
+
+        let d0 = _mm256_sub_epi32(
+            _mm256_dpbusd_avx_epi32(zero, w_ib0, x0),
+            _mm256_dpbusd_avx_epi32(zero, bias128_u8, x0),
+        );
+        let d1 = _mm256_sub_epi32(
+            _mm256_dpbusd_avx_epi32(zero, w_ib1, x1),
+            _mm256_dpbusd_avx_epi32(zero, bias128_u8, x1),
+        );
+        acc = _mm256_add_epi32(
+            acc,
+            _mm256_add_epi32(
+                _mm256_mullo_epi32(d0, _mm256_set1_epi32(sc[g * 2])),
+                _mm256_mullo_epi32(d1, _mm256_set1_epi32(sc[g * 2 + 1])),
+            ),
+        );
+    }
+
+    hsum_epi32_avx2(acc)
+}
+
+/// Bit-exact `AVX-VNNI` (`{vex} vpdpbusd`) integer weighted dot product for one `136 B` `IQ4_XS`
+/// super-block (`256` weights, `0`-LSB drift vs scalar / `AVX2` / `AVX-512`).
+///
+/// # Safety
+/// Caller MUST confirm [`host_supports_avx2_vnni`] returned `true`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avxvnni")]
+pub unsafe fn iq4_xs_block_weighted_dot_avx2_vnni(block: &[u8; 136], x_i8: &[i8; 256]) -> i32 {
+    let lut256_u8 = build_iq4_xs_lut_u8_256();
+    iq4_xs_block_weighted_dot_avx2_vnni_with_lut(block, x_i8, lut256_u8)
+}
+
+/// Bit-exact `AVX-VNNI` (`{vex} vpdpbusd`) integer weighted dots `(pos_sum_i32, min_sum_i32)`
+/// for one `144 B` `Q4_K` super-block (`0`-LSB drift vs scalar / `AVX2`).
+///
+/// # Safety
+/// Caller MUST confirm [`host_supports_avx2_vnni`] returned `true`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avxvnni")]
+pub unsafe fn q4_k_block_weighted_dots_avx2_vnni(
+    block: &[u8; 144],
+    x_i8: &[i8; 256],
+) -> (i32, i32) {
+    use core::arch::x86_64::*;
+
+    let (sc, m) = decode_q4_k_scales_mins_i32(block);
+    let mask_0f = _mm256_set1_epi8(0x0F);
+    let ones_u8 = _mm256_set1_epi8(1);
+    let zero = _mm256_setzero_si256();
+    let qs_ptr = block.as_ptr().add(16);
+    let x_ptr = x_i8.as_ptr();
+    let mut pos_acc = _mm256_setzero_si256();
+    let mut min_acc = _mm256_setzero_si256();
+
+    for chunk in 0..4usize {
+        let raw32 = _mm256_loadu_si256(qs_ptr.add(chunk * 32).cast::<__m256i>());
+        let q_lo = _mm256_and_si256(raw32, mask_0f);
+        let q_hi = _mm256_and_si256(_mm256_srli_epi16::<4>(raw32), mask_0f);
+
+        let xp = x_ptr.add(chunk * 64);
+        let x_lo = _mm256_loadu_si256(xp.cast::<__m256i>());
+        let x_hi = _mm256_loadu_si256(xp.add(32).cast::<__m256i>());
+
+        let dot_lo = _mm256_dpbusd_avx_epi32(zero, q_lo, x_lo);
+        let dot_hi = _mm256_dpbusd_avx_epi32(zero, q_hi, x_hi);
+        pos_acc = _mm256_add_epi32(
+            pos_acc,
+            _mm256_add_epi32(
+                _mm256_mullo_epi32(dot_lo, _mm256_set1_epi32(sc[chunk * 2])),
+                _mm256_mullo_epi32(dot_hi, _mm256_set1_epi32(sc[chunk * 2 + 1])),
+            ),
+        );
+
+        let xsum_lo = _mm256_dpbusd_avx_epi32(zero, ones_u8, x_lo);
+        let xsum_hi = _mm256_dpbusd_avx_epi32(zero, ones_u8, x_hi);
+        min_acc = _mm256_add_epi32(
+            min_acc,
+            _mm256_add_epi32(
+                _mm256_mullo_epi32(xsum_lo, _mm256_set1_epi32(m[chunk * 2])),
+                _mm256_mullo_epi32(xsum_hi, _mm256_set1_epi32(m[chunk * 2 + 1])),
+            ),
+        );
+    }
+
+    (hsum_epi32_avx2(pos_acc), hsum_epi32_avx2(min_acc))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avxvnni")]
+unsafe fn iq4_xs_row_dot_q24_40_avx2_vnni_inner(
+    row_blocks: &[u8],
+    x_i8: &[i8],
+    act_scale: f32,
+    row_scale_f16: u16,
+) -> i64 {
+    let n_blocks = x_i8.len() / daehan_contract::Q4_SUPERBLOCK_WEIGHTS;
+    let lut256_u8 = build_iq4_xs_lut_u8_256();
+    let mut acc_q24_40 = 0i64;
+    for b in 0..n_blocks {
+        let blk_off = b * daehan_contract::IQ4_XS_SUPERBLOCK_BYTES;
+        let blk_ref: &[u8; 136] = &*(row_blocks.as_ptr().add(blk_off).cast::<[u8; 136]>());
+        let x_ref: &[i8; 256] = &*(x_i8.as_ptr().add(b * 256).cast::<[i8; 256]>());
+        let weighted_dot =
+            iq4_xs_block_weighted_dot_avx2_vnni_with_lut(blk_ref, x_ref, lut256_u8);
+        let d_f16 = u16::from_le_bytes([blk_ref[0], blk_ref[1]]);
+        let term = crate::simd_q4::q24_40_term_from_int_dot(
+            i64::from(weighted_dot),
+            d_f16,
+            row_scale_f16,
+            act_scale,
+        );
+        acc_q24_40 = acc_q24_40.saturating_add(term);
+    }
+    acc_q24_40
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avxvnni")]
+unsafe fn q4_k_row_dot_q24_40_avx2_vnni_inner(
+    row_blocks: &[u8],
+    x_i8: &[i8],
+    act_scale: f32,
+    row_scale_f16: u16,
+) -> i64 {
+    let n_blocks = x_i8.len() / daehan_contract::Q4_SUPERBLOCK_WEIGHTS;
+    let mut acc_q24_40 = 0i64;
+    for b in 0..n_blocks {
+        let blk_off = b * daehan_contract::Q4_K_SUPERBLOCK_BYTES;
+        let blk_ref: &[u8; 144] = &*(row_blocks.as_ptr().add(blk_off).cast::<[u8; 144]>());
+        let x_ref: &[i8; 256] = &*(x_i8.as_ptr().add(b * 256).cast::<[i8; 256]>());
+        let (pos_dot, min_dot) = q4_k_block_weighted_dots_avx2_vnni(blk_ref, x_ref);
+        let d_f16 = u16::from_le_bytes([blk_ref[0], blk_ref[1]]);
+        let dmin_f16 = u16::from_le_bytes([blk_ref[2], blk_ref[3]]);
+        let pos_term = crate::simd_q4::q24_40_term_from_int_dot(
+            i64::from(pos_dot),
+            d_f16,
+            row_scale_f16,
+            act_scale,
+        );
+        let min_term = crate::simd_q4::q24_40_term_from_int_dot(
+            i64::from(min_dot),
+            dmin_f16,
+            row_scale_f16,
+            act_scale,
+        );
+        acc_q24_40 = acc_q24_40.saturating_add(pos_term.saturating_sub(min_term));
+    }
+    acc_q24_40
+}
+
+/// Safe checked wrapper executing `IQ4_XS` block weighted dot (`AVX-VNNI` fast path -> `AVX2` fallback).
 #[must_use]
 pub fn try_iq4_xs_block_weighted_dot_avx2(block: &[u8; 136], x_i8: &[i8; 256]) -> Option<i32> {
+    if let Some(v) = try_iq4_xs_block_weighted_dot_avx2_vnni(block, x_i8) {
+        return Some(v);
+    }
     #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx2") {
+    if host_supports_avx2() {
         // SAFETY: CPUID confirmed `avx2`.
         return Some(unsafe { iq4_xs_block_weighted_dot_avx2(block, x_i8) });
     }
@@ -1518,14 +2451,33 @@ pub fn try_iq4_xs_block_weighted_dot_avx2(block: &[u8; 136], x_i8: &[i8; 256]) -
     None
 }
 
-/// Safe checked wrapper executing [`q4_k_block_weighted_dots_avx2`] when the host supports `AVX2`.
+/// Safe checked wrapper executing [`iq4_xs_block_weighted_dot_avx2_vnni`] when `AVX-VNNI` is present.
+#[must_use]
+pub fn try_iq4_xs_block_weighted_dot_avx2_vnni(
+    block: &[u8; 136],
+    x_i8: &[i8; 256],
+) -> Option<i32> {
+    #[cfg(target_arch = "x86_64")]
+    if host_supports_avx2_vnni() {
+        // SAFETY: CPUID confirmed `avx2` + `avxvnni`.
+        return Some(unsafe { iq4_xs_block_weighted_dot_avx2_vnni(block, x_i8) });
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (block, x_i8);
+    None
+}
+
+/// Safe checked wrapper executing `Q4_K` block weighted dots (`AVX-VNNI` fast path -> `AVX2` fallback).
 #[must_use]
 pub fn try_q4_k_block_weighted_dots_avx2(
     block: &[u8; 144],
     x_i8: &[i8; 256],
 ) -> Option<(i32, i32)> {
+    if let Some(v) = try_q4_k_block_weighted_dots_avx2_vnni(block, x_i8) {
+        return Some(v);
+    }
     #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx2") {
+    if host_supports_avx2() {
         // SAFETY: CPUID confirmed `avx2`.
         return Some(unsafe { q4_k_block_weighted_dots_avx2(block, x_i8) });
     }
@@ -1534,9 +2486,60 @@ pub fn try_q4_k_block_weighted_dots_avx2(
     None
 }
 
-/// Safe checked row-level `IQ4_XS` `Q24.40` (`i64`) dot product on `AVX2`.
+/// Safe checked wrapper executing [`q4_k_block_weighted_dots_avx2_vnni`] when `AVX-VNNI` is present.
+#[must_use]
+pub fn try_q4_k_block_weighted_dots_avx2_vnni(
+    block: &[u8; 144],
+    x_i8: &[i8; 256],
+) -> Option<(i32, i32)> {
+    #[cfg(target_arch = "x86_64")]
+    if host_supports_avx2_vnni() {
+        // SAFETY: CPUID confirmed `avx2` + `avxvnni`.
+        return Some(unsafe { q4_k_block_weighted_dots_avx2_vnni(block, x_i8) });
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (block, x_i8);
+    None
+}
+
+/// Safe checked row-level `IQ4_XS` `Q24.40` (`i64`) dot product (`AVX-VNNI` -> `AVX2` fallback).
 #[must_use]
 pub fn try_iq4_xs_row_dot_q24_40_avx2(
+    row_blocks: &[u8],
+    x_i8: &[i8],
+    act_scale: f32,
+    row_scale_f16: u16,
+) -> Option<i64> {
+    if let Some(v) = try_iq4_xs_row_dot_q24_40_avx2_vnni(row_blocks, x_i8, act_scale, row_scale_f16)
+    {
+        return Some(v);
+    }
+    if !act_scale.is_finite()
+        || x_i8.is_empty()
+        || x_i8.len() % daehan_contract::Q4_SUPERBLOCK_WEIGHTS != 0
+    {
+        return None;
+    }
+    let n_blocks = x_i8.len() / daehan_contract::Q4_SUPERBLOCK_WEIGHTS;
+    let needed = n_blocks.checked_mul(daehan_contract::IQ4_XS_SUPERBLOCK_BYTES)?;
+    if row_blocks.len() < needed {
+        return None;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if host_supports_avx2() {
+        // SAFETY: CPUID confirmed `avx2` and `row_blocks.len() >= n_blocks * 136`, `x_i8.len() == n_blocks * 256`.
+        return Some(unsafe {
+            iq4_xs_row_dot_q24_40_avx2_inner(row_blocks, x_i8, act_scale, row_scale_f16)
+        });
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (row_blocks, x_i8, act_scale, row_scale_f16);
+    None
+}
+
+/// Safe checked row-level `IQ4_XS` `Q24.40` (`i64`) dot product on `AVX-VNNI`.
+#[must_use]
+pub fn try_iq4_xs_row_dot_q24_40_avx2_vnni(
     row_blocks: &[u8],
     x_i8: &[i8],
     act_scale: f32,
@@ -1554,10 +2557,10 @@ pub fn try_iq4_xs_row_dot_q24_40_avx2(
         return None;
     }
     #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx2") {
-        // SAFETY: CPUID confirmed `avx2` and `row_blocks.len() >= n_blocks * 136`, `x_i8.len() == n_blocks * 256`.
+    if host_supports_avx2_vnni() {
+        // SAFETY: CPUID confirmed `avx2` + `avxvnni` and bounds verified above.
         return Some(unsafe {
-            iq4_xs_row_dot_q24_40_avx2_inner(row_blocks, x_i8, act_scale, row_scale_f16)
+            iq4_xs_row_dot_q24_40_avx2_vnni_inner(row_blocks, x_i8, act_scale, row_scale_f16)
         });
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -1565,9 +2568,43 @@ pub fn try_iq4_xs_row_dot_q24_40_avx2(
     None
 }
 
-/// Safe checked row-level `Q4_K` `Q24.40` (`i64`) dot product on `AVX2`.
+/// Safe checked row-level `Q4_K` `Q24.40` (`i64`) dot product (`AVX-VNNI` -> `AVX2` fallback).
 #[must_use]
 pub fn try_q4_k_row_dot_q24_40_avx2(
+    row_blocks: &[u8],
+    x_i8: &[i8],
+    act_scale: f32,
+    row_scale_f16: u16,
+) -> Option<i64> {
+    if let Some(v) = try_q4_k_row_dot_q24_40_avx2_vnni(row_blocks, x_i8, act_scale, row_scale_f16) {
+        return Some(v);
+    }
+    if !act_scale.is_finite()
+        || x_i8.is_empty()
+        || x_i8.len() % daehan_contract::Q4_SUPERBLOCK_WEIGHTS != 0
+    {
+        return None;
+    }
+    let n_blocks = x_i8.len() / daehan_contract::Q4_SUPERBLOCK_WEIGHTS;
+    let needed = n_blocks.checked_mul(daehan_contract::Q4_K_SUPERBLOCK_BYTES)?;
+    if row_blocks.len() < needed {
+        return None;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if host_supports_avx2() {
+        // SAFETY: CPUID confirmed `avx2` and `row_blocks.len() >= n_blocks * 144`, `x_i8.len() == n_blocks * 256`.
+        return Some(unsafe {
+            q4_k_row_dot_q24_40_avx2_inner(row_blocks, x_i8, act_scale, row_scale_f16)
+        });
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (row_blocks, x_i8, act_scale, row_scale_f16);
+    None
+}
+
+/// Safe checked row-level `Q4_K` `Q24.40` (`i64`) dot product on `AVX-VNNI`.
+#[must_use]
+pub fn try_q4_k_row_dot_q24_40_avx2_vnni(
     row_blocks: &[u8],
     x_i8: &[i8],
     act_scale: f32,
@@ -1585,10 +2622,10 @@ pub fn try_q4_k_row_dot_q24_40_avx2(
         return None;
     }
     #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx2") {
-        // SAFETY: CPUID confirmed `avx2` and `row_blocks.len() >= n_blocks * 144`, `x_i8.len() == n_blocks * 256`.
+    if host_supports_avx2_vnni() {
+        // SAFETY: CPUID confirmed `avx2` + `avxvnni` and bounds verified above.
         return Some(unsafe {
-            q4_k_row_dot_q24_40_avx2_inner(row_blocks, x_i8, act_scale, row_scale_f16)
+            q4_k_row_dot_q24_40_avx2_vnni_inner(row_blocks, x_i8, act_scale, row_scale_f16)
         });
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -2188,10 +3225,165 @@ pub fn try_eval_q4_k_rows_q8_sb_multi_token_avx2(
     false
 }
 
-/// Safe checked row-level `IQ4_XS` × `Q8SuperBlock256` `Q24.40` (`i64`) dot product on `AVX2`
-/// (single CPUID check, hoisted `lut128`, zero per-block atomics).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avxvnni")]
+unsafe fn iq4_xs_row_dot_q8_sb_q24_40_avx2_vnni_inner(
+    row_blocks: &[u8],
+    x_blocks: &[crate::simd_q4::Q8SuperBlock256],
+) -> i64 {
+    use core::arch::x86_64::*;
+
+    let lut256_u8 = build_iq4_xs_lut_u8_256();
+    let mask_0f = _mm256_set1_epi8(0x0F);
+    let zero = _mm256_setzero_si256();
+    let mut acc = 0i64;
+    for (b, xb) in x_blocks.iter().enumerate() {
+        let blk_ptr = row_blocks
+            .as_ptr()
+            .add(b * daehan_contract::IQ4_XS_SUPERBLOCK_BYTES);
+        let blk_ref: &[u8; 136] = &*(blk_ptr.cast::<[u8; 136]>());
+        let d_w = u16::from_le_bytes([blk_ref[0], blk_ref[1]]);
+        let Some((dw_m, dw_e)) = crate::simd_q4::decode_f16_mant_exp(d_w) else {
+            continue;
+        };
+        let Some((dx_m, dx_e)) = crate::simd_q4::decode_f16_mant_exp(xb.d_f16_bits) else {
+            continue;
+        };
+        if dw_m == 0 || dx_m == 0 {
+            continue;
+        }
+        let sc = decode_iq4_xs_subscales_i32(blk_ref);
+        let sc_256 = _mm256_loadu_si256(sc.as_ptr().cast::<__m256i>());
+        let qs_ptr = blk_ptr.add(8);
+        let x_ptr = xb.qs.as_ptr();
+        let mut pos_acc = zero;
+        for g in 0..4usize {
+            let raw32 = _mm256_loadu_si256(qs_ptr.add(g * 32).cast::<__m256i>());
+            let lo_256 = _mm256_and_si256(raw32, mask_0f);
+            let hi_256 = _mm256_and_si256(_mm256_srli_epi16::<4>(raw32), mask_0f);
+            let w_lo_both = _mm256_shuffle_epi8(lut256_u8, lo_256);
+            let w_hi_both = _mm256_shuffle_epi8(lut256_u8, hi_256);
+            let w_ib0 = _mm256_permute2x128_si256::<0x20>(w_lo_both, w_hi_both);
+            let w_ib1 = _mm256_permute2x128_si256::<0x31>(w_lo_both, w_hi_both);
+            let x0 = _mm256_loadu_si256(x_ptr.add(g * 64).cast::<__m256i>());
+            let x1 = _mm256_loadu_si256(x_ptr.add(g * 64 + 32).cast::<__m256i>());
+            let d0 = _mm256_dpbusd_avx_epi32(zero, w_ib0, x0);
+            let d1 = _mm256_dpbusd_avx_epi32(zero, w_ib1, x1);
+            pos_acc = _mm256_add_epi32(
+                pos_acc,
+                _mm256_add_epi32(
+                    _mm256_mullo_epi32(d0, _mm256_set1_epi32(sc[g * 2])),
+                    _mm256_mullo_epi32(d1, _mm256_set1_epi32(sc[g * 2 + 1])),
+                ),
+            );
+        }
+        let sub_256 = _mm256_loadu_si256(xb.sub_sums.as_ptr().cast::<__m256i>());
+        let bias_sum = hsum_epi32_avx2(_mm256_mullo_epi32(sc_256, sub_256));
+        let w_dot = hsum_epi32_avx2(pos_acc) - (bias_sum << 7);
+        acc = acc.saturating_add(crate::simd_q4::q24_40_term_from_decoded_f16_i64(
+            w_dot, dw_m, dw_e, dx_m, dx_e,
+        ));
+    }
+    acc
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avxvnni")]
+unsafe fn q4_k_row_dot_q8_sb_q24_40_avx2_vnni_inner(
+    row_blocks: &[u8],
+    x_blocks: &[crate::simd_q4::Q8SuperBlock256],
+) -> i64 {
+    use core::arch::x86_64::*;
+
+    let mask_0f = _mm256_set1_epi8(0x0F);
+    let zero = _mm256_setzero_si256();
+    let mut acc = 0i64;
+    for (b, xb) in x_blocks.iter().enumerate() {
+        let blk_ptr = row_blocks
+            .as_ptr()
+            .add(b * daehan_contract::Q4_K_SUPERBLOCK_BYTES);
+        let blk_ref: &[u8; 144] = &*(blk_ptr.cast::<[u8; 144]>());
+        let d_w = u16::from_le_bytes([blk_ref[0], blk_ref[1]]);
+        let dmin_w = u16::from_le_bytes([blk_ref[2], blk_ref[3]]);
+        let (dw_m, dw_e) = crate::simd_q4::decode_f16_mant_exp(d_w).unwrap_or((0, 0));
+        let (dmin_m, dmin_e) = crate::simd_q4::decode_f16_mant_exp(dmin_w).unwrap_or((0, 0));
+        let Some((dx_m, dx_e)) = crate::simd_q4::decode_f16_mant_exp(xb.d_f16_bits) else {
+            continue;
+        };
+        if dx_m == 0 || (dw_m == 0 && dmin_m == 0) {
+            continue;
+        }
+        let (sc, m_arr) = decode_q4_k_scales_mins_i32(blk_ref);
+        let pos_t = if dw_m != 0 {
+            let qs_ptr = blk_ptr.add(16);
+            let x_ptr = xb.qs.as_ptr();
+            let mut pos_acc = zero;
+            for chunk in 0..4usize {
+                let raw32 = _mm256_loadu_si256(qs_ptr.add(chunk * 32).cast::<__m256i>());
+                let q_lo = _mm256_and_si256(raw32, mask_0f);
+                let q_hi = _mm256_and_si256(_mm256_srli_epi16::<4>(raw32), mask_0f);
+                let xp = x_ptr.add(chunk * 64);
+                let x_lo = _mm256_loadu_si256(xp.cast::<__m256i>());
+                let x_hi = _mm256_loadu_si256(xp.add(32).cast::<__m256i>());
+                let dot_lo = _mm256_dpbusd_avx_epi32(zero, q_lo, x_lo);
+                let dot_hi = _mm256_dpbusd_avx_epi32(zero, q_hi, x_hi);
+                pos_acc = _mm256_add_epi32(
+                    pos_acc,
+                    _mm256_add_epi32(
+                        _mm256_mullo_epi32(dot_lo, _mm256_set1_epi32(sc[chunk * 2])),
+                        _mm256_mullo_epi32(dot_hi, _mm256_set1_epi32(sc[chunk * 2 + 1])),
+                    ),
+                );
+            }
+            let pos_dot = hsum_epi32_avx2(pos_acc);
+            crate::simd_q4::q24_40_term_from_decoded_f16_i64(pos_dot, dw_m, dw_e, dx_m, dx_e)
+        } else {
+            0
+        };
+        let min_t = if dmin_m != 0 {
+            let m_256 = _mm256_loadu_si256(m_arr.as_ptr().cast::<__m256i>());
+            let sub_256 = _mm256_loadu_si256(xb.sub_sums.as_ptr().cast::<__m256i>());
+            let min_dot = hsum_epi32_avx2(_mm256_mullo_epi32(m_256, sub_256));
+            crate::simd_q4::q24_40_term_from_decoded_f16_i64(min_dot, dmin_m, dmin_e, dx_m, dx_e)
+        } else {
+            0
+        };
+        acc = acc.saturating_add(pos_t.saturating_sub(min_t));
+    }
+    acc
+}
+
+/// Safe checked row-level `IQ4_XS` × `Q8SuperBlock256` `Q24.40` (`i64`) dot product (`AVX-VNNI` -> `AVX2`).
 #[must_use]
 pub fn try_iq4_xs_row_dot_q8_sb_q24_40_avx2(
+    row_blocks: &[u8],
+    x_blocks: &[crate::simd_q4::Q8SuperBlock256],
+) -> Option<i64> {
+    if let Some(v) = try_iq4_xs_row_dot_q8_sb_q24_40_avx2_vnni(row_blocks, x_blocks) {
+        return Some(v);
+    }
+    if x_blocks.is_empty() {
+        return None;
+    }
+    let needed = x_blocks
+        .len()
+        .checked_mul(daehan_contract::IQ4_XS_SUPERBLOCK_BYTES)?;
+    if row_blocks.len() < needed {
+        return None;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if host_supports_avx2() {
+        // SAFETY: CPUID confirmed `avx2` and `row_blocks.len() >= x_blocks.len() * 136`.
+        return Some(unsafe { iq4_xs_row_dot_q8_sb_q24_40_avx2_inner(row_blocks, x_blocks) });
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (row_blocks, x_blocks);
+    None
+}
+
+/// Safe checked row-level `IQ4_XS` × `Q8SuperBlock256` `Q24.40` (`i64`) dot product on `AVX-VNNI`.
+#[must_use]
+pub fn try_iq4_xs_row_dot_q8_sb_q24_40_avx2_vnni(
     row_blocks: &[u8],
     x_blocks: &[crate::simd_q4::Q8SuperBlock256],
 ) -> Option<i64> {
@@ -2205,19 +3397,46 @@ pub fn try_iq4_xs_row_dot_q8_sb_q24_40_avx2(
         return None;
     }
     #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx2") {
-        // SAFETY: CPUID confirmed `avx2` and `row_blocks.len() >= x_blocks.len() * 136`.
-        return Some(unsafe { iq4_xs_row_dot_q8_sb_q24_40_avx2_inner(row_blocks, x_blocks) });
+    if host_supports_avx2_vnni() {
+        // SAFETY: CPUID confirmed `avx2` + `avxvnni` and bounds checked above.
+        return Some(unsafe { iq4_xs_row_dot_q8_sb_q24_40_avx2_vnni_inner(row_blocks, x_blocks) });
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = (row_blocks, x_blocks);
     None
 }
 
-/// Safe checked row-level `Q4_K` × `Q8SuperBlock256` `Q24.40` (`i64`) dot product on `AVX2`
-/// (single CPUID check, zero per-block atomics).
+/// Safe checked row-level `Q4_K` × `Q8SuperBlock256` `Q24.40` (`i64`) dot product (`AVX-VNNI` -> `AVX2`).
 #[must_use]
 pub fn try_q4_k_row_dot_q8_sb_q24_40_avx2(
+    row_blocks: &[u8],
+    x_blocks: &[crate::simd_q4::Q8SuperBlock256],
+) -> Option<i64> {
+    if let Some(v) = try_q4_k_row_dot_q8_sb_q24_40_avx2_vnni(row_blocks, x_blocks) {
+        return Some(v);
+    }
+    if x_blocks.is_empty() {
+        return None;
+    }
+    let needed = x_blocks
+        .len()
+        .checked_mul(daehan_contract::Q4_K_SUPERBLOCK_BYTES)?;
+    if row_blocks.len() < needed {
+        return None;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if host_supports_avx2() {
+        // SAFETY: CPUID confirmed `avx2` and `row_blocks.len() >= x_blocks.len() * 144`.
+        return Some(unsafe { q4_k_row_dot_q8_sb_q24_40_avx2_inner(row_blocks, x_blocks) });
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (row_blocks, x_blocks);
+    None
+}
+
+/// Safe checked row-level `Q4_K` × `Q8SuperBlock256` `Q24.40` (`i64`) dot product on `AVX-VNNI`.
+#[must_use]
+pub fn try_q4_k_row_dot_q8_sb_q24_40_avx2_vnni(
     row_blocks: &[u8],
     x_blocks: &[crate::simd_q4::Q8SuperBlock256],
 ) -> Option<i64> {
@@ -2231,9 +3450,9 @@ pub fn try_q4_k_row_dot_q8_sb_q24_40_avx2(
         return None;
     }
     #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx2") {
-        // SAFETY: CPUID confirmed `avx2` and `row_blocks.len() >= x_blocks.len() * 144`.
-        return Some(unsafe { q4_k_row_dot_q8_sb_q24_40_avx2_inner(row_blocks, x_blocks) });
+    if host_supports_avx2_vnni() {
+        // SAFETY: CPUID confirmed `avx2` + `avxvnni` and bounds checked above.
+        return Some(unsafe { q4_k_row_dot_q8_sb_q24_40_avx2_vnni_inner(row_blocks, x_blocks) });
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = (row_blocks, x_blocks);
