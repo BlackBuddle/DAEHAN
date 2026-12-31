@@ -19,7 +19,10 @@ mod vq_cache;
 #[cfg(test)]
 mod tests;
 
-use daehan_contract::{crc32c_update, KvQuantMode};
+use daehan_contract::{
+    crc32c_update, ChannelMixerKind, KvQuantMode, LayerDescriptor, NeuralGraphSpec,
+    ResidualBusKind, SequenceMixerKind,
+};
 
 use crate::composable_kernels::{
     DEFAULT_HC4_COUNT, DEFAULT_HC4_LOWRANK, DEFAULT_QSA_COMPRESS_RATIO, DEFAULT_QSA_INDEXER_BUDGET,
@@ -135,7 +138,8 @@ pub use rht_kv::{
 pub use runtime::HotGpuModelRuntime;
 pub use vq_cache::{
     plan_q4_elastic_cache_chunks, AllGpuFastPathFlag, DeltaNetSlotBStorageMode,
-    HotExpertResidencyBitmap, ALL_GPU_FASTPATH_FLAG_BYTES, RESIDENCY_BITMAP_BYTES,
+    HotExpertResidencyBitmap, ResidencyBitmap, ALL_GPU_FASTPATH_FLAG_BYTES,
+    RESIDENCY_BITMAP_BYTES, RESIDENCY_BITMAP_DEFAULT_EXPERTS, RESIDENCY_BITMAP_DEFAULT_LAYERS,
     RESIDENCY_BITMAP_EXPERTS_PER_LAYER, RESIDENCY_BITMAP_MAX_LAYERS,
     RESIDENCY_BITMAP_TOTAL_U64_WORDS, RESIDENCY_BITMAP_WORDS_PER_LAYER,
 };
@@ -280,6 +284,70 @@ impl GpuLayerBlockConfig {
             qsa_indexer_budget: 0,
             qsa_compress_ratio: 1,
         }
+    }
+
+    /// Construct a per-layer [`GpuLayerBlockConfig`] directly from a declarative
+    /// [`daehan_contract::LayerDescriptor`] + [`ResidualBusKind`] (`X04`), routing
+    /// `DenseAsSharedExpert` (`n_experts == 0`) cleanly through the unified dense/shared-expert path.
+    #[inline]
+    #[must_use]
+    pub const fn from_neural_graph_layer(
+        layer: &LayerDescriptor,
+        residual_bus: ResidualBusKind,
+        zero_centered_rms_norm: bool,
+    ) -> Self {
+        let (attention, qsa_indexer_budget, qsa_compress_ratio) = match layer.sequence_mixer {
+            SequenceMixerKind::GatedDeltaNet { .. } => (GpuAttentionOp::GatedDeltaNet, 0, 1),
+            SequenceMixerKind::SparseIndexedGqa { budget, ratio, .. } => {
+                (GpuAttentionOp::Qsa, budget, ratio)
+            }
+            SequenceMixerKind::FullGqa { .. }
+            | SequenceMixerKind::SlidingGqa { .. }
+            | SequenceMixerKind::MlaAbsorbedLatent { .. }
+            | SequenceMixerKind::KdaLinearAttn { .. }
+            | SequenceMixerKind::Mamba2Ssm { .. }
+            | SequenceMixerKind::ShortGatedConv { .. } => (GpuAttentionOp::Gqa, 0, 1),
+        };
+        let (residual, hc_count, hc_lowrank) = match residual_bus {
+            ResidualBusKind::HyperConnections { streams, lowrank } => {
+                (GpuResidualOp::HyperConnection4, streams as u16, lowrank)
+            }
+            ResidualBusKind::Single | ResidualBusKind::LoopPass { .. } => {
+                (GpuResidualOp::Standard, 1, 0)
+            }
+        };
+        let ffn = match layer.channel_mixer {
+            ChannelMixerKind::DenseAsSharedExpert { .. } => {
+                if zero_centered_rms_norm || layer.softcap.is_some() {
+                    GpuFfnOp::DenseGeGlu
+                } else {
+                    GpuFfnOp::DenseSwiGlu
+                }
+            }
+            ChannelMixerKind::RoutedMoE { .. } => GpuFfnOp::SparseMoe,
+        };
+        Self {
+            attention,
+            residual,
+            ffn,
+            zero_centered_rms_norm,
+            hc_count,
+            hc_lowrank,
+            qsa_indexer_budget,
+            qsa_compress_ratio,
+        }
+    }
+
+    /// Construct per-layer GPU schedules directly from [`NeuralGraphSpec::layers`] (`X04`).
+    #[must_use]
+    pub fn from_neural_graph_spec(
+        spec: &NeuralGraphSpec,
+        zero_centered_rms_norm: bool,
+    ) -> Vec<Self> {
+        spec.layers
+            .iter()
+            .map(|layer| Self::from_neural_graph_layer(layer, spec.residual_bus, zero_centered_rms_norm))
+            .collect()
     }
 
     /// Returns `true` when this layer matches the default zero-overhead `Qwen3.6` fast path.

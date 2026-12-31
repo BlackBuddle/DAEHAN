@@ -111,7 +111,7 @@ fn print_usage() {
         "daehanctl v{} (contract v{})\n\
          Usage:\n  \
            daehanctl init [--auto] [--dry-run | --apply] [--model <PATH>] [--companion-url <URL>] [--home-dir <DIR>] [--bin-dir <DIR>] [--sim]\n  \
-           daehanctl models <list|scan|import|pin|verify|rm> [--registry <PATH>]\n  \
+           daehanctl models <list|scan|import|pin|verify|rm|check-header> [--registry <PATH>]\n  \
            daehanctl status\n  \
            daehanctl doctor --dry-run\n  \
            daehanctl sensory-off [--ipc-ring <PATH>] [--sensory-ring <PATH>]\n  \

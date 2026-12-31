@@ -79,7 +79,7 @@ use crate::hot_kernels::{
     Q24_40_COMMIT_HIDDEN_F32_ENTRY_SYMBOL, Q4_2D_DOWN_Q24_40_ADD_ENTRY_SYMBOL,
     Q4_2D_GATE_UP_SWIGLU_F32_ENTRY_SYMBOL, Q4_K_GEMV_Q24_40_F32_ENTRY_SYMBOL,
     Q4_SHORTLIST_GEMM_Q24_40_F32_ENTRY_SYMBOL, Q8_1_BLOCK_BYTES, QUANTIZE_Q8_1_F32_ENTRY_SYMBOL,
-    QUANTIZE_ROW_I8_F32_ENTRY_SYMBOL, RESIDENCY_BITMAP_BYTES, RESIDUAL_SCALE_ADD_F32_ENTRY_SYMBOL,
+    QUANTIZE_ROW_I8_F32_ENTRY_SYMBOL, RESIDUAL_SCALE_ADD_F32_ENTRY_SYMBOL,
     RESIDUAL_SIGMOID_SCALE_ADD_F32_ENTRY_SYMBOL, RMSNORM_F32_ENTRY_SYMBOL,
     RMSNORM_ZERO_CENTERED_F32_ENTRY_SYMBOL, ROPE_INPLACE_F32_ENTRY_SYMBOL,
     SWIGLU_F32_ENTRY_SYMBOL, VQ165_2D_DOWN_Q24_40_ADD_ENTRY_SYMBOL,
@@ -5195,27 +5195,45 @@ impl SimHotCortex {
         let layer_idx = match args[3] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
         let m_width = match args[4] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
         let top_k = match args[5] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
+        let num_layers = match args[6] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
+        let experts_per_layer = match args[7] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
+        let words_per_layer = match args[8] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
         let recs = Self::resolve_read_slice_parts(
             &self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[0], m_width * ROUTER_TOPK_RECORD_BYTES,
         )?.to_vec();
-        let bm = Self::resolve_read_slice_parts(
-            &self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[1], RESIDENCY_BITMAP_BYTES,
-        )?.to_vec();
+        let bitmap_bytes = num_layers
+            .checked_mul(words_per_layer)
+            .and_then(|w| w.checked_mul(8))
+            .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+        let bm = if bitmap_bytes > 0 {
+            Self::resolve_read_slice_parts(
+                &self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[1], bitmap_bytes,
+            )?.to_vec()
+        } else {
+            Vec::new()
+        };
         let mut all_res = 1u32;
-        if layer_idx >= 40 || m_width == 0 || top_k == 0 {
+        if num_layers == 0
+            || experts_per_layer == 0
+            || words_per_layer == 0
+            || layer_idx >= num_layers
+            || m_width == 0
+            || top_k == 0
+        {
             all_res = 0;
         } else {
-            let layer_byte_base = layer_idx * 32;
+            let layer_byte_base = layer_idx * words_per_layer * 8;
             'outer: for m in 0..m_width {
                 let rec_base = m * ROUTER_TOPK_RECORD_BYTES;
                 for k in 0..top_k {
                     let off = rec_base + k * 4;
                     let eid = u32::from_le_bytes([recs[off], recs[off + 1], recs[off + 2], recs[off + 3]]) as usize;
-                    if eid >= 256 {
+                    let word_in_layer = eid >> 6;
+                    if eid >= experts_per_layer || word_in_layer >= words_per_layer {
                         all_res = 0;
                         break 'outer;
                     }
-                    let word_off = layer_byte_base + (eid >> 6) * 8;
+                    let word_off = layer_byte_base + word_in_layer * 8;
                     let word = u64::from_le_bytes([
                         bm[word_off], bm[word_off + 1], bm[word_off + 2], bm[word_off + 3],
                         bm[word_off + 4], bm[word_off + 5], bm[word_off + 6], bm[word_off + 7],

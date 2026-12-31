@@ -387,3 +387,65 @@ fn serve_openai_v1_health_models_load_unload_and_tools() {
     let mut c = child_guard.0.take().unwrap();
     assert!(c.wait().expect("wait").success());
 }
+
+#[test]
+fn test_daehanctl_models_check_header_pass_and_fail_closed() {
+    let dir = temp_cli_dir("check_header_cli");
+    let _cleanup = TempDirGuard(dir.clone());
+    let valid_dir = dir.join("valid_llama");
+    let bad_dir = dir.join("corrupt_llama");
+    fs::create_dir_all(&valid_dir).unwrap();
+    fs::create_dir_all(&bad_dir).unwrap();
+
+    let cfg_ok = r#"{"model_type":"llama","hidden_size":64,"num_hidden_layers":2,"vocab_size":128,"max_position_embeddings":4096,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"intermediate_size":128}"#;
+    let cfg_bad = r#"{"daehan_layout_tag":254,"model_type":"llama","hidden_size":64,"num_hidden_layers":2,"vocab_size":128,"max_position_embeddings":4096,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"intermediate_size":128}"#;
+    let st_hdr = r#"{"model.norm.weight":{"dtype":"F32","shape":[64],"data_offsets":[0,256]}}"#;
+    let mut st_bytes = Vec::new();
+    st_bytes.extend_from_slice(&(st_hdr.len() as u64).to_le_bytes());
+    st_bytes.extend_from_slice(st_hdr.as_bytes());
+    st_bytes.resize(st_bytes.len() + 256, 0);
+
+    fs::write(valid_dir.join("config.json"), cfg_ok).unwrap();
+    fs::write(valid_dir.join("model.safetensors"), &st_bytes).unwrap();
+    fs::write(bad_dir.join("config.json"), cfg_bad).unwrap();
+    fs::write(bad_dir.join("model.safetensors"), &st_bytes).unwrap();
+
+    let ok_out = Command::new(bin_path())
+        .args([
+            "models",
+            "check-header",
+            valid_dir.to_str().unwrap(),
+            "--context-len",
+            "2048",
+            "--prefill-segment",
+            "128",
+            "--kv-bytes",
+            "2",
+        ])
+        .output()
+        .expect("run daehanctl models check-header");
+    assert!(
+        ok_out.status.success(),
+        "expected exit 0, stderr={}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&ok_out.stdout);
+    assert!(stdout.contains("\"supported\": true"), "stdout={stdout}");
+    assert!(stdout.contains("\"payload_bytes_read\": 0"), "stdout={stdout}");
+    assert!(stdout.contains("\"family_id\": \"llama\""), "stdout={stdout}");
+    assert!(stdout.contains("\"is_dense\": true"), "stdout={stdout}");
+
+    let bad_out = Command::new(bin_path())
+        .args(["models", "check-header", bad_dir.to_str().unwrap()])
+        .output()
+        .expect("run daehanctl models check-header on corrupt tag");
+    assert!(
+        !bad_out.status.success(),
+        "corrupt layout tag must return non-zero exit code"
+    );
+    let stderr = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(
+        stderr.contains("LAYOUT_UNSUPPORTED"),
+        "expected LAYOUT_UNSUPPORTED in stderr, got: {stderr}"
+    );
+}

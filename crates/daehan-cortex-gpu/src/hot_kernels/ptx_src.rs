@@ -5964,10 +5964,11 @@ L_done:\n\
     ret;\n\
 }\n\0";
 
-/// Null-terminated PTX 7.0 (`sm_80+`, `0` `.local` spill, `<= 128` regs) single-warp GPU-resident
-/// `40x256 bit` (`1,280 B`) hot-expert residency bitmap check writing a `16 B` `AllGpuFastPathFlag`
-/// (`all_resident = 1` iff every routed expert in `router_topk_out[0..m_width][0..top_k]` has its
-/// bit set in `residency_bitmap[layer_idx]`). `grid = [1, 1, 1]`, `block = [32, 1, 1]`.
+/// Null-terminated PTX 7.0 (`sm_80+`, `0` `.local` spill, `<= 128` regs) single-warp dynamic
+/// `(num_layers, experts_per_layer)` GPU-resident hot-expert residency bitmap check writing a
+/// `16 B` `AllGpuFastPathFlag` (`all_resident = 1` iff every routed expert in
+/// `router_topk_out[0..m_width][0..top_k]` has its bit set in `residency_bitmap[layer_idx]`).
+/// `grid = [1, 1, 1]`, `block = [32, 1, 1]`.
 pub const CHECK_RESIDENCY_BITMAP_FASTPATH_U32_PTX: &[u8] = b"\
 .version 7.0\n\
 .target sm_80\n\
@@ -5978,7 +5979,10 @@ pub const CHECK_RESIDENCY_BITMAP_FASTPATH_U32_PTX: &[u8] = b"\
     .param .u64 param_out_flag_16b,\n\
     .param .u32 param_layer_idx,\n\
     .param .u32 param_m_width,\n\
-    .param .u32 param_top_k\n\
+    .param .u32 param_top_k,\n\
+    .param .u32 param_num_layers,\n\
+    .param .u32 param_experts_per_layer,\n\
+    .param .u32 param_words_per_layer\n\
 )\n\
 {\n\
     .reg .pred %p<5>;\n\
@@ -5988,12 +5992,16 @@ pub const CHECK_RESIDENCY_BITMAP_FASTPATH_U32_PTX: &[u8] = b"\
     ld.param.u64 %rd0, [param_router_topk_out]; ld.param.u64 %rd1, [param_residency_bitmap];\n\
     ld.param.u64 %rd2, [param_out_flag_16b];\n\
     ld.param.u32 %r1, [param_layer_idx]; ld.param.u32 %r2, [param_m_width]; ld.param.u32 %r3, [param_top_k];\n\
+    ld.param.u32 %r10, [param_num_layers]; ld.param.u32 %r11, [param_experts_per_layer]; ld.param.u32 %r12, [param_words_per_layer];\n\
     cvta.to.global.u64 %rd0, %rd0; cvta.to.global.u64 %rd1, %rd1; cvta.to.global.u64 %rd2, %rd2;\n\
     mov.u32 %r4, 1;\n\
-    setp.ge.u32 %p1, %r1, 40; @%p1 bra L_miss;\n\
+    setp.eq.u32 %p1, %r10, 0; @%p1 bra L_miss;\n\
+    setp.eq.u32 %p1, %r11, 0; @%p1 bra L_miss;\n\
+    setp.eq.u32 %p1, %r12, 0; @%p1 bra L_miss;\n\
+    setp.ge.u32 %p1, %r1, %r10; @%p1 bra L_miss;\n\
     setp.eq.u32 %p1, %r2, 0; @%p1 bra L_miss;\n\
     setp.eq.u32 %p1, %r3, 0; @%p1 bra L_miss;\n\
-    mul.wide.u32 %rd3, %r1, 32; add.u64 %rd1, %rd1, %rd3;\n\
+    mul.wide.u32 %rd3, %r1, %r12; shl.b64 %rd3, %rd3, 3; add.u64 %rd1, %rd1, %rd3;\n\
     mov.u32 %r5, 0;\n\
 L_m:\n\
     setp.ge.u32 %p1, %r5, %r2; @%p1 bra L_store;\n\
@@ -6001,8 +6009,9 @@ L_m:\n\
 L_k:\n\
     setp.ge.u32 %p1, %r6, %r3; @%p1 bra L_m_next;\n\
     mul.wide.u32 %rd6, %r6, 4; add.u64 %rd7, %rd5, %rd6; ld.global.nc.u32 %r7, [%rd7];\n\
-    setp.ge.u32 %p2, %r7, 256; @%p2 bra L_miss;\n\
+    setp.ge.u32 %p2, %r7, %r11; @%p2 bra L_miss;\n\
     shr.u32 %r8, %r7, 6; and.b32 %r9, %r7, 63;\n\
+    setp.ge.u32 %p2, %r8, %r12; @%p2 bra L_miss;\n\
     mul.wide.u32 %rd8, %r8, 8; add.u64 %rd9, %rd1, %rd8; ld.global.nc.u64 %rd10, [%rd9];\n\
     shr.b64 %rd10, %rd10, %r9; and.b64 %rd10, %rd10, 1; setp.eq.u64 %p3, %rd10, 0; @%p3 bra L_miss;\n\
     add.u32 %r6, %r6, 1; bra L_k;\n\
@@ -6271,6 +6280,8 @@ pub const GATED_DELTANET_CHUNK_M4_F32_PTX: &[u8] = b"\
     ld.param.u32 %r6, [param_m_width];\n\
     setp.ge.u32 %p0, %r0, %r4; @%p0 bra L_done;\n\
     setp.ge.u32 %p0, %r2, 32; @%p0 bra L_done;\n\
+    setp.eq.u32 %p0, %r5, 0; @%p0 bra L_done;\n\
+    setp.gt.u32 %p0, %r5, 512; @%p0 bra L_done;\n\
     shl.b32 %r7, %r1, 5;\n\
     add.u32 %r7, %r7, %r2;\n\
     setp.ge.u32 %p0, %r7, %r5; @%p0 bra L_done;\n\

@@ -9,12 +9,13 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use daehan_contract::{
-    compute_hot_gpu_upload_end, crc32c, crc32c_update, validate_cold_expert_q4_ffn_slice,
-    validate_cold_expert_vq_ffn_slice, validate_hot_weights_image, validate_hot_weights_metadata,
-    ColdExpertQ4FfnHeader, ColdExpertVqFfnHeader, HotTensorDescriptor, HotTensorDtypeV3,
+    compute_hot_gpu_upload_end, crc32c, crc32c_update, residency_bitmap_bytes,
+    validate_cold_expert_q4_ffn_slice, validate_cold_expert_vq_ffn_slice,
+    validate_hot_weights_image, validate_hot_weights_metadata, AttentionKind,
+    ColdExpertQ4FfnHeader, ColdExpertVqFfnHeader, FfnKind, HotTensorDescriptor, HotTensorDtypeV3,
     HotTensorRole, HotTensorRoleExt, HotTensorRoleV3, HotWeightsHeader, KvQuantMode,
-    WeightQuantKind, DAEHAN_HOT_ABI_VERSION_V3, HOT_LAYER_GLOBAL, HOT_TENSOR_DESCRIPTOR_SIZE,
-    HOT_WEIGHTS_HEADER_SIZE,
+    NeuralGraphSpec, ResidualKind, WeightQuantKind, DAEHAN_HOT_ABI_VERSION_V3, HOT_LAYER_GLOBAL,
+    HOT_TENSOR_DESCRIPTOR_SIZE, HOT_WEIGHTS_HEADER_SIZE,
 };
 use daehan_core::forward_oracle::compute_mrope_cos_sin_f32;
 use daehan_core::safetensors::bf16_le_to_f32;
@@ -74,8 +75,8 @@ const SHORTLIST_CERTIFY_MIN_TOP1_PROB: f32 = 0.90;
 const SHORTLIST_CERTIFY_MAX_NORM_ENTROPY: f32 = 0.08;
 use super::vq_cache::{
     align_up_64_usize, packed_i8_slot_expert_tensors, packed_i8_slot_layout, AllGpuFastPathFlag,
-    DeltaNetSlotBStorageMode, GpuVqExpertCache, GpuVqExpertSlot, HotExpertResidencyBitmap,
-    ALL_GPU_FASTPATH_FLAG_BYTES, RESIDENCY_BITMAP_BYTES,
+    DeltaNetSlotBStorageMode, GpuVqExpertCache, GpuVqExpertSlot, ResidencyBitmap,
+    ALL_GPU_FASTPATH_FLAG_BYTES,
 };
 use super::{
     GpuLayerBlockConfig, PrefixStateSnapshot, HOT_STREAM_CHUNK_BYTES, MAX_FUSED_EXPERT_PAIRS,
@@ -408,8 +409,9 @@ pub(super) struct ScratchOffsets {
     q4_grouped_bitmasks: usize,
     q4_grouped_pair_slots: usize,
     q4_grouped_router_w: usize,
-    /// `40x256 bit` (`1,280 B`) GPU-resident hot-expert residency bitmap + `16 B` fast-path flag.
+    /// Dynamic `(num_layers, max_experts_per_layer)` GPU-resident hot-expert residency bitmap + `16 B` fast-path flag.
     residency_bitmap: usize,
+    residency_bitmap_bytes: usize,
     all_gpu_fastpath_flag: usize,
     /// Planar `RHT_INT8` temporary `K`/`V` projection scratch (`[MAX_BATCH_M, gqa_kv_dim]` `f32`)
     /// and compact atomic `F32` fallback pool (`[num_gqa_layers, RHT_RUNTIME_FALLBACK_SLOTS, gqa_kv_dim]`).
@@ -703,7 +705,10 @@ impl ScratchOffsets {
         let q4_grouped_bitmasks = alloc(MAX_FUSED_EXPERT_PAIRS * 4)?;
         let q4_grouped_pair_slots = alloc(MAX_FUSED_EXPERT_PAIRS * MAX_BATCH_M * 4)?;
         let q4_grouped_router_w = alloc(MAX_FUSED_EXPERT_PAIRS * MAX_BATCH_M * 4)?;
-        let residency_bitmap = alloc(RESIDENCY_BITMAP_BYTES)?;
+        let num_layers_bm = (header.num_layers as usize).max(1);
+        let experts_bm = experts.max(1);
+        let residency_bitmap_bytes = residency_bitmap_bytes(num_layers_bm, experts_bm).max(64);
+        let residency_bitmap = alloc(residency_bitmap_bytes)?;
         let all_gpu_fastpath_flag = alloc(ALL_GPU_FASTPATH_FLAG_BYTES)?;
         let gqa_kv_dim = header.gqa_kv_dim().max(1);
         let kv_tmp_bytes = gqa_kv_dim
@@ -805,6 +810,7 @@ impl ScratchOffsets {
             q4_grouped_pair_slots,
             q4_grouped_router_w,
             residency_bitmap,
+            residency_bitmap_bytes,
             all_gpu_fastpath_flag,
             kv_tmp_k,
             kv_tmp_v,
@@ -874,7 +880,7 @@ pub struct HotGpuModelRuntime {
     scratch_buf: DeviceBufferId,
     pub(super) scratch: ScratchOffsets,
     vq_cache: Option<GpuVqExpertCache>,
-    residency_bitmap: HotExpertResidencyBitmap,
+    residency_bitmap: ResidencyBitmap,
     q4_dedup_stats: Q4GroupedDedupStats,
     gpu_lm_head_lora: Option<GpuLmHeadLoraState>,
     released: bool,
@@ -1877,7 +1883,7 @@ impl HotGpuModelRuntime {
                 .max(scratch.rope_pair_stride * MAX_BATCH_M)
                 .max(MAX_BATCH_M * ROUTER_TOPK_RECORD_BYTES)
                 .max(MAX_FUSED_EXPERT_PAIRS * 8)
-                .max(RESIDENCY_BITMAP_BYTES);
+                .max(scratch.residency_bitmap_bytes);
             Ok((q24_40_host_bytes, max_host_bytes))
         })();
         let (q24_40_host_bytes, max_host_bytes) = match max_host_bytes_res {
@@ -1937,15 +1943,46 @@ impl HotGpuModelRuntime {
                 .min(64 * 1024)
         ];
 
-        let layer_block_configs: Vec<GpuLayerBlockConfig> = (0..layout.layers.len())
-            .map(|l| {
-                if is_hc4 {
-                    GpuLayerBlockConfig::qwen4_layer(l, header.deltanet_stride as usize)
-                } else {
-                    GpuLayerBlockConfig::qwen36_layer(l, header.deltanet_stride as usize)
+        let mut arch_spec = header.upcast_v2_to_arch_spec();
+        if is_hc4 {
+            arch_spec.residual_kind = ResidualKind::HyperConnection4;
+            arch_spec.hc_count = layout.hc_count as u16;
+            arch_spec.hc_lowrank = layout.hc_lowrank as u16;
+            arch_spec.gemma_rms_norm_offset = zero_centered_rms_norm;
+            arch_spec.deltanet_output_gate_sigmoid = deltanet_output_gate_sigmoid;
+            if let Some(ple_l) = layout.ple_layer_idx {
+                arch_spec.has_ple = true;
+                arch_spec.ple_layer_indices = vec![ple_l as u16];
+            }
+            for attn in &mut arch_spec.layer_attention {
+                if *attn == AttentionKind::Gqa {
+                    *attn = AttentionKind::Qsa;
                 }
-            })
-            .collect();
+            }
+        }
+        if header.experts_per_layer == 0 {
+            arch_spec.ffn_kind = if zero_centered_rms_norm {
+                FfnKind::DenseGeGlu
+            } else {
+                FfnKind::DenseSwiGlu
+            };
+        }
+        let graph_spec = NeuralGraphSpec::from_model_arch_spec(&arch_spec);
+        let layer_block_configs =
+            GpuLayerBlockConfig::from_neural_graph_spec(&graph_spec, zero_centered_rms_norm);
+        let bm_layers = layout.layers.len().max(1);
+        let bm_experts = (header.experts_per_layer as usize).max(1);
+        let residency_bitmap = match ResidencyBitmap::new_dynamic(bm_layers, bm_experts) {
+            Ok(bm) => bm,
+            Err(_) => {
+                let _ = cortex.free_device_buffer(scratch_buf);
+                let _ = cortex.free_device_buffer(deltanet_slot_b_buf);
+                let _ = cortex.free_device_buffer(kv_cache_buf);
+                let _ = cortex.free_device_buffer(state_buf);
+                let _ = cortex.free_device_buffer(weights_buf);
+                return Err(CortexError::InvalidKernelLaunchConfig);
+            }
+        };
         let default_shortlist_len = if is_hc4 {
             (DEFAULT_LM_HEAD_SHORTLIST_ROWS as usize).min(vocab_size)
         } else {
@@ -1973,7 +2010,7 @@ impl HotGpuModelRuntime {
             scratch_buf,
             scratch,
             vq_cache: None,
-            residency_bitmap: HotExpertResidencyBitmap::new(),
+            residency_bitmap,
             q4_dedup_stats: Q4GroupedDedupStats::default(),
             gpu_lm_head_lora: None,
             released: false,
@@ -2163,7 +2200,7 @@ impl HotGpuModelRuntime {
         self.lm_head_shortlist_fallbacks
     }
 
-    /// Per-layer composable block dispatch configurations (defaults to `Qwen3.6` fast path).
+    /// Per-layer composable block dispatch configurations built from [`NeuralGraphSpec::layers`].
     #[inline]
     #[must_use]
     pub fn layer_block_configs(&self) -> &[GpuLayerBlockConfig] {
@@ -3009,9 +3046,9 @@ impl HotGpuModelRuntime {
         Ok(new_bytes)
     }
 
-    /// Current `40 x 256 bit` (`1,280 B`) GPU-resident hot-expert residency bitmap.
+    /// Current dynamic `(num_layers, max_experts_per_layer)` GPU-resident hot-expert residency bitmap.
     #[must_use]
-    pub const fn residency_bitmap(&self) -> &HotExpertResidencyBitmap {
+    pub const fn residency_bitmap(&self) -> &ResidencyBitmap {
         &self.residency_bitmap
     }
 
@@ -3118,6 +3155,9 @@ impl HotGpuModelRuntime {
                 KernelArg::U32(layer_idx as u32),
                 KernelArg::U32(m_width as u32),
                 KernelArg::U32(top_k as u32),
+                KernelArg::U32(self.residency_bitmap.num_layers() as u32),
+                KernelArg::U32(self.residency_bitmap.max_experts_per_layer() as u32),
+                KernelArg::U32(self.residency_bitmap.words_per_layer() as u32),
             ],
         )?;
         let mut raw = [0u8; ALL_GPU_FASTPATH_FLAG_BYTES];

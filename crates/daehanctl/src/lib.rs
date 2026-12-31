@@ -16,6 +16,7 @@ pub mod http_gateway_util;
 pub mod init_oobe;
 pub mod mcp_server;
 pub mod mcp_solace_tools;
+pub mod model_check_header;
 pub mod model_registry;
 pub mod openai_server;
 pub mod openai_wire;

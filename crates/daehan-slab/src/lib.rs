@@ -16,6 +16,9 @@ pub mod aligned_arena;
 pub mod checkpoint_stream;
 pub mod cold_pool;
 pub mod dense_ffn;
+pub mod direct_mount;
+pub mod direct_mount_gguf;
+pub mod direct_mount_types;
 pub mod embed_cache;
 pub mod fp8_stream;
 pub mod gguf_import;
@@ -59,6 +62,11 @@ pub use dense_ffn::{
     eval_dense_ffn_i8_into, eval_dense_ffn_multi_token_i8_into, eval_dense_geglu_i8_into,
     eval_dense_swiglu_i8_into, DenseFfnError, DenseFfnScratch, DenseI8MatrixView,
 };
+pub use direct_mount::{
+    ggml_type_to_layout_tag, inspect_dhhot_dir_header_only, inspect_gguf_file_header_only,
+    inspect_header_only, inspect_safetensors_dir_header_only, safetensors_dtype_to_layout_tag,
+    DirectHeaderCheckReport, DirectMountError, DirectSafetensorsMount, DirectSourceKind,
+};
 pub use fp8_stream::{
     apply_fp8_scales_to_subrange, parse_optional_fp8_weight_block_size, resolve_fp8_block_size,
     resolve_ple_shared_scale_name, validate_fp8_scale_meta, Fp8ScaleCache,
@@ -79,7 +87,8 @@ pub use nocow_arena::{
     MAX_DAILY_NVME_WRITE_BYTES,
 };
 pub use ple_store::{
-    write_dhple001_file, PleDirectStore, PleLookupStats, PleStoreError, PLE_MAX_BATCH_SECTORS,
+    write_dhple001_file, write_dhple001_file_generic, PleDirectStore, PleLookupStats,
+    PleStoreError, PLE_MAX_BATCH_SECTORS,
 };
 pub use reuse_artifacts::{
     hardlink_or_copy_verified, verify_and_reuse_dhple001, verify_and_reuse_dhslab02,

@@ -4,7 +4,9 @@
 //! dynamic `cuMemFree` sub-arena, `0` `unsafe`, `0 B` hot-loop heap allocation).
 
 use daehan_contract::{
-    ColdExpertQ4FfnHeader, ColdExpertVqFfnHeader, HotTensorDtypeV3, WeightQuantKind,
+    checked_residency_bitmap_words, residency_bitmap_bit_slot, residency_bitmap_bytes,
+    residency_bitmap_words_per_layer, ColdExpertQ4FfnHeader, ColdExpertVqFfnHeader,
+    HotTensorDtypeV3, WeightQuantKind, MAX_GRAPH_EXPERTS_PER_LAYER, MAX_GRAPH_LAYERS,
 };
 use daehan_core::general_90tps::{
     compute_free_vram_floor_mib_pct, plan_elastic_chunks_dynamic,
@@ -250,43 +252,98 @@ pub fn plan_q4_elastic_cache_chunks(
     (next_chunks, delta, floor_mib, slots_per_chunk)
 }
 
-/// Fixed maximum layer count covered by the `40 x 256 bit` GPU-resident hot-expert bitmap (`1,280 B`).
-pub const RESIDENCY_BITMAP_MAX_LAYERS: usize = 40;
-/// Fixed maximum experts per layer covered by the residency bitmap (`256` bits = `4 x u64`).
-pub const RESIDENCY_BITMAP_EXPERTS_PER_LAYER: usize = 256;
-/// `u64` words per layer in [`HotExpertResidencyBitmap`] (`4 * 64 = 256` bits).
-pub const RESIDENCY_BITMAP_WORDS_PER_LAYER: usize = 4;
-/// Total `u64` words in [`HotExpertResidencyBitmap`] (`40 * 4 = 160` words = `1,280 B`).
+/// Maximum layer count covered by dynamic [`ResidencyBitmap`] (`1..=256`).
+pub const RESIDENCY_BITMAP_MAX_LAYERS: usize = MAX_GRAPH_LAYERS;
+/// Maximum experts per layer covered by dynamic [`ResidencyBitmap`] (`1..=1024`).
+pub const RESIDENCY_BITMAP_EXPERTS_PER_LAYER: usize = MAX_GRAPH_EXPERTS_PER_LAYER;
+/// Default legacy layer count for [`ResidencyBitmap::new`] (`40`).
+pub const RESIDENCY_BITMAP_DEFAULT_LAYERS: usize = 40;
+/// Default legacy experts per layer for [`ResidencyBitmap::new`] (`256`).
+pub const RESIDENCY_BITMAP_DEFAULT_EXPERTS: usize = 256;
+/// Default `u64` words per layer for `256` experts (`4 * 64 = 256` bits).
+pub const RESIDENCY_BITMAP_WORDS_PER_LAYER: usize =
+    residency_bitmap_words_per_layer(RESIDENCY_BITMAP_DEFAULT_EXPERTS);
+/// Default total `u64` words for `(40, 256)` (`160` words = `1,280 B`).
 pub const RESIDENCY_BITMAP_TOTAL_U64_WORDS: usize =
-    RESIDENCY_BITMAP_MAX_LAYERS * RESIDENCY_BITMAP_WORDS_PER_LAYER;
-/// Exact byte size of [`HotExpertResidencyBitmap`] (`1,280 B`).
-pub const RESIDENCY_BITMAP_BYTES: usize = RESIDENCY_BITMAP_TOTAL_U64_WORDS * 8;
+    RESIDENCY_BITMAP_DEFAULT_LAYERS * RESIDENCY_BITMAP_WORDS_PER_LAYER;
+/// Default byte size for `(40, 256)` (`1,280 B`).
+pub const RESIDENCY_BITMAP_BYTES: usize =
+    residency_bitmap_bytes(RESIDENCY_BITMAP_DEFAULT_LAYERS, RESIDENCY_BITMAP_DEFAULT_EXPERTS);
 /// Exact byte size of [`AllGpuFastPathFlag`] (`16 B`).
 pub const ALL_GPU_FASTPATH_FLAG_BYTES: usize = 16;
 
-/// `40 x 256 bit` (`1,280 B` = `[u64; 160]`) GPU-resident hot-expert residency bitmap.
+/// Dynamic `(num_layers, max_experts_per_layer)` GPU-resident hot-expert residency bitmap
+/// (`1..=256` layers x `1..=1024` experts/layer, driven by `daehan_contract::neural_graph::residency_bitmap_words`).
 ///
 /// Mirrors exact GPU-resident experts (static hot + dynamic elastic cache) so layers where all
-/// `K=8` routed experts are GPU-resident can execute the all-GPU fast path without synchronous
+/// routed experts are GPU-resident can execute the all-GPU fast path without synchronous
 /// `DtoH` routing barriers.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HotExpertResidencyBitmap {
-    words: [u64; RESIDENCY_BITMAP_TOTAL_U64_WORDS],
+pub struct ResidencyBitmap {
+    num_layers: usize,
+    max_experts_per_layer: usize,
+    words_per_layer: usize,
+    words: Vec<u64>,
 }
 
-impl Default for HotExpertResidencyBitmap {
+/// Backward-compatible alias for [`ResidencyBitmap`].
+pub type HotExpertResidencyBitmap = ResidencyBitmap;
+
+impl Default for ResidencyBitmap {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl HotExpertResidencyBitmap {
-    /// Construct an empty (`0` resident experts) `1,280 B` residency bitmap.
+impl ResidencyBitmap {
+    /// Construct a default `(40, 256)` (`1,280 B`) residency bitmap.
     #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            words: [0u64; RESIDENCY_BITMAP_TOTAL_U64_WORDS],
-        }
+    pub fn new() -> Self {
+        Self::new_dynamic(
+            RESIDENCY_BITMAP_DEFAULT_LAYERS,
+            RESIDENCY_BITMAP_DEFAULT_EXPERTS,
+        )
+        .expect("default 40x256 residency bitmap geometry is valid")
+    }
+
+    /// Construct a dynamic `(num_layers, max_experts_per_layer)` residency bitmap validated
+    /// fail-closed against `1..=256` layers and `1..=1024` experts/layer.
+    pub fn new_dynamic(
+        num_layers: usize,
+        max_experts_per_layer: usize,
+    ) -> Result<Self, String> {
+        let total_words = checked_residency_bitmap_words(num_layers, max_experts_per_layer)?;
+        let words_per_layer = residency_bitmap_words_per_layer(max_experts_per_layer);
+        Ok(Self {
+            num_layers,
+            max_experts_per_layer,
+            words_per_layer,
+            words: vec![0u64; total_words],
+        })
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn num_layers(&self) -> usize {
+        self.num_layers
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn max_experts_per_layer(&self) -> usize {
+        self.max_experts_per_layer
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn words_per_layer(&self) -> usize {
+        self.words_per_layer
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        self.words.len().saturating_mul(8)
     }
 
     /// Set or clear a single `(layer_idx, expert_id)` bit. Returns `Some((word_idx, new_word))`
@@ -298,12 +355,12 @@ impl HotExpertResidencyBitmap {
         expert_id: u32,
         resident: bool,
     ) -> Option<(usize, u64)> {
-        let eid = expert_id as usize;
-        if layer_idx >= RESIDENCY_BITMAP_MAX_LAYERS || eid >= RESIDENCY_BITMAP_EXPERTS_PER_LAYER {
-            return None;
-        }
-        let word_idx = layer_idx * RESIDENCY_BITMAP_WORDS_PER_LAYER + (eid >> 6);
-        let mask = 1u64 << (eid & 63);
+        let (word_idx, mask) = residency_bitmap_bit_slot(
+            layer_idx,
+            expert_id as usize,
+            self.num_layers,
+            self.max_experts_per_layer,
+        )?;
         if resident {
             self.words[word_idx] |= mask;
         } else {
@@ -315,20 +372,23 @@ impl HotExpertResidencyBitmap {
     /// Returns `true` iff `(layer_idx, expert_id)` is marked GPU-resident.
     #[inline]
     #[must_use]
-    pub const fn is_resident(&self, layer_idx: usize, expert_id: u32) -> bool {
-        let eid = expert_id as usize;
-        if layer_idx >= RESIDENCY_BITMAP_MAX_LAYERS || eid >= RESIDENCY_BITMAP_EXPERTS_PER_LAYER {
+    pub fn is_resident(&self, layer_idx: usize, expert_id: u32) -> bool {
+        let Some((word_idx, mask)) = residency_bitmap_bit_slot(
+            layer_idx,
+            expert_id as usize,
+            self.num_layers,
+            self.max_experts_per_layer,
+        ) else {
             return false;
-        }
-        let word_idx = layer_idx * RESIDENCY_BITMAP_WORDS_PER_LAYER + (eid >> 6);
-        ((self.words[word_idx] >> (eid & 63)) & 1) != 0
+        };
+        (self.words[word_idx] & mask) != 0
     }
 
     /// Returns `true` iff `topk_ids` is non-empty and EVERY routed expert ID is GPU-resident.
     #[inline]
     #[must_use]
     pub fn all_routed_experts_resident(&self, layer_idx: usize, topk_ids: &[u32]) -> bool {
-        if topk_ids.is_empty() || layer_idx >= RESIDENCY_BITMAP_MAX_LAYERS {
+        if topk_ids.is_empty() || layer_idx >= self.num_layers {
             return false;
         }
         topk_ids.iter().all(|&eid| self.is_resident(layer_idx, eid))
@@ -338,33 +398,26 @@ impl HotExpertResidencyBitmap {
     #[inline]
     #[must_use]
     pub fn layer_resident_count(&self, layer_idx: usize) -> usize {
-        if layer_idx >= RESIDENCY_BITMAP_MAX_LAYERS {
+        if layer_idx >= self.num_layers {
             return 0;
         }
-        let base = layer_idx * RESIDENCY_BITMAP_WORDS_PER_LAYER;
+        let base = layer_idx * self.words_per_layer;
         let mut count = 0usize;
-        for w in 0..RESIDENCY_BITMAP_WORDS_PER_LAYER {
+        for w in 0..self.words_per_layer {
             count += self.words[base + w].count_ones() as usize;
         }
         count
     }
 
-    /// Clear all residency bits across all 40 layers.
+    /// Clear all residency bits across all layers.
     pub fn clear_all(&mut self) {
         self.words.fill(0);
     }
 
-    /// Raw `[u64; 160]` word view (`1,280 B`).
-    #[inline]
+    /// Serialize the full dynamic bitmap in little-endian word order for GPU upload.
     #[must_use]
-    pub const fn as_u64_words(&self) -> &[u64; RESIDENCY_BITMAP_TOTAL_U64_WORDS] {
-        &self.words
-    }
-
-    /// Serialize the full `1,280 B` bitmap in little-endian word order for GPU upload.
-    #[must_use]
-    pub fn to_le_bytes(&self) -> [u8; RESIDENCY_BITMAP_BYTES] {
-        let mut out = [0u8; RESIDENCY_BITMAP_BYTES];
+    pub fn to_le_bytes(&self) -> Vec<u8> {
+        let mut out = vec![0u8; self.byte_len()];
         for (i, &w) in self.words.iter().enumerate() {
             out[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
         }

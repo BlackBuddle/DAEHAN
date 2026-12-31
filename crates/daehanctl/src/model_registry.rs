@@ -21,9 +21,13 @@ use daehan_contract::{
     ModelRegistryManifest, ModelSourceFormat, DAEHAN_HOT_ABI_VERSION_V3,
     GGUF_HEADER_PREAMBLE_BYTES, HOT_TENSOR_DESCRIPTOR_SIZE, HOT_WEIGHTS_HEADER_SIZE,
 };
-use daehan_core::{json_escape_str, parse_endpoint_host_port, parse_json, JsonValue};
-use daehan_slab::{import_huggingface_model, UniversalImportOptions};
+use daehan_core::{
+    json_escape_str, parse_endpoint_host_port, parse_json, FamilyRegistry, JsonValue,
+};
+use daehan_slab::{import_huggingface_model, inspect_header_only, UniversalImportOptions};
 use daehand::send_control_over_shared_ipc;
+
+use crate::model_check_header::{arch_spec_from_graph, check_model_header};
 
 static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -196,21 +200,12 @@ pub fn inspect_model_artifact(
             .and_then(|s| s.to_str())
             .unwrap_or("gguf-model");
         let model_id = sanitize_model_id(explicit_id.unwrap_or(stem));
-        let lower_stem = stem.to_ascii_lowercase();
-        let (family, arch_spec) = if lower_stem.contains("qwen4") {
-            (GgufArchFamily::Qwen4Moe.as_str().to_owned(), ModelArchSpec::qwen4_35b_a3b())
-        } else if lower_stem.contains("gemma") {
-            (
-                GgufArchFamily::Gemma2.as_str().to_owned(),
-                ModelArchSpec::dense_gemma_like("gemma2", 26, 2304, 9216, 256_000),
-            )
-        } else if lower_stem.contains("qwen") {
-            (GgufArchFamily::Qwen3Moe.as_str().to_owned(), ModelArchSpec::qwen36_35b_a3b())
-        } else {
-            (
+        let (family, arch_spec) = match inspect_header_only(path, 4096, 128, 2) {
+            Ok(rep) => (rep.family_id.clone(), arch_spec_from_graph(&rep.neural_graph)),
+            Err(_) => (
                 GgufArchFamily::Llama.as_str().to_owned(),
                 ModelArchSpec::dense_llama3_like("llama3", 32, 4096, 14_336, 128_256),
-            )
+            ),
         };
 
         let entry = ModelRegistryEntry {
@@ -279,21 +274,26 @@ pub fn inspect_model_artifact(
 
         let mut family = "qwen3moe".to_owned();
         let mut arch_spec = hdr.upcast_v2_to_arch_spec();
+        let cfg_json_path = path.join("config.json");
         let arch_json_path = path.join("model_arch.json");
-        if arch_json_path.is_file() {
+        if cfg_json_path.is_file() {
+            if let Ok(raw_cfg) = fs::read_to_string(&cfg_json_path) {
+                if let Ok(graph) = FamilyRegistry::resolve_from_hf_config_json(&raw_cfg) {
+                    family = graph.family_id.clone();
+                    arch_spec = arch_spec_from_graph(&graph);
+                }
+            }
+        } else if arch_json_path.is_file() {
             if let Ok(raw_arch) = fs::read_to_string(&arch_json_path) {
                 if let Ok(val) = parse_json(&raw_arch) {
+                    if let Some(mt) = val.get("model_type").and_then(JsonValue::as_str) {
+                        if !mt.trim().is_empty() {
+                            family = mt.trim().to_ascii_lowercase();
+                        }
+                    }
                     if let Some(an) = val.get("arch_name").and_then(JsonValue::as_str) {
                         if !an.trim().is_empty() {
                             arch_spec.arch_name = an.to_owned();
-                            let low = an.to_ascii_lowercase();
-                            if low.contains("qwen4") {
-                                family = "qwen4moe".to_owned();
-                            } else if low.contains("gemma") {
-                                family = "gemma2".to_owned();
-                            } else if low.contains("llama") {
-                                family = "llama".to_owned();
-                            }
                         }
                     }
                 }
@@ -429,11 +429,11 @@ pub fn send_bridge_hot_swap(bridge_url: &str, model_path: &str) -> Result<String
     Ok(resp_body.to_owned())
 }
 
-/// CLI entrypoint: `daehanctl models <list|scan|import|pin|verify|rm> ...`
+/// CLI entrypoint: `daehanctl models <list|scan|import|pin|verify|rm|check-header> ...`
 pub fn cmd_models(args: &[String]) -> Result<(), String> {
     let Some(subcmd) = args.first().map(String::as_str) else {
         return Err(
-            "usage: daehanctl models <list|scan|import|pin|verify|rm> [--registry <PATH>]"
+            "usage: daehanctl models <list|scan|import|pin|verify|rm|check-header> [--registry <PATH>]"
                 .to_owned(),
         );
     };
@@ -446,6 +446,9 @@ pub fn cmd_models(args: &[String]) -> Result<(), String> {
     let mut explicit_id: Option<String> = None;
     let mut ipc_ring: Option<PathBuf> = None;
     let mut bridge_url: Option<String> = None;
+    let mut context_len: usize = 4096;
+    let mut prefill_segment_rows: usize = 128;
+    let mut kv_bytes_per_elem: usize = 2;
     let mut positional: Vec<String> = Vec::new();
 
     let mut i = 0usize;
@@ -485,6 +488,30 @@ pub fn cmd_models(args: &[String]) -> Result<(), String> {
             "--mode" => {
                 i += 1;
                 let _ = rest.get(i).ok_or("--mode requires 'mmap' or 'native'")?;
+            }
+            "--context-len" => {
+                i += 1;
+                context_len = rest
+                    .get(i)
+                    .ok_or("--context-len requires an integer")?
+                    .parse::<usize>()
+                    .map_err(|_| "--context-len must be a positive integer".to_owned())?;
+            }
+            "--prefill-segment" => {
+                i += 1;
+                prefill_segment_rows = rest
+                    .get(i)
+                    .ok_or("--prefill-segment requires an integer")?
+                    .parse::<usize>()
+                    .map_err(|_| "--prefill-segment must be a positive integer".to_owned())?;
+            }
+            "--kv-bytes" => {
+                i += 1;
+                kv_bytes_per_elem = rest
+                    .get(i)
+                    .ok_or("--kv-bytes requires 1, 2, or 4")?
+                    .parse::<usize>()
+                    .map_err(|_| "--kv-bytes must be 1, 2, or 4".to_owned())?;
             }
             other if other.starts_with("--") => {
                 return Err(format!("unknown models option '{other}'"));
@@ -665,8 +692,21 @@ pub fn cmd_models(args: &[String]) -> Result<(), String> {
             );
             Ok(())
         }
+        "check-header" => {
+            let target = import_path
+                .or_else(|| positional.first().map(PathBuf::from))
+                .ok_or("models check-header requires <PATH>")?;
+            let report = check_model_header(
+                &target,
+                context_len,
+                prefill_segment_rows,
+                kv_bytes_per_elem,
+            )?;
+            println!("{}", report.to_json_pretty());
+            Ok(())
+        }
         other => Err(format!(
-            "unknown models subcommand '{other}' (expected list|scan|import|pin|verify|rm)"
+            "unknown models subcommand '{other}' (expected list|scan|import|pin|verify|rm|check-header)"
         )),
     }
 }

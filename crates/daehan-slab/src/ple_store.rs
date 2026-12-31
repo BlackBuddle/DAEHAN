@@ -15,14 +15,15 @@ use std::io::Write;
 use std::path::Path;
 
 use daehan_contract::{
-    encode_ple_shard_table, finalize_ple_sector, ple_row_disk_location, validate_ple_metadata,
-    validate_ple_sector_bytes, PleFileHeader, PleFormatError, PleQuantKind, PleShardDescriptor,
-    PLE_HEADER_BYTES, PLE_HEAD_DIM, PLE_I8_ROW_BYTES, PLE_NF4_G32_ROW_BYTES, PLE_PAYLOAD_OFFSET_BYTES,
-    PLE_SECTOR_BYTES, PLE_SHARD_TABLE_BYTES, PLE_TOTAL_HEADS,
+    encode_ple_shard_table, finalize_ple_sector, finalize_ple_sector_for_head_dim,
+    ple_row_disk_location, validate_ple_metadata, validate_ple_sector_bytes,
+    validate_ple_sector_bytes_for_head_dim, PleFileHeader, PleFormatError, PleQuantKind,
+    PleShardDescriptor, PLE_HEADER_BYTES, PLE_HEAD_DIM, PLE_I8_ROW_BYTES, PLE_NF4_G32_ROW_BYTES,
+    PLE_PAYLOAD_OFFSET_BYTES, PLE_SECTOR_BYTES, PLE_SHARD_TABLE_BYTES, PLE_TOTAL_HEADS,
 };
 use daehan_core::{
-    quantize_row_symmetric_i8, Nf4G32Quantizer, PleNgramHasher, PleRamBudgetDecision,
-    PleRamCachePolicy, PLE_CACHE_SLOT_BYTES, PLE_MAX_CACHE_CAP_MIB,
+    quantize_row_symmetric_i8, splitmix64_step, Nf4G32Quantizer, PleNgramHasher,
+    PleRamBudgetDecision, PleRamCachePolicy, PLE_CACHE_SLOT_BYTES, PLE_MAX_CACHE_CAP_MIB,
 };
 
 use crate::aligned_arena::{
@@ -439,12 +440,17 @@ impl PleDirectStore {
                 raw: header.quant_kind,
             })?;
 
+        let row_bytes = quant
+            .row_bytes_for_head_dim(header.head_dim)
+            .ok_or(PleFormatError::InvalidTopology {
+                reason: "unsupported generalized PLE head_dim",
+            })?;
         let budget_dec = PleRamCachePolicy::compute_budget(ram_total_mib, fixed_rss_mib, desktop_extra_mib);
         // Never allow cache slots to exceed either policy ceiling or total_rows in file
-        let policy_slots = if quant == PleQuantKind::Nf4G32 {
+        let policy_slots = if quant == PleQuantKind::Nf4G32 && header.head_dim == PLE_HEAD_DIM as u32 {
             budget_dec.max_cached_rows
         } else {
-            let slot_bytes = quant.row_bytes() + core::mem::size_of::<PleCacheSlotMeta>();
+            let slot_bytes = row_bytes + core::mem::size_of::<PleCacheSlotMeta>();
             let budget_bytes = (budget_dec.budget_mib * 1024.0 * 1024.0).floor() as usize;
             budget_bytes / slot_bytes.max(PLE_CACHE_SLOT_BYTES)
         };
@@ -454,7 +460,7 @@ impl PleDirectStore {
             target_slots = target_slots.min(ov);
         }
 
-        let cache = BoundedWTinyLfuPleCache::new(quant.row_bytes(), target_slots)?;
+        let cache = BoundedWTinyLfuPleCache::new(row_bytes, target_slots)?;
         let io_scratch_len = PLE_MAX_BATCH_SECTORS
             .checked_mul(PLE_SECTOR_BYTES)
             .ok_or(PleStoreError::InvalidArgument("io_scratch len overflow"))?;
@@ -804,6 +810,219 @@ impl PleDirectStore {
         }
         self.lookup_rows_into(&row_ids, out_2048)
     }
+
+    /// Generalized `M03` PLE/Engram lookup supporting arbitrary `total_heads` (`1..=128`) and
+    /// `head_dim` (`16..=1024`, multiple of `16`, e.g., `8 x 64`).
+    pub fn lookup_token_ple_generic_into(
+        &mut self,
+        w_curr: u64,
+        w_prev1: u64,
+        w_prev2: u64,
+        pos_in_segment: usize,
+        out_f32: &mut [f32],
+    ) -> Result<PleLookupStats, PleStoreError> {
+        let total_heads = self.header.total_heads as usize;
+        let head_dim = self.header.head_dim as usize;
+        let needed = total_heads
+            .checked_mul(head_dim)
+            .ok_or(PleStoreError::InvalidArgument("generic PLE output overflow"))?;
+        if out_f32.len() < needed {
+            return Err(PleStoreError::OutputBufferTooSmall {
+                needed,
+                actual: out_f32.len(),
+            });
+        }
+        let eos = u64::from(self.header.eos_token_id);
+        let t_prev1 = if pos_in_segment >= 1 { w_prev1 } else { eos };
+        let t_prev2 = if pos_in_segment >= 2 { w_prev2 } else { eos };
+        let m0 = self.header.layer_multipliers[0];
+        let m1 = self.header.layer_multipliers[1];
+        let m2 = self.header.layer_multipliers[2];
+        let h_bi = w_curr.wrapping_mul(m0) ^ t_prev1.wrapping_mul(m1);
+        let h_tri = h_bi ^ t_prev2.wrapping_mul(m2);
+        let half = total_heads / 2;
+
+        let mut row_ids = Vec::with_capacity(total_heads);
+        for h in 0..total_heads {
+            let is_tri = h >= half && half > 0;
+            let raw = if is_tri {
+                splitmix64_step(h_tri.wrapping_add(h as u64))
+            } else {
+                splitmix64_step(h_bi.wrapping_add(h as u64))
+            };
+            let idx_slot = h % PLE_TOTAL_HEADS;
+            let v_size = self.header.head_vocab_sizes[idx_slot].max(1);
+            let offset = self.header.head_offsets[idx_slot];
+            let global_row = (offset + (raw % v_size)) % self.header.total_rows.max(1);
+            row_ids.push(global_row);
+        }
+
+        let mut stats = PleLookupStats {
+            total_rows: total_heads,
+            ..PleLookupStats::default()
+        };
+        let mut sec_buf = [0u8; PLE_SECTOR_BYTES];
+        for (h, &row_id) in row_ids.iter().enumerate() {
+            let loc = ple_row_disk_location(&self.header, row_id)?;
+            let req = [DirectReadReq {
+                file_offset: loc.sector_file_offset,
+                arena_offset: 0,
+                byte_len: PLE_SECTOR_BYTES,
+            }];
+            self.reader.read_batch_into_arena(&req, &mut self.io_scratch)?;
+            sec_buf.copy_from_slice(&self.io_scratch.as_slice()[0..PLE_SECTOR_BYTES]);
+            let expected_idx = u32::try_from(loc.sector_index)
+                .map_err(|_| PleFormatError::ArithmeticOverflow)?;
+            let trailer = validate_ple_sector_bytes_for_head_dim(
+                &sec_buf,
+                expected_idx,
+                self.quant,
+                self.header.head_dim,
+            )?;
+            if trailer.sector_index != expected_idx {
+                return Err(PleFormatError::InvalidTopology {
+                    reason: "ple sector trailer index mismatch",
+                }
+                .into());
+            }
+            stats.cache_misses += 1;
+            stats.sectors_read += 1;
+
+            let raw = &sec_buf[loc.row_byte_offset_in_sector..loc.row_byte_offset_in_sector + loc.row_bytes];
+            let dst = &mut out_f32[h * head_dim..(h + 1) * head_dim];
+            match self.quant {
+                PleQuantKind::I8RowScale => {
+                    let scale = f32::from_le_bytes([
+                        raw[head_dim],
+                        raw[head_dim + 1],
+                        raw[head_dim + 2],
+                        raw[head_dim + 3],
+                    ]);
+                    if scale.is_finite() {
+                        for j in 0..head_dim {
+                            dst[j] = f32::from(raw[j] as i8) * scale;
+                        }
+                    } else {
+                        dst.fill(0.0);
+                    }
+                }
+                PleQuantKind::Nf4G32 => {
+                    let nibbles = head_dim / 2;
+                    let super_scale =
+                        daehan_core::f16_le_to_f32([raw[nibbles], raw[nibbles + 1]]);
+                    let groups = head_dim.div_ceil(32);
+                    for g in 0..groups {
+                        let sb_byte = raw[nibbles + 2 + (g / 2)];
+                        let sub_nibble = if g % 2 == 0 { sb_byte & 0x0F } else { (sb_byte >> 4) & 0x0F };
+                        let g_scale = super_scale * (f32::from(sub_nibble) / 15.0);
+                        let start = g * 32;
+                        let end = (start + 32).min(head_dim);
+                        for j in start..end {
+                            let b = raw[j / 2];
+                            let idx = if j % 2 == 0 { b & 0x0F } else { (b >> 4) & 0x0F } as usize;
+                            dst[j] = self.header.nf4_codebook[idx] * g_scale;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(stats)
+    }
+}
+
+/// Write a generalized `M03` `DHPLE001` file with arbitrary `total_heads` (`1..=128`) and
+/// `head_dim` (`16..=1024`, multiple of `16`, e.g., `8 x 64`) in `I8RowScale` format.
+pub fn write_dhple001_file_generic(
+    path: &Path,
+    ple_layer_idx: u16,
+    total_heads: u32,
+    head_dim: u32,
+    eos_token_id: u32,
+    vocab_size: u32,
+    layer_multipliers: [u64; 3],
+    head_vocab_sizes: [u64; PLE_TOTAL_HEADS],
+    head_offsets: [u64; PLE_TOTAL_HEADS],
+    rows_f32: &[Vec<f32>],
+) -> Result<PleFileHeader, PleStoreError> {
+    let quant = PleQuantKind::I8RowScale;
+    let row_bytes = quant
+        .row_bytes_for_head_dim(head_dim)
+        .ok_or(PleFormatError::InvalidTopology {
+            reason: "unsupported generalized head_dim",
+        })?;
+    let rps = quant
+        .rows_per_sector_for_head_dim(head_dim)
+        .ok_or(PleFormatError::InvalidTopology {
+            reason: "unsupported generalized rows_per_sector",
+        })? as u64;
+    if rows_f32.is_empty() || rows_f32.iter().any(|r| r.len() != head_dim as usize) {
+        return Err(PleStoreError::InvalidArgument(
+            "rows_f32 must be non-empty and match head_dim",
+        ));
+    }
+    let total_rows = rows_f32.len() as u64;
+    let total_sectors = total_rows.div_ceil(rps);
+    let shards = vec![PleShardDescriptor {
+        shard_id: 0,
+        row_count: total_rows as u32,
+        row_start: 0,
+        sector_start: 0,
+        sector_count: total_sectors as u32,
+        shard_crc32c: 0,
+    }];
+    let (shard_table_bytes, shard_table_crc) = encode_ple_shard_table(&shards)?;
+    let mut header = PleFileHeader::new(
+        quant,
+        ple_layer_idx,
+        1,
+        total_rows as u32,
+        total_rows,
+        eos_token_id,
+        vocab_size,
+        layer_multipliers,
+        head_vocab_sizes,
+        head_offsets,
+        shard_table_crc,
+    );
+    header.head_dim = head_dim;
+    header.total_heads = total_heads;
+    header.total_sectors = total_sectors;
+    header.header_crc32c = header.compute_crc32c();
+
+    let mut file = File::create(path)
+        .map_err(|e| PleStoreError::Io(format!("create '{}': {e}", path.display())))?;
+    file.write_all(&header.to_le_bytes())
+        .map_err(|e| PleStoreError::Io(format!("write header: {e}")))?;
+    file.write_all(&shard_table_bytes)
+        .map_err(|e| PleStoreError::Io(format!("write shard table: {e}")))?;
+
+    let d = head_dim as usize;
+    let mut q_i8 = vec![0i8; d];
+    for sec_idx in 0..total_sectors {
+        let mut sector = [0u8; PLE_SECTOR_BYTES];
+        let base_row = (sec_idx * rps) as usize;
+        let valid_rows = ((total_rows - sec_idx * rps).min(rps)) as usize;
+        for r in 0..valid_rows {
+            let off = r * row_bytes;
+            let scale = quantize_row_symmetric_i8(&rows_f32[base_row + r], &mut q_i8);
+            for j in 0..d {
+                sector[off + j] = q_i8[j] as u8;
+            }
+            sector[off + d..off + d + 4].copy_from_slice(&scale.to_le_bytes());
+        }
+        finalize_ple_sector_for_head_dim(
+            &mut sector,
+            sec_idx as u32,
+            valid_rows as u16,
+            quant,
+            head_dim,
+        )?;
+        file.write_all(&sector)
+            .map_err(|e| PleStoreError::Io(format!("write sector {sec_idx}: {e}")))?;
+    }
+    file.flush()
+        .map_err(|e| PleStoreError::Io(format!("flush '{}': {e}", path.display())))?;
+    Ok(header)
 }
 
 /// Build and write a validated `4 KiB`-aligned `DHPLE001` file on disk from `128`-dim `f32` rows
