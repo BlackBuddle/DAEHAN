@@ -125,7 +125,7 @@ fn print_usage() {
            daehanctl self-verify [--sim] [--verify-raw-roundtrip] [--kv-quant rht_int8|f32] [--queue-timeout <SECS>] [--json-out <FILE>]\n  \
            daehanctl convert-checkpoint [--safetensors-dir <DIR> | --emit-fixture-4l <DIR>] --out-dir <DIR> [--hot-ratio <FLOAT>] [--weight-quant iq4_xs|q4_k|i8] [--trunk-quant iq4_xs|q4_k|i8|mixed_q4k]\n  \
            daehanctl convert-vision [--safetensors-dir <DIR> | --emit-fixture-vis <DIR>] --out-dir <DIR>\n  \
-           daehanctl import --input <HF_DIR> --output <OUT_DIR> [--hot-ratio <FLOAT>] [--ple-quant nf4|i8] [--weight-quant iq4_xs|q4_k|i8] [--trunk-quant iq4_xs|q4_k|i8|mixed_q4k] [--emit-fixture-dense-llama <DIR> | --emit-fixture-dense-gemma <DIR> | --emit-fixture-qwen4 <DIR>]\n  \
+           daehanctl import --input <HF_DIR> --output <OUT_DIR> [--hot-ratio <FLOAT>] [--ple-quant nf4|i8] [--weight-quant iq4_xs|q4_k|i8] [--trunk-quant iq4_xs|q4_k|i8|mixed_q4k] [--reuse-slab-ple-from <DIR>] [--emit-fixture-dense-llama <DIR> | --emit-fixture-dense-gemma <DIR> | --emit-fixture-qwen4 <DIR>]\n  \
            daehanctl serve-openai [--bind 127.0.0.1:8088] [--model-dir <DIR> | --ipc-ring <PATH> | --backend openai --openai-endpoint <URL> --openai-model <NAME>] [--gate-sock <PATH>] [--hmac-key-file <PATH>] [--sim] [--max-seq-len <N>] [--max-requests <N>] [--kv-quant rht_int8|f32] [--queue-timeout <SECS>]\n  \
            daehanctl mcp-serve [--bridge-url http://127.0.0.1:8080]\n  \
            daehanctl connect <antigravity|claude-code|codex|all> [--dry-run | --apply] [--endpoint http://127.0.0.1:8080] [--model qwen4-35b-a3b] [--daehanctl-bin <PATH>] [--ssh-host <HOST>] [--home-dir <DIR>]\n  \
@@ -2769,6 +2769,13 @@ fn cmd_import(args: &[String]) -> Result<(), String> {
                     .get(i)
                     .ok_or("--trunk-quant requires 'iq4_xs', 'q4_k', 'i8', or 'mixed_q4k'")?;
                 opts.trunk_quant = Some(parse_trunk_quant_flag("--trunk-quant", v)?);
+            }
+            "--reuse-slab-ple-from" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--reuse-slab-ple-from requires a source model directory")?;
+                opts.reuse_slab_ple_from = Some(PathBuf::from(v));
             }
             "--emit-fixture-dense-llama" => {
                 i += 1;

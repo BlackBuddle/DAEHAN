@@ -83,6 +83,10 @@ use crate::spec_t_gt_0::{
     can_use_compact_gpu_sampler_path, verify_mtp_t_gt_0_exact,
     BuiltinDeviceGpuSamplerStats16Provider, CompactGpuSamplerProvider, MtpDraftDist,
 };
+use crate::spec_width_policy::{
+    allow_t_gt_0_mtp_spec, query_lookup_drafts_with_match_len, resolve_spec_gate_cap,
+    update_spec_accept_ema, DEFAULT_INITIAL_SPEC_ACCEPT_EMA,
+};
 
 /// Maximum per-turn final-layer `post_norm` vectors captured in the pre-allocated trace buffer
 /// (`0 B` hot-loop heap allocations during prefill + decode).
@@ -923,6 +927,7 @@ pub struct HeterogeneousInferenceEngine {
     turn_spec_steps_m12: u64,
     turn_spec_proposed_drafts: u64,
     turn_spec_accepted_drafts: u64,
+    spec_accept_ema: f64,
     turn_full_logits_dtoh_copies: u64,
     turn_compact_sampler_hits: u64,
     last_layer_cold_experts: Vec<Vec<u32>>,
@@ -1740,6 +1745,7 @@ impl HeterogeneousInferenceEngine {
             turn_spec_steps_m12: 0,
             turn_spec_proposed_drafts: 0,
             turn_spec_accepted_drafts: 0,
+            spec_accept_ema: DEFAULT_INITIAL_SPEC_ACCEPT_EMA,
             turn_full_logits_dtoh_copies: 0,
             turn_compact_sampler_hits: 0,
             last_layer_cold_experts: (0..num_layers)
@@ -3182,6 +3188,7 @@ impl HeterogeneousInferenceEngine {
         self.turn_spec_steps_m12 = 0;
         self.turn_spec_proposed_drafts = 0;
         self.turn_spec_accepted_drafts = 0;
+        self.spec_accept_ema = DEFAULT_INITIAL_SPEC_ACCEPT_EMA;
         self.turn_full_logits_dtoh_copies = 0;
         self.turn_compact_sampler_hits = 0;
         for row in &mut self.last_layer_cold_experts {
@@ -5334,40 +5341,28 @@ impl HeterogeneousInferenceEngine {
                                 .min(pos_avail)
                                 .min(self.runtime_max_spec_width());
 
-                            // B0 + Cycle 2 (Upgrade 2D): Query 0-ms SAM/PromptLookup first; when
-                            // only 1L MTP is available, cap OnlineCostRatioSpecGate to M4
-                            // (`{M1, M2, M4}`) so MTP never wastes 7..11 sequential drafts on
-                            // M8/M12 probes or stalls on unprobed M8 buckets!
+                            // B0 + Cycle 2 + v3.7: Query 0-ms SAM/PromptLookup first with adaptive
+                            // match-length & h_gpu_ema width cap (`M=4/8/12`), keeping 1L MTP capped at M<=4.
                             let allow_spec_here = self.speculative_enabled
                                 && next_step_top_k.is_none()
                                 && !self.vram_pressure
                                 && max_batch_here >= 2;
-                            let (_suffix_len, mut raw_drafts) = if allow_spec_here {
-                                self.sam.query_draft_into(MAX_BATCH_M - 1, 8, &mut draft_buf)
-                            } else {
-                                (0, 0)
-                            };
-                            if allow_spec_here && raw_drafts == 0 {
-                                let (pl_cnt, _pl_match) = self
-                                    .prompt_lookup_ring
-                                    .propose_continuation_with_match_len(
-                                        2,
-                                        max_batch_here.saturating_sub(1),
-                                        &mut draft_buf,
-                                    );
-                                if pl_cnt > 0 {
-                                    raw_drafts = pl_cnt;
-                                }
-                            }
-                            let gate_cap_here = if !allow_spec_here {
-                                1
-                            } else if raw_drafts >= 1 {
-                                max_batch_here.min(raw_drafts + 1)
-                            } else if self.mtp_enabled && self.mtp_gpu.is_some() {
-                                max_batch_here.min(4)
-                            } else {
-                                1
-                            };
+                            let (raw_drafts, lookup_match_len) = query_lookup_drafts_with_match_len(
+                                &self.sam,
+                                &self.prompt_lookup_ring,
+                                allow_spec_here,
+                                max_batch_here,
+                                &mut draft_buf,
+                            );
+                            let gate_cap_here = resolve_spec_gate_cap(
+                                allow_spec_here,
+                                self.runtime_max_spec_width(),
+                                max_batch_here,
+                                raw_drafts,
+                                lookup_match_len,
+                                f64::from(self.h_gpu_ema),
+                                self.mtp_enabled && self.mtp_gpu.is_some(),
+                            );
                             let ema_bucket = self
                                 .online_spec_gate
                                 .select_bucket_capped(gate_cap_here);
@@ -5604,13 +5599,8 @@ impl HeterogeneousInferenceEngine {
                                 self.turn_mtp_accepted_drafts += acc_drafts as u64;
                                 self.turn_spec_proposed_drafts += prop_drafts as u64;
                                 self.turn_spec_accepted_drafts += acc_drafts as u64;
-                                match SpecWidthBucket::from_width_floor(m_width) {
-                                    SpecWidthBucket::M1 => self.turn_spec_steps_m1 += 1,
-                                    SpecWidthBucket::M2 => self.turn_spec_steps_m2 += 1,
-                                    SpecWidthBucket::M4 => self.turn_spec_steps_m4 += 1,
-                                    SpecWidthBucket::M8 => self.turn_spec_steps_m8 += 1,
-                                    SpecWidthBucket::M12 => self.turn_spec_steps_m12 += 1,
-                                }
+                                self.spec_accept_ema =
+                                    update_spec_accept_ema(self.spec_accept_ema, acc_drafts, prop_drafts);
                                 if let Some(mf) = mtp_feats_opt {
                                     let realized_alpha = (acc_drafts as f64) / (prop_drafts.max(1) as f64);
                                     self.hybrid_gate.mtp_rls.update(
@@ -5627,22 +5617,26 @@ impl HeterogeneousInferenceEngine {
                                         self.advance_mtp_kv_step(draft_buf[m], m)?;
                                     }
                                 }
-                                let bucket_used = SpecWidthBucket::from_width_floor(m_width);
-                                match bucket_used {
-                                    SpecWidthBucket::M1 => self.turn_spec_steps_m1 += 1,
-                                    SpecWidthBucket::M2 => self.turn_spec_steps_m2 += 1,
-                                    SpecWidthBucket::M4 => self.turn_spec_steps_m4 += 1,
-                                    SpecWidthBucket::M8 => self.turn_spec_steps_m8 += 1,
-                                    SpecWidthBucket::M12 => self.turn_spec_steps_m12 += 1,
-                                }
                                 if m_width >= 2 {
                                     let prop_drafts = m_width - 1;
                                     let acc_drafts = accepted_tau.saturating_sub(1);
                                     self.turn_spec_proposed_drafts += prop_drafts as u64;
                                     self.turn_spec_accepted_drafts += acc_drafts as u64;
+                                    self.spec_accept_ema = update_spec_accept_ema(
+                                        self.spec_accept_ema,
+                                        acc_drafts,
+                                        prop_drafts,
+                                    );
                                 }
                             }
                             let obs_bucket = SpecWidthBucket::from_width_floor(m_width);
+                            match obs_bucket {
+                                SpecWidthBucket::M1 => self.turn_spec_steps_m1 += 1,
+                                SpecWidthBucket::M2 => self.turn_spec_steps_m2 += 1,
+                                SpecWidthBucket::M4 => self.turn_spec_steps_m4 += 1,
+                                SpecWidthBucket::M8 => self.turn_spec_steps_m8 += 1,
+                                SpecWidthBucket::M12 => self.turn_spec_steps_m12 += 1,
+                            }
                             self.online_spec_gate.observe(
                                 obs_bucket,
                                 accepted_tau,
@@ -5690,30 +5684,30 @@ impl HeterogeneousInferenceEngine {
                                     temperature,
                                     DEFAULT_SAM_T_GT_0_MIN_PEAK_PROB,
                                 );
-                            let (_suffix_len, mut raw_drafts) = if sam_allowed {
-                                self.sam.query_draft_into(MAX_BATCH_M - 1, 8, &mut draft_buf)
-                            } else {
-                                (0, 0)
-                            };
-                            if sam_allowed && raw_drafts == 0 {
-                                let (pl_cnt, _) = self
-                                    .prompt_lookup_ring
-                                    .propose_continuation_with_match_len(
-                                        2,
-                                        max_batch_here.saturating_sub(1),
-                                        &mut draft_buf,
-                                    );
-                                raw_drafts = pl_cnt;
-                            }
-                            let gate_cap_here = if !allow_spec_here {
-                                1
-                            } else if raw_drafts >= 1 {
-                                max_batch_here.min(raw_drafts + 1)
-                            } else if self.mtp_enabled && self.mtp_gpu.is_some() {
-                                max_batch_here.min(4)
-                            } else {
-                                1
-                            };
+                            let (raw_drafts, lookup_match_len) = query_lookup_drafts_with_match_len(
+                                &self.sam,
+                                &self.prompt_lookup_ring,
+                                sam_allowed,
+                                max_batch_here,
+                                &mut draft_buf,
+                            );
+                            let mtp_t_gt_0_allowed = self.mtp_enabled
+                                && self.mtp_gpu.is_some()
+                                && allow_t_gt_0_mtp_spec(
+                                    temperature,
+                                    cur_top1_prob,
+                                    self.spec_accept_ema,
+                                    f64::from(self.h_gpu_ema),
+                                );
+                            let gate_cap_here = resolve_spec_gate_cap(
+                                allow_spec_here,
+                                self.runtime_max_spec_width(),
+                                max_batch_here,
+                                raw_drafts,
+                                lookup_match_len,
+                                f64::from(self.h_gpu_ema),
+                                mtp_t_gt_0_allowed,
+                            );
                             let ema_bucket = self
                                 .online_spec_gate
                                 .select_bucket_capped(gate_cap_here);
@@ -5734,7 +5728,7 @@ impl HeterogeneousInferenceEngine {
                             {
                                 if avail_drafts >= 1 {
                                     (avail_drafts + 1).min(ema_cap)
-                                } else if self.mtp_enabled && self.mtp_gpu.is_some() {
+                                } else if mtp_t_gt_0_allowed {
                                     let ple_tot = self.ple_hits + self.ple_misses;
                                     let ple_hit_rate = if ple_tot > 0 {
                                         (self.ple_hits as f64) / (ple_tot as f64)
@@ -6248,6 +6242,8 @@ impl HeterogeneousInferenceEngine {
                                 }
                                 self.turn_spec_proposed_drafts += prop_drafts as u64;
                                 self.turn_spec_accepted_drafts += acc_drafts as u64;
+                                self.spec_accept_ema =
+                                    update_spec_accept_ema(self.spec_accept_ema, acc_drafts, prop_drafts);
                                 let obs_bucket = SpecWidthBucket::from_width_floor(m_width);
                                 match obs_bucket {
                                     SpecWidthBucket::M1 => self.turn_spec_steps_m1 += 1,

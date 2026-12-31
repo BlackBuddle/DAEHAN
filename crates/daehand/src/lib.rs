@@ -21,6 +21,7 @@ pub mod sentinel;
 pub mod sleep_loop;
 pub mod soak;
 pub mod spec_t_gt_0;
+pub mod spec_width_policy;
 pub mod systemd_contract;
 
 pub use backend::{
@@ -97,5 +98,9 @@ pub use spec_t_gt_0::{
     can_use_compact_gpu_sampler_path, verify_mtp_t_gt_0_exact,
     BuiltinDeviceGpuSamplerStats16Provider, CompactGpuSamplerProvider,
     CompactGpuSamplerStats16, MtpDraftDist, COMPACT_GPU_SAMPLER_STATS_BYTES,
+};
+pub use spec_width_policy::{
+    allow_t_gt_0_mtp_spec, cap_lookup_spec_width, query_lookup_drafts_with_match_len,
+    resolve_spec_gate_cap, update_spec_accept_ema, DEFAULT_INITIAL_SPEC_ACCEPT_EMA,
 };
 pub use systemd_contract::{validate_dual_daemon_oom_priority, SystemdServiceContract};

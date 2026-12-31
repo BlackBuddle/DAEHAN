@@ -7507,3 +7507,133 @@ fn logits_argmax_stats_m8_and_m12_ptx_contract_and_batch_parity() {
     cortex.free_device_buffer(buf_m).unwrap();
     assert_eq!(cortex.allocated_device_bytes(), 0);
 }
+
+#[test]
+fn q4_grouped_batch_packed_2dma_and_gt40_fallback_zero_ulp_q24_40_parity() {
+    use daehan_contract::{ColdExpertQ4FfnHeader, WeightQuantKind};
+
+    // Build a minimal 256x256 1-layer hot model so `HotGpuModelRuntime` allocates full Q4 scratch.
+    let cfg = ReferenceModelConfig {
+        vocab_size: 32,
+        num_layers: 1,
+        deltanet_stride: 4,
+        hidden_dim: 256,
+        intermediate_dim: 256,
+        num_heads: 4,
+        num_kv_heads: 2,
+        head_dim: 64,
+        rotary_dim: 64,
+        delta_num_k_heads: 2,
+        delta_num_v_heads: 4,
+        delta_head_dim: 64,
+        conv_kernel_dim: 4,
+        experts_per_layer: 4,
+        active_top_k: 2,
+        rope_theta: 10_000.0,
+        rms_eps: 1e-6,
+    };
+    let model = ReferenceModelWeights4L::new_synthetic(cfg, 42);
+    let hot_img = build_hot_image_with_hot_expert_cap(&model, true, false, 0);
+    let mut cortex = SimHotCortex::new(1).expect("SimHotCortex::new");
+    let mut rt = HotGpuModelRuntime::load_from_bytes(&mut cortex, &hot_img, 16)
+        .expect("load 256x256 HotGpuModelRuntime");
+
+    let h = 256usize;
+    let inter = 256usize;
+    let quant = WeightQuantKind::Iq4Xs;
+    let hdr = ColdExpertQ4FfnHeader::canonical_layout(h as u32, inter as u32, quant).unwrap();
+    let expert_bytes = hdr.total_payload_bytes as usize;
+    let stride_64 = align_up_64(expert_bytes).unwrap();
+
+    // Test BOTH `ng <= 40` packed 2-DMA path (6 unique experts across M=4) AND `ng > 40` fallback
+    // path (45 unique experts at M=1, exercising 3-upload fallback cleanly with 0-ULP Q24.40 parity).
+    for &(ng_total, m_width) in &[(6usize, 4usize), (45usize, 1usize)] {
+        let pool_buf = cortex.alloc_device_buffer(ng_total * stride_64).unwrap();
+        let mut expert_payloads: BTreeMap<u32, (ColdExpertQ4FfnHeader, Vec<u8>)> = BTreeMap::new();
+        for e in 0..ng_total {
+            let mut blob = vec![0u8; expert_bytes];
+            blob[..64].copy_from_slice(&hdr.to_le_bytes());
+            let mut s = 0x1234_5678_9ABC_DEF0u64 ^ ((e as u64 + 1) * 0x9E37_79B9_7F4A_7C15);
+            for b in &mut blob[64..] {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                *b = (s >> 56) as u8;
+            }
+            // Keep FP16 block scales finite & modest (0x3400 = 0.25 in FP16) at each 136 B IQ4_XS superblock start.
+            let sb = quant.superblock_bytes().unwrap();
+            for off_base in [
+                hdr.gate_blocks_offset as usize,
+                hdr.up_blocks_offset as usize,
+                hdr.down_blocks_offset as usize,
+            ] {
+                for r in 0..h {
+                    let p = off_base + r * sb;
+                    let d_bits: u16 = if (e + r) & 1 == 0 { 0x3400 } else { 0xB400 };
+                    blob[p..p + 2].copy_from_slice(&d_bits.to_le_bytes());
+                }
+            }
+            cortex.upload_device_buffer(pool_buf, e * stride_64, &blob).unwrap();
+            expert_payloads.insert(e as u32, (hdr, blob));
+        }
+
+        let (scratch_buf, post_norm_off, q8_1_off, q8_1_stride, q24_off) =
+            rt.q4_batch_test_scratch_handles();
+        let mut x_f32 = vec![0.0f32; m_width * h];
+        for m in 0..m_width {
+            for c in 0..h {
+                x_f32[m * h + c] = ((((m * 31 + c * 17) % 97) as f32) - 48.0) * 0.02;
+            }
+        }
+        let mut x_raw = vec![0u8; x_f32.len() * 4];
+        write_f32_slice_le(&x_f32, &mut x_raw);
+        cortex.upload_device_buffer(scratch_buf, post_norm_off, &x_raw).unwrap();
+        let zeros_q24 = vec![0u8; m_width * h * 8];
+        cortex.upload_device_buffer(scratch_buf, q24_off, &zeros_q24).unwrap();
+
+        let mut pairs = Vec::new();
+        let mut ref_pairs: Vec<(usize, u32, f32)> = Vec::new();
+        for e in 0..ng_total {
+            for m in 0..m_width {
+                if m_width == 1 || ((e + m) % 2 == 0) {
+                    let rw = 0.25 + 0.01 * ((e % 7 + m) as f32);
+                    pairs.push((m, pool_buf, e * stride_64, hdr, rw));
+                    ref_pairs.push((m, e as u32, rw));
+                }
+            }
+        }
+        rt.flush_q4_2d_q24_40_batch(&mut cortex, &pairs, m_width, 0)
+            .expect("flush_q4_2d_q24_40_batch");
+
+        // Download actual device Q8_1 inputs + Q24.40 accumulator and verify 0-ULP bit-exact parity!
+        let mut q8_1_raw = vec![0u8; m_width * q8_1_stride];
+        cortex.download_device_buffer(scratch_buf, q8_1_off, &mut q8_1_raw).unwrap();
+        let mut gpu_q24_raw = vec![0u8; m_width * h * 8];
+        cortex.download_device_buffer(scratch_buf, q24_off, &mut gpu_q24_raw).unwrap();
+        let gpu_q24: Vec<i64> = gpu_q24_raw
+            .chunks_exact(8)
+            .map(|c| i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+            .collect();
+
+        let grouped_ref = group_routed_experts_dedup(&ref_pairs, m_width);
+        let mut ref_q24 = vec![0i64; m_width * h];
+        eval_q4_grouped_dedup_q24_40_reference(
+            &grouped_ref,
+            &expert_payloads,
+            &q8_1_raw,
+            q8_1_stride,
+            h,
+            inter,
+            m_width,
+            &mut ref_q24,
+        )
+        .expect("reference q4 grouped eval");
+
+        assert_eq!(
+            gpu_q24, ref_q24,
+            "0-ULP Q24.40 mismatch for ng={ng_total}, m_width={m_width}"
+        );
+        assert!(gpu_q24.iter().any(|&v| v != 0), "expected non-zero Q24.40 output");
+        cortex.free_device_buffer(pool_buf).unwrap();
+    }
+    rt.release(&mut cortex).unwrap();
+    assert_eq!(cortex.allocated_device_bytes(), 0);
+}
