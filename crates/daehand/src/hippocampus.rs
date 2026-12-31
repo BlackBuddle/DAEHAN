@@ -539,6 +539,35 @@ pub const fn verify_hippocampus_write_origin(
     }
 }
 
+/// Authorize a `.dh_root.bin` or NVMe Radix spillover write (`M21`/`M24`) through the single
+/// Hippocampus gate: enforces [`verify_hippocampus_write_origin`], `DailyTbwBudgetGuard <= 16 GB/day`,
+/// non-empty payload check, and returns the payload `CRC32C`.
+pub fn authorize_radix_spillover_write(
+    origin: ProviderOrigin,
+    taint: TaintLevel,
+    payload_bytes: &[u8],
+    header_bytes: usize,
+    tbw_guard: &mut DailyTbwBudgetGuard,
+) -> Result<u32, StagingFlushError> {
+    verify_hippocampus_write_origin(origin, taint)?;
+    if payload_bytes.is_empty() {
+        return Err(StagingFlushError::EmptyPayload);
+    }
+    let total_bytes = (header_bytes as u64)
+        .checked_add(payload_bytes.len() as u64)
+        .ok_or(StagingFlushError::DailyTbwCapExceeded {
+            requested: u64::MAX,
+            remaining: tbw_guard.remaining_bytes_today(),
+        })?;
+    if !tbw_guard.try_consume(total_bytes) {
+        return Err(StagingFlushError::DailyTbwCapExceeded {
+            requested: total_bytes,
+            remaining: tbw_guard.remaining_bytes_today(),
+        });
+    }
+    Ok(crc32c(payload_bytes))
+}
+
 /// Zero-allocation adaptive `io_uring O_DIRECT` prefetch lookahead policy driven by measured
 /// `ceil(t_nvme_read_ms / t_layer_compute_ms)` instead of hardcoded `l+3..4` layer offsets.
 #[derive(Debug, Clone, Copy, PartialEq)]
