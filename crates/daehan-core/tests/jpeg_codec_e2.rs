@@ -486,4 +486,11 @@ fn test_jpeg_adversarial_malformed_truncated_oversized_zero_dim_fail_closed() {
     assert!(decode_data_uri_image("data:text/plain;base64,SGVsbG8=").is_err());
     assert!(encode_baseline_jpeg_rgb24(0, 8, &[], 90).is_err());
     assert!(encode_baseline_jpeg_rgb24(8, 8, &[0u8; 10], 90).is_err());
+
+    // 9. RgbImage::from_image_bytes & from_data_uri route Baseline JPEG via canonical decode_image_auto
+    let rgb_img = daehan_core::RgbImage::from_image_bytes(&valid).expect("RgbImage::from_image_bytes(JPEG)");
+    assert_eq!((rgb_img.width, rgb_img.height), (8, 8));
+    let uri = format!("data:image/jpeg;base64,{}", daehan_core::encode_base64(&valid));
+    let uri_img = daehan_core::RgbImage::from_data_uri(&uri).expect("RgbImage::from_data_uri(JPEG)");
+    assert_eq!((uri_img.width, uri_img.height), (8, 8));
 }

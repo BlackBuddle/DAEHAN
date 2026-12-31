@@ -256,18 +256,20 @@ impl RgbImage {
         Ok(Self { width, height, data })
     }
 
-    /// Auto-detect and decode PNG, `24`/`32`-bit BMP, or PPM (`P6`/`P3`) bytes.
-    pub fn from_image_bytes(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() >= 8 && bytes[0..8] == crate::image_codec::PNG_SIGNATURE {
-            Self::from_png_bytes(bytes)
-        } else if bytes.len() >= 2 && &bytes[0..2] == b"BM" {
-            Self::from_bmp_bytes(bytes)
-        } else {
-            Self::from_ppm_bytes(bytes)
-        }
+    /// Decode a Baseline DCT JPEG (`0xFF 0xD8`) image into [`RgbImage`].
+    pub fn from_jpeg_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let (width, height, data) = crate::jpeg_codec::decode_jpeg_rgb8(bytes)?;
+        Ok(Self { width, height, data })
     }
 
-    /// Decode an OpenAI-style `data:image/{png,bmp,ppm,...};base64,<payload>` URI into [`RgbImage`].
+    /// Auto-detect and decode PNG, Baseline DCT JPEG (`0xFF 0xD8`), `24`/`32`-bit BMP, or PPM
+    /// (`P6`/`P3`) bytes via the single canonical [`crate::image_codec::decode_image_auto`] path.
+    pub fn from_image_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let (width, height, data) = crate::image_codec::decode_image_auto(bytes)?;
+        Ok(Self { width, height, data })
+    }
+
+    /// Decode an OpenAI-style `data:image/{png,jpeg,bmp,ppm,...};base64,<payload>` URI into [`RgbImage`].
     pub fn from_data_uri(uri: &str) -> Result<Self, String> {
         let raw = crate::image_codec::decode_data_uri_payload(uri)?;
         Self::from_image_bytes(&raw)
