@@ -1,0 +1,50 @@
+{
+  "measured_at_utc": "2026-12-14T03:54:00Z",
+  "target_host": "daehan-4070s (Ubuntu 24.04.5 LTS, Linux 7.0.0-44-generic, gcc 13.3.0)",
+  "probe_source": "probes/daehan_4070s_e3_microbench.c",
+  "execution_mode": "volatile /dev/shm binary + strictly read-only O_DIRECT (0 disk writes)",
+  "cpu_compute_8c_physical": {
+    "q4_dequant_fma_avx2_gops": 248.42,
+    "lut_1_65b_avx2_gops": 1380.40,
+    "lut_1_65b_avx512_vbmi_vnni_gops": 7176.82,
+    "avx512_vs_q4_fma_speedup": 28.890,
+    "avx512_vs_avx2_lut_speedup": 5.199,
+    "sustained_q4_fma_mhz": 4600.0,
+    "sustained_avx2_mhz": 4600.0,
+    "sustained_avx512_mhz": 4400.0
+  },
+  "ddr4_3200_memory_2gib_arena": {
+    "seq_peak_gbs": 45.30,
+    "dhslab02_2mb_hugepage_gbs": 45.40,
+    "dhslab02_120exp_31mb_ms": 0.693,
+    "scatter_4kb_nohugepage_gbs": 43.05,
+    "scatter_4kb_120exp_31mb_ms": 0.731,
+    "anon_hugepages_mapped_mb": 2048.0,
+    "thp_policy": "madvise (100% 2 MiB PMD backing without root)"
+  },
+  "gpu_cuda_driver_bridge": {
+    "gpu_name": "NVIDIA GeForce RTX 4070 SUPER (driver 595.112.07)",
+    "resting_pstate": 8,
+    "resting_watts": 14.93,
+    "resting_pcie_sysfs": "2.5 GT/s PCIe x16 (Gen1 ASPM power-save in P8)",
+    "max_pcie_sysfs": "16.0 GT/s PCIe x16 (Gen4 x16)",
+    "resident_cooldown_12s_pstate": 2,
+    "resident_cooldown_12s_watts": 30.56,
+    "cold_ctx_init_ms": 151.562,
+    "warm_p8_p2_to_p0_wake_ms": 0.1155,
+    "copy_only_p2_gen2x16_pinned_htod_gbs": 7.51,
+    "copy_only_p2_gen2x16_pinned_dtoh_gbs": 7.47,
+    "copy_only_reload_10_8gib_ms": 1544.23,
+    "sync_40x8kb_sched_auto_ms": 0.5956,
+    "sync_40x8kb_sched_spin_ms": 0.5986,
+    "async_pipelined_40x8kb_ms": 0.4574
+  },
+  "nvme_gen3_970_evo_plus": {
+    "cold_unbuffered_seq_2mb_ms": 0.7654,
+    "cold_unbuffered_seq_2mb_gbs": 2.740,
+    "rand_4kb_odirect_us": 19.63,
+    "rand_4kb_odirect_gbs": 0.2087,
+    "root_btrfs_mount_options": "rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2",
+    "raw_hippocampus_partition": "/dev/nvme0n1p7 (PARTLABEL=daehan-hippocampus, root:disk 0660 — requires udev group rule for unprivileged daehand O_DIRECT)"
+  }
+}

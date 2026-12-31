@@ -1,0 +1,16 @@
+{"id": "seed_0", "input": {"seed": 0, "tokens": 330}, "output": [9.477049, 105.5181, 0.0], "latency_ms": 7.717538}
+{"id": "seed_1", "input": {"seed": 1, "tokens": 330}, "output": [8.592916, 116.3749, 0.0], "latency_ms": 7.504237}
+{"id": "seed_2", "input": {"seed": 2, "tokens": 330}, "output": [8.939203, 111.8668, 0.0], "latency_ms": 7.740455}
+{"id": "seed_3", "input": {"seed": 3, "tokens": 330}, "output": [9.139913, 109.4102, 0.0], "latency_ms": 7.746331}
+{"id": "seed_4", "input": {"seed": 4, "tokens": 330}, "output": [9.511563, 105.1352, 0.0], "latency_ms": 7.69998}
+{"id": "seed_5", "input": {"seed": 5, "tokens": 330}, "output": [8.349657, 119.7654, 0.0], "latency_ms": 7.500552}
+{"id": "seed_6", "input": {"seed": 6, "tokens": 330}, "output": [9.345676, 107.0014, 0.0], "latency_ms": 7.638063}
+{"id": "seed_7", "input": {"seed": 7, "tokens": 330}, "output": [8.848985, 113.0073, 0.0], "latency_ms": 7.709781}
+{"id": "seed_8", "input": {"seed": 8, "tokens": 330}, "output": [8.293184, 120.581, 0.0], "latency_ms": 7.553137}
+{"id": "seed_9", "input": {"seed": 9, "tokens": 330}, "output": [9.913307, 100.8745, 0.0], "latency_ms": 7.83676}
+{"id": "seed_10", "input": {"seed": 10, "tokens": 330}, "output": [9.140475, 109.4035, 0.0], "latency_ms": 7.646009}
+{"id": "seed_11", "input": {"seed": 11, "tokens": 330}, "output": [8.94018, 111.8546, 0.0], "latency_ms": 7.722865}
+{"id": "seed_12", "input": {"seed": 12, "tokens": 330}, "output": [8.956583, 111.6497, 0.0], "latency_ms": 7.529553}
+{"id": "seed_13", "input": {"seed": 13, "tokens": 330}, "output": [8.579718, 116.5539, 0.0], "latency_ms": 7.609557}
+{"id": "seed_14", "input": {"seed": 14, "tokens": 330}, "output": [9.388421, 106.5142, 0.0], "latency_ms": 7.804494}
+{"id": "seed_15", "input": {"seed": 15, "tokens": 330}, "output": [8.537059, 117.1364, 0.0], "latency_ms": 7.639168}

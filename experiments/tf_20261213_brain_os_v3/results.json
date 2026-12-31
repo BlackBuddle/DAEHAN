@@ -1,0 +1,485 @@
+{
+  "goal": "Homeostatic Primal-Dual Endocrine Brain-OS: Asymmetric GPU-INT4/CPU-1.65b-HugePage MoE Co-Execution, Foveated DMA-BUF Retina, and Sleep-Consolidated Direct-NVMe Hippocampus",
+  "primary_comparison": "C_win_hpe_brain_os vs B1_fiddler_quest_homogeneous_q4 on Profile-Host-3070Ti (Q-ETPOT ms, lower is better)",
+  "higher_is_better": false,
+  "min_seeds": 16,
+  "min_improvement_rel": 0.45,
+  "require_wilcoxon": true,
+  "wilcoxon_alpha": 0.01,
+  "baseline_scores": [
+    27.524113734732833,
+    27.66304701918287,
+    27.590912245464025,
+    27.70555125439062,
+    27.631280299238735,
+    27.45420827474627,
+    27.520763836463985,
+    27.584625001624005,
+    27.695405098597053,
+    27.934324088022997,
+    27.76599925921117,
+    27.458695864410604,
+    27.86747218831932,
+    27.24056405480161,
+    27.696267279097547,
+    27.525220570359238
+  ],
+  "candidate_scores": [
+    5.618374440458801,
+    5.654539833058184,
+    5.654824062846027,
+    5.531512395982092,
+    5.67963341005833,
+    5.703461404489708,
+    5.619512212151637,
+    5.581835377848048,
+    5.5167364940153885,
+    5.654388294847792,
+    5.609262262199603,
+    5.592639707083478,
+    5.567266175261145,
+    5.563355132323392,
+    5.628752475111506,
+    5.547506999485475
+  ],
+  "baseline_latency_ms": 0.31959375,
+  "candidate_latency_ms": 0.405775,
+  "max_latency_ratio": 1.5,
+  "baseline_p99_ms": 0.37665,
+  "candidate_p99_ms": 0.43769,
+  "max_p99_ratio": 2.0,
+  "baseline_mem_kb": 5.0859375,
+  "candidate_mem_kb": 5.296875,
+  "max_mem_ratio": 1.5,
+  "quantized_scores": [
+    5.618374440964126,
+    5.654539833617573,
+    5.654824062475749,
+    5.5315123957127685,
+    5.67963340967389,
+    5.703461404100522,
+    5.619512212188907,
+    5.581835378013379,
+    5.516736494016414,
+    5.6543882947266635,
+    5.609262262191388,
+    5.59263970744053,
+    5.5672661750599435,
+    5.563355132940008,
+    5.6287524751016305,
+    5.547506998789254
+  ],
+  "max_quant_drop_rel": 0.02,
+  "stress_cases": [
+    {
+      "name": "psi_contention_-40pct_cpu_dram",
+      "baseline": [
+        46.12780996976032,
+        45.908823678187545,
+        46.85884151946469,
+        46.68607470174722,
+        46.64679990323609,
+        47.652375436480924,
+        47.064650389283024,
+        46.00722613864658,
+        46.26160858698356,
+        46.39787193011586,
+        46.234331726381626,
+        48.05562430084626,
+        45.4804777284225,
+        46.816397355842255,
+        46.27400104915929,
+        47.91719861331585
+      ],
+      "candidate": [
+        5.807852575072984,
+        5.896862236507818,
+        5.8756411668572595,
+        5.8852944080895835,
+        5.883328681379455,
+        5.925681140837533,
+        5.898925037295209,
+        5.89050231752299,
+        5.8983166341291255,
+        5.853902744392751,
+        5.794518934107406,
+        5.956990229151752,
+        5.8492498360681555,
+        5.98864624446564,
+        5.87974043639112,
+        6.03052570540808
+      ]
+    },
+    {
+      "name": "60fps_sensory_burst_and_topic_shift",
+      "baseline": [
+        28.94625401356587,
+        29.265892272539702,
+        29.491972100176945,
+        28.97535982019016,
+        29.5585961717581,
+        29.42625996624612,
+        28.718078777455396,
+        28.77923893731525,
+        28.952999971051852,
+        28.527781718878295,
+        28.72868101962507,
+        28.711234343451725,
+        28.464240178147175,
+        28.975065286981028,
+        28.68466225155244,
+        28.897057666999086
+      ],
+      "candidate": [
+        5.759980175064714,
+        5.744142799556244,
+        5.692178343611667,
+        5.830352979915198,
+        5.764164073514118,
+        5.781317100585706,
+        5.784321153970082,
+        5.713634565214171,
+        5.7867430801172945,
+        5.691160715916942,
+        5.74645434433222,
+        5.723231370075314,
+        5.732002796464405,
+        5.7805552269103995,
+        5.730944104133648,
+        5.769579573780087
+      ]
+    },
+    {
+      "name": "colab_kl_miscalibration_+25pct",
+      "baseline": [
+        27.651598493997092,
+        27.68554984308015,
+        27.602385921220723,
+        27.379916340392057,
+        27.677887332757592,
+        27.55235563444488,
+        27.300192032218416,
+        27.85691973354305,
+        27.650375109154155,
+        27.900251779894383,
+        27.166707066438143,
+        27.520475792311117,
+        27.80854510676801,
+        27.77600407386955,
+        27.46609374891044,
+        27.60450449956143
+      ],
+      "candidate": [
+        5.556371043141688,
+        5.555159132990523,
+        5.560823949069594,
+        5.563882682752546,
+        5.525463871909742,
+        5.578790073653876,
+        5.589618785076711,
+        5.580080185910399,
+        5.597929452592263,
+        5.569551142675848,
+        5.578229435596904,
+        5.538422198930387,
+        5.619692691434563,
+        5.675913367294107,
+        5.53471884760522,
+        5.603598113885701
+      ]
+    },
+    {
+      "name": "combined_psi_burst_miscalibration",
+      "baseline": [
+        40.908885450674646,
+        40.26709441127935,
+        40.400970417456236,
+        40.80939719203458,
+        40.06548407500462,
+        40.80374598619113,
+        40.79817166403734,
+        40.917170829840366,
+        42.22878201231722,
+        41.091531863138016,
+        40.397736773361615,
+        40.705450088481555,
+        40.593528319127614,
+        41.09625339357277,
+        40.75081101157366,
+        40.773372356958006
+      ],
+      "candidate": [
+        5.879577930812536,
+        5.810743109515518,
+        5.84486977886368,
+        5.910355918487922,
+        5.871979580543794,
+        5.873515153762774,
+        5.903992952230268,
+        5.967865741040966,
+        5.880434399864361,
+        5.879416778710898,
+        5.980399101084663,
+        5.951069453054293,
+        5.87411103625876,
+        5.965293839963244,
+        6.035754136672803,
+        5.883859042604936
+      ]
+    }
+  ],
+  "stress_max_drop_rel": 0.0,
+  "profiles_summary": {
+    "Profile-Host-3070Ti": {
+      "profile_id": "Profile-Host-3070Ti",
+      "description": "RTX 3070 Ti Laptop (7.0 GiB usable VRAM, 448 GB/s) + Ryzen 9 6900HX (32 GiB DDR5, 56 GB/s) + PCIe Gen4",
+      "speedup_vs_B0": 75.943,
+      "speedup_vs_B1": 4.925,
+      "speedup_vs_B2_static_lambda": 3.202,
+      "arms": {
+        "B0_llamacpp_layer_offload_q4": {
+          "q_etpot_ms": 425.8682,
+          "raw_tpot_ms": 389.8188,
+          "p99_step_ms": 434.8209,
+          "cold_ram_gb": 14.04,
+          "daily_nvme_gb": 111.28,
+          "ssd_life_years": 14.8,
+          "vram_oom_total": 0
+        },
+        "B1_fiddler_quest_homogeneous_q4": {
+          "q_etpot_ms": 27.6162,
+          "raw_tpot_ms": 10.4236,
+          "p99_step_ms": 33.9473,
+          "cold_ram_gb": 14.04,
+          "daily_nvme_gb": 111.28,
+          "ssd_life_years": 14.8,
+          "vram_oom_total": 0
+        },
+        "B2_static_lambda_offline_router": {
+          "q_etpot_ms": 17.9541,
+          "raw_tpot_ms": 5.1379,
+          "p99_step_ms": 18.5686,
+          "cold_ram_gb": 5.02,
+          "daily_nvme_gb": 87.04,
+          "ssd_life_years": 18.9,
+          "vram_oom_total": 0
+        },
+        "A1_no_asymmetric_lut": {
+          "q_etpot_ms": 12.0155,
+          "raw_tpot_ms": 9.1364,
+          "p99_step_ms": 16.3264,
+          "cold_ram_gb": 13.69,
+          "daily_nvme_gb": 6.57,
+          "ssd_life_years": 250.3,
+          "vram_oom_total": 0
+        },
+        "A2_no_lyapunov_endocrine": {
+          "q_etpot_ms": 5.4715,
+          "raw_tpot_ms": 5.0681,
+          "p99_step_ms": 5.9075,
+          "cold_ram_gb": 5.02,
+          "daily_nvme_gb": 6.53,
+          "ssd_life_years": 251.6,
+          "vram_oom_total": 0
+        },
+        "A3_no_retina_innovation_gate": {
+          "q_etpot_ms": 5.5036,
+          "raw_tpot_ms": 5.2355,
+          "p99_step_ms": 5.8729,
+          "cold_ram_gb": 5.15,
+          "daily_nvme_gb": 8.32,
+          "ssd_life_years": 197.7,
+          "vram_oom_total": 0
+        },
+        "A4_no_sleep_coalescing": {
+          "q_etpot_ms": 27.8964,
+          "raw_tpot_ms": 12.2624,
+          "p99_step_ms": 45.2753,
+          "cold_ram_gb": 5.02,
+          "daily_nvme_gb": 87.57,
+          "ssd_life_years": 18.8,
+          "vram_oom_total": 0
+        },
+        "C_win_hpe_brain_os": {
+          "q_etpot_ms": 5.6077,
+          "raw_tpot_ms": 4.4701,
+          "p99_step_ms": 6.3023,
+          "cold_ram_gb": 5.02,
+          "daily_nvme_gb": 6.57,
+          "ssd_life_years": 250.3,
+          "vram_oom_total": 0
+        }
+      }
+    },
+    "Profile-Target-4070Super": {
+      "profile_id": "Profile-Target-4070Super",
+      "description": "RTX 4070 Super Desktop (10.8 GiB usable VRAM, 504 GB/s, Ada FP8/INT4) + x86_64 Desktop (32 GiB DDR5, 64 GB/s) + PCIe Gen4",
+      "speedup_vs_B0": 60.172,
+      "speedup_vs_B1": 4.87,
+      "speedup_vs_B2_static_lambda": 3.466,
+      "arms": {
+        "B0_llamacpp_layer_offload_q4": {
+          "q_etpot_ms": 301.1834,
+          "raw_tpot_ms": 271.0377,
+          "p99_step_ms": 307.3937,
+          "cold_ram_gb": 10.75,
+          "daily_nvme_gb": 111.28,
+          "ssd_life_years": 14.8,
+          "vram_oom_total": 0
+        },
+        "B1_fiddler_quest_homogeneous_q4": {
+          "q_etpot_ms": 24.3754,
+          "raw_tpot_ms": 7.3363,
+          "p99_step_ms": 29.4692,
+          "cold_ram_gb": 10.75,
+          "daily_nvme_gb": 111.28,
+          "ssd_life_years": 14.8,
+          "vram_oom_total": 0
+        },
+        "B2_static_lambda_offline_router": {
+          "q_etpot_ms": 17.347,
+          "raw_tpot_ms": 4.5731,
+          "p99_step_ms": 17.874,
+          "cold_ram_gb": 3.81,
+          "daily_nvme_gb": 87.04,
+          "ssd_life_years": 18.9,
+          "vram_oom_total": 0
+        },
+        "A1_no_asymmetric_lut": {
+          "q_etpot_ms": 8.1899,
+          "raw_tpot_ms": 6.2665,
+          "p99_step_ms": 11.312,
+          "cold_ram_gb": 10.4,
+          "daily_nvme_gb": 6.57,
+          "ssd_life_years": 250.3,
+          "vram_oom_total": 0
+        },
+        "A2_no_lyapunov_endocrine": {
+          "q_etpot_ms": 4.8782,
+          "raw_tpot_ms": 4.5184,
+          "p99_step_ms": 5.2592,
+          "cold_ram_gb": 3.81,
+          "daily_nvme_gb": 6.53,
+          "ssd_life_years": 251.6,
+          "vram_oom_total": 0
+        },
+        "A3_no_retina_innovation_gate": {
+          "q_etpot_ms": 4.9121,
+          "raw_tpot_ms": 4.6728,
+          "p99_step_ms": 5.2165,
+          "cold_ram_gb": 3.94,
+          "daily_nvme_gb": 8.32,
+          "ssd_life_years": 197.7,
+          "vram_oom_total": 0
+        },
+        "A4_no_sleep_coalescing": {
+          "q_etpot_ms": 25.97,
+          "raw_tpot_ms": 10.7254,
+          "p99_step_ms": 40.9738,
+          "cold_ram_gb": 3.81,
+          "daily_nvme_gb": 87.57,
+          "ssd_life_years": 18.8,
+          "vram_oom_total": 0
+        },
+        "C_win_hpe_brain_os": {
+          "q_etpot_ms": 5.0054,
+          "raw_tpot_ms": 3.99,
+          "p99_step_ms": 5.6253,
+          "cold_ram_gb": 3.81,
+          "daily_nvme_gb": 6.57,
+          "ssd_life_years": 250.3,
+          "vram_oom_total": 0
+        }
+      }
+    },
+    "Profile-Desktop-4080": {
+      "profile_id": "Profile-Desktop-4080",
+      "description": "16 GiB Desktop GPU (14.5 GiB usable VRAM, 716 GB/s) + 16C Desktop (64 GiB DDR5, 78 GB/s) + PCIe Gen4",
+      "speedup_vs_B0": 75.221,
+      "speedup_vs_B1": 4.146,
+      "speedup_vs_B2_static_lambda": 3.043,
+      "arms": {
+        "B0_llamacpp_layer_offload_q4": {
+          "q_etpot_ms": 270.4867,
+          "raw_tpot_ms": 247.9786,
+          "p99_step_ms": 276.1603,
+          "cold_ram_gb": 7.14,
+          "daily_nvme_gb": 111.28,
+          "ssd_life_years": 14.8,
+          "vram_oom_total": 0
+        },
+        "B1_fiddler_quest_homogeneous_q4": {
+          "q_etpot_ms": 14.9076,
+          "raw_tpot_ms": 4.5009,
+          "p99_step_ms": 19.3903,
+          "cold_ram_gb": 7.14,
+          "daily_nvme_gb": 111.28,
+          "ssd_life_years": 14.8,
+          "vram_oom_total": 0
+        },
+        "B2_static_lambda_offline_router": {
+          "q_etpot_ms": 10.9407,
+          "raw_tpot_ms": 3.3365,
+          "p99_step_ms": 11.3652,
+          "cold_ram_gb": 2.49,
+          "daily_nvme_gb": 87.04,
+          "ssd_life_years": 18.9,
+          "vram_oom_total": 0
+        },
+        "A1_no_asymmetric_lut": {
+          "q_etpot_ms": 4.7136,
+          "raw_tpot_ms": 3.7565,
+          "p99_step_ms": 9.8672,
+          "cold_ram_gb": 6.79,
+          "daily_nvme_gb": 6.57,
+          "ssd_life_years": 250.3,
+          "vram_oom_total": 0
+        },
+        "A2_no_lyapunov_endocrine": {
+          "q_etpot_ms": 3.548,
+          "raw_tpot_ms": 3.2864,
+          "p99_step_ms": 3.8313,
+          "cold_ram_gb": 2.49,
+          "daily_nvme_gb": 6.53,
+          "ssd_life_years": 251.6,
+          "vram_oom_total": 0
+        },
+        "A3_no_retina_innovation_gate": {
+          "q_etpot_ms": 3.5799,
+          "raw_tpot_ms": 3.4055,
+          "p99_step_ms": 3.8366,
+          "cold_ram_gb": 2.62,
+          "daily_nvme_gb": 8.32,
+          "ssd_life_years": 197.7,
+          "vram_oom_total": 0
+        },
+        "A4_no_sleep_coalescing": {
+          "q_etpot_ms": 17.7842,
+          "raw_tpot_ms": 8.2707,
+          "p99_step_ms": 29.8795,
+          "cold_ram_gb": 2.49,
+          "daily_nvme_gb": 87.57,
+          "ssd_life_years": 18.8,
+          "vram_oom_total": 0
+        },
+        "C_win_hpe_brain_os": {
+          "q_etpot_ms": 3.5959,
+          "raw_tpot_ms": 2.8664,
+          "p99_step_ms": 4.0214,
+          "cold_ram_gb": 2.49,
+          "daily_nvme_gb": 6.57,
+          "ssd_life_years": 250.3,
+          "vram_oom_total": 0
+        }
+      }
+    },
+    "b2_vs_cwin_combined_stress": {
+      "B2_static_lambda_q_etpot_ms": 20.88,
+      "B2_static_lambda_nvme_gb_day": 102.58,
+      "B2_static_lambda_vram_oom": 0,
+      "C_win_q_etpot_ms": 5.9071,
+      "C_win_nvme_gb_day": 0.0,
+      "C_win_vram_oom": 0
+    }
+  }
+}

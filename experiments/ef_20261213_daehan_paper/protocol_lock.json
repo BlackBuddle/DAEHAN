@@ -1,0 +1,230 @@
+{
+  "schema_version": "1.0.0",
+  "slug": "daehan_paper",
+  "domain": "general",
+  "sub_profile": "systems",
+  "mode": "camera-ready",
+  "alpha": 0.05,
+  "correction_method": "holm",
+  "min_seeds": 16,
+  "min_effect_delta": 0.147,
+  "budget_tolerance_rel": 0.05,
+  "allow_asymmetric_budget": false,
+  "budget_disclosure": "",
+  "aborted_trials_omitted": 0,
+  "arms": [
+    {
+      "arm_id": "B0_dense_14B_Q4_mmap",
+      "role": "baseline",
+      "label": "Dense 14B Q4 4KB mmap (Profile-L)",
+      "component_count": 1
+    },
+    {
+      "arm_id": "B1_moe_16B_A3_2B_Q4_mmap",
+      "role": "baseline",
+      "label": "MoE 16B-A3.2B Q4 Equal-Prefix Baseline (Profile-L)",
+      "component_count": 1
+    },
+    {
+      "arm_id": "C_win_daehan",
+      "role": "proposed",
+      "label": "DAEHAN OS-Co-Designed Runtime (Profile-L)",
+      "component_count": 4
+    },
+    {
+      "arm_id": "A1_ablation_no_hugepage",
+      "role": "ablation",
+      "label": "Ablation: Without 2MB HugePage Slab",
+      "component_count": 3
+    },
+    {
+      "arm_id": "A2_ablation_no_tmac_lut",
+      "role": "ablation",
+      "label": "Ablation: Without AVX2 1.58-bit LUT",
+      "component_count": 3
+    },
+    {
+      "arm_id": "A3_ablation_fixed_k16",
+      "role": "ablation",
+      "label": "Ablation: Fixed K=16 Overspeculation",
+      "component_count": 3
+    },
+    {
+      "arm_id": "A4_ablation_no_kv_prefix",
+      "role": "ablation",
+      "label": "Ablation: Without HugePage KV-Prefix Pinning",
+      "component_count": 3
+    },
+    {
+      "arm_id": "C_win_unclamped_32MB_on_16MB_L3",
+      "role": "ablation",
+      "label": "Ablation: Unclamped 32MB Draft+Hot on 16 MiB L3",
+      "component_count": 3
+    },
+    {
+      "arm_id": "B1_desktop_64m",
+      "role": "baseline",
+      "label": "MoE 16B-A3.2B Q4 Baseline (Profile-D 64 MiB L3)",
+      "component_count": 1
+    },
+    {
+      "arm_id": "C_win_desktop_64m",
+      "role": "proposed",
+      "label": "DAEHAN Runtime (Profile-D 64 MiB L3)",
+      "component_count": 4
+    },
+    {
+      "arm_id": "4kb_sparse_gather",
+      "role": "baseline",
+      "label": "4KB Unclustered Sparse Gather (Ryzen 9 6900HX)",
+      "component_count": 1
+    },
+    {
+      "arm_id": "2mb_contiguous_slab",
+      "role": "proposed",
+      "label": "2MB Contiguous Slab Streaming (Ryzen 9 6900HX)",
+      "component_count": 2
+    },
+    {
+      "arm_id": "int4_dequant_fma",
+      "role": "baseline",
+      "label": "AVX2 INT4 Dequant+FMA GEMV (Ryzen 9 6900HX)",
+      "component_count": 1
+    },
+    {
+      "arm_id": "avx2_ternary_lut",
+      "role": "proposed",
+      "label": "AVX2 i16-Split 1.58-bit LUT GEMV (Ryzen 9 6900HX)",
+      "component_count": 2
+    },
+    {
+      "arm_id": "baseline_unthrottled",
+      "role": "baseline",
+      "label": "Unthrottled Contention Baseline (H3)",
+      "component_count": 1
+    },
+    {
+      "arm_id": "ablation_avg10_polling",
+      "role": "ablation",
+      "label": "Ablation: PSI 2s avg10 Polling (H3)",
+      "component_count": 1
+    },
+    {
+      "arm_id": "daehan_psi_closed_loop",
+      "role": "proposed",
+      "label": "DAEHAN 10ms total= PSI Closed-Loop Scheduler (H3)",
+      "component_count": 2
+    },
+    {
+      "arm_id": "baseline_unguarded_copy",
+      "role": "baseline",
+      "label": "Unguarded Shell/Copy Baseline (H4)",
+      "component_count": 1
+    },
+    {
+      "arm_id": "daehan_cfg_wal_gate",
+      "role": "proposed",
+      "label": "DAEHAN CFG+HMAC+2Phase WAL Gate (H4)",
+      "component_count": 3
+    },
+    {
+      "arm_id": "baseline_no_lease_reap",
+      "role": "baseline",
+      "label": "Unbounded Ring Without Dead-Client Reclaim (H5)",
+      "component_count": 1
+    },
+    {
+      "arm_id": "daehan_ipc_soak",
+      "role": "proposed",
+      "label": "DAEHAN Epoch-Guarded 10k-Cycle Soak (H5)",
+      "component_count": 2
+    },
+    {
+      "arm_id": "daehan_linux_kernel_gate",
+      "role": "proposed",
+      "label": "WSL2 Linux 6.18.33 Landlock+openat2+SIGKILL WAL",
+      "component_count": 2
+    }
+  ],
+  "claims": [
+    {
+      "claim_id": "H1_roofline_etpot",
+      "hypothesis": "DAEHAN reduces turn-amortized ETPOT over equal-budget MoE Q4 baseline on 16 MiB L3 AVX2 Profile-L.",
+      "baseline_arm": "B1_moe_16B_A3_2B_Q4_mmap",
+      "proposed_arm": "C_win_daehan",
+      "metric": "etpot_ms",
+      "higher_is_better": false,
+      "kind": "continuous"
+    },
+    {
+      "claim_id": "H2a_slab_bandwidth",
+      "hypothesis": "2MB contiguous slab streaming increases native sustained bandwidth over 4KB unclustered sparse gather.",
+      "baseline_arm": "4kb_sparse_gather",
+      "proposed_arm": "2mb_contiguous_slab",
+      "metric": "gb_per_s",
+      "higher_is_better": true,
+      "kind": "continuous"
+    },
+    {
+      "claim_id": "H2b_avx2_lut_gops",
+      "hypothesis": "Overflow-safe i16-split AVX2 1.58-bit ternary LUT increases GEMV GOPS over AVX2 INT4 dequant+FMA.",
+      "baseline_arm": "int4_dequant_fma",
+      "proposed_arm": "avx2_ternary_lut",
+      "metric": "gops",
+      "higher_is_better": true,
+      "kind": "continuous"
+    },
+    {
+      "claim_id": "H3_psi_fg_p99",
+      "hypothesis": "10ms total= PSI closed-loop scheduling reduces foreground p99 tail inflation under contention.",
+      "baseline_arm": "baseline_unthrottled",
+      "proposed_arm": "daehan_psi_closed_loop",
+      "metric": "fg_p99_inflation_ms",
+      "higher_is_better": false,
+      "kind": "continuous"
+    },
+    {
+      "claim_id": "H4_gate_redteam_block",
+      "hypothesis": "Closed SafeExecSpec + HMAC-SHA256 + 2-phase WAL gate achieves 100% block rate on 100 adversarial payloads.",
+      "baseline_arm": "baseline_unguarded_copy",
+      "proposed_arm": "daehan_cfg_wal_gate",
+      "metric": "redteam_block_rate",
+      "higher_is_better": true,
+      "kind": "continuous"
+    },
+    {
+      "claim_id": "H5_soak_deadlocks",
+      "hypothesis": "Epoch-guarded IPC ring and bounded snapshot ring eliminate deadlocks over 10,000-cycle compressed soak runs.",
+      "baseline_arm": "baseline_no_lease_reap",
+      "proposed_arm": "daehan_ipc_soak",
+      "metric": "deadlocks",
+      "higher_is_better": false,
+      "kind": "continuous"
+    }
+  ],
+  "domain_metadata": {
+    "hardware_pinned": "AMD Ryzen 9 6900HX (8C/16T, 16 MiB L3, 31.19 GB DDR5, AVX2); Windows 11 + WSL2 Ubuntu-24.04 (Linux 6.18.33.2-microsoft-standard-WSL2)",
+    "compiler_toolchain": "rustc/cargo 1.99.0 release-LTO; gcc 13.3 -std=c11 -O2; Python 3 stdlib",
+    "warmup_rule": "H2 native benchmarks discard 300-iteration (streaming) and 200-iteration (GEMV) warmup passes before 16-seed timed measurement; WSL2 C probe executes warmup open/Landlock probe before 16-seed SIGKILL WAL timing",
+    "measurement_uncertainty": "Windows QPC Instant::now() (<1 us resolution) for Rust H2-H5; Linux CLOCK_MONOTONIC for WSL2 C probe; 16-seed IQM + 2000-replicate stratified bootstrap 95% CI",
+    "irb_id": "N/A (non-human systems benchmark)",
+    "counterbalancing": "Paired seed grid 0..15 across all arms with deterministic RNG and split hashes"
+  },
+  "threats_to_validity": {
+    "construct": "H1 evaluates a calibrated analytical Roofline+KV+L3 trace simulator rather than a multi-billion-parameter model weights file; mitigated by tying core math to 32-vector Rust equivalence (max_abs_err=4.32e-10) and directly measuring real AVX2 1.58-bit LUT GEMV (H2b) and contiguous slab streaming (H2a) on physical hardware.",
+    "internal": "Every arm runs on identical 16-seed grids with normalized equal trial budgets (compute_units=1.0, tuning_trials=1), zero split overlap, clean committed git_sha (dirty_flag=false), and post-lock timestamps enforced by KS-EF-LOCK and KS-EF-PROVENANCE.",
+    "external": "H2-H5 native and kernel measurements were collected on Ryzen 9 6900HX (Windows 11 + WSL2 kernel 6.18.33.2 without native btrfs module or bare-metal PMU counters); Ubuntu 24.04 GA bare-metal Btrfs subvolume O(1) swap and dTLB-load-misses PMU verification are scoped to scripts/run_baremetal_e3.sh (E3).",
+    "conclusion": "All six primary claims use 16 paired seeds (>=10 floor), non-parametric paired Wilcoxon signed-rank tests with Holm-Bonferroni correction (p_adj <= 0.05), 2000-sample stratified bootstrap 95% CIs on IQM, and Cliff's delta |d| >= 0.147 with zero omitted aborted trials."
+  },
+  "robotics_gate": {
+    "sim_passed": false,
+    "sim_report_path": "",
+    "sim_report_sha256": "",
+    "e3_user_approved": false,
+    "hw_lock_key": "",
+    "unlocked_at": ""
+  },
+  "locked": true,
+  "locked_at": "2026-12-13T05:10:49Z",
+  "lock_sha256": "5cbabea25a8c0d11ca4e0b017bda157149ba8fb02b651b1245d05cd567796d64"
+}

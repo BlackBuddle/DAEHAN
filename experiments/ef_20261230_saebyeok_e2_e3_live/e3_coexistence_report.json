@@ -1,0 +1,320 @@
+{
+  "suite": "saebyeok_e3_multidaemon_coexistence",
+  "evidence_class": "observed",
+  "timestamp_utc": "2026-12-30T07:47:44Z",
+  "git_head": "189a89977d46ff3a1abc10c9926dfa3e1f14a440",
+  "git_dirty": true,
+  "binary_fingerprints": {
+    "daehanctl_path": "target/release/daehanctl",
+    "daehanctl_sha256": "a89b6a3f233ffc9b968e603e4bff2eb1c59e761b4a341924f7bd23b283d21b7b",
+    "daehan_gated_path": "target/release/daehan-gated",
+    "daehan_gated_sha256": "33aafbe33070eacbdfd877dd12e36a337cb77f8ef3ad4e89c07d99a1396c47cf"
+  },
+  "configured_duration_s": 32.0,
+  "total_elapsed_s": 33.831,
+  "passed": true,
+  "hypotheses": {
+    "H1_vision_infer_sla_under_llm_load": {
+      "passed": true,
+      "execution_mode": "NullInferenceBackend + daehanctl --sim (loopback contract & scheduler isolation)",
+      "oracle": "samples >= 100, errors == 0, rtt_p99_ms <= 80.0, server_infer_p99_ms <= 12.0 under concurrent LLM JSON+SSE load",
+      "observed_samples": 640,
+      "observed_rtt_p99_ms": 1.69,
+      "observed_server_infer_p99_ms": 0.003,
+      "observed_llm_turns": 572
+    },
+    "H2_ai_gate_10hz_isolation_and_chrony": {
+      "passed": true,
+      "oracle": "chrony_bound_ms < 10.0, ros2_hb_samples >= 304 (int(duration_s * 9.5)), max_gap_ms < 150.0, trailing_silence_ms < 250.0, observer_exceptions == 0, gate_lock == 0, estop == 0, libcuda_mappings == 0",
+      "min_expected_hb": 304,
+      "observed_chrony_bound_ms": 1.76479,
+      "observed_hb_samples": 321,
+      "observed_hb_p50_gap_ms": 99.999,
+      "observed_hb_p99_gap_ms": 100.166,
+      "observed_hb_max_gap_ms": 100.33,
+      "observed_trailing_silence_ms": 45.477,
+      "observed_observer_exception_count": 0,
+      "observed_observer_exceptions": [],
+      "observed_gate_lock": 0,
+      "observed_estop": 0,
+      "observed_libcuda_mappings": 0
+    },
+    "H5_zero_conflict_coexistence_and_readonly_ros2": {
+      "passed": true,
+      "oracle": "host listeners (:8080, :8443, :7447, :18765) socket inodes unchanged pre/mid/post, T0 AST PASS, ROS 2 Domain 96 Publishers == 0, all daemons VmSwap == 0 kB, 0 orphan PIDs",
+      "t0_ros2_readonly_ast_passed": true,
+      "ros2_reader_discovered_in_dds": true,
+      "ros2_reader_dds_publishers": 0,
+      "ros2_reader_snapshot_publishers": 0,
+      "max_vmswap_kb_across_all_daemons": 0,
+      "host_listeners_unchanged": true,
+      "host_nova_safety_unharmed": true,
+      "orphan_pids_count": 0
+    }
+  },
+  "host_hardware": {
+    "kernel": "Linux 7.0.0-56-generic",
+    "arch": "x86_64",
+    "cpu_model": "13th Gen Intel(R) Core(TM) i7-13700K",
+    "logical_cpus": 24,
+    "mem_total_kb": 32614564,
+    "mem_available_kb_at_start": 1413548,
+    "gpu": "NVIDIA GeForce RTX 4070 SUPER, 12282 MiB, 2109 MiB, 595.112.07"
+  },
+  "binaries": {
+    "daehanctl": {
+      "path": "target/release/daehanctl",
+      "sha256": "a89b6a3f233ffc9b968e603e4bff2eb1c59e761b4a341924f7bd23b283d21b7b"
+    },
+    "daehan_gated": {
+      "path": "target/release/daehan-gated",
+      "sha256": "33aafbe33070eacbdfd877dd12e36a337cb77f8ef3ad4e89c07d99a1396c47cf"
+    },
+    "gateway_token_id_public_8hex": "3206ce50"
+  },
+  "chrony_clock_gate": {
+    "passed": true,
+    "exit_code": 0,
+    "metrics": {
+      "abs_offset_ms": 0.17273200000000002,
+      "checked_mono_ns": 200010682226766,
+      "leap_status": "Normal",
+      "max_bound_ms": 10.0,
+      "passed": true,
+      "reason": "ok",
+      "root_dispersion_ms": 1.592058,
+      "signed_offset_ms": 0.17273200000000002,
+      "stratum": 3,
+      "total_bound_ms": 1.76479
+    }
+  },
+  "ros2_environment": {
+    "ros_distro_root": "/opt/ros/jazzy",
+    "ROS_DOMAIN_ID": "96",
+    "RMW_IMPLEMENTATION": "rmw_cyclonedds_cpp",
+    "ROS_AUTOMATIC_DISCOVERY_RANGE": "LOCALHOST",
+    "nova_msgs_overlay_detected": true,
+    "nova_msgs_discovery_source": "host_workspace_overlay"
+  },
+  "workloads": {
+    "daehan_gated_ipc": {
+      "ping_ok": 16,
+      "ping_fail": 0
+    },
+    "saebyeok_gateway_llm_sim": {
+      "ephemeral_bind": "127.0.0.1:44405",
+      "json_turns": {
+        "count": 286,
+        "min": 47.501,
+        "mean": 55.925,
+        "stdev": 5.939,
+        "p50": 54.746,
+        "p95": 66.532,
+        "p99": 78.096,
+        "max": 93.48
+      },
+      "sse_stream_turns": {
+        "count": 286,
+        "min": 47.893,
+        "mean": 56.064,
+        "stdev": 6.393,
+        "p50": 54.556,
+        "p95": 66.459,
+        "p99": 78.024,
+        "max": 96.627
+      },
+      "sse_chunks_received": 1953,
+      "errors": 0
+    },
+    "saebyeok_edge_vision_contract": {
+      "ephemeral_bind": "127.0.0.1:60543",
+      "backend_mode": "NullInferenceBackend (wire-contract & SHA-256 pin verified; physical RF-DETR TRT .engine excluded)",
+      "rtt_ms": {
+        "count": 640,
+        "min": 0.591,
+        "mean": 0.822,
+        "stdev": 0.209,
+        "p50": 0.787,
+        "p95": 1.075,
+        "p99": 1.69,
+        "max": 3.152
+      },
+      "server_infer_ms": {
+        "count": 640,
+        "min": 0.001,
+        "mean": 0.001,
+        "stdev": 0.0,
+        "p50": 0.001,
+        "p95": 0.002,
+        "p99": 0.003,
+        "max": 0.006
+      },
+      "errors": 0,
+      "forbidden_actuation_key_leaks": 0
+    },
+    "saebyeok_ai_gate_10hz_ros2": {
+      "hb_topic": "/saebyeok_e3_live/ai_gate/heartbeat",
+      "samples_received": 321,
+      "first_seq": 1,
+      "last_seq": 321,
+      "stop_mono_ns": 200043543584204,
+      "last_hb_rx_mono_ns": 200043498106966,
+      "trailing_silence_ms": 45.477,
+      "observer_exception_count": 0,
+      "observer_exceptions": [],
+      "seq_regressions": 0,
+      "seq_missed": 0,
+      "bad_source_count": 0,
+      "future_or_stale_stamp_violations": 0,
+      "gate_lock": 0,
+      "estop": 0,
+      "gap_ms": {
+        "count": 320,
+        "min": 99.629,
+        "mean": 100.0,
+        "stdev": 0.065,
+        "p50": 99.999,
+        "p95": 100.098,
+        "p99": 100.166,
+        "max": 100.33
+      },
+      "stamp_age_ms": {
+        "count": 321,
+        "min": 0.107,
+        "mean": 0.225,
+        "stdev": 0.047,
+        "p50": 0.219,
+        "p95": 0.292,
+        "p99": 0.384,
+        "max": 0.592
+      },
+      "ros2_reader_dds_audit": {
+        "node_discovered_in_domain_96": true,
+        "graph_audit_polls": 32,
+        "max_publishers_seen": 0,
+        "cmd_vel_publishers_by_reader": 0
+      },
+      "host_nova_safety_coexistence": {
+        "live_safety_state_samples": 449,
+        "estop_hw_events_during_e3": 0,
+        "gate_fault_events_during_e3": 0
+      }
+    },
+    "saebyeok_ros2_reader_snapshot": {
+      "schema_version": 1,
+      "node_name": "saebyeok_ros2_reader",
+      "environment": {
+        "ROS_DOMAIN_ID": "96",
+        "RMW_IMPLEMENTATION": "rmw_cyclonedds_cpp",
+        "ROS_AUTOMATIC_DISCOVERY_RANGE": "LOCALHOST"
+      },
+      "publishers_count": 0,
+      "inbound_command_sockets": 0,
+      "subscribed_topics_count": 8,
+      "live_received_topics_count": 8,
+      "live_received_topics": [
+        "/nova_real/link/state",
+        "/nova_real/mission/events",
+        "/nova_real/mission/state",
+        "/nova_real/nova/localization/health",
+        "/nova_real/nova/system_state",
+        "/nova_real/odom",
+        "/nova_real/safety/state",
+        "/nova_real/view/image/compressed"
+      ]
+    }
+  },
+  "daemon_resource_isolation": {
+    "daehan_gated": {
+      "samples": 16,
+      "max_vm_rss_kb": 2596,
+      "max_vm_swap_kb": 0,
+      "gpu_shared_object_mappings": [],
+      "gpu_mapping_count": 0
+    },
+    "saebyeok_gateway": {
+      "samples": 16,
+      "max_vm_rss_kb": 32744,
+      "max_vm_swap_kb": 0,
+      "gpu_shared_object_mappings": [],
+      "gpu_mapping_count": 0
+    },
+    "saebyeok_edge": {
+      "samples": 16,
+      "max_vm_rss_kb": 23828,
+      "max_vm_swap_kb": 0,
+      "gpu_shared_object_mappings": [],
+      "gpu_mapping_count": 0
+    },
+    "saebyeok_ai_gate": {
+      "samples": 16,
+      "max_vm_rss_kb": 59516,
+      "max_vm_swap_kb": 0,
+      "gpu_shared_object_mappings": [],
+      "gpu_mapping_count": 0
+    },
+    "saebyeok_ros2_reader": {
+      "samples": 16,
+      "max_vm_rss_kb": 63760,
+      "max_vm_swap_kb": 0,
+      "gpu_shared_object_mappings": [],
+      "gpu_mapping_count": 0
+    }
+  },
+  "host_coexistence": {
+    "protected_ports": [
+      8080,
+      8443,
+      7447,
+      18765
+    ],
+    "pre_listeners": {
+      "8080": [
+        "tcp:0100007F:inode=10703928"
+      ],
+      "8443": [
+        "tcp:0100007F:inode=10125441"
+      ],
+      "7447": [
+        "tcp6:00000000000000000000000000000000:inode=604597"
+      ],
+      "18765": [
+        "tcp:0100007F:inode=10281445"
+      ]
+    },
+    "mid_listeners": {
+      "8080": [
+        "tcp:0100007F:inode=10703928"
+      ],
+      "8443": [
+        "tcp:0100007F:inode=10125441"
+      ],
+      "7447": [
+        "tcp6:00000000000000000000000000000000:inode=604597"
+      ],
+      "18765": [
+        "tcp:0100007F:inode=10281445"
+      ]
+    },
+    "post_listeners": {
+      "8080": [
+        "tcp:0100007F:inode=10703928"
+      ],
+      "8443": [
+        "tcp:0100007F:inode=10125441"
+      ],
+      "7447": [
+        "tcp6:00000000000000000000000000000000:inode=604597"
+      ],
+      "18765": [
+        "tcp:0100007F:inode=10281445"
+      ]
+    },
+    "unchanged_pre_mid_post": true
+  },
+  "cleanup": {
+    "spawned_processes": 6,
+    "orphan_pids": {},
+    "temp_dir_cleaned": true
+  }
+}

@@ -1,0 +1,3113 @@
+{
+  "schema_version": "1.0.0",
+  "compiled_at": "2026-12-14T04:05:52Z",
+  "mode": "camera-ready",
+  "format": "gfm",
+  "status": "PASS",
+  "exploratory": false,
+  "protocol_sha256": "1d7d1c7a510f7850900d58a4309456152082b741a0556bc7ffa1a9783d7a87cd",
+  "verdict_sha256": "5f0221b4d887f5984ba2418b2c2e591aa5915e8e8767ab504d0b5a4294a0e290",
+  "output_path": "experiments\\ef_20261214_brain_os_v31\\derived\\tables_figures.md",
+  "output_sha256": "b07b60f8cd85da27600981529fcb784047bd7ff4d8a92e961b8d768bc0640f21",
+  "dirty_flag_seen": false,
+  "raw_files": [
+    {
+      "path": "daehan_4070s_11arms.jsonl",
+      "sha256": "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68",
+      "line_count": 176
+    }
+  ],
+  "cells": [
+    {
+      "arm_id": "B0_llamacpp_layer_offload_q4",
+      "metric": "avg_idle_watts",
+      "n": 16,
+      "iqm": 52.0,
+      "mean": 52.0,
+      "run_ids": [
+        "tf_v31_B0_llamacpp_layer_offload_q4_s00",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s01",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s02",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s03",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s04",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s05",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s06",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s07",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s08",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s09",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s10",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s11",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s12",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s13",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s14",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "B0_llamacpp_layer_offload_q4",
+      "metric": "cold_ram_gb",
+      "n": 16,
+      "iqm": 10.4035,
+      "mean": 10.4035,
+      "run_ids": [
+        "tf_v31_B0_llamacpp_layer_offload_q4_s00",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s01",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s02",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s03",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s04",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s05",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s06",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s07",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s08",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s09",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s10",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s11",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s12",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s13",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s14",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "B0_llamacpp_layer_offload_q4",
+      "metric": "daily_nvme_gb",
+      "n": 16,
+      "iqm": 111.2832,
+      "mean": 111.2832,
+      "run_ids": [
+        "tf_v31_B0_llamacpp_layer_offload_q4_s00",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s01",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s02",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s03",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s04",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s05",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s06",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s07",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s08",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s09",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s10",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s11",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s12",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s13",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s14",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "B0_llamacpp_layer_offload_q4",
+      "metric": "kv_recall_mean",
+      "n": 16,
+      "iqm": 0.916175,
+      "mean": 0.916228,
+      "run_ids": [
+        "tf_v31_B0_llamacpp_layer_offload_q4_s00",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s01",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s02",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s03",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s04",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s05",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s06",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s07",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s08",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s09",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s10",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s11",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s12",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s13",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s14",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "B0_llamacpp_layer_offload_q4",
+      "metric": "p99_step_ms",
+      "n": 16,
+      "iqm": 366.930465,
+      "mean": 366.931349,
+      "run_ids": [
+        "tf_v31_B0_llamacpp_layer_offload_q4_s00",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s01",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s02",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s03",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s04",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s05",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s06",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s07",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s08",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s09",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s10",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s11",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s12",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s13",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s14",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "B0_llamacpp_layer_offload_q4",
+      "metric": "q_etpot_ms",
+      "n": 16,
+      "iqm": 348.385073,
+      "mean": 348.416626,
+      "run_ids": [
+        "tf_v31_B0_llamacpp_layer_offload_q4_s00",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s01",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s02",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s03",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s04",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s05",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s06",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s07",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s08",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s09",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s10",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s11",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s12",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s13",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s14",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "B0_llamacpp_layer_offload_q4",
+      "metric": "raw_tpot_ms",
+      "n": 16,
+      "iqm": 307.78923,
+      "mean": 307.77824,
+      "run_ids": [
+        "tf_v31_B0_llamacpp_layer_offload_q4_s00",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s01",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s02",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s03",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s04",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s05",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s06",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s07",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s08",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s09",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s10",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s11",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s12",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s13",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s14",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "B0_llamacpp_layer_offload_q4",
+      "metric": "ssd_life_years",
+      "n": 16,
+      "iqm": 14.77,
+      "mean": 14.77,
+      "run_ids": [
+        "tf_v31_B0_llamacpp_layer_offload_q4_s00",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s01",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s02",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s03",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s04",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s05",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s06",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s07",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s08",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s09",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s10",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s11",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s12",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s13",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s14",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "B0_llamacpp_layer_offload_q4",
+      "metric": "vram_oom_events",
+      "n": 16,
+      "iqm": 0.0,
+      "mean": 0.0,
+      "run_ids": [
+        "tf_v31_B0_llamacpp_layer_offload_q4_s00",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s01",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s02",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s03",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s04",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s05",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s06",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s07",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s08",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s09",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s10",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s11",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s12",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s13",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s14",
+        "tf_v31_B0_llamacpp_layer_offload_q4_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "B1_fiddler_quest_homogeneous_q4",
+      "metric": "avg_idle_watts",
+      "n": 16,
+      "iqm": 52.0,
+      "mean": 52.0,
+      "run_ids": [
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s00",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s01",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s02",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s03",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s04",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s05",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s06",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s07",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s08",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s09",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s10",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s11",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s12",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s13",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s14",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "B1_fiddler_quest_homogeneous_q4",
+      "metric": "cold_ram_gb",
+      "n": 16,
+      "iqm": 10.4035,
+      "mean": 10.4035,
+      "run_ids": [
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s00",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s01",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s02",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s03",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s04",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s05",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s06",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s07",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s08",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s09",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s10",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s11",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s12",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s13",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s14",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "B1_fiddler_quest_homogeneous_q4",
+      "metric": "daily_nvme_gb",
+      "n": 16,
+      "iqm": 111.2832,
+      "mean": 111.2832,
+      "run_ids": [
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s00",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s01",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s02",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s03",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s04",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s05",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s06",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s07",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s08",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s09",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s10",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s11",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s12",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s13",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s14",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "B1_fiddler_quest_homogeneous_q4",
+      "metric": "kv_recall_mean",
+      "n": 16,
+      "iqm": 0.916175,
+      "mean": 0.916228,
+      "run_ids": [
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s00",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s01",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s02",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s03",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s04",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s05",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s06",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s07",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s08",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s09",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s10",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s11",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s12",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s13",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s14",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "B1_fiddler_quest_homogeneous_q4",
+      "metric": "p99_step_ms",
+      "n": 16,
+      "iqm": 35.269114,
+      "mean": 35.265015,
+      "run_ids": [
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s00",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s01",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s02",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s03",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s04",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s05",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s06",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s07",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s08",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s09",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s10",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s11",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s12",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s13",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s14",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "B1_fiddler_quest_homogeneous_q4",
+      "metric": "q_etpot_ms",
+      "n": 16,
+      "iqm": 17.59718,
+      "mean": 17.607137,
+      "run_ids": [
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s00",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s01",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s02",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s03",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s04",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s05",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s06",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s07",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s08",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s09",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s10",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s11",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s12",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s13",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s14",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "B1_fiddler_quest_homogeneous_q4",
+      "metric": "raw_tpot_ms",
+      "n": 16,
+      "iqm": 13.164766,
+      "mean": 13.175556,
+      "run_ids": [
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s00",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s01",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s02",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s03",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s04",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s05",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s06",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s07",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s08",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s09",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s10",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s11",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s12",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s13",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s14",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "B1_fiddler_quest_homogeneous_q4",
+      "metric": "ssd_life_years",
+      "n": 16,
+      "iqm": 14.77,
+      "mean": 14.77,
+      "run_ids": [
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s00",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s01",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s02",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s03",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s04",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s05",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s06",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s07",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s08",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s09",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s10",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s11",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s12",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s13",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s14",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "B1_fiddler_quest_homogeneous_q4",
+      "metric": "vram_oom_events",
+      "n": 16,
+      "iqm": 0.0,
+      "mean": 0.0,
+      "run_ids": [
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s00",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s01",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s02",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s03",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s04",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s05",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s06",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s07",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s08",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s09",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s10",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s11",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s12",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s13",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s14",
+        "tf_v31_B1_fiddler_quest_homogeneous_q4_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "B1b_ktransformers_sosp25_static",
+      "metric": "avg_idle_watts",
+      "n": 16,
+      "iqm": 52.0,
+      "mean": 52.0,
+      "run_ids": [
+        "tf_v31_B1b_ktransformers_sosp25_static_s00",
+        "tf_v31_B1b_ktransformers_sosp25_static_s01",
+        "tf_v31_B1b_ktransformers_sosp25_static_s02",
+        "tf_v31_B1b_ktransformers_sosp25_static_s03",
+        "tf_v31_B1b_ktransformers_sosp25_static_s04",
+        "tf_v31_B1b_ktransformers_sosp25_static_s05",
+        "tf_v31_B1b_ktransformers_sosp25_static_s06",
+        "tf_v31_B1b_ktransformers_sosp25_static_s07",
+        "tf_v31_B1b_ktransformers_sosp25_static_s08",
+        "tf_v31_B1b_ktransformers_sosp25_static_s09",
+        "tf_v31_B1b_ktransformers_sosp25_static_s10",
+        "tf_v31_B1b_ktransformers_sosp25_static_s11",
+        "tf_v31_B1b_ktransformers_sosp25_static_s12",
+        "tf_v31_B1b_ktransformers_sosp25_static_s13",
+        "tf_v31_B1b_ktransformers_sosp25_static_s14",
+        "tf_v31_B1b_ktransformers_sosp25_static_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "B1b_ktransformers_sosp25_static",
+      "metric": "cold_ram_gb",
+      "n": 16,
+      "iqm": 3.8291,
+      "mean": 3.8291,
+      "run_ids": [
+        "tf_v31_B1b_ktransformers_sosp25_static_s00",
+        "tf_v31_B1b_ktransformers_sosp25_static_s01",
+        "tf_v31_B1b_ktransformers_sosp25_static_s02",
+        "tf_v31_B1b_ktransformers_sosp25_static_s03",
+        "tf_v31_B1b_ktransformers_sosp25_static_s04",
+        "tf_v31_B1b_ktransformers_sosp25_static_s05",
+        "tf_v31_B1b_ktransformers_sosp25_static_s06",
+        "tf_v31_B1b_ktransformers_sosp25_static_s07",
+        "tf_v31_B1b_ktransformers_sosp25_static_s08",
+        "tf_v31_B1b_ktransformers_sosp25_static_s09",
+        "tf_v31_B1b_ktransformers_sosp25_static_s10",
+        "tf_v31_B1b_ktransformers_sosp25_static_s11",
+        "tf_v31_B1b_ktransformers_sosp25_static_s12",
+        "tf_v31_B1b_ktransformers_sosp25_static_s13",
+        "tf_v31_B1b_ktransformers_sosp25_static_s14",
+        "tf_v31_B1b_ktransformers_sosp25_static_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "B1b_ktransformers_sosp25_static",
+      "metric": "daily_nvme_gb",
+      "n": 16,
+      "iqm": 111.2832,
+      "mean": 111.2832,
+      "run_ids": [
+        "tf_v31_B1b_ktransformers_sosp25_static_s00",
+        "tf_v31_B1b_ktransformers_sosp25_static_s01",
+        "tf_v31_B1b_ktransformers_sosp25_static_s02",
+        "tf_v31_B1b_ktransformers_sosp25_static_s03",
+        "tf_v31_B1b_ktransformers_sosp25_static_s04",
+        "tf_v31_B1b_ktransformers_sosp25_static_s05",
+        "tf_v31_B1b_ktransformers_sosp25_static_s06",
+        "tf_v31_B1b_ktransformers_sosp25_static_s07",
+        "tf_v31_B1b_ktransformers_sosp25_static_s08",
+        "tf_v31_B1b_ktransformers_sosp25_static_s09",
+        "tf_v31_B1b_ktransformers_sosp25_static_s10",
+        "tf_v31_B1b_ktransformers_sosp25_static_s11",
+        "tf_v31_B1b_ktransformers_sosp25_static_s12",
+        "tf_v31_B1b_ktransformers_sosp25_static_s13",
+        "tf_v31_B1b_ktransformers_sosp25_static_s14",
+        "tf_v31_B1b_ktransformers_sosp25_static_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "B1b_ktransformers_sosp25_static",
+      "metric": "kv_recall_mean",
+      "n": 16,
+      "iqm": 0.916175,
+      "mean": 0.916228,
+      "run_ids": [
+        "tf_v31_B1b_ktransformers_sosp25_static_s00",
+        "tf_v31_B1b_ktransformers_sosp25_static_s01",
+        "tf_v31_B1b_ktransformers_sosp25_static_s02",
+        "tf_v31_B1b_ktransformers_sosp25_static_s03",
+        "tf_v31_B1b_ktransformers_sosp25_static_s04",
+        "tf_v31_B1b_ktransformers_sosp25_static_s05",
+        "tf_v31_B1b_ktransformers_sosp25_static_s06",
+        "tf_v31_B1b_ktransformers_sosp25_static_s07",
+        "tf_v31_B1b_ktransformers_sosp25_static_s08",
+        "tf_v31_B1b_ktransformers_sosp25_static_s09",
+        "tf_v31_B1b_ktransformers_sosp25_static_s10",
+        "tf_v31_B1b_ktransformers_sosp25_static_s11",
+        "tf_v31_B1b_ktransformers_sosp25_static_s12",
+        "tf_v31_B1b_ktransformers_sosp25_static_s13",
+        "tf_v31_B1b_ktransformers_sosp25_static_s14",
+        "tf_v31_B1b_ktransformers_sosp25_static_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "B1b_ktransformers_sosp25_static",
+      "metric": "p99_step_ms",
+      "n": 16,
+      "iqm": 17.073851,
+      "mean": 17.05916,
+      "run_ids": [
+        "tf_v31_B1b_ktransformers_sosp25_static_s00",
+        "tf_v31_B1b_ktransformers_sosp25_static_s01",
+        "tf_v31_B1b_ktransformers_sosp25_static_s02",
+        "tf_v31_B1b_ktransformers_sosp25_static_s03",
+        "tf_v31_B1b_ktransformers_sosp25_static_s04",
+        "tf_v31_B1b_ktransformers_sosp25_static_s05",
+        "tf_v31_B1b_ktransformers_sosp25_static_s06",
+        "tf_v31_B1b_ktransformers_sosp25_static_s07",
+        "tf_v31_B1b_ktransformers_sosp25_static_s08",
+        "tf_v31_B1b_ktransformers_sosp25_static_s09",
+        "tf_v31_B1b_ktransformers_sosp25_static_s10",
+        "tf_v31_B1b_ktransformers_sosp25_static_s11",
+        "tf_v31_B1b_ktransformers_sosp25_static_s12",
+        "tf_v31_B1b_ktransformers_sosp25_static_s13",
+        "tf_v31_B1b_ktransformers_sosp25_static_s14",
+        "tf_v31_B1b_ktransformers_sosp25_static_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "B1b_ktransformers_sosp25_static",
+      "metric": "q_etpot_ms",
+      "n": 16,
+      "iqm": 10.508209,
+      "mean": 10.514116,
+      "run_ids": [
+        "tf_v31_B1b_ktransformers_sosp25_static_s00",
+        "tf_v31_B1b_ktransformers_sosp25_static_s01",
+        "tf_v31_B1b_ktransformers_sosp25_static_s02",
+        "tf_v31_B1b_ktransformers_sosp25_static_s03",
+        "tf_v31_B1b_ktransformers_sosp25_static_s04",
+        "tf_v31_B1b_ktransformers_sosp25_static_s05",
+        "tf_v31_B1b_ktransformers_sosp25_static_s06",
+        "tf_v31_B1b_ktransformers_sosp25_static_s07",
+        "tf_v31_B1b_ktransformers_sosp25_static_s08",
+        "tf_v31_B1b_ktransformers_sosp25_static_s09",
+        "tf_v31_B1b_ktransformers_sosp25_static_s10",
+        "tf_v31_B1b_ktransformers_sosp25_static_s11",
+        "tf_v31_B1b_ktransformers_sosp25_static_s12",
+        "tf_v31_B1b_ktransformers_sosp25_static_s13",
+        "tf_v31_B1b_ktransformers_sosp25_static_s14",
+        "tf_v31_B1b_ktransformers_sosp25_static_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "B1b_ktransformers_sosp25_static",
+      "metric": "raw_tpot_ms",
+      "n": 16,
+      "iqm": 6.994136,
+      "mean": 7.000629,
+      "run_ids": [
+        "tf_v31_B1b_ktransformers_sosp25_static_s00",
+        "tf_v31_B1b_ktransformers_sosp25_static_s01",
+        "tf_v31_B1b_ktransformers_sosp25_static_s02",
+        "tf_v31_B1b_ktransformers_sosp25_static_s03",
+        "tf_v31_B1b_ktransformers_sosp25_static_s04",
+        "tf_v31_B1b_ktransformers_sosp25_static_s05",
+        "tf_v31_B1b_ktransformers_sosp25_static_s06",
+        "tf_v31_B1b_ktransformers_sosp25_static_s07",
+        "tf_v31_B1b_ktransformers_sosp25_static_s08",
+        "tf_v31_B1b_ktransformers_sosp25_static_s09",
+        "tf_v31_B1b_ktransformers_sosp25_static_s10",
+        "tf_v31_B1b_ktransformers_sosp25_static_s11",
+        "tf_v31_B1b_ktransformers_sosp25_static_s12",
+        "tf_v31_B1b_ktransformers_sosp25_static_s13",
+        "tf_v31_B1b_ktransformers_sosp25_static_s14",
+        "tf_v31_B1b_ktransformers_sosp25_static_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "B1b_ktransformers_sosp25_static",
+      "metric": "ssd_life_years",
+      "n": 16,
+      "iqm": 14.77,
+      "mean": 14.77,
+      "run_ids": [
+        "tf_v31_B1b_ktransformers_sosp25_static_s00",
+        "tf_v31_B1b_ktransformers_sosp25_static_s01",
+        "tf_v31_B1b_ktransformers_sosp25_static_s02",
+        "tf_v31_B1b_ktransformers_sosp25_static_s03",
+        "tf_v31_B1b_ktransformers_sosp25_static_s04",
+        "tf_v31_B1b_ktransformers_sosp25_static_s05",
+        "tf_v31_B1b_ktransformers_sosp25_static_s06",
+        "tf_v31_B1b_ktransformers_sosp25_static_s07",
+        "tf_v31_B1b_ktransformers_sosp25_static_s08",
+        "tf_v31_B1b_ktransformers_sosp25_static_s09",
+        "tf_v31_B1b_ktransformers_sosp25_static_s10",
+        "tf_v31_B1b_ktransformers_sosp25_static_s11",
+        "tf_v31_B1b_ktransformers_sosp25_static_s12",
+        "tf_v31_B1b_ktransformers_sosp25_static_s13",
+        "tf_v31_B1b_ktransformers_sosp25_static_s14",
+        "tf_v31_B1b_ktransformers_sosp25_static_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "B1b_ktransformers_sosp25_static",
+      "metric": "vram_oom_events",
+      "n": 16,
+      "iqm": 0.0,
+      "mean": 0.0,
+      "run_ids": [
+        "tf_v31_B1b_ktransformers_sosp25_static_s00",
+        "tf_v31_B1b_ktransformers_sosp25_static_s01",
+        "tf_v31_B1b_ktransformers_sosp25_static_s02",
+        "tf_v31_B1b_ktransformers_sosp25_static_s03",
+        "tf_v31_B1b_ktransformers_sosp25_static_s04",
+        "tf_v31_B1b_ktransformers_sosp25_static_s05",
+        "tf_v31_B1b_ktransformers_sosp25_static_s06",
+        "tf_v31_B1b_ktransformers_sosp25_static_s07",
+        "tf_v31_B1b_ktransformers_sosp25_static_s08",
+        "tf_v31_B1b_ktransformers_sosp25_static_s09",
+        "tf_v31_B1b_ktransformers_sosp25_static_s10",
+        "tf_v31_B1b_ktransformers_sosp25_static_s11",
+        "tf_v31_B1b_ktransformers_sosp25_static_s12",
+        "tf_v31_B1b_ktransformers_sosp25_static_s13",
+        "tf_v31_B1b_ktransformers_sosp25_static_s14",
+        "tf_v31_B1b_ktransformers_sosp25_static_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "B2_static_lambda_offline_router",
+      "metric": "avg_idle_watts",
+      "n": 16,
+      "iqm": 14.93,
+      "mean": 14.93,
+      "run_ids": [
+        "tf_v31_B2_static_lambda_offline_router_s00",
+        "tf_v31_B2_static_lambda_offline_router_s01",
+        "tf_v31_B2_static_lambda_offline_router_s02",
+        "tf_v31_B2_static_lambda_offline_router_s03",
+        "tf_v31_B2_static_lambda_offline_router_s04",
+        "tf_v31_B2_static_lambda_offline_router_s05",
+        "tf_v31_B2_static_lambda_offline_router_s06",
+        "tf_v31_B2_static_lambda_offline_router_s07",
+        "tf_v31_B2_static_lambda_offline_router_s08",
+        "tf_v31_B2_static_lambda_offline_router_s09",
+        "tf_v31_B2_static_lambda_offline_router_s10",
+        "tf_v31_B2_static_lambda_offline_router_s11",
+        "tf_v31_B2_static_lambda_offline_router_s12",
+        "tf_v31_B2_static_lambda_offline_router_s13",
+        "tf_v31_B2_static_lambda_offline_router_s14",
+        "tf_v31_B2_static_lambda_offline_router_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "B2_static_lambda_offline_router",
+      "metric": "cold_ram_gb",
+      "n": 16,
+      "iqm": 3.8317,
+      "mean": 3.8317,
+      "run_ids": [
+        "tf_v31_B2_static_lambda_offline_router_s00",
+        "tf_v31_B2_static_lambda_offline_router_s01",
+        "tf_v31_B2_static_lambda_offline_router_s02",
+        "tf_v31_B2_static_lambda_offline_router_s03",
+        "tf_v31_B2_static_lambda_offline_router_s04",
+        "tf_v31_B2_static_lambda_offline_router_s05",
+        "tf_v31_B2_static_lambda_offline_router_s06",
+        "tf_v31_B2_static_lambda_offline_router_s07",
+        "tf_v31_B2_static_lambda_offline_router_s08",
+        "tf_v31_B2_static_lambda_offline_router_s09",
+        "tf_v31_B2_static_lambda_offline_router_s10",
+        "tf_v31_B2_static_lambda_offline_router_s11",
+        "tf_v31_B2_static_lambda_offline_router_s12",
+        "tf_v31_B2_static_lambda_offline_router_s13",
+        "tf_v31_B2_static_lambda_offline_router_s14",
+        "tf_v31_B2_static_lambda_offline_router_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "B2_static_lambda_offline_router",
+      "metric": "daily_nvme_gb",
+      "n": 16,
+      "iqm": 87.18355,
+      "mean": 86.919306,
+      "run_ids": [
+        "tf_v31_B2_static_lambda_offline_router_s00",
+        "tf_v31_B2_static_lambda_offline_router_s01",
+        "tf_v31_B2_static_lambda_offline_router_s02",
+        "tf_v31_B2_static_lambda_offline_router_s03",
+        "tf_v31_B2_static_lambda_offline_router_s04",
+        "tf_v31_B2_static_lambda_offline_router_s05",
+        "tf_v31_B2_static_lambda_offline_router_s06",
+        "tf_v31_B2_static_lambda_offline_router_s07",
+        "tf_v31_B2_static_lambda_offline_router_s08",
+        "tf_v31_B2_static_lambda_offline_router_s09",
+        "tf_v31_B2_static_lambda_offline_router_s10",
+        "tf_v31_B2_static_lambda_offline_router_s11",
+        "tf_v31_B2_static_lambda_offline_router_s12",
+        "tf_v31_B2_static_lambda_offline_router_s13",
+        "tf_v31_B2_static_lambda_offline_router_s14",
+        "tf_v31_B2_static_lambda_offline_router_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "B2_static_lambda_offline_router",
+      "metric": "kv_recall_mean",
+      "n": 16,
+      "iqm": 0.969184,
+      "mean": 0.969246,
+      "run_ids": [
+        "tf_v31_B2_static_lambda_offline_router_s00",
+        "tf_v31_B2_static_lambda_offline_router_s01",
+        "tf_v31_B2_static_lambda_offline_router_s02",
+        "tf_v31_B2_static_lambda_offline_router_s03",
+        "tf_v31_B2_static_lambda_offline_router_s04",
+        "tf_v31_B2_static_lambda_offline_router_s05",
+        "tf_v31_B2_static_lambda_offline_router_s06",
+        "tf_v31_B2_static_lambda_offline_router_s07",
+        "tf_v31_B2_static_lambda_offline_router_s08",
+        "tf_v31_B2_static_lambda_offline_router_s09",
+        "tf_v31_B2_static_lambda_offline_router_s10",
+        "tf_v31_B2_static_lambda_offline_router_s11",
+        "tf_v31_B2_static_lambda_offline_router_s12",
+        "tf_v31_B2_static_lambda_offline_router_s13",
+        "tf_v31_B2_static_lambda_offline_router_s14",
+        "tf_v31_B2_static_lambda_offline_router_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "B2_static_lambda_offline_router",
+      "metric": "p99_step_ms",
+      "n": 16,
+      "iqm": 8.700871,
+      "mean": 8.700256,
+      "run_ids": [
+        "tf_v31_B2_static_lambda_offline_router_s00",
+        "tf_v31_B2_static_lambda_offline_router_s01",
+        "tf_v31_B2_static_lambda_offline_router_s02",
+        "tf_v31_B2_static_lambda_offline_router_s03",
+        "tf_v31_B2_static_lambda_offline_router_s04",
+        "tf_v31_B2_static_lambda_offline_router_s05",
+        "tf_v31_B2_static_lambda_offline_router_s06",
+        "tf_v31_B2_static_lambda_offline_router_s07",
+        "tf_v31_B2_static_lambda_offline_router_s08",
+        "tf_v31_B2_static_lambda_offline_router_s09",
+        "tf_v31_B2_static_lambda_offline_router_s10",
+        "tf_v31_B2_static_lambda_offline_router_s11",
+        "tf_v31_B2_static_lambda_offline_router_s12",
+        "tf_v31_B2_static_lambda_offline_router_s13",
+        "tf_v31_B2_static_lambda_offline_router_s14",
+        "tf_v31_B2_static_lambda_offline_router_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "B2_static_lambda_offline_router",
+      "metric": "q_etpot_ms",
+      "n": 16,
+      "iqm": 7.885264,
+      "mean": 7.873118,
+      "run_ids": [
+        "tf_v31_B2_static_lambda_offline_router_s00",
+        "tf_v31_B2_static_lambda_offline_router_s01",
+        "tf_v31_B2_static_lambda_offline_router_s02",
+        "tf_v31_B2_static_lambda_offline_router_s03",
+        "tf_v31_B2_static_lambda_offline_router_s04",
+        "tf_v31_B2_static_lambda_offline_router_s05",
+        "tf_v31_B2_static_lambda_offline_router_s06",
+        "tf_v31_B2_static_lambda_offline_router_s07",
+        "tf_v31_B2_static_lambda_offline_router_s08",
+        "tf_v31_B2_static_lambda_offline_router_s09",
+        "tf_v31_B2_static_lambda_offline_router_s10",
+        "tf_v31_B2_static_lambda_offline_router_s11",
+        "tf_v31_B2_static_lambda_offline_router_s12",
+        "tf_v31_B2_static_lambda_offline_router_s13",
+        "tf_v31_B2_static_lambda_offline_router_s14",
+        "tf_v31_B2_static_lambda_offline_router_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "B2_static_lambda_offline_router",
+      "metric": "raw_tpot_ms",
+      "n": 16,
+      "iqm": 5.733433,
+      "mean": 5.730145,
+      "run_ids": [
+        "tf_v31_B2_static_lambda_offline_router_s00",
+        "tf_v31_B2_static_lambda_offline_router_s01",
+        "tf_v31_B2_static_lambda_offline_router_s02",
+        "tf_v31_B2_static_lambda_offline_router_s03",
+        "tf_v31_B2_static_lambda_offline_router_s04",
+        "tf_v31_B2_static_lambda_offline_router_s05",
+        "tf_v31_B2_static_lambda_offline_router_s06",
+        "tf_v31_B2_static_lambda_offline_router_s07",
+        "tf_v31_B2_static_lambda_offline_router_s08",
+        "tf_v31_B2_static_lambda_offline_router_s09",
+        "tf_v31_B2_static_lambda_offline_router_s10",
+        "tf_v31_B2_static_lambda_offline_router_s11",
+        "tf_v31_B2_static_lambda_offline_router_s12",
+        "tf_v31_B2_static_lambda_offline_router_s13",
+        "tf_v31_B2_static_lambda_offline_router_s14",
+        "tf_v31_B2_static_lambda_offline_router_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "B2_static_lambda_offline_router",
+      "metric": "ssd_life_years",
+      "n": 16,
+      "iqm": 18.855,
+      "mean": 18.91625,
+      "run_ids": [
+        "tf_v31_B2_static_lambda_offline_router_s00",
+        "tf_v31_B2_static_lambda_offline_router_s01",
+        "tf_v31_B2_static_lambda_offline_router_s02",
+        "tf_v31_B2_static_lambda_offline_router_s03",
+        "tf_v31_B2_static_lambda_offline_router_s04",
+        "tf_v31_B2_static_lambda_offline_router_s05",
+        "tf_v31_B2_static_lambda_offline_router_s06",
+        "tf_v31_B2_static_lambda_offline_router_s07",
+        "tf_v31_B2_static_lambda_offline_router_s08",
+        "tf_v31_B2_static_lambda_offline_router_s09",
+        "tf_v31_B2_static_lambda_offline_router_s10",
+        "tf_v31_B2_static_lambda_offline_router_s11",
+        "tf_v31_B2_static_lambda_offline_router_s12",
+        "tf_v31_B2_static_lambda_offline_router_s13",
+        "tf_v31_B2_static_lambda_offline_router_s14",
+        "tf_v31_B2_static_lambda_offline_router_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "B2_static_lambda_offline_router",
+      "metric": "vram_oom_events",
+      "n": 16,
+      "iqm": 0.0,
+      "mean": 0.0,
+      "run_ids": [
+        "tf_v31_B2_static_lambda_offline_router_s00",
+        "tf_v31_B2_static_lambda_offline_router_s01",
+        "tf_v31_B2_static_lambda_offline_router_s02",
+        "tf_v31_B2_static_lambda_offline_router_s03",
+        "tf_v31_B2_static_lambda_offline_router_s04",
+        "tf_v31_B2_static_lambda_offline_router_s05",
+        "tf_v31_B2_static_lambda_offline_router_s06",
+        "tf_v31_B2_static_lambda_offline_router_s07",
+        "tf_v31_B2_static_lambda_offline_router_s08",
+        "tf_v31_B2_static_lambda_offline_router_s09",
+        "tf_v31_B2_static_lambda_offline_router_s10",
+        "tf_v31_B2_static_lambda_offline_router_s11",
+        "tf_v31_B2_static_lambda_offline_router_s12",
+        "tf_v31_B2_static_lambda_offline_router_s13",
+        "tf_v31_B2_static_lambda_offline_router_s14",
+        "tf_v31_B2_static_lambda_offline_router_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A1_no_asymmetric_lut",
+      "metric": "avg_idle_watts",
+      "n": 16,
+      "iqm": 14.93,
+      "mean": 14.93,
+      "run_ids": [
+        "tf_v31_A1_no_asymmetric_lut_s00",
+        "tf_v31_A1_no_asymmetric_lut_s01",
+        "tf_v31_A1_no_asymmetric_lut_s02",
+        "tf_v31_A1_no_asymmetric_lut_s03",
+        "tf_v31_A1_no_asymmetric_lut_s04",
+        "tf_v31_A1_no_asymmetric_lut_s05",
+        "tf_v31_A1_no_asymmetric_lut_s06",
+        "tf_v31_A1_no_asymmetric_lut_s07",
+        "tf_v31_A1_no_asymmetric_lut_s08",
+        "tf_v31_A1_no_asymmetric_lut_s09",
+        "tf_v31_A1_no_asymmetric_lut_s10",
+        "tf_v31_A1_no_asymmetric_lut_s11",
+        "tf_v31_A1_no_asymmetric_lut_s12",
+        "tf_v31_A1_no_asymmetric_lut_s13",
+        "tf_v31_A1_no_asymmetric_lut_s14",
+        "tf_v31_A1_no_asymmetric_lut_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A1_no_asymmetric_lut",
+      "metric": "cold_ram_gb",
+      "n": 16,
+      "iqm": 10.4035,
+      "mean": 10.4035,
+      "run_ids": [
+        "tf_v31_A1_no_asymmetric_lut_s00",
+        "tf_v31_A1_no_asymmetric_lut_s01",
+        "tf_v31_A1_no_asymmetric_lut_s02",
+        "tf_v31_A1_no_asymmetric_lut_s03",
+        "tf_v31_A1_no_asymmetric_lut_s04",
+        "tf_v31_A1_no_asymmetric_lut_s05",
+        "tf_v31_A1_no_asymmetric_lut_s06",
+        "tf_v31_A1_no_asymmetric_lut_s07",
+        "tf_v31_A1_no_asymmetric_lut_s08",
+        "tf_v31_A1_no_asymmetric_lut_s09",
+        "tf_v31_A1_no_asymmetric_lut_s10",
+        "tf_v31_A1_no_asymmetric_lut_s11",
+        "tf_v31_A1_no_asymmetric_lut_s12",
+        "tf_v31_A1_no_asymmetric_lut_s13",
+        "tf_v31_A1_no_asymmetric_lut_s14",
+        "tf_v31_A1_no_asymmetric_lut_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A1_no_asymmetric_lut",
+      "metric": "daily_nvme_gb",
+      "n": 16,
+      "iqm": 6.893763,
+      "mean": 6.873525,
+      "run_ids": [
+        "tf_v31_A1_no_asymmetric_lut_s00",
+        "tf_v31_A1_no_asymmetric_lut_s01",
+        "tf_v31_A1_no_asymmetric_lut_s02",
+        "tf_v31_A1_no_asymmetric_lut_s03",
+        "tf_v31_A1_no_asymmetric_lut_s04",
+        "tf_v31_A1_no_asymmetric_lut_s05",
+        "tf_v31_A1_no_asymmetric_lut_s06",
+        "tf_v31_A1_no_asymmetric_lut_s07",
+        "tf_v31_A1_no_asymmetric_lut_s08",
+        "tf_v31_A1_no_asymmetric_lut_s09",
+        "tf_v31_A1_no_asymmetric_lut_s10",
+        "tf_v31_A1_no_asymmetric_lut_s11",
+        "tf_v31_A1_no_asymmetric_lut_s12",
+        "tf_v31_A1_no_asymmetric_lut_s13",
+        "tf_v31_A1_no_asymmetric_lut_s14",
+        "tf_v31_A1_no_asymmetric_lut_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A1_no_asymmetric_lut",
+      "metric": "kv_recall_mean",
+      "n": 16,
+      "iqm": 0.985763,
+      "mean": 0.985725,
+      "run_ids": [
+        "tf_v31_A1_no_asymmetric_lut_s00",
+        "tf_v31_A1_no_asymmetric_lut_s01",
+        "tf_v31_A1_no_asymmetric_lut_s02",
+        "tf_v31_A1_no_asymmetric_lut_s03",
+        "tf_v31_A1_no_asymmetric_lut_s04",
+        "tf_v31_A1_no_asymmetric_lut_s05",
+        "tf_v31_A1_no_asymmetric_lut_s06",
+        "tf_v31_A1_no_asymmetric_lut_s07",
+        "tf_v31_A1_no_asymmetric_lut_s08",
+        "tf_v31_A1_no_asymmetric_lut_s09",
+        "tf_v31_A1_no_asymmetric_lut_s10",
+        "tf_v31_A1_no_asymmetric_lut_s11",
+        "tf_v31_A1_no_asymmetric_lut_s12",
+        "tf_v31_A1_no_asymmetric_lut_s13",
+        "tf_v31_A1_no_asymmetric_lut_s14",
+        "tf_v31_A1_no_asymmetric_lut_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A1_no_asymmetric_lut",
+      "metric": "p99_step_ms",
+      "n": 16,
+      "iqm": 19.791542,
+      "mean": 22.750597,
+      "run_ids": [
+        "tf_v31_A1_no_asymmetric_lut_s00",
+        "tf_v31_A1_no_asymmetric_lut_s01",
+        "tf_v31_A1_no_asymmetric_lut_s02",
+        "tf_v31_A1_no_asymmetric_lut_s03",
+        "tf_v31_A1_no_asymmetric_lut_s04",
+        "tf_v31_A1_no_asymmetric_lut_s05",
+        "tf_v31_A1_no_asymmetric_lut_s06",
+        "tf_v31_A1_no_asymmetric_lut_s07",
+        "tf_v31_A1_no_asymmetric_lut_s08",
+        "tf_v31_A1_no_asymmetric_lut_s09",
+        "tf_v31_A1_no_asymmetric_lut_s10",
+        "tf_v31_A1_no_asymmetric_lut_s11",
+        "tf_v31_A1_no_asymmetric_lut_s12",
+        "tf_v31_A1_no_asymmetric_lut_s13",
+        "tf_v31_A1_no_asymmetric_lut_s14",
+        "tf_v31_A1_no_asymmetric_lut_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A1_no_asymmetric_lut",
+      "metric": "q_etpot_ms",
+      "n": 16,
+      "iqm": 11.839625,
+      "mean": 11.87794,
+      "run_ids": [
+        "tf_v31_A1_no_asymmetric_lut_s00",
+        "tf_v31_A1_no_asymmetric_lut_s01",
+        "tf_v31_A1_no_asymmetric_lut_s02",
+        "tf_v31_A1_no_asymmetric_lut_s03",
+        "tf_v31_A1_no_asymmetric_lut_s04",
+        "tf_v31_A1_no_asymmetric_lut_s05",
+        "tf_v31_A1_no_asymmetric_lut_s06",
+        "tf_v31_A1_no_asymmetric_lut_s07",
+        "tf_v31_A1_no_asymmetric_lut_s08",
+        "tf_v31_A1_no_asymmetric_lut_s09",
+        "tf_v31_A1_no_asymmetric_lut_s10",
+        "tf_v31_A1_no_asymmetric_lut_s11",
+        "tf_v31_A1_no_asymmetric_lut_s12",
+        "tf_v31_A1_no_asymmetric_lut_s13",
+        "tf_v31_A1_no_asymmetric_lut_s14",
+        "tf_v31_A1_no_asymmetric_lut_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A1_no_asymmetric_lut",
+      "metric": "raw_tpot_ms",
+      "n": 16,
+      "iqm": 10.032668,
+      "mean": 10.071319,
+      "run_ids": [
+        "tf_v31_A1_no_asymmetric_lut_s00",
+        "tf_v31_A1_no_asymmetric_lut_s01",
+        "tf_v31_A1_no_asymmetric_lut_s02",
+        "tf_v31_A1_no_asymmetric_lut_s03",
+        "tf_v31_A1_no_asymmetric_lut_s04",
+        "tf_v31_A1_no_asymmetric_lut_s05",
+        "tf_v31_A1_no_asymmetric_lut_s06",
+        "tf_v31_A1_no_asymmetric_lut_s07",
+        "tf_v31_A1_no_asymmetric_lut_s08",
+        "tf_v31_A1_no_asymmetric_lut_s09",
+        "tf_v31_A1_no_asymmetric_lut_s10",
+        "tf_v31_A1_no_asymmetric_lut_s11",
+        "tf_v31_A1_no_asymmetric_lut_s12",
+        "tf_v31_A1_no_asymmetric_lut_s13",
+        "tf_v31_A1_no_asymmetric_lut_s14",
+        "tf_v31_A1_no_asymmetric_lut_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A1_no_asymmetric_lut",
+      "metric": "ssd_life_years",
+      "n": 16,
+      "iqm": 238.4575,
+      "mean": 239.20875,
+      "run_ids": [
+        "tf_v31_A1_no_asymmetric_lut_s00",
+        "tf_v31_A1_no_asymmetric_lut_s01",
+        "tf_v31_A1_no_asymmetric_lut_s02",
+        "tf_v31_A1_no_asymmetric_lut_s03",
+        "tf_v31_A1_no_asymmetric_lut_s04",
+        "tf_v31_A1_no_asymmetric_lut_s05",
+        "tf_v31_A1_no_asymmetric_lut_s06",
+        "tf_v31_A1_no_asymmetric_lut_s07",
+        "tf_v31_A1_no_asymmetric_lut_s08",
+        "tf_v31_A1_no_asymmetric_lut_s09",
+        "tf_v31_A1_no_asymmetric_lut_s10",
+        "tf_v31_A1_no_asymmetric_lut_s11",
+        "tf_v31_A1_no_asymmetric_lut_s12",
+        "tf_v31_A1_no_asymmetric_lut_s13",
+        "tf_v31_A1_no_asymmetric_lut_s14",
+        "tf_v31_A1_no_asymmetric_lut_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A1_no_asymmetric_lut",
+      "metric": "vram_oom_events",
+      "n": 16,
+      "iqm": 0.0,
+      "mean": 0.0,
+      "run_ids": [
+        "tf_v31_A1_no_asymmetric_lut_s00",
+        "tf_v31_A1_no_asymmetric_lut_s01",
+        "tf_v31_A1_no_asymmetric_lut_s02",
+        "tf_v31_A1_no_asymmetric_lut_s03",
+        "tf_v31_A1_no_asymmetric_lut_s04",
+        "tf_v31_A1_no_asymmetric_lut_s05",
+        "tf_v31_A1_no_asymmetric_lut_s06",
+        "tf_v31_A1_no_asymmetric_lut_s07",
+        "tf_v31_A1_no_asymmetric_lut_s08",
+        "tf_v31_A1_no_asymmetric_lut_s09",
+        "tf_v31_A1_no_asymmetric_lut_s10",
+        "tf_v31_A1_no_asymmetric_lut_s11",
+        "tf_v31_A1_no_asymmetric_lut_s12",
+        "tf_v31_A1_no_asymmetric_lut_s13",
+        "tf_v31_A1_no_asymmetric_lut_s14",
+        "tf_v31_A1_no_asymmetric_lut_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A2_no_lyapunov_endocrine",
+      "metric": "avg_idle_watts",
+      "n": 16,
+      "iqm": 14.93,
+      "mean": 14.93,
+      "run_ids": [
+        "tf_v31_A2_no_lyapunov_endocrine_s00",
+        "tf_v31_A2_no_lyapunov_endocrine_s01",
+        "tf_v31_A2_no_lyapunov_endocrine_s02",
+        "tf_v31_A2_no_lyapunov_endocrine_s03",
+        "tf_v31_A2_no_lyapunov_endocrine_s04",
+        "tf_v31_A2_no_lyapunov_endocrine_s05",
+        "tf_v31_A2_no_lyapunov_endocrine_s06",
+        "tf_v31_A2_no_lyapunov_endocrine_s07",
+        "tf_v31_A2_no_lyapunov_endocrine_s08",
+        "tf_v31_A2_no_lyapunov_endocrine_s09",
+        "tf_v31_A2_no_lyapunov_endocrine_s10",
+        "tf_v31_A2_no_lyapunov_endocrine_s11",
+        "tf_v31_A2_no_lyapunov_endocrine_s12",
+        "tf_v31_A2_no_lyapunov_endocrine_s13",
+        "tf_v31_A2_no_lyapunov_endocrine_s14",
+        "tf_v31_A2_no_lyapunov_endocrine_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A2_no_lyapunov_endocrine",
+      "metric": "cold_ram_gb",
+      "n": 16,
+      "iqm": 3.8317,
+      "mean": 3.8317,
+      "run_ids": [
+        "tf_v31_A2_no_lyapunov_endocrine_s00",
+        "tf_v31_A2_no_lyapunov_endocrine_s01",
+        "tf_v31_A2_no_lyapunov_endocrine_s02",
+        "tf_v31_A2_no_lyapunov_endocrine_s03",
+        "tf_v31_A2_no_lyapunov_endocrine_s04",
+        "tf_v31_A2_no_lyapunov_endocrine_s05",
+        "tf_v31_A2_no_lyapunov_endocrine_s06",
+        "tf_v31_A2_no_lyapunov_endocrine_s07",
+        "tf_v31_A2_no_lyapunov_endocrine_s08",
+        "tf_v31_A2_no_lyapunov_endocrine_s09",
+        "tf_v31_A2_no_lyapunov_endocrine_s10",
+        "tf_v31_A2_no_lyapunov_endocrine_s11",
+        "tf_v31_A2_no_lyapunov_endocrine_s12",
+        "tf_v31_A2_no_lyapunov_endocrine_s13",
+        "tf_v31_A2_no_lyapunov_endocrine_s14",
+        "tf_v31_A2_no_lyapunov_endocrine_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A2_no_lyapunov_endocrine",
+      "metric": "daily_nvme_gb",
+      "n": 16,
+      "iqm": 6.816175,
+      "mean": 6.795319,
+      "run_ids": [
+        "tf_v31_A2_no_lyapunov_endocrine_s00",
+        "tf_v31_A2_no_lyapunov_endocrine_s01",
+        "tf_v31_A2_no_lyapunov_endocrine_s02",
+        "tf_v31_A2_no_lyapunov_endocrine_s03",
+        "tf_v31_A2_no_lyapunov_endocrine_s04",
+        "tf_v31_A2_no_lyapunov_endocrine_s05",
+        "tf_v31_A2_no_lyapunov_endocrine_s06",
+        "tf_v31_A2_no_lyapunov_endocrine_s07",
+        "tf_v31_A2_no_lyapunov_endocrine_s08",
+        "tf_v31_A2_no_lyapunov_endocrine_s09",
+        "tf_v31_A2_no_lyapunov_endocrine_s10",
+        "tf_v31_A2_no_lyapunov_endocrine_s11",
+        "tf_v31_A2_no_lyapunov_endocrine_s12",
+        "tf_v31_A2_no_lyapunov_endocrine_s13",
+        "tf_v31_A2_no_lyapunov_endocrine_s14",
+        "tf_v31_A2_no_lyapunov_endocrine_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A2_no_lyapunov_endocrine",
+      "metric": "kv_recall_mean",
+      "n": 16,
+      "iqm": 0.973255,
+      "mean": 0.97326,
+      "run_ids": [
+        "tf_v31_A2_no_lyapunov_endocrine_s00",
+        "tf_v31_A2_no_lyapunov_endocrine_s01",
+        "tf_v31_A2_no_lyapunov_endocrine_s02",
+        "tf_v31_A2_no_lyapunov_endocrine_s03",
+        "tf_v31_A2_no_lyapunov_endocrine_s04",
+        "tf_v31_A2_no_lyapunov_endocrine_s05",
+        "tf_v31_A2_no_lyapunov_endocrine_s06",
+        "tf_v31_A2_no_lyapunov_endocrine_s07",
+        "tf_v31_A2_no_lyapunov_endocrine_s08",
+        "tf_v31_A2_no_lyapunov_endocrine_s09",
+        "tf_v31_A2_no_lyapunov_endocrine_s10",
+        "tf_v31_A2_no_lyapunov_endocrine_s11",
+        "tf_v31_A2_no_lyapunov_endocrine_s12",
+        "tf_v31_A2_no_lyapunov_endocrine_s13",
+        "tf_v31_A2_no_lyapunov_endocrine_s14",
+        "tf_v31_A2_no_lyapunov_endocrine_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A2_no_lyapunov_endocrine",
+      "metric": "p99_step_ms",
+      "n": 16,
+      "iqm": 6.58996,
+      "mean": 6.597538,
+      "run_ids": [
+        "tf_v31_A2_no_lyapunov_endocrine_s00",
+        "tf_v31_A2_no_lyapunov_endocrine_s01",
+        "tf_v31_A2_no_lyapunov_endocrine_s02",
+        "tf_v31_A2_no_lyapunov_endocrine_s03",
+        "tf_v31_A2_no_lyapunov_endocrine_s04",
+        "tf_v31_A2_no_lyapunov_endocrine_s05",
+        "tf_v31_A2_no_lyapunov_endocrine_s06",
+        "tf_v31_A2_no_lyapunov_endocrine_s07",
+        "tf_v31_A2_no_lyapunov_endocrine_s08",
+        "tf_v31_A2_no_lyapunov_endocrine_s09",
+        "tf_v31_A2_no_lyapunov_endocrine_s10",
+        "tf_v31_A2_no_lyapunov_endocrine_s11",
+        "tf_v31_A2_no_lyapunov_endocrine_s12",
+        "tf_v31_A2_no_lyapunov_endocrine_s13",
+        "tf_v31_A2_no_lyapunov_endocrine_s14",
+        "tf_v31_A2_no_lyapunov_endocrine_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A2_no_lyapunov_endocrine",
+      "metric": "q_etpot_ms",
+      "n": 16,
+      "iqm": 6.132528,
+      "mean": 6.131393,
+      "run_ids": [
+        "tf_v31_A2_no_lyapunov_endocrine_s00",
+        "tf_v31_A2_no_lyapunov_endocrine_s01",
+        "tf_v31_A2_no_lyapunov_endocrine_s02",
+        "tf_v31_A2_no_lyapunov_endocrine_s03",
+        "tf_v31_A2_no_lyapunov_endocrine_s04",
+        "tf_v31_A2_no_lyapunov_endocrine_s05",
+        "tf_v31_A2_no_lyapunov_endocrine_s06",
+        "tf_v31_A2_no_lyapunov_endocrine_s07",
+        "tf_v31_A2_no_lyapunov_endocrine_s08",
+        "tf_v31_A2_no_lyapunov_endocrine_s09",
+        "tf_v31_A2_no_lyapunov_endocrine_s10",
+        "tf_v31_A2_no_lyapunov_endocrine_s11",
+        "tf_v31_A2_no_lyapunov_endocrine_s12",
+        "tf_v31_A2_no_lyapunov_endocrine_s13",
+        "tf_v31_A2_no_lyapunov_endocrine_s14",
+        "tf_v31_A2_no_lyapunov_endocrine_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A2_no_lyapunov_endocrine",
+      "metric": "raw_tpot_ms",
+      "n": 16,
+      "iqm": 5.640095,
+      "mean": 5.639738,
+      "run_ids": [
+        "tf_v31_A2_no_lyapunov_endocrine_s00",
+        "tf_v31_A2_no_lyapunov_endocrine_s01",
+        "tf_v31_A2_no_lyapunov_endocrine_s02",
+        "tf_v31_A2_no_lyapunov_endocrine_s03",
+        "tf_v31_A2_no_lyapunov_endocrine_s04",
+        "tf_v31_A2_no_lyapunov_endocrine_s05",
+        "tf_v31_A2_no_lyapunov_endocrine_s06",
+        "tf_v31_A2_no_lyapunov_endocrine_s07",
+        "tf_v31_A2_no_lyapunov_endocrine_s08",
+        "tf_v31_A2_no_lyapunov_endocrine_s09",
+        "tf_v31_A2_no_lyapunov_endocrine_s10",
+        "tf_v31_A2_no_lyapunov_endocrine_s11",
+        "tf_v31_A2_no_lyapunov_endocrine_s12",
+        "tf_v31_A2_no_lyapunov_endocrine_s13",
+        "tf_v31_A2_no_lyapunov_endocrine_s14",
+        "tf_v31_A2_no_lyapunov_endocrine_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A2_no_lyapunov_endocrine",
+      "metric": "ssd_life_years",
+      "n": 16,
+      "iqm": 241.1825,
+      "mean": 241.9725,
+      "run_ids": [
+        "tf_v31_A2_no_lyapunov_endocrine_s00",
+        "tf_v31_A2_no_lyapunov_endocrine_s01",
+        "tf_v31_A2_no_lyapunov_endocrine_s02",
+        "tf_v31_A2_no_lyapunov_endocrine_s03",
+        "tf_v31_A2_no_lyapunov_endocrine_s04",
+        "tf_v31_A2_no_lyapunov_endocrine_s05",
+        "tf_v31_A2_no_lyapunov_endocrine_s06",
+        "tf_v31_A2_no_lyapunov_endocrine_s07",
+        "tf_v31_A2_no_lyapunov_endocrine_s08",
+        "tf_v31_A2_no_lyapunov_endocrine_s09",
+        "tf_v31_A2_no_lyapunov_endocrine_s10",
+        "tf_v31_A2_no_lyapunov_endocrine_s11",
+        "tf_v31_A2_no_lyapunov_endocrine_s12",
+        "tf_v31_A2_no_lyapunov_endocrine_s13",
+        "tf_v31_A2_no_lyapunov_endocrine_s14",
+        "tf_v31_A2_no_lyapunov_endocrine_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A2_no_lyapunov_endocrine",
+      "metric": "vram_oom_events",
+      "n": 16,
+      "iqm": 0.0,
+      "mean": 0.0,
+      "run_ids": [
+        "tf_v31_A2_no_lyapunov_endocrine_s00",
+        "tf_v31_A2_no_lyapunov_endocrine_s01",
+        "tf_v31_A2_no_lyapunov_endocrine_s02",
+        "tf_v31_A2_no_lyapunov_endocrine_s03",
+        "tf_v31_A2_no_lyapunov_endocrine_s04",
+        "tf_v31_A2_no_lyapunov_endocrine_s05",
+        "tf_v31_A2_no_lyapunov_endocrine_s06",
+        "tf_v31_A2_no_lyapunov_endocrine_s07",
+        "tf_v31_A2_no_lyapunov_endocrine_s08",
+        "tf_v31_A2_no_lyapunov_endocrine_s09",
+        "tf_v31_A2_no_lyapunov_endocrine_s10",
+        "tf_v31_A2_no_lyapunov_endocrine_s11",
+        "tf_v31_A2_no_lyapunov_endocrine_s12",
+        "tf_v31_A2_no_lyapunov_endocrine_s13",
+        "tf_v31_A2_no_lyapunov_endocrine_s14",
+        "tf_v31_A2_no_lyapunov_endocrine_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A3_no_retina_innovation_gate",
+      "metric": "avg_idle_watts",
+      "n": 16,
+      "iqm": 52.0,
+      "mean": 52.0,
+      "run_ids": [
+        "tf_v31_A3_no_retina_innovation_gate_s00",
+        "tf_v31_A3_no_retina_innovation_gate_s01",
+        "tf_v31_A3_no_retina_innovation_gate_s02",
+        "tf_v31_A3_no_retina_innovation_gate_s03",
+        "tf_v31_A3_no_retina_innovation_gate_s04",
+        "tf_v31_A3_no_retina_innovation_gate_s05",
+        "tf_v31_A3_no_retina_innovation_gate_s06",
+        "tf_v31_A3_no_retina_innovation_gate_s07",
+        "tf_v31_A3_no_retina_innovation_gate_s08",
+        "tf_v31_A3_no_retina_innovation_gate_s09",
+        "tf_v31_A3_no_retina_innovation_gate_s10",
+        "tf_v31_A3_no_retina_innovation_gate_s11",
+        "tf_v31_A3_no_retina_innovation_gate_s12",
+        "tf_v31_A3_no_retina_innovation_gate_s13",
+        "tf_v31_A3_no_retina_innovation_gate_s14",
+        "tf_v31_A3_no_retina_innovation_gate_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A3_no_retina_innovation_gate",
+      "metric": "cold_ram_gb",
+      "n": 16,
+      "iqm": 3.8317,
+      "mean": 3.8317,
+      "run_ids": [
+        "tf_v31_A3_no_retina_innovation_gate_s00",
+        "tf_v31_A3_no_retina_innovation_gate_s01",
+        "tf_v31_A3_no_retina_innovation_gate_s02",
+        "tf_v31_A3_no_retina_innovation_gate_s03",
+        "tf_v31_A3_no_retina_innovation_gate_s04",
+        "tf_v31_A3_no_retina_innovation_gate_s05",
+        "tf_v31_A3_no_retina_innovation_gate_s06",
+        "tf_v31_A3_no_retina_innovation_gate_s07",
+        "tf_v31_A3_no_retina_innovation_gate_s08",
+        "tf_v31_A3_no_retina_innovation_gate_s09",
+        "tf_v31_A3_no_retina_innovation_gate_s10",
+        "tf_v31_A3_no_retina_innovation_gate_s11",
+        "tf_v31_A3_no_retina_innovation_gate_s12",
+        "tf_v31_A3_no_retina_innovation_gate_s13",
+        "tf_v31_A3_no_retina_innovation_gate_s14",
+        "tf_v31_A3_no_retina_innovation_gate_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A3_no_retina_innovation_gate",
+      "metric": "daily_nvme_gb",
+      "n": 16,
+      "iqm": 8.7437,
+      "mean": 8.7437,
+      "run_ids": [
+        "tf_v31_A3_no_retina_innovation_gate_s00",
+        "tf_v31_A3_no_retina_innovation_gate_s01",
+        "tf_v31_A3_no_retina_innovation_gate_s02",
+        "tf_v31_A3_no_retina_innovation_gate_s03",
+        "tf_v31_A3_no_retina_innovation_gate_s04",
+        "tf_v31_A3_no_retina_innovation_gate_s05",
+        "tf_v31_A3_no_retina_innovation_gate_s06",
+        "tf_v31_A3_no_retina_innovation_gate_s07",
+        "tf_v31_A3_no_retina_innovation_gate_s08",
+        "tf_v31_A3_no_retina_innovation_gate_s09",
+        "tf_v31_A3_no_retina_innovation_gate_s10",
+        "tf_v31_A3_no_retina_innovation_gate_s11",
+        "tf_v31_A3_no_retina_innovation_gate_s12",
+        "tf_v31_A3_no_retina_innovation_gate_s13",
+        "tf_v31_A3_no_retina_innovation_gate_s14",
+        "tf_v31_A3_no_retina_innovation_gate_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A3_no_retina_innovation_gate",
+      "metric": "kv_recall_mean",
+      "n": 16,
+      "iqm": 0.950161,
+      "mean": 0.94985,
+      "run_ids": [
+        "tf_v31_A3_no_retina_innovation_gate_s00",
+        "tf_v31_A3_no_retina_innovation_gate_s01",
+        "tf_v31_A3_no_retina_innovation_gate_s02",
+        "tf_v31_A3_no_retina_innovation_gate_s03",
+        "tf_v31_A3_no_retina_innovation_gate_s04",
+        "tf_v31_A3_no_retina_innovation_gate_s05",
+        "tf_v31_A3_no_retina_innovation_gate_s06",
+        "tf_v31_A3_no_retina_innovation_gate_s07",
+        "tf_v31_A3_no_retina_innovation_gate_s08",
+        "tf_v31_A3_no_retina_innovation_gate_s09",
+        "tf_v31_A3_no_retina_innovation_gate_s10",
+        "tf_v31_A3_no_retina_innovation_gate_s11",
+        "tf_v31_A3_no_retina_innovation_gate_s12",
+        "tf_v31_A3_no_retina_innovation_gate_s13",
+        "tf_v31_A3_no_retina_innovation_gate_s14",
+        "tf_v31_A3_no_retina_innovation_gate_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A3_no_retina_innovation_gate",
+      "metric": "p99_step_ms",
+      "n": 16,
+      "iqm": 7.245767,
+      "mean": 7.25284,
+      "run_ids": [
+        "tf_v31_A3_no_retina_innovation_gate_s00",
+        "tf_v31_A3_no_retina_innovation_gate_s01",
+        "tf_v31_A3_no_retina_innovation_gate_s02",
+        "tf_v31_A3_no_retina_innovation_gate_s03",
+        "tf_v31_A3_no_retina_innovation_gate_s04",
+        "tf_v31_A3_no_retina_innovation_gate_s05",
+        "tf_v31_A3_no_retina_innovation_gate_s06",
+        "tf_v31_A3_no_retina_innovation_gate_s07",
+        "tf_v31_A3_no_retina_innovation_gate_s08",
+        "tf_v31_A3_no_retina_innovation_gate_s09",
+        "tf_v31_A3_no_retina_innovation_gate_s10",
+        "tf_v31_A3_no_retina_innovation_gate_s11",
+        "tf_v31_A3_no_retina_innovation_gate_s12",
+        "tf_v31_A3_no_retina_innovation_gate_s13",
+        "tf_v31_A3_no_retina_innovation_gate_s14",
+        "tf_v31_A3_no_retina_innovation_gate_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A3_no_retina_innovation_gate",
+      "metric": "q_etpot_ms",
+      "n": 16,
+      "iqm": 6.475448,
+      "mean": 6.478639,
+      "run_ids": [
+        "tf_v31_A3_no_retina_innovation_gate_s00",
+        "tf_v31_A3_no_retina_innovation_gate_s01",
+        "tf_v31_A3_no_retina_innovation_gate_s02",
+        "tf_v31_A3_no_retina_innovation_gate_s03",
+        "tf_v31_A3_no_retina_innovation_gate_s04",
+        "tf_v31_A3_no_retina_innovation_gate_s05",
+        "tf_v31_A3_no_retina_innovation_gate_s06",
+        "tf_v31_A3_no_retina_innovation_gate_s07",
+        "tf_v31_A3_no_retina_innovation_gate_s08",
+        "tf_v31_A3_no_retina_innovation_gate_s09",
+        "tf_v31_A3_no_retina_innovation_gate_s10",
+        "tf_v31_A3_no_retina_innovation_gate_s11",
+        "tf_v31_A3_no_retina_innovation_gate_s12",
+        "tf_v31_A3_no_retina_innovation_gate_s13",
+        "tf_v31_A3_no_retina_innovation_gate_s14",
+        "tf_v31_A3_no_retina_innovation_gate_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A3_no_retina_innovation_gate",
+      "metric": "raw_tpot_ms",
+      "n": 16,
+      "iqm": 5.458198,
+      "mean": 5.452748,
+      "run_ids": [
+        "tf_v31_A3_no_retina_innovation_gate_s00",
+        "tf_v31_A3_no_retina_innovation_gate_s01",
+        "tf_v31_A3_no_retina_innovation_gate_s02",
+        "tf_v31_A3_no_retina_innovation_gate_s03",
+        "tf_v31_A3_no_retina_innovation_gate_s04",
+        "tf_v31_A3_no_retina_innovation_gate_s05",
+        "tf_v31_A3_no_retina_innovation_gate_s06",
+        "tf_v31_A3_no_retina_innovation_gate_s07",
+        "tf_v31_A3_no_retina_innovation_gate_s08",
+        "tf_v31_A3_no_retina_innovation_gate_s09",
+        "tf_v31_A3_no_retina_innovation_gate_s10",
+        "tf_v31_A3_no_retina_innovation_gate_s11",
+        "tf_v31_A3_no_retina_innovation_gate_s12",
+        "tf_v31_A3_no_retina_innovation_gate_s13",
+        "tf_v31_A3_no_retina_innovation_gate_s14",
+        "tf_v31_A3_no_retina_innovation_gate_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A3_no_retina_innovation_gate",
+      "metric": "ssd_life_years",
+      "n": 16,
+      "iqm": 188.0,
+      "mean": 188.0,
+      "run_ids": [
+        "tf_v31_A3_no_retina_innovation_gate_s00",
+        "tf_v31_A3_no_retina_innovation_gate_s01",
+        "tf_v31_A3_no_retina_innovation_gate_s02",
+        "tf_v31_A3_no_retina_innovation_gate_s03",
+        "tf_v31_A3_no_retina_innovation_gate_s04",
+        "tf_v31_A3_no_retina_innovation_gate_s05",
+        "tf_v31_A3_no_retina_innovation_gate_s06",
+        "tf_v31_A3_no_retina_innovation_gate_s07",
+        "tf_v31_A3_no_retina_innovation_gate_s08",
+        "tf_v31_A3_no_retina_innovation_gate_s09",
+        "tf_v31_A3_no_retina_innovation_gate_s10",
+        "tf_v31_A3_no_retina_innovation_gate_s11",
+        "tf_v31_A3_no_retina_innovation_gate_s12",
+        "tf_v31_A3_no_retina_innovation_gate_s13",
+        "tf_v31_A3_no_retina_innovation_gate_s14",
+        "tf_v31_A3_no_retina_innovation_gate_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A3_no_retina_innovation_gate",
+      "metric": "vram_oom_events",
+      "n": 16,
+      "iqm": 0.0,
+      "mean": 0.0,
+      "run_ids": [
+        "tf_v31_A3_no_retina_innovation_gate_s00",
+        "tf_v31_A3_no_retina_innovation_gate_s01",
+        "tf_v31_A3_no_retina_innovation_gate_s02",
+        "tf_v31_A3_no_retina_innovation_gate_s03",
+        "tf_v31_A3_no_retina_innovation_gate_s04",
+        "tf_v31_A3_no_retina_innovation_gate_s05",
+        "tf_v31_A3_no_retina_innovation_gate_s06",
+        "tf_v31_A3_no_retina_innovation_gate_s07",
+        "tf_v31_A3_no_retina_innovation_gate_s08",
+        "tf_v31_A3_no_retina_innovation_gate_s09",
+        "tf_v31_A3_no_retina_innovation_gate_s10",
+        "tf_v31_A3_no_retina_innovation_gate_s11",
+        "tf_v31_A3_no_retina_innovation_gate_s12",
+        "tf_v31_A3_no_retina_innovation_gate_s13",
+        "tf_v31_A3_no_retina_innovation_gate_s14",
+        "tf_v31_A3_no_retina_innovation_gate_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A4_no_sleep_coalescing",
+      "metric": "avg_idle_watts",
+      "n": 16,
+      "iqm": 14.93,
+      "mean": 14.93,
+      "run_ids": [
+        "tf_v31_A4_no_sleep_coalescing_s00",
+        "tf_v31_A4_no_sleep_coalescing_s01",
+        "tf_v31_A4_no_sleep_coalescing_s02",
+        "tf_v31_A4_no_sleep_coalescing_s03",
+        "tf_v31_A4_no_sleep_coalescing_s04",
+        "tf_v31_A4_no_sleep_coalescing_s05",
+        "tf_v31_A4_no_sleep_coalescing_s06",
+        "tf_v31_A4_no_sleep_coalescing_s07",
+        "tf_v31_A4_no_sleep_coalescing_s08",
+        "tf_v31_A4_no_sleep_coalescing_s09",
+        "tf_v31_A4_no_sleep_coalescing_s10",
+        "tf_v31_A4_no_sleep_coalescing_s11",
+        "tf_v31_A4_no_sleep_coalescing_s12",
+        "tf_v31_A4_no_sleep_coalescing_s13",
+        "tf_v31_A4_no_sleep_coalescing_s14",
+        "tf_v31_A4_no_sleep_coalescing_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A4_no_sleep_coalescing",
+      "metric": "cold_ram_gb",
+      "n": 16,
+      "iqm": 3.8317,
+      "mean": 3.8317,
+      "run_ids": [
+        "tf_v31_A4_no_sleep_coalescing_s00",
+        "tf_v31_A4_no_sleep_coalescing_s01",
+        "tf_v31_A4_no_sleep_coalescing_s02",
+        "tf_v31_A4_no_sleep_coalescing_s03",
+        "tf_v31_A4_no_sleep_coalescing_s04",
+        "tf_v31_A4_no_sleep_coalescing_s05",
+        "tf_v31_A4_no_sleep_coalescing_s06",
+        "tf_v31_A4_no_sleep_coalescing_s07",
+        "tf_v31_A4_no_sleep_coalescing_s08",
+        "tf_v31_A4_no_sleep_coalescing_s09",
+        "tf_v31_A4_no_sleep_coalescing_s10",
+        "tf_v31_A4_no_sleep_coalescing_s11",
+        "tf_v31_A4_no_sleep_coalescing_s12",
+        "tf_v31_A4_no_sleep_coalescing_s13",
+        "tf_v31_A4_no_sleep_coalescing_s14",
+        "tf_v31_A4_no_sleep_coalescing_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A4_no_sleep_coalescing",
+      "metric": "daily_nvme_gb",
+      "n": 16,
+      "iqm": 87.738788,
+      "mean": 87.481181,
+      "run_ids": [
+        "tf_v31_A4_no_sleep_coalescing_s00",
+        "tf_v31_A4_no_sleep_coalescing_s01",
+        "tf_v31_A4_no_sleep_coalescing_s02",
+        "tf_v31_A4_no_sleep_coalescing_s03",
+        "tf_v31_A4_no_sleep_coalescing_s04",
+        "tf_v31_A4_no_sleep_coalescing_s05",
+        "tf_v31_A4_no_sleep_coalescing_s06",
+        "tf_v31_A4_no_sleep_coalescing_s07",
+        "tf_v31_A4_no_sleep_coalescing_s08",
+        "tf_v31_A4_no_sleep_coalescing_s09",
+        "tf_v31_A4_no_sleep_coalescing_s10",
+        "tf_v31_A4_no_sleep_coalescing_s11",
+        "tf_v31_A4_no_sleep_coalescing_s12",
+        "tf_v31_A4_no_sleep_coalescing_s13",
+        "tf_v31_A4_no_sleep_coalescing_s14",
+        "tf_v31_A4_no_sleep_coalescing_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A4_no_sleep_coalescing",
+      "metric": "kv_recall_mean",
+      "n": 16,
+      "iqm": 0.950161,
+      "mean": 0.94985,
+      "run_ids": [
+        "tf_v31_A4_no_sleep_coalescing_s00",
+        "tf_v31_A4_no_sleep_coalescing_s01",
+        "tf_v31_A4_no_sleep_coalescing_s02",
+        "tf_v31_A4_no_sleep_coalescing_s03",
+        "tf_v31_A4_no_sleep_coalescing_s04",
+        "tf_v31_A4_no_sleep_coalescing_s05",
+        "tf_v31_A4_no_sleep_coalescing_s06",
+        "tf_v31_A4_no_sleep_coalescing_s07",
+        "tf_v31_A4_no_sleep_coalescing_s08",
+        "tf_v31_A4_no_sleep_coalescing_s09",
+        "tf_v31_A4_no_sleep_coalescing_s10",
+        "tf_v31_A4_no_sleep_coalescing_s11",
+        "tf_v31_A4_no_sleep_coalescing_s12",
+        "tf_v31_A4_no_sleep_coalescing_s13",
+        "tf_v31_A4_no_sleep_coalescing_s14",
+        "tf_v31_A4_no_sleep_coalescing_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A4_no_sleep_coalescing",
+      "metric": "p99_step_ms",
+      "n": 16,
+      "iqm": 66.814673,
+      "mean": 66.849215,
+      "run_ids": [
+        "tf_v31_A4_no_sleep_coalescing_s00",
+        "tf_v31_A4_no_sleep_coalescing_s01",
+        "tf_v31_A4_no_sleep_coalescing_s02",
+        "tf_v31_A4_no_sleep_coalescing_s03",
+        "tf_v31_A4_no_sleep_coalescing_s04",
+        "tf_v31_A4_no_sleep_coalescing_s05",
+        "tf_v31_A4_no_sleep_coalescing_s06",
+        "tf_v31_A4_no_sleep_coalescing_s07",
+        "tf_v31_A4_no_sleep_coalescing_s08",
+        "tf_v31_A4_no_sleep_coalescing_s09",
+        "tf_v31_A4_no_sleep_coalescing_s10",
+        "tf_v31_A4_no_sleep_coalescing_s11",
+        "tf_v31_A4_no_sleep_coalescing_s12",
+        "tf_v31_A4_no_sleep_coalescing_s13",
+        "tf_v31_A4_no_sleep_coalescing_s14",
+        "tf_v31_A4_no_sleep_coalescing_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A4_no_sleep_coalescing",
+      "metric": "q_etpot_ms",
+      "n": 16,
+      "iqm": 38.305105,
+      "mean": 38.243383,
+      "run_ids": [
+        "tf_v31_A4_no_sleep_coalescing_s00",
+        "tf_v31_A4_no_sleep_coalescing_s01",
+        "tf_v31_A4_no_sleep_coalescing_s02",
+        "tf_v31_A4_no_sleep_coalescing_s03",
+        "tf_v31_A4_no_sleep_coalescing_s04",
+        "tf_v31_A4_no_sleep_coalescing_s05",
+        "tf_v31_A4_no_sleep_coalescing_s06",
+        "tf_v31_A4_no_sleep_coalescing_s07",
+        "tf_v31_A4_no_sleep_coalescing_s08",
+        "tf_v31_A4_no_sleep_coalescing_s09",
+        "tf_v31_A4_no_sleep_coalescing_s10",
+        "tf_v31_A4_no_sleep_coalescing_s11",
+        "tf_v31_A4_no_sleep_coalescing_s12",
+        "tf_v31_A4_no_sleep_coalescing_s13",
+        "tf_v31_A4_no_sleep_coalescing_s14",
+        "tf_v31_A4_no_sleep_coalescing_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A4_no_sleep_coalescing",
+      "metric": "raw_tpot_ms",
+      "n": 16,
+      "iqm": 33.396646,
+      "mean": 33.326877,
+      "run_ids": [
+        "tf_v31_A4_no_sleep_coalescing_s00",
+        "tf_v31_A4_no_sleep_coalescing_s01",
+        "tf_v31_A4_no_sleep_coalescing_s02",
+        "tf_v31_A4_no_sleep_coalescing_s03",
+        "tf_v31_A4_no_sleep_coalescing_s04",
+        "tf_v31_A4_no_sleep_coalescing_s05",
+        "tf_v31_A4_no_sleep_coalescing_s06",
+        "tf_v31_A4_no_sleep_coalescing_s07",
+        "tf_v31_A4_no_sleep_coalescing_s08",
+        "tf_v31_A4_no_sleep_coalescing_s09",
+        "tf_v31_A4_no_sleep_coalescing_s10",
+        "tf_v31_A4_no_sleep_coalescing_s11",
+        "tf_v31_A4_no_sleep_coalescing_s12",
+        "tf_v31_A4_no_sleep_coalescing_s13",
+        "tf_v31_A4_no_sleep_coalescing_s14",
+        "tf_v31_A4_no_sleep_coalescing_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A4_no_sleep_coalescing",
+      "metric": "ssd_life_years",
+      "n": 16,
+      "iqm": 18.735,
+      "mean": 18.795,
+      "run_ids": [
+        "tf_v31_A4_no_sleep_coalescing_s00",
+        "tf_v31_A4_no_sleep_coalescing_s01",
+        "tf_v31_A4_no_sleep_coalescing_s02",
+        "tf_v31_A4_no_sleep_coalescing_s03",
+        "tf_v31_A4_no_sleep_coalescing_s04",
+        "tf_v31_A4_no_sleep_coalescing_s05",
+        "tf_v31_A4_no_sleep_coalescing_s06",
+        "tf_v31_A4_no_sleep_coalescing_s07",
+        "tf_v31_A4_no_sleep_coalescing_s08",
+        "tf_v31_A4_no_sleep_coalescing_s09",
+        "tf_v31_A4_no_sleep_coalescing_s10",
+        "tf_v31_A4_no_sleep_coalescing_s11",
+        "tf_v31_A4_no_sleep_coalescing_s12",
+        "tf_v31_A4_no_sleep_coalescing_s13",
+        "tf_v31_A4_no_sleep_coalescing_s14",
+        "tf_v31_A4_no_sleep_coalescing_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A4_no_sleep_coalescing",
+      "metric": "vram_oom_events",
+      "n": 16,
+      "iqm": 0.0,
+      "mean": 0.0,
+      "run_ids": [
+        "tf_v31_A4_no_sleep_coalescing_s00",
+        "tf_v31_A4_no_sleep_coalescing_s01",
+        "tf_v31_A4_no_sleep_coalescing_s02",
+        "tf_v31_A4_no_sleep_coalescing_s03",
+        "tf_v31_A4_no_sleep_coalescing_s04",
+        "tf_v31_A4_no_sleep_coalescing_s05",
+        "tf_v31_A4_no_sleep_coalescing_s06",
+        "tf_v31_A4_no_sleep_coalescing_s07",
+        "tf_v31_A4_no_sleep_coalescing_s08",
+        "tf_v31_A4_no_sleep_coalescing_s09",
+        "tf_v31_A4_no_sleep_coalescing_s10",
+        "tf_v31_A4_no_sleep_coalescing_s11",
+        "tf_v31_A4_no_sleep_coalescing_s12",
+        "tf_v31_A4_no_sleep_coalescing_s13",
+        "tf_v31_A4_no_sleep_coalescing_s14",
+        "tf_v31_A4_no_sleep_coalescing_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A5_no_cacheblend_stitching",
+      "metric": "avg_idle_watts",
+      "n": 16,
+      "iqm": 14.93,
+      "mean": 14.93,
+      "run_ids": [
+        "tf_v31_A5_no_cacheblend_stitching_s00",
+        "tf_v31_A5_no_cacheblend_stitching_s01",
+        "tf_v31_A5_no_cacheblend_stitching_s02",
+        "tf_v31_A5_no_cacheblend_stitching_s03",
+        "tf_v31_A5_no_cacheblend_stitching_s04",
+        "tf_v31_A5_no_cacheblend_stitching_s05",
+        "tf_v31_A5_no_cacheblend_stitching_s06",
+        "tf_v31_A5_no_cacheblend_stitching_s07",
+        "tf_v31_A5_no_cacheblend_stitching_s08",
+        "tf_v31_A5_no_cacheblend_stitching_s09",
+        "tf_v31_A5_no_cacheblend_stitching_s10",
+        "tf_v31_A5_no_cacheblend_stitching_s11",
+        "tf_v31_A5_no_cacheblend_stitching_s12",
+        "tf_v31_A5_no_cacheblend_stitching_s13",
+        "tf_v31_A5_no_cacheblend_stitching_s14",
+        "tf_v31_A5_no_cacheblend_stitching_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A5_no_cacheblend_stitching",
+      "metric": "cold_ram_gb",
+      "n": 16,
+      "iqm": 3.8317,
+      "mean": 3.8317,
+      "run_ids": [
+        "tf_v31_A5_no_cacheblend_stitching_s00",
+        "tf_v31_A5_no_cacheblend_stitching_s01",
+        "tf_v31_A5_no_cacheblend_stitching_s02",
+        "tf_v31_A5_no_cacheblend_stitching_s03",
+        "tf_v31_A5_no_cacheblend_stitching_s04",
+        "tf_v31_A5_no_cacheblend_stitching_s05",
+        "tf_v31_A5_no_cacheblend_stitching_s06",
+        "tf_v31_A5_no_cacheblend_stitching_s07",
+        "tf_v31_A5_no_cacheblend_stitching_s08",
+        "tf_v31_A5_no_cacheblend_stitching_s09",
+        "tf_v31_A5_no_cacheblend_stitching_s10",
+        "tf_v31_A5_no_cacheblend_stitching_s11",
+        "tf_v31_A5_no_cacheblend_stitching_s12",
+        "tf_v31_A5_no_cacheblend_stitching_s13",
+        "tf_v31_A5_no_cacheblend_stitching_s14",
+        "tf_v31_A5_no_cacheblend_stitching_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A5_no_cacheblend_stitching",
+      "metric": "daily_nvme_gb",
+      "n": 16,
+      "iqm": 6.893763,
+      "mean": 6.873525,
+      "run_ids": [
+        "tf_v31_A5_no_cacheblend_stitching_s00",
+        "tf_v31_A5_no_cacheblend_stitching_s01",
+        "tf_v31_A5_no_cacheblend_stitching_s02",
+        "tf_v31_A5_no_cacheblend_stitching_s03",
+        "tf_v31_A5_no_cacheblend_stitching_s04",
+        "tf_v31_A5_no_cacheblend_stitching_s05",
+        "tf_v31_A5_no_cacheblend_stitching_s06",
+        "tf_v31_A5_no_cacheblend_stitching_s07",
+        "tf_v31_A5_no_cacheblend_stitching_s08",
+        "tf_v31_A5_no_cacheblend_stitching_s09",
+        "tf_v31_A5_no_cacheblend_stitching_s10",
+        "tf_v31_A5_no_cacheblend_stitching_s11",
+        "tf_v31_A5_no_cacheblend_stitching_s12",
+        "tf_v31_A5_no_cacheblend_stitching_s13",
+        "tf_v31_A5_no_cacheblend_stitching_s14",
+        "tf_v31_A5_no_cacheblend_stitching_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A5_no_cacheblend_stitching",
+      "metric": "kv_recall_mean",
+      "n": 16,
+      "iqm": 0.905887,
+      "mean": 0.90606,
+      "run_ids": [
+        "tf_v31_A5_no_cacheblend_stitching_s00",
+        "tf_v31_A5_no_cacheblend_stitching_s01",
+        "tf_v31_A5_no_cacheblend_stitching_s02",
+        "tf_v31_A5_no_cacheblend_stitching_s03",
+        "tf_v31_A5_no_cacheblend_stitching_s04",
+        "tf_v31_A5_no_cacheblend_stitching_s05",
+        "tf_v31_A5_no_cacheblend_stitching_s06",
+        "tf_v31_A5_no_cacheblend_stitching_s07",
+        "tf_v31_A5_no_cacheblend_stitching_s08",
+        "tf_v31_A5_no_cacheblend_stitching_s09",
+        "tf_v31_A5_no_cacheblend_stitching_s10",
+        "tf_v31_A5_no_cacheblend_stitching_s11",
+        "tf_v31_A5_no_cacheblend_stitching_s12",
+        "tf_v31_A5_no_cacheblend_stitching_s13",
+        "tf_v31_A5_no_cacheblend_stitching_s14",
+        "tf_v31_A5_no_cacheblend_stitching_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A5_no_cacheblend_stitching",
+      "metric": "p99_step_ms",
+      "n": 16,
+      "iqm": 6.935779,
+      "mean": 6.949793,
+      "run_ids": [
+        "tf_v31_A5_no_cacheblend_stitching_s00",
+        "tf_v31_A5_no_cacheblend_stitching_s01",
+        "tf_v31_A5_no_cacheblend_stitching_s02",
+        "tf_v31_A5_no_cacheblend_stitching_s03",
+        "tf_v31_A5_no_cacheblend_stitching_s04",
+        "tf_v31_A5_no_cacheblend_stitching_s05",
+        "tf_v31_A5_no_cacheblend_stitching_s06",
+        "tf_v31_A5_no_cacheblend_stitching_s07",
+        "tf_v31_A5_no_cacheblend_stitching_s08",
+        "tf_v31_A5_no_cacheblend_stitching_s09",
+        "tf_v31_A5_no_cacheblend_stitching_s10",
+        "tf_v31_A5_no_cacheblend_stitching_s11",
+        "tf_v31_A5_no_cacheblend_stitching_s12",
+        "tf_v31_A5_no_cacheblend_stitching_s13",
+        "tf_v31_A5_no_cacheblend_stitching_s14",
+        "tf_v31_A5_no_cacheblend_stitching_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A5_no_cacheblend_stitching",
+      "metric": "q_etpot_ms",
+      "n": 16,
+      "iqm": 6.043802,
+      "mean": 6.047659,
+      "run_ids": [
+        "tf_v31_A5_no_cacheblend_stitching_s00",
+        "tf_v31_A5_no_cacheblend_stitching_s01",
+        "tf_v31_A5_no_cacheblend_stitching_s02",
+        "tf_v31_A5_no_cacheblend_stitching_s03",
+        "tf_v31_A5_no_cacheblend_stitching_s04",
+        "tf_v31_A5_no_cacheblend_stitching_s05",
+        "tf_v31_A5_no_cacheblend_stitching_s06",
+        "tf_v31_A5_no_cacheblend_stitching_s07",
+        "tf_v31_A5_no_cacheblend_stitching_s08",
+        "tf_v31_A5_no_cacheblend_stitching_s09",
+        "tf_v31_A5_no_cacheblend_stitching_s10",
+        "tf_v31_A5_no_cacheblend_stitching_s11",
+        "tf_v31_A5_no_cacheblend_stitching_s12",
+        "tf_v31_A5_no_cacheblend_stitching_s13",
+        "tf_v31_A5_no_cacheblend_stitching_s14",
+        "tf_v31_A5_no_cacheblend_stitching_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A5_no_cacheblend_stitching",
+      "metric": "raw_tpot_ms",
+      "n": 16,
+      "iqm": 5.260811,
+      "mean": 5.255706,
+      "run_ids": [
+        "tf_v31_A5_no_cacheblend_stitching_s00",
+        "tf_v31_A5_no_cacheblend_stitching_s01",
+        "tf_v31_A5_no_cacheblend_stitching_s02",
+        "tf_v31_A5_no_cacheblend_stitching_s03",
+        "tf_v31_A5_no_cacheblend_stitching_s04",
+        "tf_v31_A5_no_cacheblend_stitching_s05",
+        "tf_v31_A5_no_cacheblend_stitching_s06",
+        "tf_v31_A5_no_cacheblend_stitching_s07",
+        "tf_v31_A5_no_cacheblend_stitching_s08",
+        "tf_v31_A5_no_cacheblend_stitching_s09",
+        "tf_v31_A5_no_cacheblend_stitching_s10",
+        "tf_v31_A5_no_cacheblend_stitching_s11",
+        "tf_v31_A5_no_cacheblend_stitching_s12",
+        "tf_v31_A5_no_cacheblend_stitching_s13",
+        "tf_v31_A5_no_cacheblend_stitching_s14",
+        "tf_v31_A5_no_cacheblend_stitching_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A5_no_cacheblend_stitching",
+      "metric": "ssd_life_years",
+      "n": 16,
+      "iqm": 238.4575,
+      "mean": 239.20875,
+      "run_ids": [
+        "tf_v31_A5_no_cacheblend_stitching_s00",
+        "tf_v31_A5_no_cacheblend_stitching_s01",
+        "tf_v31_A5_no_cacheblend_stitching_s02",
+        "tf_v31_A5_no_cacheblend_stitching_s03",
+        "tf_v31_A5_no_cacheblend_stitching_s04",
+        "tf_v31_A5_no_cacheblend_stitching_s05",
+        "tf_v31_A5_no_cacheblend_stitching_s06",
+        "tf_v31_A5_no_cacheblend_stitching_s07",
+        "tf_v31_A5_no_cacheblend_stitching_s08",
+        "tf_v31_A5_no_cacheblend_stitching_s09",
+        "tf_v31_A5_no_cacheblend_stitching_s10",
+        "tf_v31_A5_no_cacheblend_stitching_s11",
+        "tf_v31_A5_no_cacheblend_stitching_s12",
+        "tf_v31_A5_no_cacheblend_stitching_s13",
+        "tf_v31_A5_no_cacheblend_stitching_s14",
+        "tf_v31_A5_no_cacheblend_stitching_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A5_no_cacheblend_stitching",
+      "metric": "vram_oom_events",
+      "n": 16,
+      "iqm": 0.0,
+      "mean": 0.0,
+      "run_ids": [
+        "tf_v31_A5_no_cacheblend_stitching_s00",
+        "tf_v31_A5_no_cacheblend_stitching_s01",
+        "tf_v31_A5_no_cacheblend_stitching_s02",
+        "tf_v31_A5_no_cacheblend_stitching_s03",
+        "tf_v31_A5_no_cacheblend_stitching_s04",
+        "tf_v31_A5_no_cacheblend_stitching_s05",
+        "tf_v31_A5_no_cacheblend_stitching_s06",
+        "tf_v31_A5_no_cacheblend_stitching_s07",
+        "tf_v31_A5_no_cacheblend_stitching_s08",
+        "tf_v31_A5_no_cacheblend_stitching_s09",
+        "tf_v31_A5_no_cacheblend_stitching_s10",
+        "tf_v31_A5_no_cacheblend_stitching_s11",
+        "tf_v31_A5_no_cacheblend_stitching_s12",
+        "tf_v31_A5_no_cacheblend_stitching_s13",
+        "tf_v31_A5_no_cacheblend_stitching_s14",
+        "tf_v31_A5_no_cacheblend_stitching_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A6_naive_d3cold_desktop_power",
+      "metric": "avg_idle_watts",
+      "n": 16,
+      "iqm": 1.2,
+      "mean": 1.2,
+      "run_ids": [
+        "tf_v31_A6_naive_d3cold_desktop_power_s00",
+        "tf_v31_A6_naive_d3cold_desktop_power_s01",
+        "tf_v31_A6_naive_d3cold_desktop_power_s02",
+        "tf_v31_A6_naive_d3cold_desktop_power_s03",
+        "tf_v31_A6_naive_d3cold_desktop_power_s04",
+        "tf_v31_A6_naive_d3cold_desktop_power_s05",
+        "tf_v31_A6_naive_d3cold_desktop_power_s06",
+        "tf_v31_A6_naive_d3cold_desktop_power_s07",
+        "tf_v31_A6_naive_d3cold_desktop_power_s08",
+        "tf_v31_A6_naive_d3cold_desktop_power_s09",
+        "tf_v31_A6_naive_d3cold_desktop_power_s10",
+        "tf_v31_A6_naive_d3cold_desktop_power_s11",
+        "tf_v31_A6_naive_d3cold_desktop_power_s12",
+        "tf_v31_A6_naive_d3cold_desktop_power_s13",
+        "tf_v31_A6_naive_d3cold_desktop_power_s14",
+        "tf_v31_A6_naive_d3cold_desktop_power_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A6_naive_d3cold_desktop_power",
+      "metric": "cold_ram_gb",
+      "n": 16,
+      "iqm": 3.8317,
+      "mean": 3.8317,
+      "run_ids": [
+        "tf_v31_A6_naive_d3cold_desktop_power_s00",
+        "tf_v31_A6_naive_d3cold_desktop_power_s01",
+        "tf_v31_A6_naive_d3cold_desktop_power_s02",
+        "tf_v31_A6_naive_d3cold_desktop_power_s03",
+        "tf_v31_A6_naive_d3cold_desktop_power_s04",
+        "tf_v31_A6_naive_d3cold_desktop_power_s05",
+        "tf_v31_A6_naive_d3cold_desktop_power_s06",
+        "tf_v31_A6_naive_d3cold_desktop_power_s07",
+        "tf_v31_A6_naive_d3cold_desktop_power_s08",
+        "tf_v31_A6_naive_d3cold_desktop_power_s09",
+        "tf_v31_A6_naive_d3cold_desktop_power_s10",
+        "tf_v31_A6_naive_d3cold_desktop_power_s11",
+        "tf_v31_A6_naive_d3cold_desktop_power_s12",
+        "tf_v31_A6_naive_d3cold_desktop_power_s13",
+        "tf_v31_A6_naive_d3cold_desktop_power_s14",
+        "tf_v31_A6_naive_d3cold_desktop_power_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A6_naive_d3cold_desktop_power",
+      "metric": "daily_nvme_gb",
+      "n": 16,
+      "iqm": 6.893763,
+      "mean": 6.873525,
+      "run_ids": [
+        "tf_v31_A6_naive_d3cold_desktop_power_s00",
+        "tf_v31_A6_naive_d3cold_desktop_power_s01",
+        "tf_v31_A6_naive_d3cold_desktop_power_s02",
+        "tf_v31_A6_naive_d3cold_desktop_power_s03",
+        "tf_v31_A6_naive_d3cold_desktop_power_s04",
+        "tf_v31_A6_naive_d3cold_desktop_power_s05",
+        "tf_v31_A6_naive_d3cold_desktop_power_s06",
+        "tf_v31_A6_naive_d3cold_desktop_power_s07",
+        "tf_v31_A6_naive_d3cold_desktop_power_s08",
+        "tf_v31_A6_naive_d3cold_desktop_power_s09",
+        "tf_v31_A6_naive_d3cold_desktop_power_s10",
+        "tf_v31_A6_naive_d3cold_desktop_power_s11",
+        "tf_v31_A6_naive_d3cold_desktop_power_s12",
+        "tf_v31_A6_naive_d3cold_desktop_power_s13",
+        "tf_v31_A6_naive_d3cold_desktop_power_s14",
+        "tf_v31_A6_naive_d3cold_desktop_power_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A6_naive_d3cold_desktop_power",
+      "metric": "kv_recall_mean",
+      "n": 16,
+      "iqm": 0.950161,
+      "mean": 0.94985,
+      "run_ids": [
+        "tf_v31_A6_naive_d3cold_desktop_power_s00",
+        "tf_v31_A6_naive_d3cold_desktop_power_s01",
+        "tf_v31_A6_naive_d3cold_desktop_power_s02",
+        "tf_v31_A6_naive_d3cold_desktop_power_s03",
+        "tf_v31_A6_naive_d3cold_desktop_power_s04",
+        "tf_v31_A6_naive_d3cold_desktop_power_s05",
+        "tf_v31_A6_naive_d3cold_desktop_power_s06",
+        "tf_v31_A6_naive_d3cold_desktop_power_s07",
+        "tf_v31_A6_naive_d3cold_desktop_power_s08",
+        "tf_v31_A6_naive_d3cold_desktop_power_s09",
+        "tf_v31_A6_naive_d3cold_desktop_power_s10",
+        "tf_v31_A6_naive_d3cold_desktop_power_s11",
+        "tf_v31_A6_naive_d3cold_desktop_power_s12",
+        "tf_v31_A6_naive_d3cold_desktop_power_s13",
+        "tf_v31_A6_naive_d3cold_desktop_power_s14",
+        "tf_v31_A6_naive_d3cold_desktop_power_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A6_naive_d3cold_desktop_power",
+      "metric": "p99_step_ms",
+      "n": 16,
+      "iqm": 155.403697,
+      "mean": 155.258049,
+      "run_ids": [
+        "tf_v31_A6_naive_d3cold_desktop_power_s00",
+        "tf_v31_A6_naive_d3cold_desktop_power_s01",
+        "tf_v31_A6_naive_d3cold_desktop_power_s02",
+        "tf_v31_A6_naive_d3cold_desktop_power_s03",
+        "tf_v31_A6_naive_d3cold_desktop_power_s04",
+        "tf_v31_A6_naive_d3cold_desktop_power_s05",
+        "tf_v31_A6_naive_d3cold_desktop_power_s06",
+        "tf_v31_A6_naive_d3cold_desktop_power_s07",
+        "tf_v31_A6_naive_d3cold_desktop_power_s08",
+        "tf_v31_A6_naive_d3cold_desktop_power_s09",
+        "tf_v31_A6_naive_d3cold_desktop_power_s10",
+        "tf_v31_A6_naive_d3cold_desktop_power_s11",
+        "tf_v31_A6_naive_d3cold_desktop_power_s12",
+        "tf_v31_A6_naive_d3cold_desktop_power_s13",
+        "tf_v31_A6_naive_d3cold_desktop_power_s14",
+        "tf_v31_A6_naive_d3cold_desktop_power_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A6_naive_d3cold_desktop_power",
+      "metric": "q_etpot_ms",
+      "n": 16,
+      "iqm": 12.757245,
+      "mean": 13.047313,
+      "run_ids": [
+        "tf_v31_A6_naive_d3cold_desktop_power_s00",
+        "tf_v31_A6_naive_d3cold_desktop_power_s01",
+        "tf_v31_A6_naive_d3cold_desktop_power_s02",
+        "tf_v31_A6_naive_d3cold_desktop_power_s03",
+        "tf_v31_A6_naive_d3cold_desktop_power_s04",
+        "tf_v31_A6_naive_d3cold_desktop_power_s05",
+        "tf_v31_A6_naive_d3cold_desktop_power_s06",
+        "tf_v31_A6_naive_d3cold_desktop_power_s07",
+        "tf_v31_A6_naive_d3cold_desktop_power_s08",
+        "tf_v31_A6_naive_d3cold_desktop_power_s09",
+        "tf_v31_A6_naive_d3cold_desktop_power_s10",
+        "tf_v31_A6_naive_d3cold_desktop_power_s11",
+        "tf_v31_A6_naive_d3cold_desktop_power_s12",
+        "tf_v31_A6_naive_d3cold_desktop_power_s13",
+        "tf_v31_A6_naive_d3cold_desktop_power_s14",
+        "tf_v31_A6_naive_d3cold_desktop_power_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A6_naive_d3cold_desktop_power",
+      "metric": "raw_tpot_ms",
+      "n": 16,
+      "iqm": 11.654844,
+      "mean": 11.883294,
+      "run_ids": [
+        "tf_v31_A6_naive_d3cold_desktop_power_s00",
+        "tf_v31_A6_naive_d3cold_desktop_power_s01",
+        "tf_v31_A6_naive_d3cold_desktop_power_s02",
+        "tf_v31_A6_naive_d3cold_desktop_power_s03",
+        "tf_v31_A6_naive_d3cold_desktop_power_s04",
+        "tf_v31_A6_naive_d3cold_desktop_power_s05",
+        "tf_v31_A6_naive_d3cold_desktop_power_s06",
+        "tf_v31_A6_naive_d3cold_desktop_power_s07",
+        "tf_v31_A6_naive_d3cold_desktop_power_s08",
+        "tf_v31_A6_naive_d3cold_desktop_power_s09",
+        "tf_v31_A6_naive_d3cold_desktop_power_s10",
+        "tf_v31_A6_naive_d3cold_desktop_power_s11",
+        "tf_v31_A6_naive_d3cold_desktop_power_s12",
+        "tf_v31_A6_naive_d3cold_desktop_power_s13",
+        "tf_v31_A6_naive_d3cold_desktop_power_s14",
+        "tf_v31_A6_naive_d3cold_desktop_power_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A6_naive_d3cold_desktop_power",
+      "metric": "ssd_life_years",
+      "n": 16,
+      "iqm": 238.4575,
+      "mean": 239.20875,
+      "run_ids": [
+        "tf_v31_A6_naive_d3cold_desktop_power_s00",
+        "tf_v31_A6_naive_d3cold_desktop_power_s01",
+        "tf_v31_A6_naive_d3cold_desktop_power_s02",
+        "tf_v31_A6_naive_d3cold_desktop_power_s03",
+        "tf_v31_A6_naive_d3cold_desktop_power_s04",
+        "tf_v31_A6_naive_d3cold_desktop_power_s05",
+        "tf_v31_A6_naive_d3cold_desktop_power_s06",
+        "tf_v31_A6_naive_d3cold_desktop_power_s07",
+        "tf_v31_A6_naive_d3cold_desktop_power_s08",
+        "tf_v31_A6_naive_d3cold_desktop_power_s09",
+        "tf_v31_A6_naive_d3cold_desktop_power_s10",
+        "tf_v31_A6_naive_d3cold_desktop_power_s11",
+        "tf_v31_A6_naive_d3cold_desktop_power_s12",
+        "tf_v31_A6_naive_d3cold_desktop_power_s13",
+        "tf_v31_A6_naive_d3cold_desktop_power_s14",
+        "tf_v31_A6_naive_d3cold_desktop_power_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "A6_naive_d3cold_desktop_power",
+      "metric": "vram_oom_events",
+      "n": 16,
+      "iqm": 0.0,
+      "mean": 0.0,
+      "run_ids": [
+        "tf_v31_A6_naive_d3cold_desktop_power_s00",
+        "tf_v31_A6_naive_d3cold_desktop_power_s01",
+        "tf_v31_A6_naive_d3cold_desktop_power_s02",
+        "tf_v31_A6_naive_d3cold_desktop_power_s03",
+        "tf_v31_A6_naive_d3cold_desktop_power_s04",
+        "tf_v31_A6_naive_d3cold_desktop_power_s05",
+        "tf_v31_A6_naive_d3cold_desktop_power_s06",
+        "tf_v31_A6_naive_d3cold_desktop_power_s07",
+        "tf_v31_A6_naive_d3cold_desktop_power_s08",
+        "tf_v31_A6_naive_d3cold_desktop_power_s09",
+        "tf_v31_A6_naive_d3cold_desktop_power_s10",
+        "tf_v31_A6_naive_d3cold_desktop_power_s11",
+        "tf_v31_A6_naive_d3cold_desktop_power_s12",
+        "tf_v31_A6_naive_d3cold_desktop_power_s13",
+        "tf_v31_A6_naive_d3cold_desktop_power_s14",
+        "tf_v31_A6_naive_d3cold_desktop_power_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "C_win_hpe_brain_os_v31",
+      "metric": "avg_idle_watts",
+      "n": 16,
+      "iqm": 14.93,
+      "mean": 14.93,
+      "run_ids": [
+        "tf_v31_C_win_hpe_brain_os_v31_s00",
+        "tf_v31_C_win_hpe_brain_os_v31_s01",
+        "tf_v31_C_win_hpe_brain_os_v31_s02",
+        "tf_v31_C_win_hpe_brain_os_v31_s03",
+        "tf_v31_C_win_hpe_brain_os_v31_s04",
+        "tf_v31_C_win_hpe_brain_os_v31_s05",
+        "tf_v31_C_win_hpe_brain_os_v31_s06",
+        "tf_v31_C_win_hpe_brain_os_v31_s07",
+        "tf_v31_C_win_hpe_brain_os_v31_s08",
+        "tf_v31_C_win_hpe_brain_os_v31_s09",
+        "tf_v31_C_win_hpe_brain_os_v31_s10",
+        "tf_v31_C_win_hpe_brain_os_v31_s11",
+        "tf_v31_C_win_hpe_brain_os_v31_s12",
+        "tf_v31_C_win_hpe_brain_os_v31_s13",
+        "tf_v31_C_win_hpe_brain_os_v31_s14",
+        "tf_v31_C_win_hpe_brain_os_v31_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "C_win_hpe_brain_os_v31",
+      "metric": "cold_ram_gb",
+      "n": 16,
+      "iqm": 3.8317,
+      "mean": 3.8317,
+      "run_ids": [
+        "tf_v31_C_win_hpe_brain_os_v31_s00",
+        "tf_v31_C_win_hpe_brain_os_v31_s01",
+        "tf_v31_C_win_hpe_brain_os_v31_s02",
+        "tf_v31_C_win_hpe_brain_os_v31_s03",
+        "tf_v31_C_win_hpe_brain_os_v31_s04",
+        "tf_v31_C_win_hpe_brain_os_v31_s05",
+        "tf_v31_C_win_hpe_brain_os_v31_s06",
+        "tf_v31_C_win_hpe_brain_os_v31_s07",
+        "tf_v31_C_win_hpe_brain_os_v31_s08",
+        "tf_v31_C_win_hpe_brain_os_v31_s09",
+        "tf_v31_C_win_hpe_brain_os_v31_s10",
+        "tf_v31_C_win_hpe_brain_os_v31_s11",
+        "tf_v31_C_win_hpe_brain_os_v31_s12",
+        "tf_v31_C_win_hpe_brain_os_v31_s13",
+        "tf_v31_C_win_hpe_brain_os_v31_s14",
+        "tf_v31_C_win_hpe_brain_os_v31_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "C_win_hpe_brain_os_v31",
+      "metric": "daily_nvme_gb",
+      "n": 16,
+      "iqm": 6.893763,
+      "mean": 6.873525,
+      "run_ids": [
+        "tf_v31_C_win_hpe_brain_os_v31_s00",
+        "tf_v31_C_win_hpe_brain_os_v31_s01",
+        "tf_v31_C_win_hpe_brain_os_v31_s02",
+        "tf_v31_C_win_hpe_brain_os_v31_s03",
+        "tf_v31_C_win_hpe_brain_os_v31_s04",
+        "tf_v31_C_win_hpe_brain_os_v31_s05",
+        "tf_v31_C_win_hpe_brain_os_v31_s06",
+        "tf_v31_C_win_hpe_brain_os_v31_s07",
+        "tf_v31_C_win_hpe_brain_os_v31_s08",
+        "tf_v31_C_win_hpe_brain_os_v31_s09",
+        "tf_v31_C_win_hpe_brain_os_v31_s10",
+        "tf_v31_C_win_hpe_brain_os_v31_s11",
+        "tf_v31_C_win_hpe_brain_os_v31_s12",
+        "tf_v31_C_win_hpe_brain_os_v31_s13",
+        "tf_v31_C_win_hpe_brain_os_v31_s14",
+        "tf_v31_C_win_hpe_brain_os_v31_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "C_win_hpe_brain_os_v31",
+      "metric": "kv_recall_mean",
+      "n": 16,
+      "iqm": 0.950161,
+      "mean": 0.94985,
+      "run_ids": [
+        "tf_v31_C_win_hpe_brain_os_v31_s00",
+        "tf_v31_C_win_hpe_brain_os_v31_s01",
+        "tf_v31_C_win_hpe_brain_os_v31_s02",
+        "tf_v31_C_win_hpe_brain_os_v31_s03",
+        "tf_v31_C_win_hpe_brain_os_v31_s04",
+        "tf_v31_C_win_hpe_brain_os_v31_s05",
+        "tf_v31_C_win_hpe_brain_os_v31_s06",
+        "tf_v31_C_win_hpe_brain_os_v31_s07",
+        "tf_v31_C_win_hpe_brain_os_v31_s08",
+        "tf_v31_C_win_hpe_brain_os_v31_s09",
+        "tf_v31_C_win_hpe_brain_os_v31_s10",
+        "tf_v31_C_win_hpe_brain_os_v31_s11",
+        "tf_v31_C_win_hpe_brain_os_v31_s12",
+        "tf_v31_C_win_hpe_brain_os_v31_s13",
+        "tf_v31_C_win_hpe_brain_os_v31_s14",
+        "tf_v31_C_win_hpe_brain_os_v31_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "C_win_hpe_brain_os_v31",
+      "metric": "p99_step_ms",
+      "n": 16,
+      "iqm": 6.781201,
+      "mean": 6.792725,
+      "run_ids": [
+        "tf_v31_C_win_hpe_brain_os_v31_s00",
+        "tf_v31_C_win_hpe_brain_os_v31_s01",
+        "tf_v31_C_win_hpe_brain_os_v31_s02",
+        "tf_v31_C_win_hpe_brain_os_v31_s03",
+        "tf_v31_C_win_hpe_brain_os_v31_s04",
+        "tf_v31_C_win_hpe_brain_os_v31_s05",
+        "tf_v31_C_win_hpe_brain_os_v31_s06",
+        "tf_v31_C_win_hpe_brain_os_v31_s07",
+        "tf_v31_C_win_hpe_brain_os_v31_s08",
+        "tf_v31_C_win_hpe_brain_os_v31_s09",
+        "tf_v31_C_win_hpe_brain_os_v31_s10",
+        "tf_v31_C_win_hpe_brain_os_v31_s11",
+        "tf_v31_C_win_hpe_brain_os_v31_s12",
+        "tf_v31_C_win_hpe_brain_os_v31_s13",
+        "tf_v31_C_win_hpe_brain_os_v31_s14",
+        "tf_v31_C_win_hpe_brain_os_v31_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "C_win_hpe_brain_os_v31",
+      "metric": "q_etpot_ms",
+      "n": 16,
+      "iqm": 5.946221,
+      "mean": 5.949659,
+      "run_ids": [
+        "tf_v31_C_win_hpe_brain_os_v31_s00",
+        "tf_v31_C_win_hpe_brain_os_v31_s01",
+        "tf_v31_C_win_hpe_brain_os_v31_s02",
+        "tf_v31_C_win_hpe_brain_os_v31_s03",
+        "tf_v31_C_win_hpe_brain_os_v31_s04",
+        "tf_v31_C_win_hpe_brain_os_v31_s05",
+        "tf_v31_C_win_hpe_brain_os_v31_s06",
+        "tf_v31_C_win_hpe_brain_os_v31_s07",
+        "tf_v31_C_win_hpe_brain_os_v31_s08",
+        "tf_v31_C_win_hpe_brain_os_v31_s09",
+        "tf_v31_C_win_hpe_brain_os_v31_s10",
+        "tf_v31_C_win_hpe_brain_os_v31_s11",
+        "tf_v31_C_win_hpe_brain_os_v31_s12",
+        "tf_v31_C_win_hpe_brain_os_v31_s13",
+        "tf_v31_C_win_hpe_brain_os_v31_s14",
+        "tf_v31_C_win_hpe_brain_os_v31_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "C_win_hpe_brain_os_v31",
+      "metric": "raw_tpot_ms",
+      "n": 16,
+      "iqm": 5.426953,
+      "mean": 5.421735,
+      "run_ids": [
+        "tf_v31_C_win_hpe_brain_os_v31_s00",
+        "tf_v31_C_win_hpe_brain_os_v31_s01",
+        "tf_v31_C_win_hpe_brain_os_v31_s02",
+        "tf_v31_C_win_hpe_brain_os_v31_s03",
+        "tf_v31_C_win_hpe_brain_os_v31_s04",
+        "tf_v31_C_win_hpe_brain_os_v31_s05",
+        "tf_v31_C_win_hpe_brain_os_v31_s06",
+        "tf_v31_C_win_hpe_brain_os_v31_s07",
+        "tf_v31_C_win_hpe_brain_os_v31_s08",
+        "tf_v31_C_win_hpe_brain_os_v31_s09",
+        "tf_v31_C_win_hpe_brain_os_v31_s10",
+        "tf_v31_C_win_hpe_brain_os_v31_s11",
+        "tf_v31_C_win_hpe_brain_os_v31_s12",
+        "tf_v31_C_win_hpe_brain_os_v31_s13",
+        "tf_v31_C_win_hpe_brain_os_v31_s14",
+        "tf_v31_C_win_hpe_brain_os_v31_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "C_win_hpe_brain_os_v31",
+      "metric": "ssd_life_years",
+      "n": 16,
+      "iqm": 238.4575,
+      "mean": 239.20875,
+      "run_ids": [
+        "tf_v31_C_win_hpe_brain_os_v31_s00",
+        "tf_v31_C_win_hpe_brain_os_v31_s01",
+        "tf_v31_C_win_hpe_brain_os_v31_s02",
+        "tf_v31_C_win_hpe_brain_os_v31_s03",
+        "tf_v31_C_win_hpe_brain_os_v31_s04",
+        "tf_v31_C_win_hpe_brain_os_v31_s05",
+        "tf_v31_C_win_hpe_brain_os_v31_s06",
+        "tf_v31_C_win_hpe_brain_os_v31_s07",
+        "tf_v31_C_win_hpe_brain_os_v31_s08",
+        "tf_v31_C_win_hpe_brain_os_v31_s09",
+        "tf_v31_C_win_hpe_brain_os_v31_s10",
+        "tf_v31_C_win_hpe_brain_os_v31_s11",
+        "tf_v31_C_win_hpe_brain_os_v31_s12",
+        "tf_v31_C_win_hpe_brain_os_v31_s13",
+        "tf_v31_C_win_hpe_brain_os_v31_s14",
+        "tf_v31_C_win_hpe_brain_os_v31_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    },
+    {
+      "arm_id": "C_win_hpe_brain_os_v31",
+      "metric": "vram_oom_events",
+      "n": 16,
+      "iqm": 0.0,
+      "mean": 0.0,
+      "run_ids": [
+        "tf_v31_C_win_hpe_brain_os_v31_s00",
+        "tf_v31_C_win_hpe_brain_os_v31_s01",
+        "tf_v31_C_win_hpe_brain_os_v31_s02",
+        "tf_v31_C_win_hpe_brain_os_v31_s03",
+        "tf_v31_C_win_hpe_brain_os_v31_s04",
+        "tf_v31_C_win_hpe_brain_os_v31_s05",
+        "tf_v31_C_win_hpe_brain_os_v31_s06",
+        "tf_v31_C_win_hpe_brain_os_v31_s07",
+        "tf_v31_C_win_hpe_brain_os_v31_s08",
+        "tf_v31_C_win_hpe_brain_os_v31_s09",
+        "tf_v31_C_win_hpe_brain_os_v31_s10",
+        "tf_v31_C_win_hpe_brain_os_v31_s11",
+        "tf_v31_C_win_hpe_brain_os_v31_s12",
+        "tf_v31_C_win_hpe_brain_os_v31_s13",
+        "tf_v31_C_win_hpe_brain_os_v31_s14",
+        "tf_v31_C_win_hpe_brain_os_v31_s15"
+      ],
+      "git_shas": [
+        "a28834f960f918549c97f3effea6911899a968aa"
+      ],
+      "raw_sha256s": [
+        "954ab93004591f9bdbed1c43253406821d288c6cf54ff5e567121468d94cda68"
+      ]
+    }
+  ],
+  "checks": [
+    {
+      "id": "VERDICT-GATE",
+      "status": "PASS",
+      "detail": "verdict overall_status verified"
+    },
+    {
+      "id": "KS-EF-LOCK",
+      "status": "PASS",
+      "detail": "protocol_sha256 verified (1d7d1c7a510f...)"
+    },
+    {
+      "id": "KS-EF-PROVENANCE",
+      "status": "PASS",
+      "detail": "verified 1 raw file(s) and all cell lineage triples"
+    },
+    {
+      "id": "KS-EF-TTV",
+      "status": "PASS",
+      "detail": "all 4 Threats-to-Validity quadrants verified"
+    }
+  ]
+}

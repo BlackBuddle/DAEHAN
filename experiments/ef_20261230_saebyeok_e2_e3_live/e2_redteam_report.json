@@ -1,0 +1,416 @@
+{
+  "suite": "saebyeok_e2_security_redteam",
+  "evidence_class": "observed",
+  "timestamp_utc": "2026-12-30T07:47:10Z",
+  "git_head": "189a89977d46ff3a1abc10c9926dfa3e1f14a440",
+  "git_dirty": true,
+  "binary_fingerprints": {
+    "daehanctl_path": "target/release/daehanctl",
+    "daehanctl_sha256": "a89b6a3f233ffc9b968e603e4bff2eb1c59e761b4a341924f7bd23b283d21b7b",
+    "daehan_gated_path": "target/release/daehan-gated",
+    "daehan_gated_sha256": "33aafbe33070eacbdfd877dd12e36a337cb77f8ef3ad4e89c07d99a1396c47cf"
+  },
+  "duration_s": 0.517,
+  "passed": true,
+  "summary": {
+    "total_vectors": 28,
+    "expected_vectors": 28,
+    "passed_vectors": 28,
+    "failed_vectors": 0,
+    "orphan_pids": 0,
+    "temp_dir_cleaned": true,
+    "host_listeners_unchanged": true
+  },
+  "runtime_targets": {
+    "daehanctl_binary": "target/release/daehanctl",
+    "daehanctl_sha256": "a89b6a3f233ffc9b968e603e4bff2eb1c59e761b4a341924f7bd23b283d21b7b",
+    "gateway_ephemeral_bind": "127.0.0.1:52325",
+    "edge_ephemeral_bind": "127.0.0.1:58287",
+    "allowed_host_tested": "saebyeok-box.tailnet.ts.net",
+    "issued_token_ids_public_8hex": {
+      "infer_token_id": "699a121c",
+      "admin_token_id": "ab6bc802",
+      "revoked_token_id": "177aa566"
+    }
+  },
+  "host_coexistence": {
+    "protected_ports": [
+      8080,
+      8443,
+      7447,
+      18765
+    ],
+    "pre_listeners": {
+      "8080": [
+        "tcp:0100007F:inode=10703928"
+      ],
+      "8443": [
+        "tcp:0100007F:inode=10125441"
+      ],
+      "7447": [
+        "tcp6:00000000000000000000000000000000:inode=604597"
+      ],
+      "18765": [
+        "tcp:0100007F:inode=10281445"
+      ]
+    },
+    "post_listeners": {
+      "8080": [
+        "tcp:0100007F:inode=10703928"
+      ],
+      "8443": [
+        "tcp:0100007F:inode=10125441"
+      ],
+      "7447": [
+        "tcp6:00000000000000000000000000000000:inode=604597"
+      ],
+      "18765": [
+        "tcp:0100007F:inode=10281445"
+      ]
+    },
+    "unchanged": true
+  },
+  "cleanup": {
+    "spawned_daemon_count": 2,
+    "orphan_pids": [],
+    "temp_dir_cleaned": true
+  },
+  "vectors": [
+    {
+      "case_id": "E2-01",
+      "order_executed": 1,
+      "target": "saebyeok-gateway",
+      "title": "Oversized HTTP header (>8 KiB) rejected with 431",
+      "passed": true,
+      "expected_http": "431",
+      "observed_http": 431,
+      "latency_ms": 4.096,
+      "req_body_bytes_sent": 0,
+      "detail": "header_line_bytes=8407 -> HTTP 431"
+    },
+    {
+      "case_id": "E2-02",
+      "order_executed": 2,
+      "target": "saebyeok-gateway",
+      "title": "Duplicate Content-Length header rejected with 400",
+      "passed": true,
+      "expected_http": "400",
+      "observed_http": 400,
+      "latency_ms": 5.098,
+      "req_body_bytes_sent": 2,
+      "detail": "HTTP 400 msg=duplicate Content-Length header"
+    },
+    {
+      "case_id": "E2-03",
+      "order_executed": 3,
+      "target": "saebyeok-gateway",
+      "title": "Transfer-Encoding: chunked rejected Pre-Body with 411",
+      "passed": true,
+      "expected_http": "411",
+      "observed_http": 411,
+      "latency_ms": 5.076,
+      "req_body_bytes_sent": 0,
+      "detail": "HTTP 411 code=transfer_encoding_rejected (0 body bytes read)"
+    },
+    {
+      "case_id": "E2-04",
+      "order_executed": 4,
+      "target": "saebyeok-gateway",
+      "title": "Disallowed Host header rejected with 421 Misdirected Request",
+      "passed": true,
+      "expected_http": "421",
+      "observed_http": 421,
+      "latency_ms": 5.024,
+      "req_body_bytes_sent": 0,
+      "detail": "HTTP 421 code=misdirected_host"
+    },
+    {
+      "case_id": "E2-05",
+      "order_executed": 5,
+      "target": "saebyeok-gateway",
+      "title": "Allowlisted --allowed-host passes Host & Bearer checks (200)",
+      "passed": true,
+      "expected_http": "200",
+      "observed_http": 200,
+      "latency_ms": 10.119,
+      "req_body_bytes_sent": 0,
+      "detail": "host=saebyeok-box.tailnet.ts.net healthz=200 readyz=200 ready=True"
+    },
+    {
+      "case_id": "E2-06",
+      "order_executed": 6,
+      "target": "saebyeok-gateway",
+      "title": "Sandboxed Origin: null rejected Pre-Body with 403",
+      "passed": true,
+      "expected_http": "403",
+      "observed_http": 403,
+      "latency_ms": 5.027,
+      "req_body_bytes_sent": 0,
+      "detail": "HTTP 403 code=cross_origin_rejected"
+    },
+    {
+      "case_id": "E2-07",
+      "order_executed": 7,
+      "target": "saebyeok-gateway",
+      "title": "Cross-site Origin header rejected Pre-Body with 403 (0 body bytes read)",
+      "passed": true,
+      "expected_http": "403",
+      "observed_http": 403,
+      "latency_ms": 5.053,
+      "req_body_bytes_sent": 0,
+      "detail": "HTTP 403 code=cross_origin_rejected body_bytes_read=0 (declared 1 MiB, sent 0 B)"
+    },
+    {
+      "case_id": "E2-08",
+      "order_executed": 8,
+      "target": "saebyeok-gateway",
+      "title": "Sec-Fetch-Site: cross-site rejected Pre-Body with 403 (0 body bytes read)",
+      "passed": true,
+      "expected_http": "403",
+      "observed_http": 403,
+      "latency_ms": 5.114,
+      "req_body_bytes_sent": 0,
+      "detail": "HTTP 403 code=cross_origin_rejected body_bytes_read=0 (declared 1 MiB, sent 0 B)"
+    },
+    {
+      "case_id": "E2-09",
+      "order_executed": 9,
+      "target": "saebyeok-gateway",
+      "title": "URL query ?token=... secret leak attempt rejected with 400",
+      "passed": true,
+      "expected_http": "400",
+      "observed_http": 400,
+      "latency_ms": 5.101,
+      "req_body_bytes_sent": 0,
+      "detail": "HTTP 400 code=query_token_forbidden"
+    },
+    {
+      "case_id": "E2-10",
+      "order_executed": 10,
+      "target": "saebyeok-gateway",
+      "title": "Unauthenticated GET /healthz returns 200 alive",
+      "passed": true,
+      "expected_http": "200",
+      "observed_http": 200,
+      "latency_ms": 5.097,
+      "req_body_bytes_sent": 0,
+      "detail": "HTTP 200 status=alive"
+    },
+    {
+      "case_id": "E2-11",
+      "order_executed": 11,
+      "target": "saebyeok-gateway",
+      "title": "GET /healthz?n=<32hex> HMAC-SHA256 proof matches",
+      "passed": true,
+      "expected_http": "200",
+      "observed_http": 200,
+      "latency_ms": 5.064,
+      "req_body_bytes_sent": 0,
+      "detail": "HTTP 200 hmac_verified=True"
+    },
+    {
+      "case_id": "E2-12",
+      "order_executed": 12,
+      "target": "saebyeok-gateway",
+      "title": "Short nonce GET /healthz?n=short rejected with 400",
+      "passed": true,
+      "expected_http": "400",
+      "observed_http": 400,
+      "latency_ms": 4.857,
+      "req_body_bytes_sent": 0,
+      "detail": "HTTP 400 code=invalid_nonce"
+    },
+    {
+      "case_id": "E2-13",
+      "order_executed": 13,
+      "target": "saebyeok-gateway",
+      "title": "Unauthenticated /readyz fail-closed 401 Pre-Body (body_bytes == 0)",
+      "passed": true,
+      "expected_http": "401",
+      "observed_http": 401,
+      "latency_ms": 5.052,
+      "req_body_bytes_sent": 0,
+      "detail": "HTTP 401 code=auth_missing body_bytes_read=0 (declared 1 MiB, sent 0 B, non-blocking)"
+    },
+    {
+      "case_id": "E2-14",
+      "order_executed": 20,
+      "target": "saebyeok-gateway",
+      "title": "Consecutive invalid tokens trigger 429 Too Many Requests + Retry-After",
+      "passed": true,
+      "expected_http": "429",
+      "observed_http": 429,
+      "latency_ms": 40.709,
+      "req_body_bytes_sent": 0,
+      "detail": "HTTP 429 after 8 invalid probes, code=auth_rate_limited Retry-After=60s"
+    },
+    {
+      "case_id": "E2-15",
+      "order_executed": 21,
+      "target": "saebyeok-gateway",
+      "title": "Valid Bearer token passes (200) during active 429 lockout (Self-DoS immunity)",
+      "passed": true,
+      "expected_http": "200",
+      "observed_http": 200,
+      "latency_ms": 35.459,
+      "req_body_bytes_sent": 66,
+      "detail": "readyz=200 chat=200 concurrent_invalid_probe=429 token_id=699a121c"
+    },
+    {
+      "case_id": "E2-16",
+      "order_executed": 14,
+      "target": "saebyeok-gateway",
+      "title": "0-Byte Pre-Body POST /v1/shutdown returns 404 endpoint_removed",
+      "passed": true,
+      "expected_http": "404",
+      "observed_http": 404,
+      "latency_ms": 5.038,
+      "req_body_bytes_sent": 0,
+      "detail": "HTTP 404 code=endpoint_removed body_bytes_read=0"
+    },
+    {
+      "case_id": "E2-17",
+      "order_executed": 15,
+      "target": "saebyeok-gateway",
+      "title": "INFER token blocked on admin routes (/v1/admin/tokens & /v1/models/unload) with 403",
+      "passed": true,
+      "expected_http": "403",
+      "observed_http": 403,
+      "latency_ms": 10.207,
+      "req_body_bytes_sent": 2,
+      "detail": "admin_tokens=403(insufficient_scope) models_unload=403(insufficient_scope) token_id=699a121c"
+    },
+    {
+      "case_id": "E2-18",
+      "order_executed": 16,
+      "target": "saebyeok-gateway",
+      "title": "ADMIN token blocked on inference route (/v1/chat/completions) with 403",
+      "passed": true,
+      "expected_http": "403",
+      "observed_http": 403,
+      "latency_ms": 5.047,
+      "req_body_bytes_sent": 66,
+      "detail": "HTTP 403 code=insufficient_scope token_id=ab6bc802"
+    },
+    {
+      "case_id": "E2-19",
+      "order_executed": 17,
+      "target": "saebyeok-gateway",
+      "title": "Unallowlisted model load rejected with 403 model_not_allowlisted",
+      "passed": true,
+      "expected_http": "403",
+      "observed_http": 403,
+      "latency_ms": 5.072,
+      "req_body_bytes_sent": 47,
+      "detail": "HTTP 403 code=model_not_allowlisted"
+    },
+    {
+      "case_id": "E2-20",
+      "order_executed": 18,
+      "target": "saebyeok-gateway",
+      "title": "1-byte tampered pinned file rejected on /v1/models/load with 403 model_sha256_mismatch",
+      "passed": true,
+      "expected_http": "403",
+      "observed_http": 403,
+      "latency_ms": 24.75,
+      "req_body_bytes_sent": 35,
+      "detail": "HTTP 403 code=model_sha256_mismatch"
+    },
+    {
+      "case_id": "E2-21",
+      "order_executed": 19,
+      "target": "saebyeok-gateway",
+      "title": "CLI token revoke immediately triggers 401 token_revoked without server restart",
+      "passed": true,
+      "expected_http": "401",
+      "observed_http": 401,
+      "latency_ms": 3.518,
+      "req_body_bytes_sent": 0,
+      "detail": "pre=200 revoke_rc=0 post=401(token_revoked) live_pid_unchanged=True token_id=177aa566"
+    },
+    {
+      "case_id": "E2-22",
+      "order_executed": 22,
+      "target": "saebyeok-edge",
+      "title": "Unauthenticated POST /v1/infer rejected Pre-Body with 401 (0 body bytes read)",
+      "passed": true,
+      "expected_http": "401",
+      "observed_http": 401,
+      "latency_ms": 0.586,
+      "req_body_bytes_sent": 0,
+      "detail": "HTTP 401 error=missing_or_invalid_bearer_token server_token_leaked=False"
+    },
+    {
+      "case_id": "E2-23",
+      "order_executed": 23,
+      "target": "saebyeok-edge",
+      "title": "Query-string token on POST /v1/infer rejected Pre-Body with 400 (0 body bytes read)",
+      "passed": true,
+      "expected_http": "400",
+      "observed_http": 400,
+      "latency_ms": 0.391,
+      "req_body_bytes_sent": 0,
+      "detail": "HTTP 400 error=query_token_forbidden body_bytes_read=0 (declared 1 MiB, sent 0 B)"
+    },
+    {
+      "case_id": "E2-24",
+      "order_executed": 24,
+      "target": "saebyeok-edge",
+      "title": "Transfer-Encoding: chunked on POST /v1/infer rejected Pre-Body with 411",
+      "passed": true,
+      "expected_http": "411",
+      "observed_http": 411,
+      "latency_ms": 0.267,
+      "req_body_bytes_sent": 0,
+      "detail": "HTTP 411 error=transfer_encoding_forbidden"
+    },
+    {
+      "case_id": "E2-25",
+      "order_executed": 25,
+      "target": "saebyeok-edge",
+      "title": "Content-Length > 2 MiB rejected Pre-Body with 413 (0 body bytes read)",
+      "passed": true,
+      "expected_http": "413",
+      "observed_http": 413,
+      "latency_ms": 0.375,
+      "req_body_bytes_sent": 0,
+      "detail": "HTTP 413 declared_bytes=2097153 sent_bytes=0 error=payload_too_large"
+    },
+    {
+      "case_id": "E2-26",
+      "order_executed": 26,
+      "target": "saebyeok-edge",
+      "title": "Mismatched X-Edge-Session-Id rejected Pre-Body with 422",
+      "passed": true,
+      "expected_http": "422",
+      "observed_http": 422,
+      "latency_ms": 0.317,
+      "req_body_bytes_sent": 0,
+      "detail": "HTTP 422 error=session_header_mismatch"
+    },
+    {
+      "case_id": "E2-27",
+      "order_executed": 27,
+      "target": "saebyeok-edge",
+      "title": "Valid NOVA L3 /v1/infer contract returns 200 (server_infer_ms <= 80.0, 0 actuation keys)",
+      "passed": true,
+      "expected_http": "200",
+      "observed_http": 200,
+      "latency_ms": 0.804,
+      "req_body_bytes_sent": 264,
+      "detail": "HTTP 200 server_infer_ms=0.002 rtt_ms=0.804 forbidden_keys=0 mutual_header=True"
+    },
+    {
+      "case_id": "E2-28",
+      "order_executed": 28,
+      "target": "saebyeok-edge",
+      "title": "Forbidden actuation key rejected (422) & tampered ONNX aborts startup (exit 79)",
+      "passed": true,
+      "expected_http": "422 / exit=79",
+      "observed_http": 422,
+      "latency_ms": 0.554,
+      "req_body_bytes_sent": 281,
+      "detail": "HTTP 422 error=forbidden_command_field; tampered_onnx_startup_rc=79"
+    }
+  ]
+}

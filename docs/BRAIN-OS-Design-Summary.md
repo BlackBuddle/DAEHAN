@@ -1,10 +1,12 @@
 <!-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 -->
 # HPE-BrainOS (DAEHAN v3) 설계 논의 총정리: 초기 발상부터 실물 타겟 확정까지
 
-- **정리 기준일**: `2026-12-14` (세션 1~5 설계·베어메탈 마이크로벤치·사전등록 통계 계보 확정 전 과정 종합)
-- **문서 목적**: 마스터 청사진([`BRAIN-OS-Deep-Design.md`](BRAIN-OS-Deep-Design.md)) 작성 전후에 오간 **핵심 설계 문답, 방향 전환 이유, 최신 백본·슬랩 계약 개편 합의, 레퍼런스 GPU 호스트 비파괴 실측 및 사전등록 통계 검증(`10/10 PASS`) 결과**를 한 흐름으로 읽을 수 있도록 재구성한 종합 정리본
+- **정리 기준일**: `2026-12-14` (세션 1~5 설계·`E3` 마이크로벤치·`camera-ready` 계보 확정 전 과정 종합)
+- **문서 목적**: 마스터 청사진([`BRAIN-OS-Deep-Design.md`](BRAIN-OS-Deep-Design.md)) 작성 전후에 오간 **핵심 설계 문답, 방향 전환 이유, 최신 백본·슬랩 계약 개편 합의, 실물 타겟 PC(`daehan-4070s`) 비파괴 `E3` 실측 및 `/evidence-forge` `camera-ready`(`10/10 PASS`) 결과**를 한 흐름으로 읽을 수 있도록 재구성한 종합 정리본
 - **관련 기준 문서**:
-  - `v3.1` 기준 마스터 청사진 및 아키텍처 불변 계약: [`docs/BRAIN-OS-Deep-Design.md`](BRAIN-OS-Deep-Design.md) · [`docs/INVARIANTS.md`](INVARIANTS.md) · [`docs/BRAIN-OS-Literature-Review.md`](BRAIN-OS-Literature-Review.md) · [`docs/ARCHITECTURE.md`](ARCHITECTURE.md)
+  - `v3.1` 정식 마스터 청사진: [`docs/BRAIN-OS-Deep-Design.md`](BRAIN-OS-Deep-Design.md) · [`docs/ETHOS.md`](ETHOS.md) · [`docs/BRAIN-OS-Literature-Review.md`](BRAIN-OS-Literature-Review.md)
+  - `daehan-4070s` `E3` 보정 11-Arm 프로브 및 카드: [`experiments/tf_20261214_brain_os_v31/decision_card.md`](../experiments/tf_20261214_brain_os_v31/decision_card.md) · [`probes/daehan_4070s_e3_microbench.c`](../probes/daehan_4070s_e3_microbench.c)
+  - `camera-ready` 통계·계보 증빙 (`10/10 KS-EF-* PASS`): [`experiments/ef_20261214_brain_os_v31/derived/tables_figures.md`](../experiments/ef_20261214_brain_os_v31/derived/tables_figures.md)
 
 ---
 
@@ -15,7 +17,7 @@
 | 설계 축 | 기존 `DAEHAN v1/v2` (과거 구현) | `HPE-BrainOS v3 초안` (세션 1 문서화 시점) | **`HPE-BrainOS v3.1 확정안` (세션 2~4 합의 결과)** |
 |---|---|---|---|
 | **핵심 정체성** | `VRAM = 0 GB` 순수 CPU 추론 데몬 + 명령 차단 샌드박스 | `OS = AI 신경 엔진` (생체 뇌 모사 통합 신경 루프) | **`OS = AI 신경 엔진` + 이종 포트 분리형 실물 타겟 아키텍처** |
-| **기준 실물 하드웨어** | 범용 Linux CPU 전용 가정 | 개발 노트북 (`Ryzen 9 6900HX` + `RTX 3070 Ti 8 GiB` + `DDR5` + `NVMe Gen4`) | **레퍼런스 GPU 호스트 (`i7-11700K AVX-512` + `RTX 4070 SUPER 12 GiB` + `32 GiB DDR4-3200` + `NVMe Gen3`)** |
+| **기준 실물 하드웨어** | 범용 Linux CPU 전용 가정 | 개발 노트북 (`Ryzen 9 6900HX` + `RTX 3070 Ti 8 GiB` + `DDR5` + `NVMe Gen4`) | **타겟 데스크탑 `daehan-4070s` (`i7-11700K AVX-512` + `RTX 4070 SUPER 12 GiB` + `32 GiB DDR4-3200` + `NVMe Gen3`)** |
 | **주력 백본 (`D-01`)** | 소형 `1.58-bit` 테스트 슬랩 | 미확정 (`Qwen3-Omni-30B` / `Kimi-VL` / `DeepSeek-VL2` 후보 병기) | **`Qwen/Qwen3.6-35B-A3B` (`40L×256E`, `3:1 Gated DeltaNet + MTP + 27L ViT`) 확정** + `Qwen4 PLE` 확장 슬롯 예약 |
 | **피질 메모리 분할** | CPU `HugePage` 단독 | `7.0 GiB` VRAM에 핫 Expert `21.3%` / DDR5에 콜드 `78.7%` (`4.37 GB`) | **`10.8 GiB` VRAM에 핫 Expert `~48~55%` (활성 요청 `80%+` GPU 직결) / DDR4 `HugePage`에 콜드 `~3.5~3.8 GB`** |
 | **슬랩 바이너리 계약** | `DHSLAB01` (`1 Expert = 1 Slab`, `2 MiB` 정렬, 최대 `4,096`개) | 기존 슬랩 승계 가정 | **`DHSLAB02` 레이어 슈퍼슬랩 (`40`개 레이어 묶음 + 내부 `64 B` 정렬 `ExpertSubSlice` + `PleLookupPort`)** |
@@ -49,7 +51,7 @@
 
 ### 전환점 4. 코랩 학습 한계 돌파와 분리형 뇌하수체 호르몬 제어
 - **문답 핵심**: *"처음부터 다 학습시키면 코랩으로도 어렵지 않나?"*라는 현실 제약을 정면으로 반영해 **'본체 동결 + 조절 신경계 이식(Neural Grafting)'** 전략을 세웠다. 오픈 멀티모달 MoE 본체의 지능 가중치는 동결한 채 감각 차분 게이트와 대사 민감도 지도(`~15M` 파라미터 수준)만 코랩 단일 GPU에서 1회 추출한다.
-- **고정 `λ` 라우터의 실패 반증**: 코랩에서 $\mathcal{L} = D_{\text{KL}} + \lambda T$처럼 고정 가중치 `λ`로 라우터를 학습시키면 로컬 PC에서 다른 앱이 메모리를 압박(`PSI` 상승)하거나 `60 fps` 영상 입력이 쏟아질 때 가격 신호가 굳어 있어 SSD 쓰기량이 하루 `102.58 GB/day`까지 폭주한다.
+- **고정 `λ` 라우터의 실패 반증 (`E2`)**: 코랩에서 $\mathcal{L} = D_{\text{KL}} + \lambda T$처럼 고정 가중치 `λ`로 라우터를 학습시키면 로컬 PC에서 다른 앱이 메모리를 압박(`PSI` 상승)하거나 `60 fps` 영상 입력이 쏟아질 때 가격 신호가 굳어 있어 SSD 쓰기량이 하루 `102.58 GB/day`까지 폭주한다.
 - **분리형 제어 해법**:
   1. **코랩(오프라인 1회)**: 하드웨어와 무관한 모델 고유의 **정규화 한계 KL 왜곡 지도** $\hat{D}_{\text{KL}}(k, B_{\text{ssd}}, \tau_{\text{ret}}; \xi_t)$만 추출한다.
   2. **로컬 뇌하수체(`10 ms` 주기, `< 2 us`, 힙 할당 `0 B`)**: 실시간 커널 센서(`VRAM`, `PCIe` 인플라이트 바이트, `/proc/pressure` `PSI`, 일일 NVMe 쓰기 쿼터 `16 GB/day`)로 4대 가상 적자 큐(**호르몬 농도** $Q_{\text{vram}}, Q_{\text{bus}}, Q_{\text{dram}}, Q_{\text{tbw}}$)를 갱신하고 가법 분리된 볼록 임계값 비교(`exp()` 호출 `0회`)만으로 최적 활성 Expert 수 `k`, 해마 블록 수 `B_ssd`, 망막 임계치 `tau_ret`을 즉시 결정한다. 위급 상황(`NaN`, `PSI >= 25%`, `VRAM >= 98%`)에서는 뇌간 하드 클램프가 즉시 최소 안전 모드로 고정한다.
@@ -81,7 +83,7 @@
 ### 전환점 8. 최신 백본 심화 검토 — 왜 `Qwen3.6-35B-A3B` 주력 + `Qwen4 PLE` 예약인가
 세션 2에서 *"최근 나온 Qwen 신모델은 안 되나? 장기적으로 무엇이 나을까?"*를 검토하며 미결이던 `D-01` 백본이 명확히 정리되었다.
 
-- **초기 후보들의 한계 (스펙 대조 점검)**:
+- **초기 후보들의 한계 (`E1` 점검)**:
   - `DeepSeek-VL2`(`27.5B-A4.5B`): 기본 컨텍스트가 `4K`에 불과해 `128K+` 장기 해마 설계와 충돌하여 **탈락**.
   - `Kimi-VL-A3B`(`16.3B-A2.8B`): `MLA`로 KV는 작지만 `16B` 체급이라 VRAM 한계 돌파 실익이 작아 **보류**.
   - `Qwen3-Omni-30B-A3B`: 음성 스템(`AuT`)이 내장된 장점은 있으나 `48`개 전 레이어가 일반 GQA 어텐션이라 장기 컨텍스트 KV 용량과 NVMe 쓰기 부담이 크고 음성 합성용 `Talker(20L)`까지 떼어내야 한다.
@@ -106,33 +108,33 @@
 
 ---
 
-## 3. 레퍼런스 GPU 호스트 구축 결과 및 사양 실측 재매핑
+## 3. 실물 타겟 데스크탑(`daehan-4070s`) 구축 결과 및 사양 실측 재매핑 (`E3`)
 
-세션 2~3에서 실물 구동 타겟을 개발 노트북(`RTX 3070 Ti 8 GiB`)에서 **레퍼런스 GPU 데스크톱(`RTX 4070 SUPER 12 GiB`)**으로 확정하고 세션 3에서 기존 Windows 11(`Disk 0` SATA SSD)을 전혀 건드리지 않은 채 `Disk 1`(`970 EVO Plus 1TB`) 뒷부분 `600 GiB`를 분할해 **네이티브 `Ubuntu 24.04.5 LTS` 듀얼부트 및 전용 원시 NVMe 해마 파티션 구축까지 완료**했다.
+세션 2~3에서 실물 구동 타겟을 개발 노트북(`RTX 3070 Ti 8 GiB`)에서 **HoloKVM 프로젝트의 조작 대상 데스크탑(`daehan-4070s`, `RTX 4070 SUPER 12 GiB`)**으로 확정하고 세션 3에서 기존 Windows 11(`Disk 0` SATA SSD)을 전혀 건드리지 않은 채 `Disk 1`(`970 EVO Plus 1TB`) 뒷부분 `600 GiB`를 분할해 **네이티브 `Ubuntu 24.04.5 LTS` 듀얼부트 및 전용 원시 해마 파티션 구축까지 완료**했다.
 
 ### 3.1 왜 Windows `WSL2`가 아닌 네이티브 Ubuntu 파티션을 구축했는가
 - `WSL2`의 가상 GPU 브리지(`/dev/dxg`) 위에서는 `cudaHostRegister` 기반 Pinned-DMA가 반가상화 계층을 거치며 PCIe 전송 지연 손실이 발생한다.
 - 아울러 `HPE-BrainOS`의 핵심 커널 직결 수단인 `sched_ext`(eBPF 스케줄러), `DRM/DMA-BUF` 무복사 화면 직결, 외장 GPU 2단 전원 제어(`P8` 경수면 / `DPMS-Off DeepSleep`), `Direct-NVMe` 원시 파티션 `io_uring O_DIRECT`, 향후 함께 구동할 **`ROS 2 Jazzy`** 모두 네이티브 `Ubuntu 24.04 LTS`에서 제 성능을 낸다.
 
-### 3.2 레퍼런스 GPU 호스트 라이브 실측 하드웨어 및 디스크 지도
+### 3.2 `daehan-4070s` 라이브 실측 하드웨어 및 디스크 지도 (`E3` 확인 완료)
 
-| 구성 요소 | 레퍼런스 GPU 호스트 실측 사양 | `HPE-BrainOS` 아키텍처에 미치는 실질 영향 |
+| 구성 요소 | `daehan-4070s` 실측 사양 (`E3`) | `HPE-BrainOS` 아키텍처에 미치는 실질 영향 |
 |---|---|---|
 | **OS 및 커널** | `Ubuntu 24.04.5 LTS` · **`Linux 7.0.0-44-generic`** (UEFI GRUB Windows 11 듀얼부트, `SecureBoot = False`) | `CONFIG_SCHED_CLASS_EXT=y`, `CONFIG_HUGETLBFS=y`, `CONFIG_PSI=y`, `CONFIG_IO_URING=y`, `CONFIG_SECURITY_LANDLOCK=y` **5대 커널 기능 전원 기본 활성 확인** |
 | **외장 GPU** | **`NVIDIA GeForce RTX 4070 SUPER`** (`12,282 MiB`, 여유 `11,621 MiB` → 가용 `~10.8 GiB`, Ada `SM89`, `504 GB/s`, 드라이버 `595.112.07`, **`PCIe Gen4 x16`**) | `8 GiB` 노트북 대비 핫 Expert 가용 VRAM이 `3.23 GiB → ~7.7 GiB`로 `2.4배` 확대. **라우팅 Expert 상위 `~48~55%`를 VRAM에 상주시켜 활성 요청의 `80%+`를 GPU 단독 처리** |
 | **CPU 및 SIMD** | **`Intel Core i7-11700K @ 3.60GHz`** (`Rocket Lake`, `8C/16T`, **`16 MiB L3`**, **`AVX-512F/BW/VL/VBMI/VBMI2/VNNI`** 활성) | `16 MiB L3`에 `1.58-bit` 상시 파수꾼 상주 가능. 특히 **`AVX-512 VBMI`(`vpermb` 64바이트 인레지스터 LUT)와 `AVX512_VNNI`**를 지원해 기존 `AVX2`(`256-bit`) 대비 콜드 `1.65-bit` LUT 연산 처리량 대폭 상승 |
 | **시스템 RAM** | **`32 GiB` 듀얼채널 `DDR4-3200`** (`2 × 16 GiB`, 여유 `29 GiB`, 스왑 `0 B`, 이론 `51.2 GB/s` · 실효 **`~44 GB/s`**) | 초기 임시 가정(`DDR5 64 GB/s`)보다 대역폭이 낮아 동질 `Q4.5` 오프로드(`B1`)는 더 심한 병목을 겪는 반면 **`1.65-bit` 압축(`콜드 RAM ~3.5~3.8 GB`) + `12 GiB` VRAM 핫 피질 결합의 상대 가속 이점은 오히려 더 커짐** |
-| **루트 & 해마 SSD** | **`Samsung 970 EVO Plus 1TB` (`PCIe Gen3 x4`, 실효 순차 `~3.5 GB/s`, `600 TBW`)**<br>- 루트 파티션: **`456 GiB` `Btrfs`** (`@`, `@home`, `@snapshots`)<br>- 전용 원시 NVMe 파티션: **`128 GiB` 원시 파티션** (`PARTLABEL=daehan-hippocampus`, `2 MiB` 물리 정렬) | 파일시스템 오버헤드가 전혀 없는 **`128 GiB` 전용 Direct-NVMe 해마 슬랩 공간(`Qwen3.6` 기준 약 `1,200만 토큰` 분량 영구 KV 수용)** 확보 완료. `Gen3 3.5 GB/s`(`2 MB`당 `~0.57 ms`) 특성에 맞춰 선행 프리페치 거리를 `l -> l+3..4`로 넓혀 지연 은폐 |
-| **네트워크 & 전원** | 유선 `eno1` 고정 사설 IP (`Wake-on: g` 및 `wol-eno1.service` 활성) + 사설 메시 VPN 원격 접속 | 원격 SSH 즉시 접속 및 절전(`S3`) 상태 매직 패킷 원격 기상 지원 (완전 종료 `S5` WOL은 BIOS `Power On By PCI-E` 활성화 시 작동) |
+| **루트 & 해마 SSD** | **`Samsung 970 EVO Plus 1TB` (`PCIe Gen3 x4`, 실효 순차 `~3.5 GB/s`, `600 TBW`)**<br>- `nvme0n1p6`: **`456 GiB` `Btrfs`** (`@`, `@home`, `@snapshots`)<br>- `nvme0n1p7`: **`128 GiB` 원시 파티션** (`PARTLABEL=daehan-hippocampus`, `2 MiB` 물리 정렬) | 파일시스템 오버헤드가 전혀 없는 **`128 GiB` 전용 Direct-NVMe 해마 슬랩 공간(`Qwen3.6` 기준 약 `1,200만 토큰` 분량 영구 KV 수용)** 확보 완료. `Gen3 3.5 GB/s`(`2 MB`당 `~0.57 ms`) 특성에 맞춰 선행 프리페치 거리를 `l -> l+3..4`로 넓혀 지연 은폐 |
+| **네트워크 & 전원** | 유선 `eno1` 고정 사설 IP (`Wake-on: g` 및 `wol-eno1.service` 활성) + Tailscale 메시 VPN (`ssh daehan-4070s`) | 원격 SSH 즉시 접속 및 절전(`S3`) 상태 매직 패킷 원격 기상 지원 (완전 종료 `S5` WOL은 추후 BIOS `Power On By PCI-E` 1회 활성화 시 작동) |
 
 ---
 
-## 4. 정량 반증 핵심 수치 및 기각·확정 원장
+## 4. 정량 반증(`E2`) 핵심 수치 및 기각·확정 원장
 
-### 4.1 16-시드 디지털 트윈 반증 결과 요약 (통과 기준선)
-16-시드 디지털 트윈 반증 프로브에서 8종 물리·수치 불변량(`8/8 PASS`)과 4종 비정상 스트레스(`PSI -40%`, `60 fps` 폭주, `KL +25%` 오차, 복합 스트레스)를 검증한 핵심 지표는 다음과 같다. *(참고: `4070 Super` 열은 임시 `DDR5/Gen4` 가정 당시 `5.01 ms` 수치이며 이후 `3.2절` 실측 `DDR4-3200 / Gen3 / AVX-512` 값으로 재보정하였다.)*
+### 4.1 16-시드 디지털 트윈 반증 결과 요약 (`E2` 통과 기준선)
+[`probe_brain_os_v3.py`](../experiments/tf_20261213_brain_os_v3/probe_brain_os_v3.py)에서 8종 물리·수치 불변량(`8/8 PASS`)과 4종 비정상 스트레스(`PSI -40%`, `60 fps` 폭주, `KL +25%` 오차, 복합 스트레스)를 검증한 핵심 지표는 다음과 같다. *(참고: `4070 Super` 열은 임시 `DDR5/Gen4` 가정 당시 `5.01 ms` 수치이며 다음 단계 첫 작업인 `Step 0`에서 위 `3.2절` 실측 `DDR4-3200 / Gen3 / AVX-512` 값으로 재보정할 예정이다.)*
 
-- **`8 GiB` 노트북 기준 (`Profile-Host-3070Ti`)**:
+- **`8 GiB` 노트북 기준 (`Profile-Host-3070Ti`, `E2`)**:
   - 레이어 스왑(`B0`): `Q-ETPOT 720.52 ms` (PCIe 및 페이지 캐시 스래싱으로 붕괴)
   - 동질 `Q4.5` 분할(`B1`, `Fiddler`+`Quest` 기준선): `Q-ETPOT 41.62 ms`, 콜드 RAM `12.26 GB`, NVMe 쓰기 `111.28 GB/day` (기대 수명 `14.8년`)
   - 코랩 고정 `λ` 라우터(`B2`): 평시 `19.63 ms`, 복합 스트레스 시 NVMe 쓰기 **`102.58 GB/day` 폭주** (수명 보호 실패)
@@ -157,14 +159,14 @@
 | **D-01** | 주력 멀티모달 MoE 백본 | **확정** | `Qwen/Qwen3.6-35B-A3B` (`Apache-2.0`, `40L×256E`, `3:1 Gated DeltaNet + MTP + 27L ViT`) 채택 + `Qwen4-35B-A3B`(`20.5B PLE`) 호환용 `PleLookupPort` 예약 |
 | **D-02** | 슬랩 바이너리 포맷 | **확정** | `DHSLAB02`: `40`개 레이어 단위 `2 MiB` 정렬 슈퍼슬랩 + 내부 `64 B` 정렬 `ExpertSubSlice` 테이블 |
 | **D-03** | 크레이트 및 안전성 경계 | **확정** | `7-Crate` 구조: 코어 `forbid(unsafe)` 유지, 호르몬 제어기는 `daehan-core`, GPU·Pinned-DMA는 신설 `daehan-cortex-gpu`(`--mode sim` 지원)로 격리 |
-| **D-04** | 주력 실물 검증 타겟 | **구축 완료 (실기 확인)** | 레퍼런스 GPU 호스트 (`i7-11700K AVX-512` + `RTX 4070 SUPER 12 GiB` + `32 GiB DDR4-3200` + `Ubuntu 24.04.5 LTS` `7.0.0-44-generic` + `456 GiB Btrfs` + `128 GiB Direct-NVMe 해마`) |
-| **D-05** | CPU 콜드 피질 SIMD 계층 | **실측 완료** | `i7-11700K` 8C 실측 **`AVX-512 VBMI+VNNI` `7,176.82 GOPS @ 4.40 GHz`(`Q4` FMA `248.42 GOPS` 대비 `28.89x`)** 및 비특권 `MADV_HUGEPAGE` `45.40 GB/s` 입증 완료; `daehan-slab` 런타임 디스패치로 구현 |
-| **D-06** | 해마 프리페치 및 `DeltaNet` 정합 | **계약 확정** | `970 EVO Plus` 콜드 `2.740 GB/s`(`0.7654 ms/2 MiB`) 실측 반영 `l -> l+3..4` 프리페치, 루트 Btrfs `zstd` 우회용 전용 원시 NVMe 파티션(`PARTLABEL=daehan-hippocampus`, `udev 0660`) 강제, 슬랩 푸터 `30L DeltaNet` 요약 + `CacheBlend 8~15%` 결합 |
-| **D-07** | 수면 증류 무표류 및 2단 전원 | **계약 확정 (`INVARIANTS`)** | 신생 마이크로 Expert는 **`Attn(40)` 이후 `MoE(40)` 슬롯 한정**(하류 KV 표류 `0.0`); `P8 14.93W`(`0.1155 ms` 기상) + `DPMS-Off DeepSleep` 복원 시 **1-블록 더미 PTX `P0` 킥**으로 `P2 Gen2` 스톨(`1.70s`) 차단 |
+| **D-04** | 주력 실물 검증 타겟 | **구축 완료 (`E3`)** | `daehan-4070s` (`i7-11700K AVX-512` + `RTX 4070 SUPER 12 GiB` + `32 GiB DDR4-3200` + `Ubuntu 24.04.5 LTS` `7.0.0-44-generic` + `456 GiB Btrfs` + `128 GiB Direct-NVMe 해마`) |
+| **D-05** | CPU 콜드 피질 SIMD 계층 | **실측 완료 (`E3`)** | `i7-11700K` 8C 실측 **`AVX-512 VBMI+VNNI` `7,176.82 GOPS @ 4.40 GHz`(`Q4` FMA `248.42 GOPS` 대비 `28.89x`)** 및 비특권 `MADV_HUGEPAGE` `45.40 GB/s` 입증 완료; `daehan-slab` 런타임 디스패치로 구현 |
+| **D-06** | 해마 프리페치 및 `DeltaNet` 정합 | **계약 확정 (`E3`/`E2`)** | `970 EVO Plus` 콜드 `2.740 GB/s`(`0.7654 ms/2 MiB`) 실측 반영 `l -> l+3..4` 프리페치, 루트 Btrfs `zstd` 우회용 `/dev/nvme0n1p7` `udev 0660` 강제, 슬랩 푸터 `30L DeltaNet` 요약 + `CacheBlend 8~15%` 결합 |
+| **D-07** | 수면 증류 무표류 및 2단 전원 | **계약 확정 (`ETHOS`)** | 신생 마이크로 Expert는 **`Attn(40)` 이후 `MoE(40)` 슬롯 한정**(하류 KV 표류 `0.0`); `P8 14.93W`(`0.1155 ms` 기상) + `DPMS-Off DeepSleep` 복원 시 **1-블록 더미 PTX `P0` 킥**으로 `P2 Gen2` 스톨(`1.70s`) 차단 |
 
 ---
 
 ## 5. 확정 진행 현황 및 구현 진입 경로
 
-1. **설계·실측 완료 (`10/10 PASS`)**: 레퍼런스 GPU 호스트 비파괴 마이크로벤치 실측 보정, `H1~H5` Holm `p_adj = 0.002412` 사전등록 통계 검증 승격, [`INVARIANTS.md`](INVARIANTS.md) · [`BRAIN-OS-Deep-Design.md`](BRAIN-OS-Deep-Design.md) · [`BRAIN-OS-Literature-Review.md`](BRAIN-OS-Literature-Review.md) 동기화 완료.
-2. **후속 진화 (`v3.1 -> v3.6.0`)**: 본 `v3.1` 아키텍처 기초 위에서 `7-Crate` 런타임, 통합 `4-Bit` 엔진, Planar `RHT_INT8` KV, `0-Spill` PTX 게이트, `32K` 멀티모달 파이프라인, 5종 에이전트 플릿 하네스 및 L4 `apps/{solace,vlm}` 분리까지 완성되었다([`docs/ARCHITECTURE.md`](ARCHITECTURE.md) 및 [`CHANGELOG.md`](../CHANGELOG.md) 참조).
+1. **완료 (`E3` + `camera-ready` `10/10 PASS`)**: `daehan-4070s` 비파괴 `E3` 마이크로벤치 실측 보정([`decision_card.md`](../experiments/tf_20261214_brain_os_v31/decision_card.md)), `H1~H5` Holm `p_adj = 0.002412` `/evidence-forge` `camera-ready` 승격([`tables_figures.md`](../experiments/ef_20261214_brain_os_v31/derived/tables_figures.md)), [`ETHOS.md`](ETHOS.md) · [`BRAIN-OS-Deep-Design.md`](BRAIN-OS-Deep-Design.md) · [`BRAIN-OS-Literature-Review.md`](BRAIN-OS-Literature-Review.md) `v3.1` 정식 동기화 완료.
+2. **현재 단계 (`openspec/` v2.0 잠금 → `7-Crate` Phase 1 구현)**: `DHSLAB02` 슈퍼슬랩, `AVX-512 VBMI/VNNI` + `AVX2` 콜드 피질, `10 ms` 4-큐 Lyapunov 호르몬 제어기(`36` 골든 벡터 동치), `daehan-cortex-gpu`(`HotCortexPort` 비동기 `40×8KB` Pinned-DMA + PTX `P0` 킥 + `SimHotCortex`) 스펙 잠금 후 Phase 1 코드 구현 및 `daehan-4070s` 실물 `E3` 검증으로 직행한다.

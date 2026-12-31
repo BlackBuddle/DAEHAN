@@ -1,0 +1,14 @@
+{
+  "run_id": "daehan_e2_20261213T051051Z",
+  "seeds": 16,
+  "h3_mean_settle_ms": 25.000,
+  "h3_mean_fg_p99_ms": 23.179,
+  "h4_mean_block_rate": 1.000000,
+  "h4_max_rollback_ms": 87.674,
+  "h5_total_cycles": 160000,
+  "h5_total_deadlocks": 0,
+  "h5_max_fd_delta": 0,
+  "h5_max_active_snapshots": 32,
+  "h5_min_rollback_rate": 1.000000,
+  "elapsed_ms": 11741.511
+}

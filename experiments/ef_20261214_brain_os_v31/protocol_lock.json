@@ -1,0 +1,155 @@
+{
+  "schema_version": "1.0.0",
+  "slug": "brain_os_v31",
+  "domain": "general",
+  "sub_profile": "systems",
+  "mode": "explore",
+  "alpha": 0.01,
+  "correction_method": "holm",
+  "min_seeds": 16,
+  "min_effect_delta": 0.33,
+  "budget_tolerance_rel": 0.05,
+  "allow_asymmetric_budget": false,
+  "budget_disclosure": "",
+  "aborted_trials_omitted": 0,
+  "arms": [
+    {
+      "arm_id": "B0_llamacpp_layer_offload_q4",
+      "role": "baseline",
+      "label": "Layer-Offload Q4.5 + OS 4KB Page-Cache Swap (daehan-4070s)",
+      "component_count": 1
+    },
+    {
+      "arm_id": "B1_fiddler_quest_homogeneous_q4",
+      "role": "baseline",
+      "label": "Fiddler+Quest Homogeneous Q4.5 GPU/CPU Co-Exec (daehan-4070s)",
+      "component_count": 1
+    },
+    {
+      "arm_id": "B1b_ktransformers_sosp25_static",
+      "role": "baseline",
+      "label": "KTransformers (SOSP'25) Static GPU-Q4.5 + CPU-1.65b AVX-512 4KB Hybrid (daehan-4070s)",
+      "component_count": 2
+    },
+    {
+      "arm_id": "B2_static_lambda_offline_router",
+      "role": "baseline",
+      "label": "Offline Fixed-Lambda Colab Router without Local Lyapunov Queues (daehan-4070s)",
+      "component_count": 3
+    },
+    {
+      "arm_id": "A1_no_asymmetric_lut",
+      "role": "ablation",
+      "label": "Ablation: Cold DDR4 Experts at Q4.5 FMA instead of 1.65b DHSLAB02 AVX-512 LUT",
+      "component_count": 5
+    },
+    {
+      "arm_id": "A2_no_lyapunov_endocrine",
+      "role": "ablation",
+      "label": "Ablation: Static Heuristic (k=6, B=4, tau=0.35) without 10ms Lyapunov Queues",
+      "component_count": 5
+    },
+    {
+      "arm_id": "A3_no_retina_innovation_gate",
+      "role": "ablation",
+      "label": "Ablation: Unfiltered DMA-BUF Sensory Patch Stream (tau_ret=0)",
+      "component_count": 5
+    },
+    {
+      "arm_id": "A4_no_sleep_coalescing",
+      "role": "ablation",
+      "label": "Ablation: Eager 4KB NVMe Writes + Unprefetched Hippocampus Reads",
+      "component_count": 5
+    },
+    {
+      "arm_id": "A5_no_cacheblend_stitching",
+      "role": "ablation",
+      "label": "Ablation: Discontinuous NVMe KV Injection without CacheBlend Boundary Stitching",
+      "component_count": 5
+    },
+    {
+      "arm_id": "A6_naive_d3cold_desktop_power",
+      "role": "ablation",
+      "label": "Ablation: Laptop Naive D3cold Policy on Desktop RTX 4070 SUPER (10.8 GiB Reload Stall)",
+      "component_count": 5
+    },
+    {
+      "arm_id": "C_win_hpe_brain_os_v31",
+      "role": "proposed",
+      "label": "HPE-BrainOS v3.1 (DHSLAB02 + AVX-512 1.65b + 10ms Lyapunov + CacheBlend + P8/DeepSleep FSM)",
+      "component_count": 6
+    }
+  ],
+  "claims": [
+    {
+      "claim_id": "H1_qetpot_vs_fiddler_q4",
+      "hypothesis": "HPE-BrainOS v3.1 reduces Q-ETPOT (ms/quality-token) over equal-budget homogeneous Q4.5 co-execution (B1) on daehan-4070s (RTX 4070 SUPER 10.8 GiB + DDR4-3200 + Gen3 NVMe).",
+      "baseline_arm": "B1_fiddler_quest_homogeneous_q4",
+      "proposed_arm": "C_win_hpe_brain_os_v31",
+      "metric": "q_etpot_ms",
+      "higher_is_better": false,
+      "kind": "continuous"
+    },
+    {
+      "claim_id": "H2_qetpot_vs_ktransformers_sosp25",
+      "hypothesis": "HPE-BrainOS v3.1 reduces Q-ETPOT over SOSP'25 KTransformers-style static GPU-Q4.5 + CPU-1.65b AVX-512 hybrid execution (B1b) on daehan-4070s under desktop contention, sensory bursts, and discontinuous KV recall.",
+      "baseline_arm": "B1b_ktransformers_sosp25_static",
+      "proposed_arm": "C_win_hpe_brain_os_v31",
+      "metric": "q_etpot_ms",
+      "higher_is_better": false,
+      "kind": "continuous"
+    },
+    {
+      "claim_id": "H3_nvme_endurance_vs_static_lambda",
+      "hypothesis": "10ms Lyapunov TBW pricing and 2MB sleep coalescing reduce projected daily NVMe write volume (GB/day) below the 16 GB/day 100-year consumer SSD budget compared against offline static-lambda routing (B2).",
+      "baseline_arm": "B2_static_lambda_offline_router",
+      "proposed_arm": "C_win_hpe_brain_os_v31",
+      "metric": "daily_nvme_gb",
+      "higher_is_better": false,
+      "kind": "continuous"
+    },
+    {
+      "claim_id": "H4_cacheblend_boundary_recall",
+      "hypothesis": "Selective top-8% CacheBlend cross-attention boundary recomputation on GPU hot cortex recovers discontinuous Direct-NVMe KV recall quality over unstitched slab concatenation (A5).",
+      "baseline_arm": "A5_no_cacheblend_stitching",
+      "proposed_arm": "C_win_hpe_brain_os_v31",
+      "metric": "kv_recall_mean",
+      "higher_is_better": true,
+      "kind": "continuous"
+    },
+    {
+      "claim_id": "H5_p8_sleep_fsm_vs_naive_d3cold",
+      "hypothesis": "The 2-stage desktop GPU sleep FSM (P8 15.13W VRAM-retaining instant wake + DPMS-off DeepSleep) eliminates wake-reload tail latency penalties compared against naive desktop D3cold power-off (A6).",
+      "baseline_arm": "A6_naive_d3cold_desktop_power",
+      "proposed_arm": "C_win_hpe_brain_os_v31",
+      "metric": "q_etpot_ms",
+      "higher_is_better": false,
+      "kind": "continuous"
+    }
+  ],
+  "domain_metadata": {
+    "hardware_pinned": "Target E3 Telemetry Anchor: daehan-4070s — Intel Core i7-11700K (8C/16T, 16 MiB L3, AVX-512F/BW/VL/VBMI/VNNI) + NVIDIA RTX 4070 SUPER (12,282 MiB, 10.8 GiB usable, 504 GB/s, P8 idle 15.13W @ 0% fan, PCIe Gen4 x16) + 32 GiB DDR4-3200 (~44 GB/s) + Samsung 970 EVO Plus 1TB Gen3 (128 GiB raw daehan-hippocampus, 3.5 GB/s seq, 600 TBW), Ubuntu 24.04.5 LTS Linux 7.0.0-44-generic",
+    "compiler_toolchain": "Python 3.12 stdlib digital-twin probe_gate/check_invariants harness; downstream target Rust 7-Crate workspace + CUDA SM89 Pinned-DMA",
+    "warmup_rule": "benchmark_callables discards 4 warmup passes per callable before 2-pass timed and tracemalloc measurement across 16 paired seeds",
+    "measurement_uncertainty": "16 paired seeds (64 steps/seed), IQM + 2000-replicate stratified bootstrap 95% CI, paired Wilcoxon signed-rank with Holm step-down family-wise error control at alpha=0.01",
+    "irb_id": "N/A (non-human OS/systems simulation & hardware-anchored roofline evaluation)",
+    "counterbalancing": "Identical exogenous seed streams (seeds 0..15) and equal 10.8 GiB VRAM + 28.0 GiB DDR4 budgets shared across all 11 arms"
+  },
+  "threats_to_validity": {
+    "construct": "Stage 2 evaluates an E3-calibrated analytical roofline, Kingman PCIe queueing, and Lyapunov virtual-queue digital twin (E2) for Qwen/Qwen3.6-35B-A3B rather than end-to-end 35B weights inference; mitigated by 10 analytical/numerical invariants, 36 deterministic golden vectors for Rust parity, and explicit inclusion of CacheBlend recompute overhead (+0.18-0.28 ms) and DDR4-3200/Gen3 bottlenecks.",
+    "internal": "All 11 arms execute over identical 16-seed disturbance traces under strict equal hardware budgets (compute_units=1.0, tuning_trials=1) and zero future-burst oracle leakage; protocol_lock.json is SHA-256 frozen prior to raw JSONL emission.",
+    "external": "Hardware constants (DDR4-3200 ~44 GB/s, Gen3 NVMe ~3.5 GB/s, P8 15.13W fan 0%, Linux 7.0.0-44-generic kernel flags) are anchored to live E3 SSH measurements on daehan-4070s, while sustained AVX-512 all-core frequency offset and 30L Gated DeltaNet + 10L frozen-KV phase alignment remain bounded at <=E2 until Phase 1-2 live target execution on daehan-4070s.",
+    "conclusion": "All five pre-registered claims enforce 16 paired seeds, paired Wilcoxon signed-rank tests with Holm step-down adjustment at alpha=0.01, 2000-sample stratified bootstrap 95% CIs, and Cliff's delta |d| >= 0.33 with zero omitted trials; exploratory dirty_flag status is tracked transparently prior to git commit promotion."
+  },
+  "robotics_gate": {
+    "sim_passed": false,
+    "sim_report_path": "",
+    "sim_report_sha256": "",
+    "e3_user_approved": false,
+    "hw_lock_key": "",
+    "unlocked_at": ""
+  },
+  "locked": true,
+  "locked_at": "2026-12-14T03:17:39Z",
+  "lock_sha256": "1d7d1c7a510f7850900d58a4309456152082b741a0556bc7ffa1a9783d7a87cd"
+}

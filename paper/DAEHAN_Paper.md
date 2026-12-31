@@ -27,7 +27,7 @@ keywords: ["AI-Native 운영체제", "1.58비트 삼진 LUT", "2MB HugePage Slab
 1. **Option A 이중 데몬(`daehand` / `daehan-gated`) 및 100% 레거시 공존 아키텍처**: 추론 엔진과 보안·트랜잭션 게이트를 Ring 3 내에서 권한 분리하고 일반 사용자 프로세스는 AI용 `Landlock` 격리 외부에서 `0%` 정상 상태 오버헤드로 실행되도록 보장한다.
 2. **통합 제1원리 수리 모델(Propositions 1–4)**: 2 MB Slab 대 4 KB 포아송 읽기 증폭, L3 캐시 스필오버를 반영한 4점 Ridge 투기 폭 `K*`, `10 ms` PSI `total=` 차분 폐루프의 M/M/1/PS `p99` 상한, 문법 제약(CFG) 및 오염 격자(`TaintTag`) 기반 2단계 WAL 복구를 정식화한다.
 3. **무의존성 6-Crate Rust 1.99.0 + AVX2 `i16`-분할 LUT 구현**: 외부 crates.io 의존성 `0`개, 6개 중 5개 크레이트 `#![forbid(unsafe_code)]`, 32-벡터 골든 등가성(`max_abs_err = 4.32e-10`), `10,000`스텝 힙 할당 `0 B`를 달성한다.
-4. **SHA-256 사전등록 실증 및 WSL2 커널 검증**: 16시드 통계 검증(`10/10 PASS`), Ryzen 9 6900HX 실물 AVX2/Slab 측정, WSL2 Linux `6.18.33.2`의 `Landlock` ABI v7·`openat2`·`SIGKILL` WAL 복구를 재현 가능 형태로 검증한다.
+4. **SHA-256 사전등록(`camera-ready`) 실증 및 WSL2 커널 검증**: 16시드 통계 게이트(`10/10 KS-EF-* PASS`), Ryzen 9 6900HX 실물 AVX2/Slab 측정, WSL2 Linux `6.18.33.2`의 `Landlock` ABI v7·`openat2`·`SIGKILL` WAL 복구를 재현 가능 형태로 검증한다.
 
 ---
 
@@ -153,7 +153,7 @@ feedback: "PSI 과부하 시 25ms 내 K*→1 양보 · Tier2/3 변이 실패 시
 
 ### A. 단방향 4계층 6-Crate Cargo 워크스페이스
 
-공급망 공격 표면과 컴파일 결합도를 제거하기 위해 전체 워크스페이스는 **외부 crates.io 의존성 0개(순수 Rust `std` 1.99.0 + Linux C11 ABI 브리지)**로 구성되었다. `scripts/check_architecture.py` 정적 검사기는 다음 4계층 단방향 의존성 DAG와 안전 경계를 강제한다.
+공급망 공격 표면과 컴파일 결합도를 제거하기 위해 전체 워크스페이스는 **외부 crates.io 의존성 0개(순수 Rust `std` 1.99.0 + Linux C11 ABI 브리지)**로 구성되었다. `scripts/t0_boundary_check.py` 정적 검사기는 다음 4계층 단방향 의존성 DAG와 안전 경계를 강제한다.
 
 - **Layer 1 (`daehan-contract`)**: 와이어 스키마, `ActionPacket`, `SafeExecSpec`, `.daehan-slab` 헤더, `CRC32C` (`0` OS I/O, `#![forbid(unsafe_code)]`).
 - **Layer 2 (`daehan-core`)**: Roofline/L3 스필오버, 4점 Ridge `K*`, PSI M/M/1/PS 스케줄러, CFG 푸시다운 파서, `TaintTag` 격자 (`0` OS I/O, `#![forbid(unsafe_code)]`).
@@ -168,13 +168,13 @@ feedback: "PSI 과부하 시 25ms 내 K*→1 양보 · Tier2/3 변이 실패 시
 
 ---
 
-## VI. 사전등록 실험 방법론 (Pre-Registered Protocol)
+## VI. 사전등록 실험 방법론 (`/evidence-forge`)
 
-모든 실증 평가는 사후 데이터 선별을 차단하는 Fail-Closed 사전등록 프로토콜을 따른다. 첫째, 실험 실행 전 clean 커밋(`eedf043`) 상태에서 6개 가설(`H1, H2a, H2b, H3, H4, H5`), 공정 비교 기준선, 정규화 예산(`compute_units = 1.0`, `tuning_trials = 1`), 16개 쌍별 시드(`[101..116]`)를 프로토콜 잠금 매니페스트에 기록하여 SHA-256 다이제스트(`5cbabea25a8c`)로 잠금 확정하였다.
+모든 실증 평가는 사후 데이터 선별을 차단하는 Fail-Closed 프로토콜(`/evidence-forge --mode camera-ready`)을 따른다. 첫째, 실험 실행 전 clean 커밋(`eedf043`) 상태에서 6개 가설(`H1, H2a, H2b, H3, H4, H5`), 공정 비교 기준선, 정규화 예산(`compute_units = 1.0`, `tuning_trials = 1`), 16개 쌍별 시드(`[101..116]`)를 `protocol_lock.json`에 기록하여 SHA-256 다이제스트(`5cbabea25a8c`)로 잠금 확정하였다.
 
 둘째, **테스트베드**는 `AMD Ryzen 9 6900HX`(8C/16T, `16 MiB` L3, `31.19 GB` DDR5, AVX2 활성) 호스트 위 네이티브 Windows Rust `1.99.0 --release` 바이너리(`daehan_bench`, `daehanctl`) 및 `WSL2 Ubuntu-24.04`(`Linux 6.18.33.2-microsoft-standard-WSL2`, 네이티브 `ext4` `/tmp` 공간)로 구성하였다. 6개 원시 JSONL 산출물(`352`개 레코드)은 모두 잠금 시각 이후의 비수정(`dirty_flag = false`) 커밋 해시를 내포한다.
 
-셋째, **통계 추론**은 이상치에 강건한 **사분위평균(IQM)**과 `2,000`회 층화 부트스트랩 `95%` 신뢰구간을 기본 추정량으로 사용하며 `6`개 주요 가설에 대해 쌍별 Wilcoxon signed-rank 검정 후 **Holm-Bonferroni 다중검정 보정(`p_adj <= 0.05`)**과 비모수 효과크기 **Cliff's $\delta$**를 산출하였다. 프로토콜 잠금과 출처 계보를 포함한 10대 무결성 검증이 전부 `PASS` 판정을 받았다.
+셋째, **통계 추론**은 이상치에 강건한 **사분위평균(IQM)**과 `2,000`회 층화 부트스트랩 `95%` 신뢰구간을 기본 추정량으로 사용하며 `6`개 주요 가설에 대해 쌍별 Wilcoxon signed-rank 검정 후 **Holm-Bonferroni 다중검정 보정(`p_adj <= 0.05`)**과 비모수 효과크기 **Cliff's $\delta$**를 산출하였다. `KS-EF-LOCK`, `KS-EF-PROVENANCE` 등 10대 게이트가 전부 `PASS` 판정을 받았다.
 
 ---
 
@@ -184,7 +184,7 @@ feedback: "PSI 과부하 시 25ms 내 K*→1 양보 · Tier2/3 변이 실패 시
 
 표 II는 사전등록 6개 일차 가설에 대한 `16`시드 쌍별 검증 결과를 요약한다. 모든 가설이 Holm 보정 후 $p_{\text{adj}} \le 0.001930$ 및 최대 비모수 효과크기($|\delta| = 1.0000$)로 채택되었다.
 
-<!-- table: 표 II. 사전등록 6대 핵심 가설(N=16 쌍별 시드) 통계 검증 및 효과크기 요약 | span=all | note=IQM 및 95% 층화 부트스트랩 CI; Holm-Bonferroni 다중검정 보정(K=6). 모든 원시 로그는 커밋 eedf043 및 프로토콜 5cbabea25a8c 잠금 이후 수집됨. -->
+<!-- table: 표 II. 사전등록 6대 핵심 가설(/evidence-forge camera-ready, N=16 쌍별 시드) 통계 검증 및 효과크기 요약 | span=all | note=IQM 및 95% 층화 부트스트랩 CI; Holm-Bonferroni 다중검정 보정(K=6). 모든 원시 로그는 커밋 eedf043 및 프로토콜 5cbabea25a8c 잠금 이후 수집됨. -->
 | 가설 ID | 비교 대상 및 핵심 지표 | 기준선 IQM [95% CI] | DAEHAN IQM [95% CI] | 개선 배수 / 변화 | $p_{\text{raw}}$ | Holm $p_{\text{adj}}$ | Cliff's $\delta$ |
 |---|---|---|---|---|---:|---:|---:|
 | **`H1`** | `etpot_ms` (`Profile-L` MoE vs DAEHAN) | `63.57 [63.26, 63.78]` | **`23.16 [23.07, 23.29]`** | **`2.74x` 단축 (`-63.56%`)** | `0.000482` | `0.001930` | `-1.0000` |
@@ -225,7 +225,7 @@ panels:
 
 요인별 절제 분석은 명제 1–2의 물리적 예측을 뒷받침한다. (1) `2 MB` HugePage를 4 KB로 되돌리면(`A1`) 포아송 읽기 증폭과 dTLB 비용으로 지연이 `30.28 ms/tok`(`+30.7%`)로 증가한다. (2) `AVX2 1.58b LUT`를 제거하고 역양자화 FMA를 쓰면(`A2`) `56.33 ms/tok`(`2.43배` 저하)으로 급락한다. (3) Ridge 최적화를 끄고 $K=16$ 고정 투기를 강제하면(`A3`) CPU 연산 병목이 역전되어 `45.75 ms/tok`로 후퇴한다. (4) HugePage `KV-Prefix` 고정을 끄면(`A4`) 턴마다 콜드 Prefill(`18,177.67 ms` TTFT)이 재실행되어 ETPOT이 **`298.21 ms/tok`(`12.87배` 악화)**까지 폭증한다. (5) `16 MiB` L3에서 `32 MB` 초안 모델을 클램프 없이 상주시키면 스필오버 때문에 오히려 `24.71 ms/tok`(`+6.68%` 지연 증가)로 손해를 본다.
 
-<!-- table: 표 III. Profile-L (16 MiB L3) 및 Profile-D (64 MiB L3) 환경에서의 8-Arm 단일요인 절제 결과 (N=16 IQM) | span=all | note=전 구성 동일 16시드 및 정규화 예산(compute_units=1.0) 적용; Profile-D 절제 ARM은 교차 검증 평균값(Mean) 병기. -->
+<!-- table: 표 III. Profile-L (16 MiB L3) 및 Profile-D (64 MiB L3) 환경에서의 8-Arm 단일요인 절제 결과 (N=16 IQM) | span=all | note=전 구성 동일 16시드 및 정규화 예산(compute_units=1.0) 적용; Profile-D 절제 ARM은 tf_20261213_daehan_v2 검증값(Mean) 병기. -->
 | 구성 ID (`Arm`) | `Profile-L` `etpot_ms` | `Profile-L` `decode` (`tok/s`) | `Profile-L` `ttft_ms` | `Profile-D` `etpot_ms` | 가중치 RAM (`GB`) | 핵심 병목 요인 |
 |---|---:|---:|---:|---:|---:|---|
 | `B0` Dense 14B Q4 `4KB` | `246.91` | `6.34` | `5,698.45` | `164.80` | `7.8750` | 전량 `7.88 GB` DRAM 읽기 병목 |
@@ -276,8 +276,8 @@ panels:
 | **`H4` CFG+WAL 게이트** | 적대적 페이로드 차단율 (`100`종) | `0.0000` (`100` 오허용) | **`1.0000`** (`100/100` 차단, 정상 허용 `1.0000`) | `PASS` (`0` 셸 호출) |
 | **`H4` 사용자 공간 WAL** | 복구 무결성 / 롤백 지연 (`ms`) | `0.0000` / `32.91 ms` | **`1.0000`** / **`73.93 [68.25, 80.04]`** | `PASS` (`< 1,000 ms`) |
 | **`H5` 10k-사이클 소크** | 데드락 / `fd_delta` / 최대 스냅샷 | `9,625` / `+16` / `100` | **`0`** / **`0`** / **`32`** (`Pin 8`, 회수 `1,600`) | `PASS` (`0` 누수) |
-| **WSL2 `Landlock` 프로브** | 커널 `syscall(444)` ABI / `EACCES` | — | **`ABI v7` (`0x7fff` 마스킹) / `1.0000`** | `PASS` (실커널 검증) |
-| **WSL2 `openat2(437)`** | `symlink`/`..`/매직링크 탈출 차단 | — | **`1.0000`** (`ELOOP` / `EXDEV` 즉시 차단) | `PASS` (실커널 검증) |
+| **WSL2 `Landlock` 프로브** | 커널 `syscall(444)` ABI / `EACCES` | — | **`ABI v7` (`0x7fff` 마스킹) / `1.0000`** | `PASS` (실커널 `E2`) |
+| **WSL2 `openat2(437)`** | `symlink`/`..`/매직링크 탈출 차단 | — | **`1.0000`** (`ELOOP` / `EXDEV` 즉시 차단) | `PASS` (실커널 `E2`) |
 | **WSL2 `SIGKILL` WAL** | 비정상 종료 후 파일·톰스톤 복구 | — | **`64/64` 복구 + `4/4` 언링크 (`242.41 ms` IQM)** | `PASS` (`max 339.7 ms`) |
 
 ---
@@ -285,13 +285,13 @@ panels:
 ## VIII. 타당도 위협 및 운영 한계 (Threats to Validity & Operational Scope)
 
 1. **구성 타당도(Construct Validity)**: 가설 `H1`은 수십억 파라미터 실물 모델 체크포인트 전체가 아닌 보정된 분석적 Roofline+KV+L3 추적 시뮬레이터로 종단 ETPOT을 산출하였다. 이를 보완하기 위해 핵심 수식을 `32`-벡터 Rust 등가성 테스트(`max_abs_err = 4.32239e-10`)로 결속하고 핵심 메모리·연산 커널(`H2a`, `H2b`)과 격리 게이트(`H3–H5`, WSL2)는 실물 CPU·커널에서 직접 계측하였다.
-2. **내적 타당도(Internal Validity)**: 모든 실험 암(Arm)은 동일 16시드 격자와 정규화 예산(`compute_units = 1.0`) 하에서 분할 중첩 없이 수행되었으며 사전등록 잠금 및 출처 계보 검증이 잠금 후 clean 커밋(`eedf043`) 생성 여부를 자동 강제한다.
-3. **외적 타당도(External Validity)**: 실물 하드웨어 측정(`H2–H5`)은 `Ryzen 9 6900HX` 및 WSL2 커널 `6.18.33.2`(`ext4` 루트)에서 수집되었다. WSL2 커널에는 네이티브 `btrfs` 모듈과 하드웨어 `perf` PMU 카운터가 부재하므로, Ubuntu 24.04 베어메탈 환경의 `Btrfs` 서브볼륨 $O(1)$ 스왑, `AppArmor` 사용자 네임스페이스 정책, `dTLB-load-misses` 실측은 별도 베어메탈 스크립트(`scripts/run_baremetal_bench.sh`) 범위로 분리되어 있다.
+2. **내적 타당도(Internal Validity)**: 모든 실험 암(Arm)은 동일 16시드 격자와 정규화 예산(`compute_units = 1.0`) 하에서 분할 중첩 없이 수행되었으며 `KS-EF-LOCK`과 `KS-EF-PROVENANCE`가 잠금 후 clean 커밋(`eedf043`) 생성 여부를 자동 강제한다.
+3. **외적 타당도(External Validity)**: 실물 하드웨어 측정(`H2–H5`)은 `Ryzen 9 6900HX` 및 WSL2 커널 `6.18.33.2`(`ext4` 루트)에서 수집되었다. WSL2 커널에는 네이티브 `btrfs` 모듈과 하드웨어 `perf` PMU 카운터가 부재하므로, Ubuntu 24.04 베어메탈 환경의 `Btrfs` 서브볼륨 $O(1)$ 스왑, `AppArmor` 사용자 네임스페이스 정책, `dTLB-load-misses` 실측은 별도 `E3` 스크립트(`scripts/run_baremetal_e3.sh`) 범위로 분리되어 있다.
 4. **결론 타당도(Conclusion Validity)**: 모든 일차 주장은 $N = 16$ 쌍별 시드, 비모수 Wilcoxon 검정 및 Holm 다중검정 보정(`p_adj <= 0.001930`), `2,000`회 층화 부트스트랩 95% CI, Cliff's $\delta$ (`|\delta| = 1.0`)를 사용하며 중도 탈락 시드는 `0`건이다.
 
 ```warning
-title: 통합 커널 실증 범위와 베어메탈 검증의 엄격한 경계
-본 논문의 Rust 6-Crate 통합 테스트(52/52), AVX2/Slab 실측(H2), 160,000-사이클 소크(H5), WSL2 Linux 6.18.33.2 시스템콜 및 SIGKILL WAL 복구는 실측 완료 항목이다. 반면 Ubuntu 24.04 GA 베어메탈 디스크에서의 Btrfs O(1) 서브볼륨 스왑(12.5 ms 목표)과 하드웨어 PMU(dTLB-load-misses) 실측은 실기 부팅이 필요한 별도 베어메탈 검증 범위로 명시한다.
+title: E2 실증 범위와 E3 베어메탈 검증의 엄격한 경계
+본 논문의 Rust 6-Crate 통합 테스트(52/52), AVX2/Slab 실측(H2), 160,000-사이클 소크(H5), WSL2 Linux 6.18.33.2 시스템콜 및 SIGKILL WAL 복구는 E2 실측 완료 항목이다. 반면 Ubuntu 24.04 GA 베어메탈 디스크에서의 Btrfs O(1) 서브볼륨 스왑(12.5 ms 목표)과 하드웨어 PMU(dTLB-load-misses) 실측은 실기 부팅이 필요한 E3 미실행 범위로 명시한다.
 ```
 
 ---

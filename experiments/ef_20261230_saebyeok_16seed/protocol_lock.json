@@ -1,0 +1,85 @@
+{
+  "schema_version": "1.0.0",
+  "campaign_id": "ef_20261230_saebyeok_16seed",
+  "slug": "saebyeok_16seed",
+  "milestone": "M4",
+  "evidence_tier": "E1_baremetal_hardware_and_kernel_campaign",
+  "preregistered_at": "2026-12-30T06:55:00Z",
+  "locked": true,
+  "minimum_seeds": 16,
+  "min_seeds": 16,
+  "target_host": {
+    "cpu_model": "13th Gen Intel(R) Core(TM) i7-13700K",
+    "logical_cpus": 24,
+    "physical_p_cores": [0, 2, 4, 6, 8, 10, 12, 14],
+    "physical_p_core_smt_siblings": [1, 3, 5, 7, 9, 11, 13, 15],
+    "efficiency_e_cores": [16, 17, 18, 19, 20, 21, 22, 23],
+    "isa_required": ["AVX2", "AVX-VNNI"],
+    "avx512_expected": false,
+    "gpu_model": "NVIDIA GeForce RTX 4070 SUPER",
+    "gpu_vram_mib": 12282,
+    "gpu_sm_arch": 89,
+    "gpu_sm_count": 56,
+    "pcie_generation": 4,
+    "pcie_width": 16
+  },
+  "execution_protocol": {
+    "binary_path": "./target/release/daehanctl",
+    "rebuild_forbidden": true,
+    "e3_verify_independent_runs": 16,
+    "e3_verify_args": ["e3-verify", "--json-out"],
+    "raw_block_device_writes_forbidden": true,
+    "raw_roundtrip_flag_excluded_reason": "--verify-raw-roundtrip writes 4 MiB O_DIRECT extents to raw /dev/disk/by-partlabel/daehan-hippocampus (/dev/nvme0n1p7); excluded to enforce strict zero raw block-device access while retaining default non-destructive LinuxKernelIoUring 256 KiB regular-file arena roundtrip verification (raw_bytes_written == 0).",
+    "eval_suite_args": ["eval-suite", "--seeds", "16", "--out-dir"]
+  },
+  "oracles": {
+    "max_i32_diff": {
+      "metric": "max_i32_diff",
+      "operator": "==",
+      "threshold": 0,
+      "aggregation": "worst_case_max_across_16_runs",
+      "description": "Bit-exact VQ165 256x4096 i32 dot-product parity (active SIMD and forced AVX2 vs scalar oracle) must equal 0 across all 16 independent runs."
+    },
+    "max_f32_abs_err": {
+      "metric": "max_f32_abs_err",
+      "operator": "<=",
+      "threshold": 1e-05,
+      "aggregation": "worst_case_max_across_16_runs",
+      "description": "Maximum f32 absolute error of VQ165 SIMD GEMV vs scalar f32 oracle must not exceed 1e-5 across all 16 independent runs."
+    },
+    "cuda_ptx_loaded": {
+      "metric": "cuda_ptx_loaded",
+      "operator": "==",
+      "threshold": true,
+      "aggregation": "all_16_runs_true",
+      "description": "Live CudaDriver backend on RTX 4070 SUPER (SM89) must fire 1-block PTX P0 wake kick, load and launch q4_hot_gemv and daehan_dp4a_gemv_f32 PTX kernels, and pass <= 0.50 ms 40x8KB async Pinned-DMA budget on all 16 runs."
+    },
+    "vq165_8p_l3_gops": {
+      "metric": "vq165_8p_l3_gops",
+      "operator": ">",
+      "threshold": 250.0,
+      "aggregation": "mean_and_min_across_16_runs",
+      "description": "8 physical P-core (0,2,4,6,8,10,12,14) L3-resident 256x4096 1.65-bit VQ-LUT GEMV throughput must exceed 250.0 GOPS."
+    },
+    "i8_8p_gops": {
+      "metric": "i8_8p_gops",
+      "operator": ">",
+      "threshold": 1000.0,
+      "aggregation": "mean_and_min_across_16_runs",
+      "description": "8 physical P-core (0,2,4,6,8,10,12,14) AVX-VNNI I8RowScale 256x4096 GEMV throughput must exceed 1000.0 GOPS."
+    },
+    "eval_suite_16_seeds_valid": {
+      "metric": "eval_suite_16_seeds_valid",
+      "operator": "==",
+      "threshold": true,
+      "aggregation": "all_16_seeds_all_tasks_pass",
+      "description": "16-seed deterministic eval-suite (H3 PSI contention, H4 100-payload redteam + AtomicCowDir WAL crash-rollback, H5 10,000-cycle/seed IPC+WAL soak = 160,000 cycles) must pass 16/16 seeds with 0 deadlocks and 0 FD leaks."
+    }
+  },
+  "threats_to_validity": {
+    "construct": "E1 directly measures compiled Rust release kernels (AVX2 VQ165 LUT, AVX-VNNI I8RowScale GEMV, SM89 CUDA Driver PTX DP4A GEMV & 40x8KB async Pinned-DMA, 2 MiB MADV_HUGEPAGE SuperSlab hot-swap/reclaim, and LinuxKernelIoUring batched reads) rather than Python analytical proxies.",
+    "internal": "protocol_lock.json is frozen and SHA-256 hashed prior to launching 16 independent OS-process invocations of daehanctl e3-verify and the 16-seed eval-suite; worker threads pin explicitly to the 8 physical P-cores (0,2,4,6,8,10,12,14) avoiding E-core (16..23) scheduling jitter.",
+    "external": "Raw NVMe partition /dev/nvme0n1p7 is absent and untouched on this workstation (raw_bytes_written == 0); io_uring arena batching is verified via non-destructive temporary file probes while sustained multi-hour raw NVMe O_DIRECT thermal throttling remains outside non-destructive gate scope.",
+    "conclusion": "All 16 independent hardware runs and 16 deterministic OS evaluation seeds are archived unmodified in raw/*.jsonl with SHA-256 digests bound in derived/verdict.json, derived/TABLES_AND_LINEAGE.md, and SHA256SUMS.txt."
+  }
+}

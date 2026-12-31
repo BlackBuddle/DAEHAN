@@ -1,3 +1,10 @@
+# Local AI agent instructions (never push)
+GEMINI.md
+CLAUDE.md
+AGENTS.md
+.claude/
+.gemini/
+
 # Secrets & environment
 .env
 .env.*
@@ -11,5 +18,6 @@ target/
 build/
 tmp/
 .tmp/
+experiments/**/tmp/
 paper/_build_pngs/
 scratch/
