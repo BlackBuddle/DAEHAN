@@ -31,7 +31,7 @@ use daehan_contract::{
     IPC_STREAM_CHUNK_MAGIC, IPC_STREAM_DELTA_MAX_BYTES, MAX_SLEEP_MICRO_EXPERTS,
 };
 use daehan_core::{
-    endocrine_controller_step, evaluate_motor_reflex_step, json_escape_str, parse_json,
+    evaluate_motor_reflex_step, json_escape_str, parse_json,
     parse_structured_tool_calls_with_policy, split_thinking_and_content, BackendFinishReason,
     BackendToolCall, BackendToolDef, BackgroundReclaimPolicy, JsonValue, LyapunovDeficitQueues,
     ReclaimSignals, RgbImage, ToolChoicePolicy, DEFAULT_VRAM_HEADROOM_PCT, MAX_VRAM_HEADROOM_PCT,
@@ -45,14 +45,19 @@ use daehan_gate::{
 
 use crate::backend::{build_tools_system_prompt, DaemonBackendMode};
 use crate::composable_engine::{UnifiedComposableEngine, UnifiedTurnReport};
+use crate::endocrine_tick::{
+    step_live_endocrine_tick, EndocrineLiveSample, IdlePowerFsmTelemetry,
+};
+use crate::hippocampus::MAX_DAILY_NVME_WRITE_BYTES;
 use crate::inference::{
-    read_host_meminfo_mib, validate_tool_calls_in_text, BackgroundReclaimReport, PromptTurnOptions,
+    active_ple_overlap_worker_count, read_host_meminfo_mib, validate_tool_calls_in_text,
+    BackgroundReclaimReport, PromptTurnOptions,
 };
 use crate::ipc_ring::{
     is_ipc_client_pid_alive, next_logical_ipc_client_id, SharedIpcRing, StreamClientAction,
     DEFAULT_IPC_RING_PATH, DEFAULT_SHARED_RING_SLOTS,
 };
-use crate::psi::read_live_linux_psi;
+use crate::psi::{compute_psi_delta_pct, read_live_linux_psi};
 use crate::sensory_slots::{derive_multi_sensory_ring_path, MultiSlotSensoryRing};
 use crate::sentinel::{
     SensorySentinel, SentinelDecision, SharedSensoryRing, DEFAULT_SENSORY_FRAME_CAPACITY,
@@ -1239,6 +1244,15 @@ pub fn run_resident_daemon(
     let mut already_idle_reclaimed = false;
     let mut sensory_killed = false;
     let mut prev_psi = read_live_linux_psi();
+    let mut prev_tick_requests = 0u64;
+    let mut prev_tick_hot_evals = 0u64;
+    let mut prev_tick_cold_evals = 0u64;
+    let mut prev_tick_tbw_bytes = sleep_coord.tbw_guard().bytes_written_today();
+    let mut last_cpu_psi_pct = 0.0f64;
+    let mut last_mem_psi_pct = 0.0f64;
+    let mut last_vram_util = 0.0f64;
+    let mut last_endocrine_clamped = false;
+    let mut power_fsm_telemetry = IdlePowerFsmTelemetry::default();
     let start_time = Instant::now();
     let mut last_activity = Instant::now();
     let mut last_tick = Instant::now();
@@ -1262,51 +1276,97 @@ pub fn run_resident_daemon(
                 let _ = sd_notify_state("WATCHDOG=1");
             }
 
-            let cpu_psi_pct = if let Some((cur_cpu, cur_mem)) = read_live_linux_psi() {
-                let pct = if let Some((prev_cpu, _)) = prev_psi {
-                    let delta = cur_cpu.some_total_us.saturating_sub(prev_cpu.some_total_us) as f64;
-                    ((delta / (dt_us as f64)) * 100.0).clamp(0.0, 100.0)
-                } else {
-                    cur_cpu.some_avg10
-                };
-                prev_psi = Some((cur_cpu, cur_mem));
-                pct
-            } else {
-                0.0
-            };
+            let cur_psi = read_live_linux_psi();
+            let (cpu_psi_pct, mem_psi_pct) = compute_psi_delta_pct(prev_psi, cur_psi, dt_us);
+            if cur_psi.is_some() {
+                prev_psi = cur_psi;
+            }
 
-            let action = endocrine_controller_step(
-                1.0,
-                queues.q_vram,
-                queues.q_bus,
-                queues.q_dram,
-                queues.q_tbw,
-                cpu_psi_pct,
-                0.72,
-                16.0,
-                false,
+            let (gpu_loaded, vram_free_mib, vram_total_mib, cur_hot_evals, cur_cold_evals) =
+                match &mut slot {
+                    DaemonRuntimeSlot::Loaded { engine, .. } => {
+                        if let Some(hetero) = engine.as_heterogeneous_mut() {
+                            let (tot, free, _) = hetero.query_effective_free_vram_mib();
+                            (
+                                true,
+                                free,
+                                tot,
+                                hetero.total_hot_expert_evals(),
+                                hetero.total_cold_expert_evals(),
+                            )
+                        } else {
+                            let (free, tot) = engine.query_vram_free_and_total_mib();
+                            (
+                                true,
+                                free,
+                                tot,
+                                engine.total_hot_expert_evals(),
+                                engine.total_cold_expert_evals(),
+                            )
+                        }
+                    }
+                    DaemonRuntimeSlot::Unloaded { .. } => (false, 0.0, 0.0, 0, 0),
+                };
+            let (mem_total_mib, mem_available_mib) = read_host_meminfo_mib();
+            let cur_tbw_bytes = sleep_coord.tbw_guard().bytes_written_today();
+            let delta_requests = requests_served.saturating_sub(prev_tick_requests);
+            let delta_hot_evals = cur_hot_evals.saturating_sub(prev_tick_hot_evals);
+            let delta_cold_evals = cur_cold_evals.saturating_sub(prev_tick_cold_evals);
+            let tbw_bytes_written_delta = cur_tbw_bytes.saturating_sub(prev_tick_tbw_bytes);
+            prev_tick_requests = requests_served;
+            prev_tick_hot_evals = cur_hot_evals;
+            prev_tick_cold_evals = cur_cold_evals;
+            prev_tick_tbw_bytes = cur_tbw_bytes;
+
+            let tick_out = step_live_endocrine_tick(
+                &mut queues,
+                &EndocrineLiveSample {
+                    cpu_psi_pct,
+                    mem_psi_pct,
+                    vram_free_mib,
+                    vram_total_mib,
+                    gpu_loaded,
+                    mem_available_mib,
+                    mem_total_mib,
+                    dt_us,
+                    delta_requests,
+                    delta_hot_evals,
+                    delta_cold_evals,
+                    tbw_bytes_written_delta,
+                    tbw_bytes_written_today: cur_tbw_bytes,
+                    tbw_daily_budget_bytes: MAX_DAILY_NVME_WRITE_BYTES,
+                },
             );
-            queues.update_tick(&action, 0.85, 1.40, 1.60, 0.25, 0.08);
+            last_cpu_psi_pct = tick_out.cpu_psi_pct;
+            last_mem_psi_pct = tick_out.mem_psi_pct;
+            last_vram_util = tick_out.vram_util;
+            last_endocrine_clamped = tick_out.clamped;
+            let action = tick_out.action;
             let tau_ret = action.tau_ret.clamp(0.05, 0.95);
 
             let idle_sec = now.duration_since(last_activity).as_secs_f64();
             if idle_sec >= 0.05 {
                 if let DaemonRuntimeSlot::Loaded { ref mut engine, .. } = slot {
                     if let Some(hetero) = engine.as_heterogeneous_mut() {
-                        let _ = hetero.evaluate_idle_power_fsm(
+                        let pwr_res = hetero.evaluate_idle_power_fsm(
                             idle_sec,
                             config.scanout_active,
                             config.idle_deepsleep_sec,
                         );
+                        if let Some(log_line) = power_fsm_telemetry.record_transition(pwr_res) {
+                            eprintln!("{log_line}");
+                        }
                         if action.sleep_flush_ok == 1 && sleep_coord.queued_episodes() > 0 {
-                            let _ = sleep_coord.consolidate_queued_episodes_checked(
+                            if let Err(err) = sleep_coord.consolidate_queued_episodes_checked(
                                 ProviderOrigin::LocalAirGapped,
                                 TaintLevel::Clean,
                                 hetero,
                                 Some(&action),
                                 false,
                                 None,
-                            );
+                            ) {
+                                eprintln!("daehand warn: idle sleep consolidation skipped: {err}");
+                            }
                         }
                     }
                 }
@@ -1356,7 +1416,11 @@ pub fn run_resident_daemon(
                             if let SentinelDecision::WakeSurprise { .. } = decision {
                                 last_activity = Instant::now();
                                 already_idle_reclaimed = false;
-                                let _ = hetero.wake_p0_if_needed();
+                                if let Some(warn_line) =
+                                    power_fsm_telemetry.record_wake_p0(hetero.wake_p0_if_needed())
+                                {
+                                    eprintln!("{warn_line}");
+                                }
                                 if hetero.has_vision_encoder() {
                                     let _ = hetero.run_multimodal_prompt_turn(
                                         None,
@@ -1458,6 +1522,17 @@ pub fn run_resident_daemon(
                 if resets_idle {
                     last_activity = Instant::now();
                     already_idle_reclaimed = false;
+                    if power_fsm_telemetry.p0_kick_armed {
+                        if let DaemonRuntimeSlot::Loaded { ref mut engine, .. } = slot {
+                            if let Some(hetero) = engine.as_heterogeneous_mut() {
+                                if let Some(warn_line) =
+                                    power_fsm_telemetry.record_wake_p0(hetero.wake_p0_if_needed())
+                                {
+                                    eprintln!("{warn_line}");
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // ---- Branch A: Framed Large IPC (`DHFR`, <= 4 MiB) & Streaming (`DHST`) ----
@@ -2203,7 +2278,7 @@ pub fn run_resident_daemon(
                                             let kv_free_pct = hetero.last_kv_free_pct();
                                             let kv_q = hetero.kv_quant_mode().as_str();
                                             format!(
-                                                "{{\"status\":\"ok\",\"daemon_pid\":{},\"uptime_ms\":{},\"backend\":{},\"model\":{},\"loaded\":true,\"lm_head_lora_active\":{},\"vq_active_chunks\":{},\"vram_free_mib\":{:.1},\"vram_total_mib\":{:.1},\"mem_available_mib\":{:.1},\"vram_headroom_pct\":{:.1},\"idle_reclaim_secs\":{},\"reclaim_events\":{},\"vision_loaded\":{},\"vision_vram_bytes\":{},\"resident_vram_bytes\":{},\"power_state\":{},\"requests_served\":{},\"hot_expert_evals\":{},\"cold_expert_evals\":{},\"sentinel_suppressed\":{},\"sentinel_wakeups\":{},\"sensory_killed\":{},\"gate_connected\":{},\"gate_agent_sock\":{},\"kv_quant\":{},\"kv_free_pct\":{:.2},\"cached_prompt_tokens\":{},\"ttft_ms\":{:.3},\"decode_tok_s\":{:.2},\"spec_proposed\":{},\"spec_accepted\":{},\"gpu_hit_pct\":{:.2},\"sol_pct\":{:.2}}}",
+                                                "{{\"status\":\"ok\",\"daemon_pid\":{},\"uptime_ms\":{},\"backend\":{},\"model\":{},\"loaded\":true,\"lm_head_lora_active\":{},\"vq_active_chunks\":{},\"vram_free_mib\":{:.1},\"vram_total_mib\":{:.1},\"vram_util\":{:.4},\"cpu_psi_pct\":{:.2},\"mem_psi_pct\":{:.2},\"endocrine_clamped\":{},\"mem_available_mib\":{:.1},\"vram_headroom_pct\":{:.1},\"idle_reclaim_secs\":{},\"reclaim_events\":{},\"vision_loaded\":{},\"vision_vram_bytes\":{},\"resident_vram_bytes\":{},\"power_state\":{},\"power_transitions\":{},\"p0_kick_armed\":{},\"p0_kicks_fired\":{},\"d3cold_blocked_events\":{},\"active_ple_workers\":{},\"requests_served\":{},\"hot_expert_evals\":{},\"cold_expert_evals\":{},\"sentinel_suppressed\":{},\"sentinel_wakeups\":{},\"sensory_killed\":{},\"gate_connected\":{},\"gate_agent_sock\":{},\"kv_quant\":{},\"kv_free_pct\":{:.2},\"cached_prompt_tokens\":{},\"ttft_ms\":{:.3},\"decode_tok_s\":{:.2},\"spec_proposed\":{},\"spec_accepted\":{},\"gpu_hit_pct\":{:.2},\"sol_pct\":{:.2}}}",
                                                 std::process::id(),
                                                 uptime_ms,
                                                 json_escape_str(&format!("{:?}", hetero.backend_kind())),
@@ -2212,6 +2287,10 @@ pub fn run_resident_daemon(
                                                 hetero.vq_cache_active_chunks(),
                                                 vram_free_mib,
                                                 vram_total_mib,
+                                                last_vram_util,
+                                                last_cpu_psi_pct,
+                                                last_mem_psi_pct,
+                                                last_endocrine_clamped,
                                                 mem_avail_mib,
                                                 hetero.vram_headroom_pct(),
                                                 config.idle_reclaim_secs,
@@ -2220,6 +2299,11 @@ pub fn run_resident_daemon(
                                                 hetero.vision_gpu_upload_bytes(),
                                                 hetero.resident_vram_bytes(),
                                                 json_escape_str(power_state_label(hetero.power_state())),
+                                                power_fsm_telemetry.transitions,
+                                                power_fsm_telemetry.p0_kick_armed,
+                                                power_fsm_telemetry.p0_kicks_fired,
+                                                power_fsm_telemetry.d3cold_blocked_events,
+                                                active_ple_overlap_worker_count(),
                                                 requests_served,
                                                 hetero.total_hot_expert_evals(),
                                                 hetero.total_cold_expert_evals(),
