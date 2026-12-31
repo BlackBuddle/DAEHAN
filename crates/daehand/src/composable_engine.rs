@@ -18,26 +18,26 @@ use std::time::Instant;
 
 use daehan_contract::{
     compute_hot_tensor_payload_crc32c, compute_sol_pct, crc32c_update,
-    validate_hot_weights_metadata, AttentionKind, ChatTemplateKind, FfnKind, GpuPowerState,
-    HotTensorDescriptor, HotTensorDtype, HotTensorRole, HotTensorRoleExt, HotTensorRoleV3,
-    HotWeightsHeader, KvQuantMode, ModelArchSpec, ResidualKind, SpecWidthBucket,
-    TurnTimingsReport, VisionWeightsHeader, DAEHAN_HOT_ABI_VERSION, DAEHAN_HOT_ABI_VERSION_V3,
-    DAEHAN_HOT_MAGIC,
+    validate_hot_weights_metadata, AttentionKind, ChannelMixerKind, ChatDialect, ChatTemplateKind,
+    FfnKind, GpuPowerState, HotTensorDescriptor, HotTensorDtype, HotTensorRole, HotTensorRoleExt,
+    HotTensorRoleV3, HotWeightsHeader, KvQuantMode, ModelArchSpec, NeuralGraphSpec,
+    ResidualBusKind, ResidualKind, SequenceMixerKind, SpecWidthBucket, TurnTimingsReport,
+    VisionWeightsHeader, DAEHAN_HOT_ABI_VERSION, DAEHAN_HOT_ABI_VERSION_V3, DAEHAN_HOT_MAGIC,
     HOT_LAYER_GLOBAL, HOT_TENSOR_DESCRIPTOR_SIZE, HOT_WEIGHTS_HEADER_SIZE, PLE_HEAD_DIM,
     PLE_TOTAL_HEADS,
 };
 use daehan_core::{
     build_universal_shortlist_for_tokenizer, check_stop_sequences,
     compute_free_vram_floor_mib_pct, compute_mrope_cos_sin_f32, deltanet_conv1d_silu_step_f32,
-    f32_to_q24_40, format_chatml_prompt_with_thinking, gated_deltanet_step_f32,
+    f32_to_q24_40, format_chat_prompt, gated_deltanet_step_f32,
     gated_deltanet_step_sigmoid_f32_with_scratch, moe_top_k_weights_f32,
     partial_mrope_inplace_f32, q24_40_to_f32, qsa_selected_token_count, quantize_row_symmetric_i8,
     safe_utf8_slice, sample_logits_extended_f32, sample_token_f32, sample_token_top_p_f32,
     swiglu_f32, BackendCapabilities, BackendKind, CausalSuffixAutomatonDrafter,
     ExtendedSamplingParams, HybridSamMtpGate, ModelDescriptor, OnlineCostRatioSpecGate,
-    PleRamCachePolicy, PromptLookupRing, ReclaimDecision, RgbImage, ShortlistCap, SpecDraftMode,
-    StopMatchOutcome, TokenizerCodec, DEFAULT_VRAM_HEADROOM_PCT, MIN_VRAM_HEADROOM_PCT,
-    MTP_1L_SHORTLIST_16K_DRAFT_MS, QWEN4_STEP_WCET_MS,
+    PlannerGeometry, PleRamCachePolicy, PromptLookupRing, ReclaimDecision, RgbImage, ShortlistCap,
+    SpecDraftMode, StopMatchOutcome, TokenizerCodec, DEFAULT_VRAM_HEADROOM_PCT,
+    MIN_VRAM_HEADROOM_PCT, MTP_1L_SHORTLIST_16K_DRAFT_MS, QWEN4_STEP_WCET_MS,
 };
 use daehan_cortex_gpu::{
     dense_ffn_elastic_headroom_bytes, launch_dense_ffn_i8_step,
@@ -62,6 +62,7 @@ use crate::inference::{
 };
 use crate::lm_head_lora::LmHeadLoraAdapter;
 use crate::spec_t_gt_0::CompactGpuSamplerProvider;
+use crate::universal_runtime::{UniversalGraphRuntime, UniversalGraphStateSnapshot};
 
 /// Detailed runtime telemetry from [`ComposableV3Engine`] turns for verification and diagnostics.
 #[derive(Debug, Clone, Default)]
@@ -1457,9 +1458,83 @@ impl CompactComposableBackend {
                     .matvec_f32(&dn_out, out_attn);
             }
             AttentionKind::Mla => {
-                return Err(
-                    "AttentionKind::Mla requires v3.4 UnifiedComposableEngine runtime".to_owned(),
+                // Absorbed MLA latent cache path (`[c_kv || k_pe]` stored compactly in k_cache)
+                let lw = &self.layers[layer_idx];
+                let n_heads = self.header.num_heads as usize;
+                let head_dim = self.header.head_dim as usize;
+                let kv_dim = (self.header.num_kv_heads as usize) * head_dim;
+                let q_dim = n_heads * head_dim;
+                let rotary_dim = (self.header.rotary_dim as usize).min(head_dim).max(2);
+                let qk_nope = head_dim.saturating_sub(rotary_dim).max(1);
+                let kv_lora = kv_dim.saturating_sub(rotary_dim).max(1);
+                let mut q = vec![0.0f32; q_dim];
+                let mut kv_lat = vec![0.0f32; kv_dim];
+                lw.q_proj
+                    .as_ref()
+                    .ok_or("MLA missing GqaQProj")?
+                    .matvec_f32(normed, &mut q);
+                lw.k_proj
+                    .as_ref()
+                    .ok_or("MLA missing GqaKProj (kv_a_proj)")?
+                    .matvec_f32(normed, &mut kv_lat);
+                let mut v_lat = vec![0.0f32; kv_dim];
+                lw.v_proj
+                    .as_ref()
+                    .ok_or("MLA missing GqaVProj")?
+                    .matvec_f32(normed, &mut v_lat);
+                let rope_theta = self.header.rope_theta_f32();
+                partial_mrope_inplace_f32(&mut q, n_heads, head_dim, rotary_dim, mrope_pos_3d, rope_theta);
+                partial_mrope_inplace_f32(
+                    &mut kv_lat,
+                    self.header.num_kv_heads as usize,
+                    head_dim,
+                    rotary_dim,
+                    mrope_pos_3d,
+                    rope_theta,
                 );
+                self.states[layer_idx].k_cache[seq_pos * kv_dim..(seq_pos + 1) * kv_dim]
+                    .copy_from_slice(&kv_lat);
+                self.states[layer_idx].v_cache[seq_pos * kv_dim..(seq_pos + 1) * kv_dim]
+                    .copy_from_slice(&v_lat);
+                let cur_len = seq_pos + 1;
+                let scale = 1.0f32 / ((qk_nope + rotary_dim) as f32).sqrt();
+                let mut attn_concat = vec![0.0f32; q_dim];
+                let mut scores = vec![0.0f32; cur_len];
+                for h in 0..n_heads {
+                    let q_h = &q[h * head_dim..(h + 1) * head_dim];
+                    let mut max_s = f32::NEG_INFINITY;
+                    for t in 0..cur_len {
+                        let lat_t = &self.states[layer_idx].k_cache[t * kv_dim..(t + 1) * kv_dim];
+                        let mut dot = 0.0f64;
+                        for d in 0..head_dim.min(kv_lora) {
+                            dot += f64::from(q_h[d]) * f64::from(lat_t[d]);
+                        }
+                        let sc = (dot as f32) * scale;
+                        scores[t] = sc;
+                        if sc > max_s {
+                            max_s = sc;
+                        }
+                    }
+                    let mut sum = 0.0f64;
+                    for sc in &mut scores {
+                        let e = f64::from(*sc - max_s).exp();
+                        *sc = e as f32;
+                        sum += e;
+                    }
+                    let inv = if sum > 0.0 { (1.0 / sum) as f32 } else { 0.0 };
+                    let out_h = &mut attn_concat[h * head_dim..(h + 1) * head_dim];
+                    for t in 0..cur_len {
+                        let w = scores[t] * inv;
+                        let v_t = &self.states[layer_idx].v_cache[t * kv_dim..(t + 1) * kv_dim];
+                        for d in 0..head_dim.min(kv_dim) {
+                            out_h[d] += w * v_t[d];
+                        }
+                    }
+                }
+                lw.o_proj
+                    .as_ref()
+                    .ok_or("MLA missing GqaOProj")?
+                    .matvec_f32(&attn_concat, out_attn);
             }
             AttentionKind::Gqa | AttentionKind::Qsa => {
                 let lw = &self.layers[layer_idx];
@@ -3473,9 +3548,121 @@ fn infer_qwen36_arch_spec_for_unified(hdr: &HotWeightsHeader) -> ModelArchSpec {
     spec
 }
 
+fn arch_spec_from_neural_graph(spec: &NeuralGraphSpec) -> ModelArchSpec {
+    let layer_attention: Vec<AttentionKind> = spec
+        .layers
+        .iter()
+        .map(|l| match l.sequence_mixer {
+            SequenceMixerKind::GatedDeltaNet { .. }
+            | SequenceMixerKind::KdaLinearAttn { .. }
+            | SequenceMixerKind::Mamba2Ssm { .. }
+            | SequenceMixerKind::ShortGatedConv { .. } => AttentionKind::GatedDeltaNet,
+            SequenceMixerKind::SparseIndexedGqa { .. } => AttentionKind::Qsa,
+            SequenceMixerKind::MlaAbsorbedLatent { .. } => AttentionKind::Mla,
+            SequenceMixerKind::FullGqa { .. } | SequenceMixerKind::SlidingGqa { .. } => {
+                AttentionKind::Gqa
+            }
+        })
+        .collect();
+    let (residual_kind, hc_count, hc_lowrank) = match spec.residual_bus {
+        ResidualBusKind::HyperConnections { streams, lowrank } => {
+            (ResidualKind::HyperConnection4, u16::from(streams), lowrank)
+        }
+        _ => (ResidualKind::Standard, 1, 0),
+    };
+    let (ffn_kind, intermediate_dim, experts_per_layer, active_top_k) = spec
+        .layers
+        .iter()
+        .find_map(|l| match l.channel_mixer {
+            ChannelMixerKind::RoutedMoE {
+                n_experts,
+                top_k,
+                intermediate,
+                ..
+            } => Some((FfnKind::SparseMoe, intermediate, n_experts, u16::from(top_k))),
+            ChannelMixerKind::DenseAsSharedExpert { .. } => None,
+        })
+        .unwrap_or_else(|| {
+            let inter = match spec.layers[0].channel_mixer {
+                ChannelMixerKind::DenseAsSharedExpert { intermediate } => intermediate,
+                ChannelMixerKind::RoutedMoE { intermediate, .. } => intermediate,
+            };
+            let fk = if matches!(spec.family_id.as_str(), "gemma2" | "gemma3_text") {
+                FfnKind::DenseGeGlu
+            } else {
+                FfnKind::DenseSwiGlu
+            };
+            (fk, inter, 0, 0)
+        });
+    let chat_template = match spec.chat_dialect {
+        ChatDialect::ChatMlQwen | ChatDialect::QwenXmlTools => ChatTemplateKind::Qwen,
+        ChatDialect::Llama3 => ChatTemplateKind::Llama3,
+        ChatDialect::Gemma => ChatTemplateKind::Gemma,
+        ChatDialect::MistralInst | ChatDialect::DeepSeekDsml => ChatTemplateKind::ChatMl,
+        ChatDialect::Raw => ChatTemplateKind::Raw,
+    };
+    let ple_layer_indices: Vec<u16> = spec
+        .layers
+        .iter()
+        .filter(|l| l.has_ple_or_engram)
+        .map(|l| l.layer_idx)
+        .collect();
+    ModelArchSpec {
+        arch_name: spec.family_id.clone(),
+        num_layers: spec.layers.len() as u16,
+        hidden_dim: spec.hidden_size,
+        intermediate_dim,
+        vocab_size: spec.vocab_size,
+        layer_attention,
+        residual_kind,
+        hc_count,
+        hc_lowrank,
+        ffn_kind,
+        experts_per_layer,
+        active_top_k,
+        has_ple: !ple_layer_indices.is_empty(),
+        ple_layer_indices,
+        qsa_indexer_budget: 2048,
+        qsa_compress_ratio: 4,
+        mtp_num_layers: u16::from(spec.has_mtp),
+        chat_template,
+        gemma_rms_norm_offset: matches!(
+            spec.family_id.as_str(),
+            "qwen4_moe" | "qwen4_exp" | "gemma2" | "gemma3_text"
+        ),
+        deltanet_output_gate_sigmoid: matches!(spec.family_id.as_str(), "qwen4_moe" | "qwen4_exp"),
+    }
+}
+
+fn chat_template_to_dialect(tpl: ChatTemplateKind, arch_name: &str) -> ChatDialect {
+    match tpl {
+        ChatTemplateKind::Qwen => {
+            if arch_name.to_ascii_lowercase().contains("qwen4") {
+                ChatDialect::QwenXmlTools
+            } else {
+                ChatDialect::ChatMlQwen
+            }
+        }
+        ChatTemplateKind::Llama3 => ChatDialect::Llama3,
+        ChatTemplateKind::Gemma => ChatDialect::Gemma,
+        ChatTemplateKind::ChatMl => {
+            let low = arch_name.to_ascii_lowercase();
+            if low.contains("deepseek") {
+                ChatDialect::DeepSeekDsml
+            } else if low.contains("mistral") {
+                ChatDialect::MistralInst
+            } else {
+                ChatDialect::ChatMlQwen
+            }
+        }
+        ChatTemplateKind::Raw => ChatDialect::Raw,
+    }
+}
+
 enum UnifiedEngineCore {
     HeterogeneousGpu(Box<HeterogeneousInferenceEngine>),
     CompactComposable(Box<CompactComposableBackend>),
+    UniversalGraph(Box<UniversalGraphRuntime>),
     Unloaded,
 }
 
@@ -3507,7 +3694,42 @@ impl UnifiedComposableEngine {
         max_seq_len: usize,
         vram_headroom_pct: f64,
     ) -> Result<(UnifiedEngineCore, ModelArchSpec, ModelDescriptor, String), String> {
+        let dir_id = model_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("daehan-native")
+            .to_owned();
+
         let hot_path = model_dir.join("model.daehan-hot");
+        if !hot_path.is_file() && model_dir.join("config.json").is_file() {
+            let rt = UniversalGraphRuntime::load_from_dir(model_dir, max_seq_len)?;
+            let graph = rt.neural_graph().clone();
+            let arch = arch_spec_from_neural_graph(&graph);
+            let caps = BackendCapabilities {
+                supports_streaming: true,
+                supports_tools: true,
+                supports_vision: graph.has_vision,
+                supports_speculative: graph.has_mtp,
+                supports_ple: arch.has_ple,
+                max_context_tokens: max_seq_len as u32,
+            };
+            let desc = ModelDescriptor {
+                id: dir_id.clone(),
+                display_name: format!("{} (Universal Direct Safetensors)", graph.family_id),
+                backend: BackendKind::NativeDaehan,
+                arch_spec: Some(arch.clone()),
+                capabilities: caps,
+                quantization_label: "DirectSafetensors".to_owned(),
+            };
+            return Ok((
+                UnifiedEngineCore::UniversalGraph(Box::new(rt)),
+                arch,
+                desc,
+                dir_id,
+            ));
+        }
+
         let mut f = File::open(&hot_path)
             .map_err(|e| format!("failed to open '{}': {e}", hot_path.display()))?;
         let mut hdr_buf = [0u8; HOT_WEIGHTS_HEADER_SIZE];
@@ -3517,12 +3739,6 @@ impl UnifiedComposableEngine {
         if hdr.magic != DAEHAN_HOT_MAGIC {
             return Err(format!("invalid DHHOT002 magic in '{}'", hot_path.display()));
         }
-        let dir_id = model_dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("daehan-native")
-            .to_owned();
 
         match hdr.abi_version {
             DAEHAN_HOT_ABI_VERSION => {
@@ -3690,7 +3906,7 @@ impl UnifiedComposableEngine {
             UnifiedEngineCore::CompactComposable(eng) => {
                 eng.set_kv_quant_mode(kv_quant_mode)?;
             }
-            UnifiedEngineCore::Unloaded => {}
+            UnifiedEngineCore::UniversalGraph(_) | UnifiedEngineCore::Unloaded => {}
         }
         Ok(Self {
             core,
@@ -3753,7 +3969,7 @@ impl UnifiedComposableEngine {
         let rem = match &mut self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.release_gpu_resources()?,
             UnifiedEngineCore::CompactComposable(eng) => eng.release_gpu_resources()?,
-            UnifiedEngineCore::Unloaded => 0,
+            UnifiedEngineCore::UniversalGraph(_) | UnifiedEngineCore::Unloaded => 0,
         };
         self.core = UnifiedEngineCore::Unloaded;
         Ok(rem)
@@ -3790,7 +4006,56 @@ impl UnifiedComposableEngine {
         match &self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.allocated_device_bytes(),
             UnifiedEngineCore::CompactComposable(eng) => eng.allocated_device_bytes(),
-            UnifiedEngineCore::Unloaded => 0,
+            UnifiedEngineCore::UniversalGraph(_) | UnifiedEngineCore::Unloaded => 0,
+        }
+    }
+
+    /// Authoritative [`NeuralGraphSpec`] when running on the universal direct graph core.
+    #[must_use]
+    pub fn neural_graph_spec(&self) -> Option<&NeuralGraphSpec> {
+        match &self.core {
+            UnifiedEngineCore::UniversalGraph(rt) => Some(rt.neural_graph()),
+            _ => None,
+        }
+    }
+
+    /// Segment-bounded [`PlannerGeometry`] when running on the universal direct graph core.
+    #[must_use]
+    pub fn planner_geometry(&self) -> Option<&PlannerGeometry> {
+        match &self.core {
+            UnifiedEngineCore::UniversalGraph(rt) => Some(rt.planner_geometry()),
+            _ => None,
+        }
+    }
+
+    /// Execute one causal forward step returning full vocabulary logits.
+    pub fn forward_token_logits(&mut self, token_id: u32, seq_pos: usize) -> Result<Vec<f32>, String> {
+        match &mut self.core {
+            UnifiedEngineCore::UniversalGraph(rt) => rt.forward_token_logits(token_id, seq_pos),
+            UnifiedEngineCore::CompactComposable(eng) => eng.forward_token_logits(token_id, seq_pos),
+            UnifiedEngineCore::HeterogeneousGpu(_) => {
+                Err("forward_token_logits direct step is supported on UniversalGraph / CompactComposable cores".to_owned())
+            }
+            UnifiedEngineCore::Unloaded => Err("UnifiedComposableEngine is unloaded".to_owned()),
+        }
+    }
+
+    /// Snapshot causal state on `UniversalGraph` (`0.0` drift restore).
+    pub fn snapshot_universal_state(&self) -> Result<UniversalGraphStateSnapshot, String> {
+        match &self.core {
+            UnifiedEngineCore::UniversalGraph(rt) => Ok(rt.snapshot_state()),
+            _ => Err("snapshot_universal_state requires UniversalGraph core".to_owned()),
+        }
+    }
+
+    /// Restore causal state on `UniversalGraph` (`0.0` drift continuation).
+    pub fn restore_universal_state(
+        &mut self,
+        snap: &UniversalGraphStateSnapshot,
+    ) -> Result<(), String> {
+        match &mut self.core {
+            UnifiedEngineCore::UniversalGraph(rt) => rt.restore_state(snap),
+            _ => Err("restore_universal_state requires UniversalGraph core".to_owned()),
         }
     }
 
@@ -3850,7 +4115,9 @@ impl UnifiedComposableEngine {
         match &self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.header(),
             UnifiedEngineCore::CompactComposable(eng) => eng.header(),
-            UnifiedEngineCore::Unloaded => panic!("UnifiedComposableEngine is unloaded"),
+            UnifiedEngineCore::UniversalGraph(_) | UnifiedEngineCore::Unloaded => {
+                panic!("UnifiedComposableEngine has no DHHOT002 header")
+            }
         }
     }
 
@@ -3859,7 +4126,9 @@ impl UnifiedComposableEngine {
         match &self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.backend_kind(),
             UnifiedEngineCore::CompactComposable(eng) => eng.backend_kind(),
-            UnifiedEngineCore::Unloaded => CortexBackendKind::SimFallback,
+            UnifiedEngineCore::UniversalGraph(_) | UnifiedEngineCore::Unloaded => {
+                CortexBackendKind::SimFallback
+            }
         }
     }
 
@@ -3876,6 +4145,7 @@ impl UnifiedComposableEngine {
         match &self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.last_final_post_norm(),
             UnifiedEngineCore::CompactComposable(eng) => eng.last_hidden_single(),
+            UnifiedEngineCore::UniversalGraph(rt) => rt.last_hidden(),
             UnifiedEngineCore::Unloaded => &[],
         }
     }
@@ -3885,7 +4155,7 @@ impl UnifiedComposableEngine {
         match &self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.is_slab_file_backed(),
             UnifiedEngineCore::CompactComposable(eng) => eng.is_slab_file_backed(),
-            UnifiedEngineCore::Unloaded => false,
+            UnifiedEngineCore::UniversalGraph(_) | UnifiedEngineCore::Unloaded => false,
         }
     }
 
@@ -3894,6 +4164,7 @@ impl UnifiedComposableEngine {
         match &self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.has_vision_encoder(),
             UnifiedEngineCore::CompactComposable(eng) => eng.has_vision_encoder(),
+            UnifiedEngineCore::UniversalGraph(rt) => rt.neural_graph().has_vision,
             UnifiedEngineCore::Unloaded => false,
         }
     }
@@ -3910,7 +4181,7 @@ impl UnifiedComposableEngine {
                 eng.cortex.query_free_vram_bytes() as f64 / 1_048_576.0,
                 eng.cortex.device_caps().total_vram_bytes as f64 / 1_048_576.0,
             ),
-            UnifiedEngineCore::Unloaded => (0.0, 0.0),
+            UnifiedEngineCore::UniversalGraph(_) | UnifiedEngineCore::Unloaded => (0.0, 0.0),
         }
     }
 
@@ -3970,7 +4241,7 @@ impl UnifiedComposableEngine {
                 eng.set_speculative_decoding_enabled(enabled);
             }
             UnifiedEngineCore::CompactComposable(eng) => eng.set_speculative_enabled(enabled),
-            UnifiedEngineCore::Unloaded => {}
+            UnifiedEngineCore::UniversalGraph(_) | UnifiedEngineCore::Unloaded => {}
         }
     }
 
@@ -3979,7 +4250,7 @@ impl UnifiedComposableEngine {
         match &self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.kv_quant_mode(),
             UnifiedEngineCore::CompactComposable(eng) => eng.kv_quant_mode(),
-            UnifiedEngineCore::Unloaded => KvQuantMode::RhtInt8,
+            UnifiedEngineCore::UniversalGraph(_) | UnifiedEngineCore::Unloaded => KvQuantMode::RhtInt8,
         }
     }
 
@@ -3987,7 +4258,7 @@ impl UnifiedComposableEngine {
         match &mut self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.set_kv_quant_mode(mode),
             UnifiedEngineCore::CompactComposable(eng) => eng.set_kv_quant_mode(mode),
-            UnifiedEngineCore::Unloaded => Ok(()),
+            UnifiedEngineCore::UniversalGraph(_) | UnifiedEngineCore::Unloaded => Ok(()),
         }
     }
 
@@ -3995,7 +4266,7 @@ impl UnifiedComposableEngine {
         match &mut self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.set_pending_extended_sampling(params),
             UnifiedEngineCore::CompactComposable(eng) => eng.set_pending_extended_sampling(params),
-            UnifiedEngineCore::Unloaded => {}
+            UnifiedEngineCore::UniversalGraph(_) | UnifiedEngineCore::Unloaded => {}
         }
     }
 
@@ -4004,7 +4275,9 @@ impl UnifiedComposableEngine {
         match &self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.last_turn_timings(),
             UnifiedEngineCore::CompactComposable(eng) => eng.last_turn_timings(),
-            UnifiedEngineCore::Unloaded => TurnTimingsReport::default(),
+            UnifiedEngineCore::UniversalGraph(_) | UnifiedEngineCore::Unloaded => {
+                TurnTimingsReport::default()
+            }
         }
     }
 
@@ -4013,7 +4286,7 @@ impl UnifiedComposableEngine {
         match &self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.last_kv_free_pct(),
             UnifiedEngineCore::CompactComposable(eng) => eng.last_kv_free_pct(),
-            UnifiedEngineCore::Unloaded => 100.0,
+            UnifiedEngineCore::UniversalGraph(_) | UnifiedEngineCore::Unloaded => 100.0,
         }
     }
 
@@ -4021,6 +4294,9 @@ impl UnifiedComposableEngine {
         match &mut self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.set_lm_head_lora(adapter),
             UnifiedEngineCore::CompactComposable(eng) => eng.set_lm_head_lora(adapter),
+            UnifiedEngineCore::UniversalGraph(_) => {
+                Err("LM-head LoRA not attached on UniversalGraph core".to_owned())
+            }
             UnifiedEngineCore::Unloaded => Err("UnifiedComposableEngine is unloaded".to_owned()),
         }
     }
@@ -4029,6 +4305,9 @@ impl UnifiedComposableEngine {
         match &mut self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.load_lm_head_lora(path),
             UnifiedEngineCore::CompactComposable(eng) => eng.load_lm_head_lora(path),
+            UnifiedEngineCore::UniversalGraph(_) => {
+                Err("LM-head LoRA not attached on UniversalGraph core".to_owned())
+            }
             UnifiedEngineCore::Unloaded => Err("UnifiedComposableEngine is unloaded".to_owned()),
         }
     }
@@ -4038,7 +4317,7 @@ impl UnifiedComposableEngine {
         match &self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.has_lm_head_lora(),
             UnifiedEngineCore::CompactComposable(eng) => eng.has_lm_head_lora(),
-            UnifiedEngineCore::Unloaded => false,
+            UnifiedEngineCore::UniversalGraph(_) | UnifiedEngineCore::Unloaded => false,
         }
     }
 
@@ -4047,7 +4326,7 @@ impl UnifiedComposableEngine {
         match &self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.lm_head_lora(),
             UnifiedEngineCore::CompactComposable(eng) => eng.lm_head_lora(),
-            UnifiedEngineCore::Unloaded => None,
+            UnifiedEngineCore::UniversalGraph(_) | UnifiedEngineCore::Unloaded => None,
         }
     }
 
@@ -4055,6 +4334,7 @@ impl UnifiedComposableEngine {
         match &mut self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.clear_prefix_cache(),
             UnifiedEngineCore::CompactComposable(eng) => eng.clear_prefix_cache(),
+            UnifiedEngineCore::UniversalGraph(rt) => rt.reset_state(),
             UnifiedEngineCore::Unloaded => {}
         }
     }
@@ -4063,6 +4343,7 @@ impl UnifiedComposableEngine {
         match &mut self.core {
             UnifiedEngineCore::CompactComposable(eng) => eng.reset_kv_and_state(),
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.clear_prefix_cache(),
+            UnifiedEngineCore::UniversalGraph(rt) => rt.reset_state(),
             UnifiedEngineCore::Unloaded => {}
         }
     }
@@ -4074,18 +4355,20 @@ impl UnifiedComposableEngine {
         match &mut self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.apply_background_reclaim(dec),
             UnifiedEngineCore::CompactComposable(eng) => eng.apply_background_reclaim(dec),
-            UnifiedEngineCore::Unloaded => Ok(BackgroundReclaimReport {
-                triggered: false,
-                reason: dec.reason,
-                vq_chunks_before: 0,
-                vq_chunks_after: 0,
-                mtp_vq_chunks_after: 0,
-                slab_reclaimed: false,
-                ple_slots_after: 0,
-                ple_bytes_after: 0,
-                vram_free_mib: 0.0,
-                mem_available_mib: read_host_meminfo_mib().1,
-            }),
+            UnifiedEngineCore::UniversalGraph(_) | UnifiedEngineCore::Unloaded => {
+                Ok(BackgroundReclaimReport {
+                    triggered: false,
+                    reason: dec.reason,
+                    vq_chunks_before: 0,
+                    vq_chunks_after: 0,
+                    mtp_vq_chunks_after: 0,
+                    slab_reclaimed: false,
+                    ple_slots_after: 0,
+                    ple_bytes_after: 0,
+                    vram_free_mib: 0.0,
+                    mem_available_mib: read_host_meminfo_mib().1,
+                })
+            }
         }
     }
 
@@ -4093,12 +4376,14 @@ impl UnifiedComposableEngine {
         match &mut self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.reclaim_memory_now(),
             UnifiedEngineCore::CompactComposable(eng) => eng.reclaim_memory_now(),
-            UnifiedEngineCore::Unloaded => self.apply_background_reclaim(&ReclaimDecision {
-                release_vram_chunks: false,
-                madvise_slab_dontneed: false,
-                ple_target_mib: None,
-                reason: "unloaded",
-            }),
+            UnifiedEngineCore::UniversalGraph(_) | UnifiedEngineCore::Unloaded => {
+                self.apply_background_reclaim(&ReclaimDecision {
+                    release_vram_chunks: false,
+                    madvise_slab_dontneed: false,
+                    ple_target_mib: None,
+                    reason: "unloaded",
+                })
+            }
         }
     }
 
@@ -4128,6 +4413,7 @@ impl UnifiedComposableEngine {
         match &self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => Ok(eng.tokenizer().encode(text)),
             UnifiedEngineCore::CompactComposable(eng) => Ok(eng.encode_text_tokens(text)),
+            UnifiedEngineCore::UniversalGraph(rt) => Ok(rt.tokenizer().encode(text)),
             UnifiedEngineCore::Unloaded => Err("UnifiedComposableEngine is unloaded".to_owned()),
         }
     }
@@ -4145,6 +4431,26 @@ impl UnifiedComposableEngine {
             }
             UnifiedEngineCore::CompactComposable(eng) => {
                 eng.eval_teacher_forced_tokens(token_ids, capture_log_probs)
+            }
+            UnifiedEngineCore::UniversalGraph(rt) => {
+                if token_ids.len() < 2 {
+                    return Ok((0.0, 0, Vec::new()));
+                }
+                rt.reset_state();
+                let mut nll_sum = 0.0f64;
+                let mut captured = Vec::new();
+                for idx in 0..(token_ids.len() - 1) {
+                    let logits = rt.forward_token_logits(token_ids[idx], idx)?;
+                    let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let sum_exp: f64 = logits.iter().map(|&v| f64::from(v - max_l).exp()).sum();
+                    let lse = f64::from(max_l) + sum_exp.ln();
+                    let tgt = token_ids[idx + 1] as usize;
+                    nll_sum += lse - f64::from(logits[tgt]);
+                    if capture_log_probs {
+                        captured.push(logits.iter().map(|&v| (f64::from(v) - lse) as f32).collect());
+                    }
+                }
+                Ok((nll_sum, token_ids.len() - 1, captured))
             }
             UnifiedEngineCore::Unloaded => Err("UnifiedComposableEngine is unloaded".to_owned()),
         }
@@ -4222,6 +4528,28 @@ impl UnifiedComposableEngine {
                     first_token_logits: rep.first_token_logits,
                 })
             }
+            UnifiedEngineCore::UniversalGraph(rt) => {
+                let out = rt.generate_turn_with_options(
+                    None,
+                    prompt_text,
+                    false,
+                    max_new_tokens,
+                    temperature,
+                    top_p,
+                    stop_sequences,
+                    seed,
+                    on_token,
+                )?;
+                Ok(ComposableTurnResult {
+                    prompt_tokens: out.prompt_tokens,
+                    generated_ids: out.generated_ids,
+                    response_text: out.response_text,
+                    elapsed_ms: out.elapsed_ms,
+                    finish_by_stop: out.finish_by_stop,
+                    telemetry: ComposableV3Telemetry::default(),
+                    first_token_logits: out.first_token_logits,
+                })
+            }
             UnifiedEngineCore::Unloaded => Err("UnifiedComposableEngine is unloaded".to_owned()),
         }
     }
@@ -4240,6 +4568,9 @@ impl UnifiedComposableEngine {
         tainted: bool,
         on_token: Option<&mut dyn FnMut(u32, &str, usize, usize) -> bool>,
     ) -> Result<ComposableTurnResult, String> {
+        if !images.is_empty() && self.neural_graph_spec().is_some_and(|g| !g.has_vision) {
+            return Err("active UniversalGraph checkpoint does not declare vision inputs".to_owned());
+        }
         match &mut self.core {
             UnifiedEngineCore::CompactComposable(eng) => eng.generate_multimodal_turn_with_options(
                 prompt_text,
@@ -4279,6 +4610,28 @@ impl UnifiedComposableEngine {
                     finish_by_stop: rep.finish_by_stop,
                     telemetry: ComposableV3Telemetry::default(),
                     first_token_logits: rep.first_token_logits,
+                })
+            }
+            UnifiedEngineCore::UniversalGraph(rt) => {
+                let out = rt.generate_turn_with_options(
+                    None,
+                    prompt_text,
+                    false,
+                    max_new_tokens,
+                    temperature,
+                    top_p,
+                    stop_sequences,
+                    seed,
+                    on_token,
+                )?;
+                Ok(ComposableTurnResult {
+                    prompt_tokens: out.prompt_tokens,
+                    generated_ids: out.generated_ids,
+                    response_text: out.response_text,
+                    elapsed_ms: out.elapsed_ms,
+                    finish_by_stop: out.finish_by_stop,
+                    telemetry: ComposableV3Telemetry::default(),
+                    first_token_logits: out.first_token_logits,
                 })
             }
             UnifiedEngineCore::Unloaded => Err("UnifiedComposableEngine is unloaded".to_owned()),
@@ -4358,19 +4711,14 @@ impl UnifiedComposableEngine {
             }
             UnifiedEngineCore::CompactComposable(eng) => {
                 eng.set_pending_allowed_token_ids(opts.allowed_token_ids);
-                let full_prompt = match chat_template {
-                    ChatTemplateKind::Qwen | ChatTemplateKind::ChatMl => {
-                        format_chatml_prompt_with_thinking(
-                            system_prompt,
-                            user_prompt,
-                            opts.enable_thinking,
-                        )
-                    }
-                    _ => match system_prompt {
-                        Some(sys) if !sys.is_empty() => format!("{sys}\n{user_prompt}"),
-                        _ => user_prompt.to_owned(),
-                    },
-                };
+                let dialect = chat_template_to_dialect(chat_template, &self.arch_spec.arch_name);
+                let full_prompt = format_chat_prompt(
+                    dialect,
+                    system_prompt,
+                    &[],
+                    user_prompt,
+                    opts.enable_thinking,
+                );
                 let mut was_cancelled = false;
                 let has_stream_cb = on_token.is_some();
                 let mut stream_cb = on_token;
@@ -4422,6 +4770,50 @@ impl UnifiedComposableEngine {
                     timings: eng.last_turn_timings(),
                     kv_free_pct: eng.last_kv_free_pct(),
                     first_token_logprobs,
+                })
+            }
+            UnifiedEngineCore::UniversalGraph(rt) => {
+                let mut was_cancelled = false;
+                let has_stream_cb = on_token.is_some();
+                let mut stream_cb = on_token;
+                let mut adapter = |tok: u32, delta: &str, p_toks: usize, g_toks: usize| -> bool {
+                    if let Some(cb) = stream_cb.as_mut() {
+                        let keep = cb(tok, delta, p_toks, g_toks);
+                        if !keep {
+                            was_cancelled = true;
+                        }
+                        keep
+                    } else {
+                        true
+                    }
+                };
+                let cb_opt: Option<&mut dyn FnMut(u32, &str, usize, usize) -> bool> =
+                    if has_stream_cb { Some(&mut adapter) } else { None };
+                let res = rt.generate_turn_with_options(
+                    system_prompt,
+                    user_prompt,
+                    opts.enable_thinking,
+                    max_new_tokens,
+                    temperature,
+                    opts.top_p,
+                    opts.stop_sequences,
+                    opts.seed,
+                    cb_opt,
+                )?;
+                Ok(UnifiedTurnReport {
+                    prompt_tokens: res.prompt_tokens,
+                    generated_tokens: res.generated_ids.len(),
+                    generated_token_ids: res.generated_ids,
+                    response_text: res.response_text,
+                    elapsed_ms: res.elapsed_ms,
+                    decode_ms: res.elapsed_ms,
+                    reflection_turns_used: 0,
+                    finish_by_stop: res.finish_by_stop,
+                    cancelled: was_cancelled,
+                    validated_tool_calls: Vec::new(),
+                    timings: TurnTimingsReport::default(),
+                    kv_free_pct: 100.0,
+                    first_token_logprobs: Vec::new(),
                 })
             }
             UnifiedEngineCore::Unloaded => Err("UnifiedComposableEngine is unloaded".to_owned()),

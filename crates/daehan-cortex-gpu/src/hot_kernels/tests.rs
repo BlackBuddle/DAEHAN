@@ -925,7 +925,7 @@ fn test_all_builtin_ptx70_kernels_syntax_signatures_and_registers() {
             BUILTIN_CHECK_RESIDENCY_BITMAP_FASTPATH_U32_MODULE_ID,
             CHECK_RESIDENCY_BITMAP_FASTPATH_U32_PTX,
             CHECK_RESIDENCY_BITMAP_FASTPATH_U32_ENTRY_SYMBOL,
-            &[8, 8, 8, 4, 4, 4],
+            &[8, 8, 8, 4, 4, 4, 4, 4, 4],
         ),
     ];
 
@@ -2157,6 +2157,9 @@ fn test_builtin_hot_kernels_oob_forged_ptr_and_ptx_guards() {
         KernelArg::U32(0),
         KernelArg::U32(2),
         KernelArg::U32(2),
+        KernelArg::U32(4),
+        KernelArg::U32(256),
+        KernelArg::U32(4),
     ];
 
     let cases_1d: &[(&str, &[KernelArg])] = &[

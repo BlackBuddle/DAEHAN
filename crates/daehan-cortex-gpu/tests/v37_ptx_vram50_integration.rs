@@ -821,15 +821,15 @@ fn test_v37_max_batch_m12_specla_deltanet_rollback_hc4_q8_1_and_qsa_rht() {
 
 #[test]
 fn test_v37_residency_bitmap_40x256_fastpath_and_gpu_sampler_stats16_parity() {
-    assert_eq!(RESIDENCY_BITMAP_MAX_LAYERS, 40);
-    assert_eq!(RESIDENCY_BITMAP_EXPERTS_PER_LAYER, 256);
+    assert_eq!(RESIDENCY_BITMAP_MAX_LAYERS, 256);
+    assert_eq!(RESIDENCY_BITMAP_EXPERTS_PER_LAYER, 1024);
     assert_eq!(RESIDENCY_BITMAP_BYTES, 1280);
     assert_eq!(std::mem::size_of::<GpuSamplerStats16>(), GPU_SAMPLER_STATS16_BYTES);
     assert_eq!(std::mem::size_of::<GpuSamplerStats16>(), 16);
     assert_eq!(std::mem::size_of::<AllGpuFastPathFlag>(), ALL_GPU_FASTPATH_FLAG_BYTES);
     assert_eq!(std::mem::size_of::<AllGpuFastPathFlag>(), 16);
 
-    // 1. Bitmap boundary coverage across all 40 layers and 256 experts
+    // 1. Bitmap boundary coverage across default (40x256) and dynamic (48x512) geometries
     let mut bm = HotExpertResidencyBitmap::new();
     for l in [0usize, 19, 39] {
         for e in [0u32, 63, 64, 127, 128, 255] {
@@ -844,6 +844,14 @@ fn test_v37_residency_bitmap_40x256_fastpath_and_gpu_sampler_stats16_parity() {
     }
     assert!(bm.update_residency_bitmap_bit(40, 0, true).is_none());
     assert!(bm.update_residency_bitmap_bit(0, 256, true).is_none());
+
+    let mut bm_wide = HotExpertResidencyBitmap::new_dynamic(48, 512).expect("48x512 bitmap");
+    assert_eq!(bm_wide.words_per_layer(), 8);
+    assert_eq!(bm_wide.byte_len(), 48 * 8 * 8);
+    assert!(bm_wide.update_residency_bitmap_bit(47, 511, true).is_some());
+    assert!(bm_wide.is_resident(47, 511));
+    assert!(bm_wide.update_residency_bitmap_bit(48, 0, true).is_none());
+    assert!(bm_wide.update_residency_bitmap_bit(0, 512, true).is_none());
 
     // 2. Live HotGpuModelRuntime GPU residency bitmap + PTX fast-path flag verification
     let mut cortex = SimHotCortex::new(4).expect("SimHotCortex");

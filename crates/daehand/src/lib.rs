@@ -10,6 +10,8 @@ pub mod composable_engine;
 pub mod daemon;
 pub mod dual_daemon;
 pub mod endocrine_tick;
+pub mod graph_ops;
+pub mod graph_ops_ssm;
 pub mod hippocampus;
 pub mod inference;
 pub mod ipc_ring;
@@ -26,6 +28,8 @@ pub mod spec_t_gt_0;
 pub mod spec_width_policy;
 pub mod systemd_contract;
 pub mod turn_helpers;
+pub mod universal_runtime;
+pub mod universal_runtime_loader;
 pub mod watchdog_progress;
 
 pub use backend::{
@@ -34,6 +38,9 @@ pub use backend::{
 pub use composable_engine::{
     ComposableTurnResult, ComposableV3Engine, ComposableV3Telemetry, UnifiedComposableEngine,
     UnifiedTurnReport,
+};
+pub use universal_runtime::{
+    UniversalGraphRuntime, UniversalGraphStateSnapshot, UniversalSlotState,
 };
 pub use daemon::{
     load_rgb_image_file, run_resident_daemon, send_control_over_shared_ipc,

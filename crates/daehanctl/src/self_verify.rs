@@ -818,6 +818,9 @@ pub fn cmd_self_verify(args: &[String]) -> Result<(), String> {
                 KernelArg::U32(FASTPATH_LAYER as u32),
                 KernelArg::U32(FASTPATH_M as u32),
                 KernelArg::U32(FASTPATH_K as u32),
+                KernelArg::U32(bm.num_layers() as u32),
+                KernelArg::U32(bm.max_experts_per_layer() as u32),
+                KernelArg::U32(bm.words_per_layer() as u32),
             ];
             cortex
                 .launch_kernel_with_args(&fp_spec, &fp_args)

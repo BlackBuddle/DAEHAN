@@ -56,7 +56,8 @@ use crate::hot_kernels::{
     Q4_2D_DOWN_Q24_40_ADD_ENTRY_SYMBOL, Q4_2D_GATE_UP_SWIGLU_F32_ENTRY_SYMBOL,
     Q4_K_GEMV_Q24_40_F32_ENTRY_SYMBOL, Q4_SHORTLIST_GEMM_Q24_40_F32_ENTRY_SYMBOL,
     Q8_1_BLOCK_BYTES, QUANTIZE_Q8_1_F32_ENTRY_SYMBOL, QUANTIZE_ROW_I8_F32_ENTRY_SYMBOL,
-    RESIDENCY_BITMAP_BYTES, RESIDENCY_BITMAP_MAX_LAYERS, RESIDUAL_SCALE_ADD_F32_ENTRY_SYMBOL,
+    RESIDENCY_BITMAP_EXPERTS_PER_LAYER, RESIDENCY_BITMAP_MAX_LAYERS,
+    RESIDUAL_SCALE_ADD_F32_ENTRY_SYMBOL,
     RESIDUAL_SIGMOID_SCALE_ADD_F32_ENTRY_SYMBOL, RMSNORM_F32_ENTRY_SYMBOL,
     RMSNORM_ZERO_CENTERED_F32_ENTRY_SYMBOL, ROPE_INPLACE_F32_ENTRY_SYMBOL,
     SWIGLU_F32_ENTRY_SYMBOL, VQ165_2D_DOWN_Q24_40_ADD_ENTRY_SYMBOL,
@@ -3047,13 +3048,32 @@ where
             Ok(true)
         }
         CHECK_RESIDENCY_BITMAP_FASTPATH_U32_ENTRY_SYMBOL => {
-            check_arity(6)?;
+            check_arity(9)?;
             check_strict_1d_launch_geometry(spec)?;
             if spec.block_dim != [32, 1, 1] || spec.grid_dim[0] != 1 {
                 return Err(CortexError::InvalidKernelLaunchConfig);
             }
+            let num_layers = match args[6] {
+                KernelArg::U32(v) if (1..=RESIDENCY_BITMAP_MAX_LAYERS as u32).contains(&v) => {
+                    v as usize
+                }
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            let experts_per_layer = match args[7] {
+                KernelArg::U32(v)
+                    if (1..=RESIDENCY_BITMAP_EXPERTS_PER_LAYER as u32).contains(&v) =>
+                {
+                    v as usize
+                }
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            let expected_wpl = daehan_contract::residency_bitmap_words_per_layer(experts_per_layer);
+            let words_per_layer = match args[8] {
+                KernelArg::U32(v) if (v as usize) == expected_wpl => v as usize,
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
             let layer_idx = match args[3] {
-                KernelArg::U32(v) if (v as usize) < RESIDENCY_BITMAP_MAX_LAYERS => v as usize,
+                KernelArg::U32(v) if (v as usize) < num_layers => v as usize,
                 _ => return Err(CortexError::InvalidKernelLaunchConfig),
             };
             let m_width = match args[4] {
@@ -3064,6 +3084,10 @@ where
                 KernelArg::U32(v) if (1..=MAX_ROUTER_TOP_K as u32).contains(&v) => v as usize,
                 _ => return Err(CortexError::InvalidKernelLaunchConfig),
             };
+            let bitmap_bytes = num_layers
+                .checked_mul(words_per_layer)
+                .and_then(|w| w.checked_mul(8))
+                .ok_or(CortexError::InvalidKernelLaunchConfig)?;
             let _ = (layer_idx, top_k);
             check_typed_ptr_arg(
                 args[0],
@@ -3074,7 +3098,7 @@ where
             )?;
             check_typed_ptr_arg(
                 args[1],
-                RESIDENCY_BITMAP_BYTES,
+                bitmap_bytes,
                 false,
                 config,
                 &mut query_buffer_capacity,
