@@ -2,7 +2,7 @@
 // Required Notice: Copyright (c) 2026 BlackBuddle (https://github.com/BlackBuddle/DAEHAN)
 //! Common multimodal wire image parser shared across `/v1/chat/completions`, `/v1/messages`,
 //! and `/v1/responses` (`#![forbid(unsafe_code)]`, `0` external crates):
-//! - Supports `data:image/{png,bmp,ppm,x-ms-bmp,x-portable-pixmap};base64,...`
+//! - Supports `data:image/{png,jpeg,jpg,bmp,ppm,x-ms-bmp,x-portable-pixmap};base64,...`
 //! - Supports `sensory://<slot>` reading CRC32C-verified RGB24 frames from `DHSENS02`
 //!   [`daehand::MultiSlotSensoryRing`] (`daehan_slab::sensory_multi_ring`)
 //! - Fails closed (`HTTP 400`) on remote `http(s)://` URLs, unsupported MIME types,
@@ -41,12 +41,14 @@ pub const MAX_IMAGES_PER_REQUEST: usize = 8;
 /// Hard Fail-Closed HTTP body ceiling for multimodal requests containing images (`32 MiB`).
 pub const MAX_MULTIMODAL_BODY_BYTES: usize = 32 * 1024 * 1024;
 
-/// Strictly allowlist lossless pure-Rust image MIME types supported by `daehan-core::image_codec`.
+/// Strictly allowlist pure-Rust image MIME types supported by `daehan-core::image_codec`.
 #[must_use]
 pub fn is_supported_image_mime(mime: &str) -> bool {
     matches!(
         mime.trim().to_ascii_lowercase().as_str(),
         "image/png"
+            | "image/jpeg"
+            | "image/jpg"
             | "image/bmp"
             | "image/ppm"
             | "image/x-ms-bmp"
@@ -141,7 +143,7 @@ pub fn decode_wire_image_url(
             return Err(WireImageError::new(
                 OpenAiErrorCode::InvalidRequest,
                 format!(
-                    "unsupported image MIME type '{mime}' (supported: image/png, image/bmp, image/ppm, image/x-ms-bmp, image/x-portable-pixmap)"
+                    "unsupported image MIME type '{mime}' (supported: image/png, image/jpeg, image/jpg, image/bmp, image/ppm, image/x-ms-bmp, image/x-portable-pixmap)"
                 ),
             ));
         }
@@ -195,7 +197,7 @@ pub fn decode_anthropic_image_block(
                 return Err(WireImageError::new(
                     OpenAiErrorCode::InvalidRequest,
                     format!(
-                        "unsupported image media_type '{media_type}' (supported: image/png, image/bmp, image/ppm)"
+                        "unsupported image media_type '{media_type}' (supported: image/png, image/jpeg, image/jpg, image/bmp, image/ppm)"
                     ),
                 ));
             }
@@ -284,8 +286,11 @@ mod tests {
             decode_wire_image_url("https://example.com/cam.png", true, None).unwrap_err().http_status,
             400
         );
-        // Unsupported MIME (image/jpeg) fails closed (400)
-        let bad_mime = format!("data:image/jpeg;base64,{}", encode_base64(&img.to_png_rgb8_bytes()));
+        // Unsupported MIME (image/webp) fails closed (400)
+        let bad_mime = format!("data:image/webp;base64,{}", encode_base64(&img.to_png_rgb8_bytes()));
         assert_eq!(decode_wire_image_url(&bad_mime, true, None).unwrap_err().http_status, 400);
+        // MIME-to-magic mismatch (PNG bytes labeled image/jpeg) fails closed (400)
+        let mismatch_mime = format!("data:image/jpeg;base64,{}", encode_base64(&img.to_png_rgb8_bytes()));
+        assert_eq!(decode_wire_image_url(&mismatch_mime, true, None).unwrap_err().http_status, 400);
     }
 }
