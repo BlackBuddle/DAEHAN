@@ -15,6 +15,7 @@ pub use daehan_core::WORKSPACE_VERSION;
 pub mod aligned_arena;
 pub mod checkpoint_stream;
 pub mod cold_pool;
+pub mod compact_arena;
 pub mod dense_ffn;
 pub mod direct_mount;
 pub mod direct_mount_gguf;
@@ -22,6 +23,7 @@ pub mod direct_mount_types;
 pub mod embed_cache;
 pub mod fp8_stream;
 pub mod gguf_import;
+pub mod gsq_iq;
 pub mod nocow_arena;
 pub mod ple_store;
 pub mod reuse_artifacts;
@@ -50,8 +52,24 @@ pub use checkpoint_stream::{
 };
 pub use cold_pool::{
     default_cold_pool_workers_for_logical_cpus, ColdExpertWorkerPool, ColdI8ExpertMmapStore,
-    ColdTurnSpinGuard, CPU_PSI_SPIN_YIELD_THRESHOLD_PCT, MAX_COLD_POOL_BATCH,
-    MAX_SPEC_BATCH_TOKENS, MAX_SPEC_BATCH_TOKENS_EXTENDED,
+    ColdTurnSpinGuard, RtCoreIsolationMask, CPU_PSI_SPIN_YIELD_THRESHOLD_PCT, MAX_COLD_POOL_BATCH,
+    MAX_SPEC_BATCH_TOKENS, MAX_SPEC_BATCH_TOKENS_EXTENDED, SPIN_CEILING_US,
+};
+pub use compact_arena::{
+    eval_compact_expert_record_into, eval_raw_i8_expert_reference_into,
+    pack_compact_expert_record, validate_compact_expert_record, CompactArenaError,
+    CompactExpertArena, CompactExpertHeader, CompactExpertRecord, RawI8ExpertView,
+    COMPACT_EXPERT_HEADER_SIZE, COMPACT_EXPERT_MAGIC, COMPACT_EXPERT_VERSION,
+    COMPACT_FLAG_SCALE_IDX_U16,
+};
+pub use gsq_iq::{
+    gsq_iq_row_dot_q8_sb_f32, gsq_iq_row_dot_q8_sb_q24_40, iq2_s_block_weighted_dot_i32,
+    iq2_s_dequantize_block_256, iq2_s_grid_entry, iq2_s_quantize_block_256,
+    iq3_s_block_weighted_dot_i32, iq3_s_dequantize_block_256, iq3_s_grid_entry,
+    iq3_s_quantize_block_256, iq3_xxs_block_weighted_dot_i32, iq3_xxs_dequantize_block_256,
+    iq3_xxs_grid_entry, iq3_xxs_quantize_block_256, ksigns_from_7bit, GsqIqFormat,
+    GSQ_SUPERBLOCK_WEIGHTS, IQ2_S_SUPERBLOCK_BYTES, IQ3_S_SUPERBLOCK_BYTES,
+    IQ3_XXS_SUPERBLOCK_BYTES,
 };
 pub use embed_cache::{
     plan_elastic_ram_budget, ElasticRamBudgetDecision, TokenEmbedCache, TokenEmbedCacheStats,
@@ -117,16 +135,19 @@ pub use simd_avx512::{
 pub use simd_q4::{
     decode_cold_expert_q4_header, decode_f16_mant_exp, decode_f32_mant_exp,
     decode_iq4_xs_subscales, decode_q4_k_scales_mins, eval_cold_expert_q4_ffn_slice,
+    eval_cold_expert_q4_ffn_slice_fused_q8_sb_multi_token,
     eval_cold_expert_q4_ffn_slice_multi_token, eval_cold_expert_q4_ffn_slice_q8_sb_multi_token,
     eval_cold_q4_rows_range, eval_cold_q4_rows_range_multi_token, eval_cold_q4_rows_range_q8_sb,
-    eval_cold_q4_rows_range_q8_sb_multi_token, iq4_xs_block_weighted_dot_scalar,
+    eval_cold_q4_rows_range_q8_sb_multi_token, eval_fused_gate_up_swiglu_q8_sb_multi_token,
+    eval_fused_gate_up_swiglu_q8_sb_shared_scales, iq4_xs_block_weighted_dot_scalar,
     iq4_xs_dequantize_block_256, iq4_xs_quantize_block_256, iq4_xs_quantize_matrix,
     iq4_xs_row_dot_q24_40_scalar, is_cold_expert_q4_ffn_slice, pack_cold_expert_q4_ffn,
     pack_cold_expert_q4_ffn_prequantized, q24_40_term_from_f16_pair, q24_40_term_from_int_dot,
     q4_k_block_weighted_dots_scalar, q4_k_dequantize_block_256, q4_k_quantize_block_256,
     q4_k_quantize_matrix, q4_k_row_dot_q24_40_scalar, q4_packed_row_bytes, q4_quantize_rows_into,
     q4_superblock_bytes, quantize_f32_slice_to_q8_sb_into, scale_i128_to_q24_40_clamped,
-    Q4SimdDispatcher, Q8SuperBlock256, F16_ONE_BITS,
+    Q4SimdDispatcher, Q8SuperBlock256, FusedGateUpWeights, FusedTokenBatch, F16_ONE_BITS,
+    FUSED_ROW_TILE, MAX_FUSED_BATCH_TOKENS,
 };
 pub use slab_store::{
     deserialize_dhslab02, serialize_dhslab02, serialize_dhslab02_with_topology,

@@ -22,6 +22,7 @@
 
 mod dispatcher;
 mod ffn_eval;
+pub mod fused_gate_up;
 mod iq4xs;
 mod q4k;
 #[cfg(test)]
@@ -34,6 +35,11 @@ pub use ffn_eval::{
     eval_cold_q4_rows_range, eval_cold_q4_rows_range_multi_token, eval_cold_q4_rows_range_q8_sb,
     eval_cold_q4_rows_range_q8_sb_multi_token, is_cold_expert_q4_ffn_slice,
     pack_cold_expert_q4_ffn, pack_cold_expert_q4_ffn_prequantized,
+};
+pub use fused_gate_up::{
+    eval_cold_expert_q4_ffn_slice_fused_q8_sb_multi_token,
+    eval_fused_gate_up_swiglu_q8_sb_multi_token, eval_fused_gate_up_swiglu_q8_sb_shared_scales,
+    FusedGateUpWeights, FusedTokenBatch, FUSED_ROW_TILE, MAX_FUSED_BATCH_TOKENS,
 };
 pub use iq4xs::{
     decode_iq4_xs_subscales, iq4_xs_block_weighted_dot_scalar, iq4_xs_dequantize_block_256,
