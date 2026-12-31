@@ -23,7 +23,8 @@ mod imp {
     use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
 
-    use super::{AcceptPoll, FrameReadError};
+    use super::super::frame::FrameReadError;
+    use super::AcceptPoll;
 
     pub(in super::super) struct BoundEndpoint {
         listener: UnixListener,
