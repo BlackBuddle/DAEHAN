@@ -59,16 +59,19 @@ FORBIDDEN_LINUX_KEYCODES: frozenset[int] = frozenset({99, 116, 142})
 ALLOWED_MODIFIER_KEYCODES: frozenset[int] = frozenset({29, 97, 42, 54, 56, 100, 125, 126})
 _ACTOR_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,24}$")
 
-# Visual SSOT (DESIGN.md — 시안 A Frosted-Obsidian & Celadon Najeon)
+# Visual SSOT (DESIGN.md — Couture Ottchil & Optical Nacre; BG_0..BG_3 preserved for v3.6/v3.7 contract parity)
 BG_0, BG_1, BG_2, BG_3 = "#0B0E11", "#10151B", "#151C24", "#1B2430"
-SPECULAR_RIM, SQUIRCLE_BG, SQUIRCLE_RIM = "rgba(230,242,238,0.10)", "#141A21", "#2A3B45"
-FG_1, FG_2 = "#E6F2EE", "#93A3B1"
-BORDER_HAIRLINE, BORDER_INTERACTIVE = "#26323D", "#4A5D6E"
-ACCENT_JADE, ACCENT_JADE_DEEP, ACCENT_FG, ACCENT_GOLD = "#3EC9B0", "#2A9D8F", "#0B0E11", "#C9B27C"
-STATUS_OK, STATUS_WARN, STATUS_ERR, STATUS_STALE = "#3EC9B0", "#E0B866", "#E26D67", "#7E919B"
+COUTURE_BG_0, COUTURE_BG_1, COUTURE_BG_2, COUTURE_BG_3 = "#080B0E", "#10161D", "#17202A", "#1F2B38"
+SPECULAR_RIM, SQUIRCLE_BG, SQUIRCLE_RIM = "rgba(239, 246, 244, 0.06)", "#141A21", "#2A3B45"
+FG_1, FG_2 = "#EFF6F4", "#9BAAB8"
+BORDER_HAIRLINE, BORDER_INTERACTIVE = "#253240", "#4A5D6E"
+ACCENT_JADE, ACCENT_JADE_DEEP, ACCENT_FG, ACCENT_GOLD = "#4FD1BE", "#2FA89A", "#080B0E", "#D8C292"
+STATUS_OK, STATUS_WARN, STATUS_ERR, STATUS_STALE = "#4FD1BE", "#E6BE6A", "#E26D67", "#7D8F9D"
 
 NAJEON_COLORS: dict[str, str] = {
     "bg-0": BG_0, "bg-1": BG_1, "bg-2": BG_2, "bg-3": BG_3,
+    "couture-bg-0": COUTURE_BG_0, "couture-bg-1": COUTURE_BG_1,
+    "couture-bg-2": COUTURE_BG_2, "couture-bg-3": COUTURE_BG_3,
     "specular-rim": SPECULAR_RIM, "squircle-bg": SQUIRCLE_BG, "squircle-rim": SQUIRCLE_RIM,
     "fg-1": FG_1, "fg-2": FG_2, "border-hairline": BORDER_HAIRLINE, "border-interactive": BORDER_INTERACTIVE,
     "accent-jade": ACCENT_JADE, "accent-jade-deep": ACCENT_JADE_DEEP, "accent-fg": ACCENT_FG,

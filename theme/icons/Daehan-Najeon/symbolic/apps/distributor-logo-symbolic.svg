@@ -1,14 +1,13 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" style="color:#E6F2EE" role="img" aria-label="DAEHAN BrainOS Symbolic Logo">
-  <title>DAEHAN BrainOS — S-Ribbon &amp; Taegeuk Symbolic</title>
-  <style>:root { color: #E6F2EE; }</style>
-  <!-- Upper celadon S-ribbon wing arc -->
-  <path d="M 8.6 1.4 C 6.2 2.9 4.0 4.2 2.4 6.1 C 1.4 7.3 1.4 9.1 2.2 10.6 C 2.7 8.4 4.1 6.7 6.3 5.4 C 7.7 4.6 8.8 3.3 9.2 1.8 C 9.1 1.5 8.9 1.3 8.6 1.4 Z" fill="currentColor"/>
-  <!-- Lower celadon S-ribbon wing arc (180-deg symmetric embrace) -->
-  <path d="M 7.4 14.6 C 9.8 13.1 12.0 11.8 13.6 9.9 C 14.6 8.7 14.6 6.9 13.8 5.4 C 13.3 7.6 11.9 9.3 9.7 10.6 C 8.3 11.4 7.2 12.7 6.8 14.2 C 6.9 14.5 7.1 14.7 7.4 14.6 Z" fill="currentColor"/>
-  <!-- Outer obsidian-glass rim arcs (subtle secondary weight) -->
-  <path d="M 10.4 3.5 C 12.3 3.4 13.7 4.5 14.1 6.2 C 13.2 5.0 11.9 4.4 10.2 4.6 Z" fill="currentColor" fill-opacity="0.55"/>
-  <path d="M 5.6 12.5 C 3.7 12.6 2.3 11.5 1.9 9.8 C 2.8 11.0 4.1 11.6 5.8 11.4 Z" fill="currentColor" fill-opacity="0.55"/>
-  <!-- Centered dual-core Taegeuk sphere at (8, 8) -->
-  <path d="M 5.4 8 A 2.6 2.6 0 0 1 10.6 8 A 1.3 1.3 0 0 0 8 8 A 1.3 1.3 0 0 1 5.4 8 Z" fill="currentColor" fill-opacity="1.0"/>
-  <path d="M 10.6 8 A 2.6 2.6 0 0 1 5.4 8 A 1.3 1.3 0 0 0 8 8 A 1.3 1.3 0 0 1 10.6 8 Z" fill="currentColor" fill-opacity="0.45"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" style="color:#EFF6F4" role="img" aria-label="DAEHAN BrainOS Symbolic Emblem">
+  <title>DAEHAN BrainOS — Couture Nacre Wings &amp; Taegeuk Symbolic</title>
+  <style>:root { color: #EFF6F4; }</style>
+  <!-- Upper-left concentric aerodynamic nacre wing arc -->
+  <path d="M 7.6 12.1 C 6.2 12.4 3.6 12.7 2.1 11.0 C 0.5 9.3 0.4 6.2 1.8 4.1 C 3.1 2.1 5.6 1.0 7.9 1.2 C 9.4 1.3 10.7 2.0 11.8 2.9 C 10.6 2.2 9.1 2.2 7.9 2.5 C 6.1 2.9 4.7 4.1 4.1 5.5 C 3.4 7.0 3.5 8.7 4.3 9.9 C 5.0 11.1 6.2 11.9 7.6 12.1 Z" fill="currentColor" fill-opacity="1.0"/>
+  <!-- Lower-right concentric aerodynamic nacre wing arc (180-deg embrace) -->
+  <path d="M 8.4 3.9 C 9.8 3.6 12.4 3.3 13.9 5.0 C 15.5 6.7 15.6 9.8 14.2 11.9 C 12.9 13.9 10.4 15.0 8.1 14.8 C 6.6 14.7 5.3 14.0 4.2 13.1 C 5.4 13.8 6.9 13.8 8.1 13.5 C 9.9 13.1 11.3 11.9 11.9 10.5 C 12.6 9.0 12.5 7.3 11.7 6.1 C 11.0 4.9 9.8 4.1 8.4 3.9 Z" fill="currentColor" fill-opacity="1.0"/>
+  <!-- Centered Taegeuk dual-core jewel (1.0 / 0.45 luminance contrast) -->
+  <g transform="rotate(22 8 8)">
+    <path d="M 5.0 8 A 3.0 3.0 0 0 1 11.0 8 A 1.5 1.5 0 0 0 8 8 A 1.5 1.5 0 0 1 5.0 8 Z" fill="currentColor" fill-opacity="1.0"/>
+    <path d="M 11.0 8 A 3.0 3.0 0 0 1 5.0 8 A 1.5 1.5 0 0 0 8 8 A 1.5 1.5 0 0 1 11.0 8 Z" fill="currentColor" fill-opacity="0.45"/>
+  </g>
 </svg>

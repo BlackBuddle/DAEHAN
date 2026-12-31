@@ -1,0 +1,33 @@
+# DAEHAN-NAJEON-THEME: Ghostty Terminal Theme
+# HPE-BrainOS (DAEHAN v3.7.0) — Couture Ottchil & Optical Nacre
+# Zero purple (HSV 265..335 deg = 0); ANSI Magenta mapped to Dancheong Coral / Rose Gold (Hue < 25 deg).
+# All ANSI foreground colors (1..15) achieve >= 6.31:1 contrast on #080B0E (WCAG AA+/AAA).
+
+background = #080B0E
+foreground = #EFF6F4
+
+cursor-color = #4FD1BE
+cursor-text = #080B0E
+
+selection-background = #1D353C
+selection-foreground = #EFF6F4
+
+# Normal 0..7
+palette = 0=#17202A
+palette = 1=#E5746E
+palette = 2=#4FD1BE
+palette = 3=#D8C292
+palette = 4=#6FAEE8
+palette = 5=#E38C74
+palette = 6=#5AD6D2
+palette = 7=#D6E2DF
+
+# Bright 8..15
+palette = 8=#8294A3
+palette = 9=#F0918B
+palette = 10=#7AE3D3
+palette = 11=#E8D4A8
+palette = 12=#92C5F2
+palette = 13=#EEAA95
+palette = 14=#86E5E2
+palette = 15=#EFF6F4
