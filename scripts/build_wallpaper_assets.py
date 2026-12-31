@@ -10,7 +10,6 @@ Produces:
   - theme/wallpapers/daehan-najeon-dark-portrait-1440x2560.png (9:16 lossless, dithered, DING-safe <= 70)
   - branding/png/daehan-logo-{512,256,128,48}.png              (RGBA transparent-corner master emblem)
   - branding/svg/{daehan-logo-hero,daehan-logo-48}.svg         (lossless master brand SVGs)
-  - theme/icons/Daehan-Najeon/scalable/apps/daehan-brainos.svg (FreeDesktop scalable app icon)
   - theme/plymouth/daehan-najeon/{daehan-logo,watermark}.png   (256x256 & 128x128 RGBA Plymouth logos)
 """
 
@@ -27,7 +26,6 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 CONCEPTS_DIR = REPO_ROOT / "branding" / "concepts"
 BRAND_PNG_DIR = REPO_ROOT / "branding" / "png"
 BRAND_SVG_DIR = REPO_ROOT / "branding" / "svg"
-ICON_APPS_DIR = REPO_ROOT / "theme" / "icons" / "Daehan-Najeon" / "scalable" / "apps"
 ICON_SYM_APPS_DIR = REPO_ROOT / "theme" / "icons" / "Daehan-Najeon" / "symbolic" / "apps"
 WALLPAPERS_DIR = REPO_ROOT / "theme" / "wallpapers"
 PLYMOUTH_DIR = REPO_ROOT / "theme" / "plymouth" / "daehan-najeon"
@@ -368,9 +366,8 @@ def _png_to_b64(img: Image.Image) -> str:
 
 
 def write_master_brand_svgs(logo_256: Image.Image, logo_96: Image.Image) -> None:
-    """Wrap the exact luminous master PNG into scalable SVGs for GNOME/GTK/web fidelity."""
+    """Wrap the exact luminous master PNG into scalable SVGs for brand/web fidelity."""
     BRAND_SVG_DIR.mkdir(parents=True, exist_ok=True)
-    ICON_APPS_DIR.mkdir(parents=True, exist_ok=True)
 
     b64_256 = _png_to_b64(logo_256)
     b64_96 = _png_to_b64(logo_96)
@@ -394,17 +391,6 @@ def write_master_brand_svgs(logo_256: Image.Image, logo_96: Image.Image) -> None
         "</svg>\n"
     )
     (BRAND_SVG_DIR / "daehan-logo-48.svg").write_text(logo48_svg, encoding="utf-8", newline="\n")
-
-    app_svg = (
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" '
-        'role="img" aria-label="DAEHAN BrainOS">\n'
-        "  <title>DAEHAN BrainOS</title>\n"
-        '  <rect x="4" y="4" width="56" height="56" rx="14" fill="#141A21" stroke="#2A3B45" stroke-width="1"/>\n'
-        f'  <image x="7" y="7" width="50" height="50" preserveAspectRatio="xMidYMid meet" '
-        f'href="data:image/png;base64,{b64_96}"/>\n'
-        "</svg>\n"
-    )
-    (ICON_APPS_DIR / "daehan-brainos.svg").write_text(app_svg, encoding="utf-8", newline="\n")
 
     sym_src = BRAND_SVG_DIR / "daehan-logo-symbolic.svg"
     if sym_src.exists() and ICON_SYM_APPS_DIR.exists():
@@ -497,7 +483,7 @@ def main() -> None:
         print(
             "[OK] Master emblem exported: branding/png/daehan-logo-{512,256,128,48}.png, "
             "branding/svg/{daehan-logo-hero,daehan-logo-48}.svg, "
-            "theme/icons/.../daehan-brainos.svg, theme/plymouth/daehan-najeon/{daehan-logo,watermark}.png"
+            "theme/plymouth/daehan-najeon/{daehan-logo,watermark}.png"
         )
 
 

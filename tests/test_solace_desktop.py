@@ -366,20 +366,17 @@ class TestActuatorHmacAndVoice(unittest.TestCase):
 
 
 class TestVisualAssetsInstallerAndCli(unittest.TestCase):
-    def test_najeon_svg_desktop_css_and_installer_hygiene(self) -> None:
-        svg_path = REPO_ROOT / "desktop" / "assets" / "daehan-solace.svg"
+    def test_najeon_png_desktop_css_and_installer_hygiene(self) -> None:
+        png_path = REPO_ROOT / "desktop" / "assets" / "daehan-solace.png"
         desktop_path = REPO_ROOT / "desktop" / "assets" / "daehan-solace.desktop"
         installer_path = REPO_ROOT / "scripts" / "install_daehan_solace.sh"
-        svg_bytes = svg_path.read_bytes()
-        self.assertLess(len(svg_bytes), 12 * 1024)
-        svg_text = svg_bytes.decode("utf-8")
-        self.assertEqual(ET.fromstring(svg_bytes).attrib.get("viewBox"), "0 0 64 64")
-        for tok in ("#141A21", "#2A3B45", "#3EC9B0", "#C9B27C"):
-            self.assertIn(tok, svg_text)
-        self.assertNotIn("<filter", svg_text.lower())
-        self.assertNotIn("<image", svg_text.lower())
+        png_bytes = png_path.read_bytes()
+        self.assertLessEqual(len(png_bytes), 256 * 1024)
+        self.assertEqual(png_bytes[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertEqual(png_bytes[12:16], b"IHDR")
+        w, h = struct.unpack_from(">II", png_bytes, 16)
+        self.assertEqual((w, h), (256, 256))
         for banned in ("#a855f7", "#d946ef", "#ec4899", "#ff00ff", "#8b5cf6"):
-            self.assertNotIn(banned, svg_text.lower())
             self.assertNotIn(banned, NAJEON_GTK4_CSS.lower())
         for tok in (BG_0, BG_1, ACCENT_JADE, ACCENT_FG, ACCENT_GOLD, STATUS_WARN, STATUS_ERR, 'font-feature-settings: "tnum" 1'):
             self.assertIn(tok, NAJEON_GTK4_CSS)
@@ -402,7 +399,7 @@ class TestVisualAssetsInstallerAndCli(unittest.TestCase):
         assert spec is not None and spec.loader is not None
         arch_mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(arch_mod)
-        for p in [svg_path, desktop_path, installer_path, *(REPO_ROOT / "desktop" / "daehan_solace").glob("*.py")]:
+        for p in [desktop_path, installer_path, *(REPO_ROOT / "desktop" / "daehan_solace").glob("*.py")]:
             txt = p.read_text(encoding="utf-8")
             for pat in arch_mod.LEAK_PATTERNS:
                 self.assertIsNone(pat.search(txt), f"Leak token '{pat.pattern}' found in {p}")
@@ -413,7 +410,7 @@ class TestVisualAssetsInstallerAndCli(unittest.TestCase):
         self.assertEqual(report["version"], "3.7.0")
         for k in ("dead_zone_rejected", "static_screen_suppression_ok", "pointer_pacer_guard_ok", "guide_only_hard_block_ok", "overlay_worker_ok", "vlm_bmp_codec_ok", "password_vision_suppression_ok"):
             self.assertTrue(report[k], f"{k} expected True")
-        self.assertTrue(report["svg_audit"]["valid_xml"] and report["svg_audit"]["under_12kb"])
+        self.assertTrue(report["icon_audit"]["valid_png"] and report["icon_audit"]["under_256kb"])
         self.assertEqual(report["voice"]["gpu_vram_mib"], 0)
         self.assertEqual(run_overlay_demo(duration_sec=0.3, sim=True), 0)
 

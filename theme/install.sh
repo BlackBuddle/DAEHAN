@@ -388,17 +388,18 @@ install_icons() {
   fi
 
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    log_plan "Copy icon theme $icon_src_dir -> $ICON_DEST_DIR"
+    log_plan "Clean stale $ICON_DEST_DIR/scalable and copy icon theme $icon_src_dir -> $ICON_DEST_DIR"
   else
     mkdir -p "$ICON_DEST_DIR"
     chmod -R u+w "$ICON_DEST_DIR" 2>/dev/null || true
+    rm -rf "$ICON_DEST_DIR/scalable"
     cp -a "$icon_src_dir/." "$ICON_DEST_DIR/"
     chmod -R u+w "$ICON_DEST_DIR"
   fi
 
   if [[ -f "$aliases_file" ]]; then
     local link_count=0
-    local subdir alias_stem target_filename alias_file
+    local subdir alias_stem target_filename alias_file sz
     while IFS=$'\t' read -r subdir alias_stem target_filename || [[ -n "${subdir:-}" ]]; do
       subdir="${subdir%$'\r'}"
       alias_stem="${alias_stem%$'\r'}"
@@ -406,13 +407,29 @@ install_icons() {
       [[ -z "$subdir" || "$subdir" == \#* || "$subdir" == "subdir" ]] && continue
       [[ -z "$alias_stem" || -z "$target_filename" ]] && continue
 
-      alias_file="${alias_stem%.svg}.svg"
-      if [[ "$DRY_RUN" -eq 1 ]]; then
-        link_count=$((link_count + 1))
+      if [[ "$subdir" == "apps" || "$subdir" == "places" || "$subdir" == "status" ]]; then
+        alias_file="${alias_stem%.png}"
+        alias_file="${alias_file%.svg}.png"
+        [[ "$alias_file" == "$target_filename" ]] && continue
+        for sz in 48x48 64x64 128x128 256x256; do
+          if [[ "$DRY_RUN" -eq 1 ]]; then
+            link_count=$((link_count + 1))
+          else
+            mkdir -p "$ICON_DEST_DIR/$sz/$subdir"
+            ln -sf "$target_filename" "$ICON_DEST_DIR/$sz/$subdir/$alias_file"
+            link_count=$((link_count + 1))
+          fi
+        done
       else
-        mkdir -p "$ICON_DEST_DIR/$subdir"
-        ln -sf "$target_filename" "$ICON_DEST_DIR/$subdir/$alias_file"
-        link_count=$((link_count + 1))
+        alias_file="${alias_stem%.svg}.svg"
+        [[ "$alias_file" == "$target_filename" ]] && continue
+        if [[ "$DRY_RUN" -eq 1 ]]; then
+          link_count=$((link_count + 1))
+        else
+          mkdir -p "$ICON_DEST_DIR/$subdir"
+          ln -sf "$target_filename" "$ICON_DEST_DIR/$subdir/$alias_file"
+          link_count=$((link_count + 1))
+        fi
       fi
     done < "$aliases_file"
 

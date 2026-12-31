@@ -53,9 +53,9 @@ class DaehanSolaceWindow:
         hb = Gtk.HeaderBar()
         hb.add_css_class("solace-header")
         title_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        svg_path = Path(__file__).resolve().parent.parent / "assets" / "daehan-solace.svg"
-        if svg_path.is_file():
-            icon_img = Gtk.Image.new_from_file(str(svg_path))
+        icon_path = Path(__file__).resolve().parent.parent / "assets" / "daehan-solace.png"
+        if icon_path.is_file():
+            icon_img = Gtk.Image.new_from_file(str(icon_path))
             icon_img.set_pixel_size(24)
             title_box.append(icon_img)
         lbl_title = Gtk.Label(label=APP_TITLE)

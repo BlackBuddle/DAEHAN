@@ -45,17 +45,20 @@ def _ensure_x11_env_defaults() -> None:
             os.environ.setdefault("XAUTHORITY", str(gdm_xauth))
 
 
-def _audit_svg_asset() -> dict[str, Any]:
-    svg_path = Path(__file__).resolve().parent.parent / "assets" / "daehan-solace.svg"
-    if not svg_path.is_file():
-        return {"exists": False, "valid_xml": False, "under_12kb": False}
-    raw = svg_path.read_bytes()
-    valid_xml, viewbox = True, ""
-    try:
-        viewbox = ET.fromstring(raw).attrib.get("viewBox", "")
-    except ET.ParseError:
-        valid_xml = False
-    return {"exists": True, "bytes": len(raw), "under_12kb": len(raw) < 12 * 1024, "valid_xml": valid_xml, "viewBox": viewbox}
+def _audit_icon_asset() -> dict[str, Any]:
+    png_path = Path(__file__).resolve().parent.parent / "assets" / "daehan-solace.png"
+    if not png_path.is_file():
+        return {"exists": False, "valid_png": False, "under_256kb": False}
+    raw = png_path.read_bytes()
+    valid_png = len(raw) >= 24 and raw[:8] == b"\x89PNG\r\n\x1a\n" and raw[12:16] == b"IHDR"
+    width, height = (struct.unpack_from(">II", raw, 16) if valid_png else (0, 0))
+    return {
+        "exists": True,
+        "bytes": len(raw),
+        "under_256kb": len(raw) <= 256 * 1024,
+        "valid_png": valid_png,
+        "size": [width, height],
+    }
 
 
 def run_self_check(
@@ -136,7 +139,7 @@ def run_self_check(
     client = SolaceBridgeClient(bridge_url)
     bridge_status = client.get_status(timeout_sec=1.0)
     voice_caps = PipeWireVoicePipeline.probe_capabilities()
-    svg_audit = _audit_svg_asset()
+    icon_audit = _audit_icon_asset()
 
     report: dict[str, Any] = {
         "app_id": APP_ID,
@@ -157,7 +160,7 @@ def run_self_check(
         "gtk4_css_runtime_ok": gtk4_css_ok,
         "gtk4_css_errors": gtk4_css_errs,
         "najeon_css_tokens_ok": css_token_ok,
-        "svg_audit": svg_audit,
+        "icon_audit": icon_audit,
         "hmac_key_status": inspect_hmac_key_status(hmac_key_file),
         "x11_libraries": probe_x11_libraries(),
         "voice": {"available": voice_caps.available, "gpu_vram_mib": voice_caps.gpu_vram_mib, "summary": voice_caps.status_summary_ko()},
@@ -169,7 +172,7 @@ def run_self_check(
         bool(monitors) and report["dead_zone_rejected"] and static_suppression_ok and pacer_ok
         and guide_block_ok and overlay_ok and vlm_bmp_codec_ok and crc32c_ok
         and password_vision_suppression_ok and css_token_ok
-        and bool(svg_audit.get("valid_xml")) and bool(svg_audit.get("under_12kb"))
+        and bool(icon_audit.get("valid_png")) and bool(icon_audit.get("under_256kb"))
         and (sim or gtk4_css_ok or (os.name != "posix"))
     )
     return (0 if core_ok else 1, report)

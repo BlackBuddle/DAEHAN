@@ -175,8 +175,12 @@ def check_icon_theme(c: Checker) -> None:
     base = ROOT / "theme/icons/Daehan-Najeon"
     idx = base / "index.theme"
     c.check(idx.exists(), "Icon theme index.theme exists", str(idx))
+    c.check(not (base / "scalable").exists(), "Legacy flat 2D scalable/ directory retired", str(base / "scalable"))
     if not idx.exists():
         return
+
+    raw_idx = idx.read_bytes()
+    c.check(b"\r\n" not in raw_idx, "index.theme uses LF (no CRLF)", "found CRLF")
 
     parser = configparser.ConfigParser(interpolation=None)
     parser.read(idx, encoding="utf-8")
@@ -190,53 +194,86 @@ def check_icon_theme(c: Checker) -> None:
 
     dirs_raw = parser.get("Icon Theme", "Directories", fallback="")
     dirs = [d.strip() for d in dirs_raw.split(",") if d.strip()]
-    c.check(len(dirs) > 0, "index.theme lists Directories")
+    expected_dirs = [
+        "48x48/apps", "48x48/places", "48x48/status",
+        "64x64/apps", "64x64/places", "64x64/status",
+        "128x128/apps", "128x128/places", "128x128/status",
+        "256x256/apps", "256x256/places", "256x256/status",
+        "symbolic/apps", "symbolic/status",
+    ]
+    c.check(dirs == expected_dirs, "index.theme lists exact 4-size PNG + symbolic Directories", f"got {dirs}")
 
+    png_sizes = {"48x48": 48, "64x64": 64, "128x128": 128, "256x256": 256}
     for d in dirs:
         dpath = base / d
-        svgs = sorted(dpath.glob("*.svg")) if dpath.is_dir() else []
-        c.check(dpath.is_dir() and len(svgs) > 0, f"Icon dir exists with SVGs: {d}", f"count={len(svgs)}")
-        is_symbolic = d.startswith("symbolic/")
-        max_bytes = 4 * 1024 if is_symbolic else 12 * 1024
-        is_places = d == "scalable/places"
+        if d.startswith("symbolic/"):
+            svgs = sorted(dpath.glob("*.svg")) if dpath.is_dir() else []
+            c.check(dpath.is_dir() and len(svgs) > 0, f"Symbolic dir exists with SVGs: {d}", f"count={len(svgs)}")
+            bad_svgs = []
+            oversize = []
+            for svg in svgs:
+                ok, err, _root, _text = validate_svg(svg)
+                if not ok:
+                    bad_svgs.append(f"{svg.name} ({err})")
+                if svg.stat().st_size >= 4 * 1024:
+                    oversize.append(f"{svg.name} ({svg.stat().st_size} B)")
+            c.check(not bad_svgs, f"All SVGs valid XML/viewBox/colors in {d}", "; ".join(bad_svgs))
+            c.check(not oversize, f"All SVGs < 4 KB in {d}", "; ".join(oversize))
+            continue
 
-        bad_svgs = []
-        oversize = []
-        squircle_places = []
+        size_key = d.split("/", 1)[0]
+        exp_dim = png_sizes.get(size_key)
+        c.check(exp_dim is not None, f"Icon dir uses recognized PNG resolution: {d}")
+        if exp_dim is None:
+            continue
+        pngs = sorted(dpath.glob("*.png")) if dpath.is_dir() else []
+        c.check(dpath.is_dir() and len(pngs) > 0, f"Icon dir exists with PNGs: {d}", f"count={len(pngs)}")
 
-        for svg in svgs:
-            ok, err, _root, text = validate_svg(svg)
-            if not ok:
-                bad_svgs.append(f"{svg.name} ({err})")
-            sz = svg.stat().st_size
-            svg_limit = 40 * 1024 if svg.name == "daehan-brainos.svg" else max_bytes
-            if sz >= svg_limit:
-                oversize.append(f"{svg.name} ({sz} B)")
-            if is_places:
-                if re.search(r"""\brx\s*=\s*["']14["']""", text) and re.search(r"""\bwidth\s*=\s*["']56["']""", text):
-                    squircle_places.append(svg.name)
+        bad_pngs = []
+        purple_pngs = []
+        bad_corners = []
+        for png in pngs:
+            try:
+                with Image.open(png) as img:
+                    img.load()
+                    if img.format != "PNG" or img.mode != "RGBA" or img.size != (exp_dim, exp_dim):
+                        bad_pngs.append(f"{png.name} (fmt={img.format}, mode={img.mode}, size={img.size})")
+                        continue
+                    purp = count_banned_purple_pixels(img)
+                    if purp != 0:
+                        purple_pngs.append(f"{png.name} (purple_px={purp})")
+                    alpha = np.asarray(img)[..., 3]
+                    corners = (int(alpha[0, 0]), int(alpha[0, -1]), int(alpha[-1, 0]), int(alpha[-1, -1]))
+                    if any(v != 0 for v in corners):
+                        bad_corners.append(f"{png.name} (corners={corners})")
+            except Exception as exc:
+                bad_pngs.append(f"{png.name} ({exc})")
 
-        c.check(not bad_svgs, f"All SVGs valid XML/viewBox/colors in {d}", "; ".join(bad_svgs))
-        c.check(not oversize, f"All SVGs < {max_bytes // 1024} KB in {d}", "; ".join(oversize))
-        if is_places:
-            c.check(not squircle_places, "M-04: scalable/places has no app squircle baseplate", ", ".join(squircle_places))
+        c.check(not bad_pngs, f"All PNGs valid RGBA {exp_dim}x{exp_dim} in {d}", "; ".join(bad_pngs))
+        c.check(not purple_pngs, f"All PNGs zero purple/magenta pixels in {d}", "; ".join(purple_pngs))
+        c.check(not bad_corners, f"All PNGs 4 corners alpha == 0 in {d}", "; ".join(bad_corners))
 
-    apps_count = len(list((base / "scalable/apps").glob("*.svg"))) if (base / "scalable/apps").is_dir() else 0
-    places_count = len(list((base / "scalable/places").glob("*.svg"))) if (base / "scalable/places").is_dir() else 0
+    for sz_dir in ("48x48", "64x64", "128x128", "256x256"):
+        apps_count = len(list((base / sz_dir / "apps").glob("*.png"))) if (base / sz_dir / "apps").is_dir() else 0
+        places_count = len(list((base / sz_dir / "places").glob("*.png"))) if (base / sz_dir / "places").is_dir() else 0
+        status_count = len(list((base / sz_dir / "status").glob("*.png"))) if (base / sz_dir / "status").is_dir() else 0
+        c.check(apps_count >= 24, f"{sz_dir}/apps >= 24 PNG icons", f"count={apps_count}")
+        c.check(places_count >= 8, f"{sz_dir}/places >= 8 PNG icons", f"count={places_count}")
+        c.check(status_count >= 4, f"{sz_dir}/status >= 4 PNG icons", f"count={status_count}")
+
     sym_apps = len(list((base / "symbolic/apps").glob("*.svg"))) if (base / "symbolic/apps").is_dir() else 0
     sym_status = len(list((base / "symbolic/status").glob("*.svg"))) if (base / "symbolic/status").is_dir() else 0
     sym_total = sym_apps + sym_status
-
-    c.check(apps_count >= 22, "scalable/apps >= 22 icons", f"count={apps_count}")
-    c.check(places_count >= 8, "scalable/places >= 8 icons", f"count={places_count}")
-    c.check(sym_total >= 12, "symbolic/ >= 12 icons", f"count={sym_total} (apps={sym_apps}, status={sym_status})")
+    c.check(sym_total >= 12, "symbolic/ >= 12 SVG icons", f"count={sym_total} (apps={sym_apps}, status={sym_status})")
 
     aliases = base / "aliases.tsv"
     c.check(aliases.exists(), "aliases.tsv exists")
     if aliases.exists():
+        raw_aliases = aliases.read_bytes()
+        c.check(b"\r\n" not in raw_aliases, "aliases.tsv uses LF (no CRLF)", "found CRLF")
         broken = []
         line_count = 0
-        for lineno, raw in enumerate(aliases.read_text(encoding="utf-8").splitlines(), start=1):
+        for lineno, raw in enumerate(raw_aliases.decode("utf-8").splitlines(), start=1):
             line = raw.strip()
             if not line or line.startswith("#"):
                 continue
@@ -245,9 +282,15 @@ def check_icon_theme(c: Checker) -> None:
                 broken.append(f"L{lineno}: expected 3 tab columns, got {len(parts)}")
                 continue
             subdir, _alias, target = parts
-            target_path = base / subdir / target
-            if not target_path.is_file():
-                broken.append(f"L{lineno}: missing {subdir}/{target}")
+            if subdir in ("apps", "places", "status"):
+                for sz_dir in ("48x48", "64x64", "128x128", "256x256"):
+                    target_path = base / sz_dir / subdir / target
+                    if not target_path.is_file():
+                        broken.append(f"L{lineno}: missing {sz_dir}/{subdir}/{target}")
+            else:
+                target_path = base / subdir / target
+                if not target_path.is_file():
+                    broken.append(f"L{lineno}: missing {subdir}/{target}")
             line_count += 1
         c.check(line_count > 0 and not broken, f"aliases.tsv targets resolve ({line_count} entries)", "; ".join(broken))
 
@@ -266,6 +309,7 @@ def check_pngs(c: Checker) -> None:
         ("branding/png/daehan-logo-48.png", (48, 48), "RGBA", False, True),
         ("theme/plymouth/daehan-najeon/daehan-logo.png", (256, 256), "RGBA", False, True),
         ("theme/plymouth/daehan-najeon/watermark.png", (128, 128), "RGBA", False, True),
+        ("desktop/assets/daehan-solace.png", (256, 256), "RGBA", False, True),
     ]
     for rel, expected_size, expected_mode, check_ding, check_corners in png_specs:
         p = ROOT / rel
@@ -367,6 +411,7 @@ def check_plymouth_and_scripts(c: Checker) -> None:
         "theme/uninstall.sh",
         "theme/gdm3/apply_gdm3.sh",
         "theme/gdm3/restore_gdm3.sh",
+        "scripts/install_daehan_solace.sh",
     ]
     bash_path = shutil.which("bash")
     for rel in sh_files:
