@@ -17,6 +17,7 @@ pub mod lm_head_lora;
 pub mod logprob_capture;
 pub mod ppl_eval;
 pub mod psi;
+pub mod radix_store;
 pub mod sensory_slots;
 pub mod sentinel;
 pub mod sleep_loop;
@@ -42,8 +43,8 @@ pub use daemon::{
 };
 pub use dual_daemon::{run_dual_daemon_crash_isolation, CrashIsolationReport};
 pub use hippocampus::{
-    decode_and_verify_staged_record, default_nocow_arena_path, detect_mount_fs_type,
-    discover_hippocampus_device, ensure_device_not_mounted_or_swap,
+    authorize_radix_spillover_write, decode_and_verify_staged_record, default_nocow_arena_path,
+    detect_mount_fs_type, discover_hippocampus_device, ensure_device_not_mounted_or_swap,
     execute_full_brain_token_step, execute_heterogeneous_token_step, prefetch_lookahead_pair,
     prefetch_lookahead_window, resolve_hippocampus_tier, resolve_hippocampus_tier_default,
     validate_raw_hippocampus_device_path, verify_hippocampus_write_origin,
@@ -86,6 +87,13 @@ pub use psi::{
     compute_psi_delta_pct, fg_p99_tail_inflation_ms, parse_proc_pressure, read_live_linux_psi,
     ElasticHugePagePolicy, PsiControlDecision, PsiSample, PsiScheduler,
     CPU_PSI_SPIN_YIELD_THRESHOLD_PCT,
+};
+pub use radix_store::{
+    decode_mtp_companion, decode_prefix_snapshot, encode_mtp_companion, encode_prefix_snapshot,
+    load_pinned_root, save_pinned_root, session_peek, NvmeRadixSpilloverStore, RadixStoreError,
+    SessionPeekHeader, SessionPeekMeta, SpillWriteOutcome, SpillWriteParams,
+    DEFAULT_ROOT_CACHE_FILENAME, MAX_RADIX_SNAPSHOT_PAYLOAD_BYTES, SESSION_PEEK_HEADER_BYTES,
+    SESSION_PEEK_MAGIC, SESSION_PEEK_VERSION,
 };
 pub use sensory_slots::{
     derive_multi_sensory_ring_path, parse_sensory_uri, resolve_sensory_slot_name,

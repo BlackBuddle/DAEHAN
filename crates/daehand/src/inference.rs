@@ -40,7 +40,7 @@ use daehan_contract::{
 use daehan_core::{
     build_universal_shortlist_for_tokenizer, chunks_to_global_vq_slots_dynamic,
     compute_free_vram_floor_mib_pct, endocrine_controller_step, eval_sleep_micro_expert_into_f32,
-    extract_tool_calls, f32_to_q24_40, format_chatml_prompt_with_thinking,
+    extract_tool_calls, f32_to_q24_40, find_pre_answer_anchor, format_chatml_prompt_with_thinking,
     has_unclosed_tool_call, plan_elastic_chunks_dynamic, plan_elastic_chunks_v37,
     quantize_row_symmetric_i8, round_robin_start_layer, safe_utf8_slice,
     sample_logits_extended_f32, sample_token_f32, sample_token_top_p_f32,
@@ -49,12 +49,15 @@ use daehan_core::{
     },
     static_hot_experts_dynamic, wtinylfu_should_admit, BackgroundReclaimPolicy,
     CausalOnlineRidgeGate, CausalSuffixAutomatonDrafter, ElasticVramPlanInput,
-    ExtendedSamplingParams, GlobalWTinyLfuTracker, HybridSamMtpGate, LyapunovDeficitQueues,
-    OnlineCostRatioSpecGate, PleRamCachePolicy, PromptLookupRing, ReclaimDecision, ReclaimSignals,
-    RgbImage, SessionShortlistRing, ShortlistCap, ThinkingBudgetAction, ThinkingBudgetConfig,
+    ExtendedSamplingParams, GlobalWTinyLfuTracker, HybridConversationPark, HybridRadixManager,
+    HybridSamMtpGate, LyapunovDeficitQueues, OnlineCostRatioSpecGate, ParkConfig, ParkDecision,
+    ParkError, ParkRequest, PleRamCachePolicy, PromptLookupRing, RadixCacheStats, RadixInsertOptions,
+    RadixLookupQuery, RadixMatchTier, ReclaimDecision, ReclaimSignals, RgbImage,
+    SessionShortlistRing, ShortlistCap, ThinkingBudgetAction, ThinkingBudgetConfig,
     ThinkingBudgetScheduler, TokenizerCodec, UncertaintyTopKController, CHATML_IM_END,
-    CHATML_IM_START, CHUNK_BYTES, DEFAULT_VRAM_HEADROOM_PCT, MAX_VRAM_HEADROOM_PCT,
-    MIN_VRAM_HEADROOM_PCT, MTP_1L_SHORTLIST_16K_DRAFT_MS, THINK_CLOSE, THINK_OPEN,
+    CHATML_IM_START, CHUNK_BYTES, DEFAULT_MAX_RAM_CHECKPOINTS, DEFAULT_VRAM_HEADROOM_PCT,
+    MAX_VRAM_HEADROOM_PCT, MIN_VRAM_HEADROOM_PCT, MTP_1L_SHORTLIST_16K_DRAFT_MS, THINK_CLOSE,
+    THINK_OPEN,
 };
 #[cfg(test)]
 use daehan_core::{check_stop_sequences, StopMatchOutcome};
@@ -75,11 +78,16 @@ use daehan_slab::{
 };
 
 use crate::hippocampus::{
-    AdaptiveLookaheadPolicy, CoalescingWriteStagingRing, VolatileSensoryRing, MAX_REFLECTION_TURNS,
+    AdaptiveLookaheadPolicy, CoalescingWriteStagingRing, DailyTbwBudgetGuard, VolatileSensoryRing,
+    MAX_REFLECTION_TURNS,
 };
 use crate::ipc_ring::{IpcRing, SlotTicket};
 use crate::lm_head_lora::LmHeadLoraAdapter;
 use crate::psi::read_live_linux_psi;
+use crate::radix_store::{
+    decode_mtp_companion, encode_mtp_companion, load_pinned_root, save_pinned_root,
+    NvmeRadixSpilloverStore, RadixStoreError, SessionPeekHeader, SpillWriteParams,
+};
 use crate::spec_t_gt_0::{
     can_use_compact_gpu_sampler_path, verify_mtp_t_gt_0_exact,
     BuiltinDeviceGpuSamplerStats16Provider, CompactGpuSamplerProvider, MtpDraftDist,
@@ -162,12 +170,11 @@ impl Default for PromptTurnOptions<'_> {
     }
 }
 
-const MAX_PREFIX_CACHE_ENTRIES: usize = 3;
-
 #[derive(Debug, Clone)]
-struct CachedPrefixEntry {
+struct ActiveMainTurnCheckpoint {
     tainted: bool,
     last_batch_len: usize,
+    tokens: Vec<u32>,
     snapshot: PrefixStateSnapshot,
 }
 
@@ -908,7 +915,12 @@ pub struct HeterogeneousInferenceEngine {
     vq_plan_bytes_per_expert: usize,
     was_idle_reclaimed: bool,
     ple_needs_wake_expand: bool,
-    prefix_cache: Vec<CachedPrefixEntry>,
+    radix_cache: HybridRadixManager<PrefixStateSnapshot>,
+    conversation_park: HybridConversationPark<PrefixStateSnapshot>,
+    last_main_turn_checkpoint: Option<ActiveMainTurnCheckpoint>,
+    radix_spill_store: Option<NvmeRadixSpilloverStore>,
+    radix_tbw_guard: DailyTbwBudgetGuard,
+    last_prefix_match_tier: Option<RadixMatchTier>,
     cached_vision_embed: Option<CachedVisionEmbedEntry>,
     cached_multimodal_prefix: Option<CachedMultimodalPrefixEntry>,
     simulated_external_vram_bytes: u64,
@@ -1737,7 +1749,12 @@ impl HeterogeneousInferenceEngine {
             vq_plan_bytes_per_expert,
             was_idle_reclaimed: false,
             ple_needs_wake_expand: false,
-            prefix_cache: Vec::new(),
+            radix_cache: HybridRadixManager::new(DEFAULT_MAX_RAM_CHECKPOINTS),
+            conversation_park: HybridConversationPark::with_defaults(),
+            last_main_turn_checkpoint: None,
+            radix_spill_store: None,
+            radix_tbw_guard: DailyTbwBudgetGuard::default(),
+            last_prefix_match_tier: None,
             cached_vision_embed: None,
             cached_multimodal_prefix: None,
             simulated_external_vram_bytes: 0,
@@ -1856,6 +1873,24 @@ impl HeterogeneousInferenceEngine {
             let trimmed = val.trim();
             if trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
                 engine.set_mtp_batched_kv_prefill_enabled(false);
+            }
+        }
+        let mut park_cfg = ParkConfig::default();
+        if let Ok(v) = std::env::var("DAEHAN_PARK_MIN_TOKENS") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                park_cfg.min_tokens = n.max(1);
+            }
+        }
+        if let Ok(v) = std::env::var("DAEHAN_PARK_MAX_SHORT_GEN") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                park_cfg.max_short_gen = n.max(1);
+            }
+        }
+        engine.set_park_config(park_cfg);
+        if let Some(dir) = std::env::var_os("DAEHAN_RADIX_CACHE_DIR") {
+            let path = PathBuf::from(dir);
+            if !path.as_os_str().is_empty() && engine.enable_radix_spillover_dir(path.clone()).is_ok() {
+                let _ = engine.load_pinned_root_from_dir(&path);
             }
         }
         Ok(engine)
@@ -1986,7 +2021,10 @@ impl HeterogeneousInferenceEngine {
             mtp.set_kv_quant_mode(&mut *self.cortex, mode)
                 .map_err(|e| format!("MTP set_kv_quant_mode({mode:?}) failed: {e}"))?;
         }
-        self.prefix_cache.clear();
+        self.radix_cache.clear_all();
+        self.conversation_park.clear();
+        self.last_main_turn_checkpoint = None;
+        self.last_prefix_match_tier = None;
         self.cached_multimodal_prefix = None;
         self.pos = 0;
         self.mtp_pos = 0;
@@ -2865,17 +2903,126 @@ impl HeterogeneousInferenceEngine {
         )
     }
 
-    /// Clear cached multi-turn [`PrefixStateSnapshot`] entries.
+    /// Clear cached multi-turn [`PrefixStateSnapshot`] entries (including pinned roots and parked session).
     pub fn clear_prefix_cache(&mut self) {
-        self.prefix_cache.clear();
+        self.radix_cache.clear_all();
+        self.conversation_park.clear();
+        self.last_main_turn_checkpoint = None;
+        self.last_prefix_match_tier = None;
         self.cached_vision_embed = None;
         self.cached_multimodal_prefix = None;
     }
 
-    /// Number of currently cached multi-turn [`PrefixStateSnapshot`] entries.
+    /// Number of currently cached multi-turn [`PrefixStateSnapshot`] entries in the 5-Tier Radix Trie.
     #[must_use]
     pub fn prefix_cache_len(&self) -> usize {
-        self.prefix_cache.len()
+        self.radix_cache_stats().checkpoint_count
+    }
+
+    /// Detailed telemetry for the 5-Tier Hybrid Radix Trie & `256-Token` Content-Addressed Block Store.
+    #[must_use]
+    pub fn radix_cache_stats(&self) -> RadixCacheStats {
+        self.radix_cache.stats()
+    }
+
+    /// Most recent 5-Tier Radix cache tier hit on the last turn (`None` on cold miss).
+    #[must_use]
+    pub const fn last_prefix_match_tier(&self) -> Option<RadixMatchTier> {
+        self.last_prefix_match_tier
+    }
+
+    /// Reclaim non-pinned RAM prefix checkpoints while keeping `100%` of `pinned_immutable_root` entries.
+    pub fn soft_reclaim_prefix_cache(&mut self) -> usize {
+        let evicted = self.radix_cache.soft_reclaim();
+        let count = evicted.len();
+        self.spill_evicted_entries_to_nvme(evicted);
+        count
+    }
+
+    /// Configure `COLI_PARK` thresholds (`min_tokens`, `max_short_gen`).
+    pub fn set_park_config(&mut self, config: ParkConfig) {
+        self.conversation_park.set_config(config);
+    }
+
+    /// Inspect active `COLI_PARK` state: `(is_parked, parked_tokens_len, overwritten_prefix_rows)`.
+    #[must_use]
+    pub fn park_status(&self) -> (bool, usize, usize) {
+        (
+            self.conversation_park.is_parked(),
+            self.conversation_park.parked_len(),
+            self.conversation_park.overwritten_prefix_rows(),
+        )
+    }
+
+    /// Explicitly enable identity-checked ancestor-superseding NVMe spillover inside `dir`.
+    pub fn enable_radix_spillover_dir(&mut self, dir: PathBuf) -> Result<(), RadixStoreError> {
+        self.radix_spill_store = Some(NvmeRadixSpilloverStore::open(dir)?);
+        Ok(())
+    }
+
+    /// Persist the deepest `pinned_immutable_root` checkpoint to `<dir>/.dh_root.bin` (`M24`).
+    pub fn save_pinned_root_to_dir(
+        &mut self,
+        dir: &Path,
+    ) -> Result<(PathBuf, SessionPeekHeader), RadixStoreError> {
+        let fp = self.gpu.model_fingerprint_crc32c();
+        let Some((tokens, cp)) = self.radix_cache.find_pinned_root(fp, false) else {
+            return Err(RadixStoreError::InvalidHeaderField(
+                "no_pinned_immutable_root_in_ram",
+            ));
+        };
+        let snap = cp.state.clone();
+        let last_b = cp.last_batch_len;
+        let clean_len = tokens.len();
+        save_pinned_root(dir, &snap, clean_len, last_b, false, &mut self.radix_tbw_guard)
+    }
+
+    /// Load `<dir>/.dh_root.bin` via `1 KB` `session_peek` validation and pin it into RAM (`M24`).
+    pub fn load_pinned_root_from_dir(
+        &mut self,
+        dir: &Path,
+    ) -> Result<SessionPeekHeader, RadixStoreError> {
+        let fp = self.gpu.model_fingerprint_crc32c();
+        let kv_mode = self.gpu.kv_quant_mode();
+        let (hdr, snap) = load_pinned_root(dir, fp, kv_mode)?;
+        let tokens = snap.token_ids.clone();
+        let opts = RadixInsertOptions {
+            model_fingerprint_crc32c: fp,
+            tainted: hdr.tainted,
+            last_batch_len: hdr.last_batch_len as usize,
+            pinned_immutable_root: true,
+            is_pre_answer: false,
+            tool_args_json: None,
+            session_id: Some("pinned-root".to_owned()),
+            state_bytes: hdr.state_bytes as usize,
+        };
+        let (_, evicted) = self.radix_cache.insert(&tokens, snap, opts);
+        self.spill_evicted_entries_to_nvme(evicted);
+        Ok(hdr)
+    }
+
+    /// Manually park the most recent main-turn checkpoint into `COLI_PARK` (`M23`).
+    pub fn park_last_main_turn(&mut self) -> Result<(), ParkError> {
+        let Some(ref main_cp) = self.last_main_turn_checkpoint else {
+            return Err(ParkError::EmptyParkTokens);
+        };
+        let fp = self.gpu.model_fingerprint_crc32c();
+        let layout_sig = self.park_layout_signature();
+        let mtp_bytes = main_cp
+            .snapshot
+            .mtp_companion
+            .as_ref()
+            .and_then(|c| encode_mtp_companion(c).ok());
+        self.conversation_park.park(ParkRequest {
+            parked_tokens: main_cp.tokens.clone(),
+            backed_up_prefix_rows: None,
+            model_fingerprint_crc32c: fp,
+            layout_signature: layout_sig,
+            tainted: main_cp.tainted,
+            last_batch_len: main_cp.last_batch_len,
+            recurrent_state: main_cp.snapshot.clone(),
+            mtp_companion_state: mtp_bytes,
+        })
     }
 
     /// Sample live host PSI, `/proc/meminfo`, GPU `cuMemGetInfo`, and `idle_secs` into [`ReclaimSignals`].
@@ -2975,11 +3122,12 @@ impl HeterogeneousInferenceEngine {
             if let Some(ref m_store) = self._mtp_slab_store {
                 let _ = m_store.reclaim_active_cold_pages();
             }
-            if dec.reason == "explicit_ipc_reclaim"
-                || dec.reason == "psi_critical_clamp"
-                || dec.reason.contains("ram")
-            {
-                self.prefix_cache.clear();
+            if dec.reason == "explicit_ipc_reclaim" {
+                self.radix_cache.clear_all();
+                self.conversation_park.clear();
+                self.last_main_turn_checkpoint = None;
+            } else if dec.reason == "psi_critical_clamp" || dec.reason.contains("ram") {
+                let _ = self.soft_reclaim_prefix_cache();
             }
         }
 
@@ -3365,7 +3513,9 @@ impl HeterogeneousInferenceEngine {
         if self.sleep_scratch_inter.len() < needed_rank {
             self.sleep_scratch_inter.resize(needed_rank, 0.0);
         }
-        self.prefix_cache.clear();
+        self.radix_cache.clear_all();
+        self.conversation_park.clear();
+        self.last_main_turn_checkpoint = None;
         Ok(self.sleep_store.hot_swap(gen))
     }
 
@@ -4572,38 +4722,182 @@ impl HeterogeneousInferenceEngine {
         Ok(snap)
     }
 
-    fn capture_prefix_snapshot(
+    fn park_layout_signature(&self) -> u64 {
+        let mode = self.gpu.kv_quant_mode() as u64;
+        let max_seq = (self.gpu.max_seq_len() as u64) & 0xFFFF_FFFF;
+        let mtp = u64::from(self.mtp_enabled && self.mtp_gpu.is_some());
+        let layers = (self.gpu.header().num_layers as u64) & 0xFFFF;
+        (mode << 56) | (mtp << 55) | (layers << 32) | max_seq
+    }
+
+    fn spill_evicted_entries_to_nvme(
+        &mut self,
+        evicted: Vec<daehan_core::EvictedRadixEntry<PrefixStateSnapshot>>,
+    ) {
+        let Some(ref mut spill) = self.radix_spill_store else {
+            return;
+        };
+        for item in evicted {
+            let taint = if item.tainted {
+                TaintLevel::UntrustedRead
+            } else {
+                TaintLevel::Clean
+            };
+            let session_id = item
+                .session_id
+                .as_deref()
+                .unwrap_or("default-chat");
+            let _ = spill.spill_snapshot(
+                &item.state,
+                SpillWriteParams {
+                    session_id,
+                    clean_token_len: item.tokens.len(),
+                    last_batch_len: item.last_batch_len,
+                    is_pinned_root: false,
+                    origin: ProviderOrigin::LocalAirGapped,
+                    taint,
+                },
+                &mut self.radix_tbw_guard,
+            );
+        }
+    }
+
+    fn capture_prefix_snapshot_opts(
         &mut self,
         prefix_tokens: &[u32],
         tainted: bool,
         last_batch_len: usize,
+        pinned_immutable_root: bool,
+        is_pre_answer: bool,
+        record_as_main_turn: bool,
     ) -> Result<(), String> {
         if prefix_tokens.is_empty() || prefix_tokens.len() > self.gpu.max_seq_len() {
             return Ok(());
         }
         let src_m = last_batch_len.saturating_sub(1).min(MAX_BATCH_M - 1);
         let snap = self.build_prefix_snapshot_with_mtp(prefix_tokens, src_m)?;
-
-        // Replace existing entry with identical token_ids or evict oldest beyond cap.
         let saved_batch_len = last_batch_len.max(1);
-        if let Some(existing) = self
-            .prefix_cache
-            .iter_mut()
-            .find(|e| e.tainted == tainted && e.snapshot.token_ids == prefix_tokens)
-        {
-            existing.last_batch_len = saved_batch_len;
-            existing.snapshot = snap;
-            return Ok(());
+        let fp = snap.model_fingerprint_crc32c;
+        let est_bytes = snap.last_hidden_bytes.len()
+            + snap
+                .gqa_kv_layers
+                .iter()
+                .map(|(_, k, v)| k.len() + v.len())
+                .sum::<usize>()
+            + snap
+                .deltanet_layers
+                .iter()
+                .map(|(_, c, s)| c.len() + s.len())
+                .sum::<usize>();
+
+        if record_as_main_turn {
+            self.last_main_turn_checkpoint = Some(ActiveMainTurnCheckpoint {
+                tainted,
+                last_batch_len: saved_batch_len,
+                tokens: prefix_tokens.to_vec(),
+                snapshot: snap.clone(),
+            });
         }
-        if self.prefix_cache.len() >= MAX_PREFIX_CACHE_ENTRIES {
-            self.prefix_cache.remove(0);
-        }
-        self.prefix_cache.push(CachedPrefixEntry {
+
+        let opts = RadixInsertOptions {
+            model_fingerprint_crc32c: fp,
             tainted,
             last_batch_len: saved_batch_len,
-            snapshot: snap,
-        });
+            pinned_immutable_root,
+            is_pre_answer,
+            tool_args_json: None,
+            session_id: Some("default-chat".to_owned()),
+            state_bytes: est_bytes,
+        };
+        let (_, evicted) = self.radix_cache.insert(prefix_tokens, snap, opts);
+        self.spill_evicted_entries_to_nvme(evicted);
+        if pinned_immutable_root && !tainted {
+            if let Some(dir) = self.radix_spill_store.as_ref().map(|s| s.root_dir().to_path_buf()) {
+                let _ = self.save_pinned_root_to_dir(&dir);
+            }
+        }
         Ok(())
+    }
+
+    fn restore_snapshot_to_runtime(
+        &mut self,
+        snap: &PrefixStateSnapshot,
+        prompt_ids: &[u32],
+        lcp: usize,
+        needs_truncate: bool,
+        allow_full_exact_no_bridge: bool,
+    ) -> Result<bool, String> {
+        if self
+            .gpu
+            .restore_prefix_state(&mut *self.cortex, snap)
+            .is_err()
+        {
+            return Ok(false);
+        }
+        if needs_truncate
+            && self
+                .gpu
+                .truncate_to_pos(&mut *self.cortex, lcp, snap.seq_len)
+                .is_err()
+        {
+            let _ = self.reset_turn_state();
+            return Ok(false);
+        }
+
+        if self.mtp_enabled && self.mtp_gpu.is_some() {
+            let mut mtp_ok = false;
+            let has_hc_hidden = !self.gpu.is_hc4() || !snap.last_hidden_bytes.is_empty();
+            if let Some(ref comp) = snap.mtp_companion {
+                if !needs_truncate {
+                    if lcp == 1 && comp.mtp_seq_pos == 0 && has_hc_hidden {
+                        if let Some(mtp_gpu) = self.mtp_gpu.as_mut() {
+                            if mtp_gpu.reset_state(&mut *self.cortex).is_ok() {
+                                self.mtp_pos = 0;
+                                mtp_ok = true;
+                            }
+                        }
+                    } else if lcp >= 2 && comp.mtp_seq_pos == lcp - 1 && has_hc_hidden {
+                        if let Some(ref ms) = comp.mtp_snapshot {
+                            if let Some(mtp_gpu) = self.mtp_gpu.as_mut() {
+                                if mtp_gpu.restore_prefix_state(&mut *self.cortex, ms).is_ok() {
+                                    self.mtp_pos = comp.mtp_seq_pos;
+                                    mtp_ok = true;
+                                }
+                            }
+                        }
+                    }
+                } else if comp.mtp_seq_pos >= lcp && snap.token_ids.get(lcp) == prompt_ids.get(lcp)
+                {
+                    if let Some(ref ms) = comp.mtp_snapshot {
+                        if let Some(mtp_gpu) = self.mtp_gpu.as_mut() {
+                            if mtp_gpu.restore_prefix_state(&mut *self.cortex, ms).is_ok()
+                                && mtp_gpu
+                                    .truncate_to_pos(&mut *self.cortex, lcp, comp.mtp_seq_pos)
+                                    .is_ok()
+                            {
+                                self.mtp_pos = lcp;
+                                mtp_ok = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !mtp_ok {
+                let _ = self.reset_turn_state();
+                return Ok(false);
+            }
+            if !needs_truncate && !allow_full_exact_no_bridge {
+                self.advance_mtp_kv_step(prompt_ids[lcp], 0)?;
+            }
+        }
+
+        self.advance_ple_context(&prompt_ids[..lcp]);
+        for &tid in &prompt_ids[..lcp] {
+            self.sam.insert_token(tid);
+        }
+        self.pos = lcp;
+        self.mrope_next_pos = lcp as u32;
+        Ok(true)
     }
 
     /// Attempt to restore the longest valid cached [`PrefixStateSnapshot`] matching `prompt_ids`.
@@ -4635,124 +4929,58 @@ impl HeterogeneousInferenceEngine {
         allow_full_exact_no_bridge: bool,
     ) -> Result<(usize, usize), String> {
         let min_len = if allow_full_exact_no_bridge { 1 } else { 2 };
-        if prompt_ids.len() < min_len || self.prefix_cache.is_empty() {
+        if prompt_ids.len() < min_len {
             return Ok((0, 0));
         }
         let fp = self.gpu.model_fingerprint_crc32c();
         let pure_gqa = self.is_pure_gqa_model();
-        let mut best: Option<(usize, usize, bool)> = None; // (entry_idx, lcp, needs_truncate)
-
-        let prompt_cmp_cap = if allow_full_exact_no_bridge {
-            prompt_ids.len()
-        } else {
-            prompt_ids.len().saturating_sub(1)
+        let query = RadixLookupQuery {
+            tokens: prompt_ids,
+            model_fingerprint_crc32c: fp,
+            tainted,
+            allow_partial_gqa_truncate: pure_gqa,
+            allow_full_exact: allow_full_exact_no_bridge,
+            incoming_tool_args_json: None,
+            allow_turn_rewind: !allow_full_exact_no_bridge,
         };
-        for (idx, entry) in self.prefix_cache.iter().enumerate() {
-            if entry.tainted != tainted || entry.snapshot.model_fingerprint_crc32c != fp {
-                continue;
-            }
-            let cached = &entry.snapshot.token_ids;
-            let max_cmp = cached.len().min(prompt_cmp_cap);
-            let mut lcp = 0usize;
-            while lcp < max_cmp && cached[lcp] == prompt_ids[lcp] {
-                lcp += 1;
-            }
-            if lcp == 0 {
-                continue;
-            }
-            let exact = lcp == cached.len();
-            if !exact && !pure_gqa {
-                continue;
-            }
-            let is_better = best.is_none_or(|(_, best_lcp, _)| lcp > best_lcp);
-            if is_better {
-                best = Some((idx, lcp, !exact));
-            }
-        }
+        let ram_match = self.radix_cache.lookup(&query);
+        let live_ram_best_len = ram_match.as_ref().map_or(0, |m| m.matched_tokens);
 
-        let Some((entry_idx, lcp, needs_truncate)) = best else {
-            return Ok((0, 0));
-        };
-        let entry_last_batch_len = self.prefix_cache[entry_idx].last_batch_len.max(1);
-        let snap = self.prefix_cache[entry_idx].snapshot.clone();
-        if self
-            .gpu
-            .restore_prefix_state(&mut *self.cortex, &snap)
-            .is_err()
-        {
-            return Ok((0, 0));
-        }
-        if needs_truncate {
-            if self
-                .gpu
-                .truncate_to_pos(&mut *self.cortex, lcp, snap.seq_len)
-                .is_err()
-            {
-                let _ = self.reset_turn_state();
-                return Ok((0, 0));
-            }
-        }
-
-        if self.mtp_enabled && self.mtp_gpu.is_some() {
-            let mut mtp_ok = false;
-            let has_hc_hidden = !self.gpu.is_hc4() || !snap.last_hidden_bytes.is_empty();
-            if let Some(ref comp) = snap.mtp_companion {
-                if !needs_truncate {
-                    if lcp == 1 && comp.mtp_seq_pos == 0 && has_hc_hidden {
-                        if let Some(mtp_gpu) = self.mtp_gpu.as_mut() {
-                            if mtp_gpu.reset_state(&mut *self.cortex).is_ok() {
-                                self.mtp_pos = 0;
-                                mtp_ok = true;
-                            }
-                        }
-                    } else if lcp >= 2
-                        && comp.mtp_seq_pos == lcp - 1
-                        && has_hc_hidden
-                    {
-                        if let Some(ref ms) = comp.mtp_snapshot {
-                            if let Some(mtp_gpu) = self.mtp_gpu.as_mut() {
-                                if mtp_gpu.restore_prefix_state(&mut *self.cortex, ms).is_ok() {
-                                    self.mtp_pos = comp.mtp_seq_pos;
-                                    mtp_ok = true;
-                                }
-                            }
-                        }
-                    }
-                } else if comp.mtp_seq_pos >= lcp && snap.token_ids.get(lcp) == prompt_ids.get(lcp) {
-                    if let Some(ref ms) = comp.mtp_snapshot {
-                        if let Some(mtp_gpu) = self.mtp_gpu.as_mut() {
-                            if mtp_gpu.restore_prefix_state(&mut *self.cortex, ms).is_ok()
-                                && mtp_gpu
-                                    .truncate_to_pos(&mut *self.cortex, lcp, comp.mtp_seq_pos)
-                                    .is_ok()
-                            {
-                                self.mtp_pos = lcp;
-                                mtp_ok = true;
-                            }
-                        }
-                    }
+        // Tier 1.5 / 3.5: Check NVMe spillover ONLY if strictly deeper than live RAM (`should_promote_disk_entry`).
+        if !allow_full_exact_no_bridge {
+            let kv_mode = self.gpu.kv_quant_mode();
+            let disk_hit = self.radix_spill_store.as_ref().and_then(|store| {
+                store
+                    .lookup_deepest_matching(prompt_ids, live_ram_best_len, fp, kv_mode, tainted)
+                    .ok()
+                    .flatten()
+            });
+            if let Some((hdr, snap)) = disk_hit {
+                let lcp = snap.token_ids.len();
+                if lcp < prompt_ids.len()
+                    && self.restore_snapshot_to_runtime(&snap, prompt_ids, lcp, false, false)?
+                {
+                    self.last_prefix_match_tier = Some(RadixMatchTier::Tier35NvmeSpillover);
+                    return Ok((lcp, hdr.last_batch_len.max(1) as usize));
                 }
             }
-            if !mtp_ok {
-                let _ = self.reset_turn_state();
-                return Ok((0, 0));
-            }
-            // Bridge step on exact match when caller provides the boundary token (`prompt_ids[lcp]`).
-            // When `allow_full_exact_no_bridge` is true (multimodal system-only snapshot `&seg0[..sb]`),
-            // `restore_prefix_state` restored `hc_streams[0] = h_{sb-1}` with `mtp_pos == sb - 1`,
-            // and the caller performs the boundary bridge on the next segment token via `src_m = 0`.
-            if !needs_truncate && !allow_full_exact_no_bridge {
-                self.advance_mtp_kv_step(prompt_ids[lcp], 0)?;
-            }
         }
 
-        self.advance_ple_context(&prompt_ids[..lcp]);
-        for &tid in &prompt_ids[..lcp] {
-            self.sam.insert_token(tid);
+        let Some(matched) = ram_match else {
+            return Ok((0, 0));
+        };
+        if self.restore_snapshot_to_runtime(
+            &matched.state,
+            prompt_ids,
+            matched.matched_tokens,
+            matched.needs_truncate,
+            allow_full_exact_no_bridge,
+        )? {
+            self.last_prefix_match_tier = Some(matched.tier);
+            Ok((matched.matched_tokens, matched.last_batch_len.max(1)))
+        } else {
+            Ok((0, 0))
         }
-        self.pos = lcp;
-        self.mrope_next_pos = lcp as u32;
-        Ok((lcp, entry_last_batch_len))
     }
 
     fn prefill_text_slice(
@@ -5122,6 +5350,7 @@ impl HeterogeneousInferenceEngine {
 
         let mut sys_boundary_len: Option<usize> = None;
         let mut user_boundary_len: Option<usize> = None;
+        let mut pre_answer_anchor_len: Option<usize> = None;
 
         let text_segments: Vec<Vec<u32>> = if !encoded_visions.is_empty() {
             let vis_hdr = vis_hdr_opt.expect("vision header captured");
@@ -5174,6 +5403,20 @@ impl HeterogeneousInferenceEngine {
             {
                 user_boundary_len = Some(user_ids.len());
             }
+            let assistant_open_ids = self
+                .tokenizer
+                .encode(&format!("{CHATML_IM_START}assistant\n"));
+            let think_open_tok = self
+                .tokenizer
+                .token_to_id(THINK_OPEN)
+                .or_else(|| self.tokenizer.encode(THINK_OPEN).first().copied());
+            if let Some(pa) =
+                find_pre_answer_anchor(&full_ids, &assistant_open_ids, think_open_tok)
+            {
+                if pa > 0 && pa < full_ids.len() {
+                    pre_answer_anchor_len = Some(pa);
+                }
+            }
             vec![full_ids]
         };
         let text_prompt_tokens: usize = text_segments.iter().map(Vec::len).sum();
@@ -5223,31 +5466,115 @@ impl HeterogeneousInferenceEngine {
         if let Some(ref mut sampler) = self.gpu_sampler {
             let _ = sampler.reset_history(&mut *self.cortex);
         }
+        self.last_prefix_match_tier = None;
+        let mut park_short_side_active = false;
         if encoded_visions.is_empty() {
             let prefill_prefix_ids = &text_segments[0];
-            let restored = self.try_restore_prefix_cache(prefill_prefix_ids, tainted)?;
+            let fp = self.gpu.model_fingerprint_crc32c();
+            let layout_sig = self.park_layout_signature();
+
+            // `M23` COLI_PARK: Auto-park an active long main conversation if a short divergent
+            // side request interrupts it (e.g., Solace 1-tok, /v1/systemone, title summary, ROS 2).
+            if !self.park_status().0 {
+                let park_cfg = self.conversation_park.config();
+                let should_auto_park = self.last_main_turn_checkpoint.as_ref().is_some_and(|m| {
+                    m.snapshot.model_fingerprint_crc32c == fp
+                        && m.tokens.len() >= park_cfg.min_tokens
+                        && !prefill_prefix_ids.starts_with(&m.tokens)
+                        && prefill_prefix_ids.len() < park_cfg.min_tokens
+                        && prefill_prefix_ids.len().saturating_add(max_new_tokens)
+                            <= park_cfg.max_short_gen
+                });
+                if should_auto_park {
+                    let _ = self.park_last_main_turn();
+                }
+            }
+
+            let mut restored = 0usize;
+            if self.park_status().0 {
+                match self.conversation_park.classify_incoming(
+                    prefill_prefix_ids,
+                    max_new_tokens,
+                    fp,
+                    layout_sig,
+                    tainted,
+                ) {
+                    ParkDecision::RestoreParkedMain => {
+                        if let Ok(parked) = self.conversation_park.try_restore(
+                            prefill_prefix_ids,
+                            fp,
+                            layout_sig,
+                            tainted,
+                        ) {
+                            let mtp_valid = parked
+                                .mtp_companion_state
+                                .as_deref()
+                                .map_or(true, |b| decode_mtp_companion(b).is_ok());
+                            let lcp = parked.parked_tokens.len();
+                            if mtp_valid
+                                && lcp < prefill_prefix_ids.len()
+                                && self.restore_snapshot_to_runtime(
+                                    &parked.recurrent_state,
+                                    prefill_prefix_ids,
+                                    lcp,
+                                    false,
+                                    false,
+                                )?
+                            {
+                                restored = lcp;
+                                self.last_prefix_match_tier =
+                                    Some(RadixMatchTier::Tier2ExactPrefix);
+                            }
+                        }
+                    }
+                    ParkDecision::KeepParkedForShortSideRequest => {
+                        park_short_side_active = true;
+                    }
+                    ParkDecision::DropParkedForNewLongSession => {
+                        let _ = self.conversation_park.drop_parked();
+                    }
+                }
+            }
+
+            if restored == 0 {
+                restored = self.try_restore_prefix_cache(prefill_prefix_ids, tainted)?;
+            }
             prefix_cache_hit_tokens = restored;
             prefill_step = restored;
 
-            // Collect ordered snapshot checkpoints strictly inside `(restored .. total_prefill_tokens)`.
-            let mut checkpoints: Vec<usize> = Vec::with_capacity(2);
+            // Collect ordered snapshot checkpoints strictly inside `(restored .. total_prefill_tokens)`:
+            // (len, pinned_immutable_root, is_pre_answer).
+            let mut raw_cps: Vec<(usize, bool, bool)> = Vec::with_capacity(3);
             if let Some(sb) = sys_boundary_len {
                 if sb > restored && sb < prefill_prefix_ids.len() {
-                    checkpoints.push(sb);
+                    raw_cps.push((sb, true, false));
                 }
             }
             if let Some(ub) = user_boundary_len {
-                if ub > restored
-                    && ub < prefill_prefix_ids.len()
-                    && !checkpoints.contains(&ub)
-                {
-                    checkpoints.push(ub);
+                if ub > restored && ub < prefill_prefix_ids.len() {
+                    raw_cps.push((ub, false, false));
                 }
             }
-            checkpoints.sort_unstable();
+            if let Some(pa) = pre_answer_anchor_len {
+                if pa > restored && pa < prefill_prefix_ids.len() {
+                    raw_cps.push((pa, false, true));
+                }
+            }
+            raw_cps.sort_unstable_by_key(|&(len, _, _)| len);
+            let mut checkpoints: Vec<(usize, bool, bool)> = Vec::with_capacity(raw_cps.len());
+            for (len, pinned, pre_ans) in raw_cps {
+                if let Some(last) = checkpoints.last_mut() {
+                    if last.0 == len {
+                        last.1 |= pinned;
+                        last.2 |= pre_ans;
+                        continue;
+                    }
+                }
+                checkpoints.push((len, pinned, pre_ans));
+            }
 
             let mut cursor = restored;
-            for cp in checkpoints {
+            for (cp, is_pinned_root, is_pre_answer) in checkpoints {
                 let (last_b, prefill_cancelled) = self.prefill_text_slice(
                     &prefill_prefix_ids[cursor..cp],
                     &mut prefill_step,
@@ -5264,7 +5591,14 @@ impl HeterogeneousInferenceEngine {
                         prefix_cache_hit_tokens,
                     ));
                 }
-                let _ = self.capture_prefix_snapshot(&prefill_prefix_ids[..cp], tainted, last_b);
+                let _ = self.capture_prefix_snapshot_opts(
+                    &prefill_prefix_ids[..cp],
+                    tainted,
+                    last_b,
+                    is_pinned_root,
+                    is_pre_answer,
+                    !park_short_side_active,
+                );
                 // Bridge MTP across split boundary `cp - 1 -> prefill_prefix_ids[cp]`.
                 if self.mtp_enabled && self.mtp_gpu.is_some() && cp < prefill_prefix_ids.len() {
                     let src_m = last_b.saturating_sub(1).min(MAX_BATCH_M - 1);
@@ -5432,10 +5766,13 @@ impl HeterogeneousInferenceEngine {
                                 prefix_cache_hit_tokens,
                             ));
                         }
-                        let _ = self.capture_prefix_snapshot(
+                        let _ = self.capture_prefix_snapshot_opts(
                             &text_segments[0][..sb],
                             tainted,
                             last_b,
+                            true,
+                            false,
+                            false,
                         );
                         prev_last_batch_len = last_b;
                         prev_from_snapshot = false;
@@ -6790,6 +7127,13 @@ impl HeterogeneousInferenceEngine {
                 SimdLutBackend::ScalarFallback
             }
         });
+
+        if park_short_side_active {
+            self.conversation_park.record_side_request_rows(
+                self.pos,
+                total_prefill_tokens.saturating_add(generated_ids.len()),
+            );
+        }
 
         let total_expert_evals = self.turn_hot_expert_evals + self.turn_cold_expert_evals;
         let gpu_hit_pct = if total_expert_evals > 0 {

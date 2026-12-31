@@ -11,11 +11,13 @@ pub use daehan_contract::WORKSPACE_VERSION;
 
 pub mod backend_port;
 pub mod cfg_validator;
+pub mod colipark;
 pub mod deflate;
 pub mod family_registry;
 pub mod forward_oracle;
 pub mod general_90tps;
 pub mod host_planner;
+pub mod hybrid_radix;
 pub mod image_codec;
 pub mod jpeg_codec;
 pub mod json_mini;
@@ -216,4 +218,16 @@ pub use tokenizer_universal::{
 };
 pub use thinking_split::{
     split_thinking_and_content, ThinkingSplitDelta, ThinkingStreamSplitter,
+};
+pub use colipark::{
+    HybridConversationPark, ParkConfig, ParkDecision, ParkError, ParkRequest, ParkStats,
+    ParkedConversation, DEFAULT_PARK_MAX_SHORT_GEN, DEFAULT_PARK_MIN_TOKENS,
+};
+pub use hybrid_radix::{
+    canonicalize_tool_args_json, compute_chained_block_key, compute_prefix_hash64,
+    find_pre_answer_anchor, should_promote_disk_entry, tool_args_semantically_equal, BlockKey,
+    BlockStoreEntry, ContentAddressedBlockStore, DiskSpillDescriptor, EvictedRadixEntry,
+    HybridRadixManager, RadixCacheStats, RadixCheckpoint, RadixInsertOptions, RadixLookupQuery,
+    RadixMatch, RadixMatchTier, SpilloverPlan, TurnAnchorRecord, DEFAULT_MAX_RAM_CHECKPOINTS,
+    MAX_TURN_ANCHORS, PROTECTED_FRESH_TURNS, RADIX_BLOCK_TOKENS,
 };
