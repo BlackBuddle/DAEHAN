@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Isolated Reject-First Safety Gate CLI/IPC Boundary (`saebyeok-safety-gate`).
+//! Isolated Reject-First Safety Gate CLI Boundary (`saebyeok-safety-gate`).
 //!
-//! Accepts a single velocity proposal + telemetry bounds via CLI flags (or `--selftest`) and
-//! runs `evaluate_motion_aoi_gate` + `EnvelopeGuard::validate_twist_proposal` + `FlightRecorder`.
+//! Accepts a single velocity proposal + telemetry bounds via CLI flags and runs
+//! `evaluate_motion_aoi_gate` + `EnvelopeGuard::validate_twist_proposal`.
 //! Zero external crates, `#![forbid(unsafe_code)]`.
 
 #![forbid(unsafe_code)]

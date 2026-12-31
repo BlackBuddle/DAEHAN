@@ -817,7 +817,12 @@ def _collect_scan_rel_paths() -> tuple[list[str] | None, list[str]]:
         sub_dir = ROOT / sub
         if sub_dir.is_dir():
             for p in sub_dir.rglob("*"):
-                if p.is_file() and "__pycache__" not in p.parts and ".pytest_cache" not in p.parts:
+                if (
+                    p.is_file()
+                    and "__pycache__" not in p.parts
+                    and ".pytest_cache" not in p.parts
+                    and "target" not in p.parts
+                ):
                     rel_set.add(p.relative_to(ROOT).as_posix())
 
     ordered = sorted(rel_set)

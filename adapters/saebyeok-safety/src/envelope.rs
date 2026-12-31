@@ -150,10 +150,19 @@ pub struct EnvelopeGuard {
 
 impl EnvelopeGuard {
     pub fn new(envelope: SafetyEnvelope) -> Result<Self, SafetyError> {
+        Self::new_with_initial_seq(envelope, None)
+    }
+
+    /// Construct an `EnvelopeGuard` seeded with a known prior accepted sequence number
+    /// (used for bit-deterministic SIL replay of wrapped ring-buffer slices).
+    pub fn new_with_initial_seq(
+        envelope: SafetyEnvelope,
+        last_accepted_seq: Option<u64>,
+    ) -> Result<Self, SafetyError> {
         envelope.validate()?;
         Ok(Self {
             envelope,
-            state: ProposalState::new(),
+            state: ProposalState { last_accepted_seq },
         })
     }
 

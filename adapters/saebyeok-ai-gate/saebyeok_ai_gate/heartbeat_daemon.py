@@ -511,7 +511,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--transport",
-        choices=("ros2", "auto", "stdout", "null"),
+        choices=("ros2", "stdout", "null"),
         default="ros2",
         help="Heartbeat output transport (default: ros2 fail-closed; use null only for dry-run).",
     )

@@ -540,12 +540,18 @@ fn p5_flight_recorder_ring_debounce_and_layer_a_deterministic_sil_replay() {
             d_obs.map(|d| Meters::try_new(d).unwrap()),
             temp,
         );
-        let (recorded_action, recorded_error) = match res {
+        let (recorded_action, recorded_error, recorded_v_mps, recorded_omega_rps) = match res {
             Ok(v) => {
                 next_seq += 1;
-                (Some(v.action()), None)
+                let inner = v.into_inner();
+                (
+                    Some(v.action()),
+                    None,
+                    Some(inner.v_cmd.get()),
+                    Some(inner.omega_cmd.get()),
+                )
             }
-            Err(e) => (None, Some(e)),
+            Err(e) => (None, Some(e), None, None),
         };
         rec.record(FlightFrame {
             mono_ns: t_ns,
@@ -558,6 +564,8 @@ fn p5_flight_recorder_ring_debounce_and_layer_a_deterministic_sil_replay() {
             thermal_fault: GovernorFault::None,
             recorded_action,
             recorded_error,
+            recorded_v_mps,
+            recorded_omega_rps,
         });
     }
 
@@ -572,20 +580,21 @@ fn p5_flight_recorder_ring_debounce_and_layer_a_deterministic_sil_replay() {
         assert!(ordered[idx].unwrap().mono_ns > ordered[idx - 1].unwrap().mono_ns);
     }
 
-    // 3. Layer-A 100% bit-deterministic SIL replay matches all 300 frames identically
-    let summary = replay_flight_frames(env, &ordered[..n]).unwrap();
+    // 3. Layer-A 100% bit-deterministic SIL replay (with prior_accepted_seq for wrapped ring)
+    let first_seq = ordered[0].unwrap().proposal.unwrap().seq;
+    let prior_seq = first_seq.checked_sub(1);
+    let summary = replay_flight_frames(env, &ordered[..n], prior_seq).unwrap();
     assert_eq!(summary.total_proposal_frames, FLIGHT_RING_CAPACITY);
     assert_eq!(summary.matched, FLIGHT_RING_CAPACITY);
     assert_eq!(summary.mismatched, 0);
     assert_eq!(summary.first_mismatch_idx, None);
 
-    // 4. Tampering a recorded verdict is detected immediately
+    // 4. Tampering a recorded output velocity bit on an accepted frame is detected immediately
     let mut tampered = ordered;
-    tampered[5].as_mut().unwrap().recorded_action = Some(ValidationAction::ThermalDeratedHalf);
-    tampered[5].as_mut().unwrap().recorded_error = None;
-    let tampered_summary = replay_flight_frames(env, &tampered[..n]).unwrap();
+    tampered[6].as_mut().unwrap().recorded_v_mps = Some(0.1234);
+    let tampered_summary = replay_flight_frames(env, &tampered[..n], prior_seq).unwrap();
     assert_eq!(tampered_summary.mismatched, 1);
-    assert_eq!(tampered_summary.first_mismatch_idx, Some(5));
+    assert_eq!(tampered_summary.first_mismatch_idx, Some(6));
 }
 
 #[test]

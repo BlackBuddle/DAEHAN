@@ -200,7 +200,7 @@ class SdNotifier:
 
 
 def create_transport(mode: str, *, topic: str = DEFAULT_ROS2_TOPIC) -> HeartbeatTransport:
-    """Instantiate transport by CLI mode (`auto`, `ros2`, `stdout`, `null`)."""
+    """Instantiate transport by CLI mode (`ros2`, `stdout`, `null`; Fail-Closed, no silent fallback)."""
     normalized = mode.strip().lower()
     if normalized == "null":
         return NullTransport()
@@ -208,9 +208,4 @@ def create_transport(mode: str, *, topic: str = DEFAULT_ROS2_TOPIC) -> Heartbeat
         return JsonLinesTransport()
     if normalized == "ros2":
         return Ros2RclpyTransport(topic=topic)
-    if normalized == "auto":
-        try:
-            return Ros2RclpyTransport(topic=topic)
-        except RuntimeError:
-            return NullTransport()
-    raise ValueError(f"unsupported transport mode: {mode!r}")
+    raise ValueError(f"unsupported transport mode: {mode!r} (expected ros2, stdout, or null)")

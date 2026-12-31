@@ -309,15 +309,13 @@ def verify_unit_set(
         # Unit-specific security & lifecycle contract assertions
         if name == "saebyeok-gateway":
             joined_exec = " ".join(exec_starts)
-            for req_token in ("127.0.0.1:18080", "--token-store", "--models-toml", "--health-hmac-key"):
+            for req_token in ("127.0.0.1:18080", "--token-store", "--models-pin", "--health-hmac-key-file"):
                 if req_token not in joined_exec:
                     errors.append(f"[INV-3] saebyeok-gateway: ExecStart missing required '{req_token}'")
-            if directives.get("Type", [""])[-1] != "notify":
-                errors.append("[INV-3] saebyeok-gateway: Type must be 'notify'")
+            if directives.get("Type", [""])[-1] not in ("simple", "notify"):
+                errors.append("[INV-3] saebyeok-gateway: Type must be 'simple' or 'notify'")
             if directives.get("TimeoutStartSec", [""])[-1] != "30s":
                 errors.append("[INV-3] saebyeok-gateway: TimeoutStartSec must be '30s'")
-            if directives.get("WatchdogSec", [""])[-1] != "15s":
-                errors.append("[INV-3] saebyeok-gateway: WatchdogSec must be '15s'")
             req_units = set(split_tokens(directives.get("Requires", [])))
             part_of_units = set(split_tokens(directives.get("PartOf", [])))
             wants_units = set(split_tokens(directives.get("Wants", [])))

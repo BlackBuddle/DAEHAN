@@ -42,6 +42,8 @@ pub struct FlightFrame {
     pub thermal_fault: GovernorFault,
     pub recorded_action: Option<ValidationAction>,
     pub recorded_error: Option<SafetyError>,
+    pub recorded_v_mps: Option<f64>,
+    pub recorded_omega_rps: Option<f64>,
 }
 
 /// Fixed-capacity circular flight recorder with trigger debounce.
@@ -145,12 +147,14 @@ pub struct ReplaySummary {
 }
 
 /// Layer-A 100% bit-deterministic SIL replay: re-evaluates every recorded proposal frame
-/// against a fresh `EnvelopeGuard` and checks exact verdict agreement.
+/// against a fresh `EnvelopeGuard` and checks exact verdict + `(v, omega)` bit agreement.
+/// Pass `prior_accepted_seq` when replaying a wrapped ring slice that starts mid-stream.
 pub fn replay_flight_frames(
     envelope: SafetyEnvelope,
     frames: &[Option<FlightFrame>],
+    prior_accepted_seq: Option<u64>,
 ) -> Result<ReplaySummary, SafetyError> {
-    let mut guard = EnvelopeGuard::new(envelope)?;
+    let mut guard = EnvelopeGuard::new_with_initial_seq(envelope, prior_accepted_seq)?;
     let mut summary = ReplaySummary {
         total_proposal_frames: 0,
         matched: 0,
@@ -178,8 +182,27 @@ pub fn replay_flight_frames(
             frame.motor_temp_c,
         );
         let matches = match res {
-            Ok(v) => frame.recorded_error.is_none() && frame.recorded_action == Some(v.action()),
-            Err(e) => frame.recorded_action.is_none() && frame.recorded_error == Some(e),
+            Ok(v) => {
+                let inner = v.into_inner();
+                let v_ok = match frame.recorded_v_mps {
+                    Some(rv) => rv.to_bits() == inner.v_cmd.get().to_bits(),
+                    None => true,
+                };
+                let w_ok = match frame.recorded_omega_rps {
+                    Some(rw) => rw.to_bits() == inner.omega_cmd.get().to_bits(),
+                    None => true,
+                };
+                frame.recorded_error.is_none()
+                    && frame.recorded_action == Some(v.action())
+                    && v_ok
+                    && w_ok
+            }
+            Err(e) => {
+                frame.recorded_action.is_none()
+                    && frame.recorded_error == Some(e)
+                    && frame.recorded_v_mps.is_none()
+                    && frame.recorded_omega_rps.is_none()
+            }
         };
         if matches {
             summary.matched += 1;

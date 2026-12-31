@@ -28,17 +28,33 @@ BIN="$(resolve_bin)" || {
 }
 
 if [[ "${1:-}" == "serve-openai" ]]; then
+  shift
   has_profile=0
+  mapped_args=()
   for arg in "$@"; do
-    if [[ "${arg}" == "--profile" || "${arg}" == --profile=* ]]; then
-      has_profile=1
-      break
-    fi
+    case "${arg}" in
+      --profile|--profile=*)
+        has_profile=1
+        mapped_args+=("${arg}")
+        ;;
+      --models-toml)
+        mapped_args+=("--models-pin")
+        ;;
+      --health-hmac-key)
+        mapped_args+=("--health-hmac-key-file")
+        ;;
+      --allowed-host)
+        mapped_args+=("--allow-host")
+        ;;
+      *)
+        mapped_args+=("${arg}")
+        ;;
+    esac
   done
   if [[ "${has_profile}" -eq 0 ]]; then
-    shift
-    exec "${BIN}" serve-openai --profile saebyeok "$@"
+    exec "${BIN}" serve-openai --profile saebyeok "${mapped_args[@]}"
   fi
+  exec "${BIN}" serve-openai "${mapped_args[@]}"
 fi
 
 exec "${BIN}" "$@"

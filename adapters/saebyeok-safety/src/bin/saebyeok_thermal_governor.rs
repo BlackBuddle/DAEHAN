@@ -18,6 +18,41 @@ use saebyeok_safety::{
     ThermalTelemetrySample, TimestampMonoNs,
 };
 
+/// Read system boot-relative monotonic clock in nanoseconds from `/proc/uptime` (Linux, `#![forbid(unsafe_code)]`),
+/// falling back to process-relative `Instant` only on non-Linux hosts.
+fn read_system_uptime_ns(fallback_start: Instant) -> u64 {
+    if let Ok(raw) = fs::read_to_string("/proc/uptime") {
+        if let Some(first) = raw.split_whitespace().next() {
+            if let Ok(secs) = first.parse::<f64>() {
+                if secs.is_finite() && secs >= 0.0 {
+                    return (secs * 1_000_000_000.0) as u64;
+                }
+            }
+        }
+    }
+    fallback_start.elapsed().as_nanos() as u64
+}
+
+fn parse_f64_strict(flag: &str, raw: &str) -> f64 {
+    match raw.parse::<f64>() {
+        Ok(v) if v.is_finite() => v,
+        _ => {
+            eprintln!("[saebyeok-thermal-governor] invalid number for {flag}: '{raw}'");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn parse_u64_strict(flag: &str, raw: &str) -> u64 {
+    match raw.parse::<u64>() {
+        Ok(v) => v,
+        Err(_) => {
+            eprintln!("[saebyeok-thermal-governor] invalid uint for {flag}: '{raw}'");
+            std::process::exit(2);
+        }
+    }
+}
+
 fn read_millidegree_c(path: &Path) -> Option<f64> {
     let raw = fs::read_to_string(path).ok()?;
     let milli: f64 = raw.trim().parse().ok()?;
@@ -153,7 +188,7 @@ fn main() {
             "--once" => once = true,
             "--interval-ms" if i + 1 < args.len() => {
                 i += 1;
-                interval_ms = args[i].parse().unwrap_or(1000).clamp(200, 10_000);
+                interval_ms = parse_u64_strict("--interval-ms", &args[i]).clamp(200, 10_000);
             }
             "--output" if i + 1 < args.len() => {
                 i += 1;
@@ -161,11 +196,11 @@ fn main() {
             }
             "--sim-gpu-c" if i + 1 < args.len() => {
                 i += 1;
-                sim_gpu_c = args[i].parse().ok();
+                sim_gpu_c = Some(parse_f64_strict("--sim-gpu-c", &args[i]));
             }
             "--sim-cpu-c" if i + 1 < args.len() => {
                 i += 1;
-                sim_cpu_c = args[i].parse().ok();
+                sim_cpu_c = Some(parse_f64_strict("--sim-cpu-c", &args[i]));
             }
             "--help" | "-h" => {
                 println!(
@@ -188,7 +223,7 @@ fn main() {
 
     loop {
         seq = seq.saturating_add(1);
-        let now_u64 = start.elapsed().as_nanos() as u64;
+        let now_u64 = read_system_uptime_ns(start);
         let now_ns = TimestampMonoNs::new(now_u64);
         let cpu_c = sim_cpu_c.or_else(probe_linux_cpu_temp_c);
         let gpu_c = sim_gpu_c.or_else(probe_linux_gpu_temp_c);

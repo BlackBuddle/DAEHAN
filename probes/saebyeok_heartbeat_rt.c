@@ -13,6 +13,7 @@
  */
 
 #define _POSIX_C_SOURCE 200809L
+#include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <math.h>
@@ -72,7 +73,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--max-ticks") == 0 && i + 1 < argc) {
             char *endp = NULL;
             const char *raw = argv[++i];
-            if (raw[0] == '\0' || raw[0] == '-') {
+            if (raw[0] == '\0' || !isdigit((unsigned char)raw[0])) {
                 fprintf(stderr, "SAEBYEOK_HB_RT_ERROR: invalid --max-ticks '%s'\n", raw);
                 return 2;
             }
