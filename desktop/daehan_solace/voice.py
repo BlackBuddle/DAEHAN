@@ -195,7 +195,10 @@ class PipeWireVoicePipeline:
         pw_play = shutil.which("pw-play") or shutil.which("paplay")
         asr = shutil.which("whisper-cli") or shutil.which("whisper")
         if asr is None:
-            stt_dir = os.environ.get("DAEHAN_STT_MODEL_DIR", "").strip()
+            stt_dir = (
+                os.environ.get("DAEHAN_SHERPA_STT_DIR", "").strip()
+                or os.environ.get("DAEHAN_STT_MODEL_DIR", "").strip()
+            )
             sv_base = os.path.expanduser("~/.local/share/daehan/voice/sense-voice")
             if (
                 (stt_dir and os.path.isdir(stt_dir))
