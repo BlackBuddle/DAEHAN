@@ -62,6 +62,41 @@ pub fn read_live_linux_psi() -> Option<(PsiSample, PsiSample)> {
     Some((cpu, mem))
 }
 
+/// Computes live `(cpu_psi_pct, mem_psi_pct)` over a `dt_us` tick window from consecutive
+/// `/proc/pressure/{cpu,memory}` samples. Safely falls back to `(0.0, 0.0)` when Linux procfs
+/// is unavailable (e.g. Windows), and fails closed to `100.0` on non-finite `avg10` telemetry.
+#[must_use]
+pub fn compute_psi_delta_pct(
+    prev: Option<(PsiSample, PsiSample)>,
+    cur: Option<(PsiSample, PsiSample)>,
+    dt_us: u64,
+) -> (f64, f64) {
+    let Some((cur_cpu, cur_mem)) = cur else {
+        return (0.0, 0.0);
+    };
+    if let Some((prev_cpu, prev_mem)) = prev {
+        let dt = dt_us.max(1) as f64;
+        let cpu_delta = cur_cpu.some_total_us.saturating_sub(prev_cpu.some_total_us) as f64;
+        let mem_delta = cur_mem.some_total_us.saturating_sub(prev_mem.some_total_us) as f64;
+        (
+            ((cpu_delta / dt) * 100.0).clamp(0.0, 100.0),
+            ((mem_delta / dt) * 100.0).clamp(0.0, 100.0),
+        )
+    } else {
+        let cpu_pct = if cur_cpu.some_avg10.is_finite() {
+            cur_cpu.some_avg10.clamp(0.0, 100.0)
+        } else {
+            100.0
+        };
+        let mem_pct = if cur_mem.some_avg10.is_finite() {
+            cur_mem.some_avg10.clamp(0.0, 100.0)
+        } else {
+            100.0
+        };
+        (cpu_pct, mem_pct)
+    }
+}
+
 /// Elastic HugePage pool coexistence policy (`>= 16 GB` vs `< 16 GB` hosts, `2,000 ms` cooldown).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ElasticHugePagePolicy {

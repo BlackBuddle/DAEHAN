@@ -9,6 +9,7 @@ pub mod backend;
 pub mod composable_engine;
 pub mod daemon;
 pub mod dual_daemon;
+pub mod endocrine_tick;
 pub mod hippocampus;
 pub mod inference;
 pub mod ipc_ring;
@@ -54,10 +55,10 @@ pub use hippocampus::{
     MAX_REFLECTION_TURNS,
 };
 pub use inference::{
-    read_host_meminfo_mib, serve_ipc_ring_turn, submit_prompt_over_ipc_ring,
-    validate_tool_calls_in_text, BackgroundReclaimReport, HeterogeneousInferenceEngine,
-    IncrementalUtf8StreamDecoder, InferenceTurnReport, PromptTurnOptions, SleepBankTelemetry,
-    TurnPhaseTimings,
+    active_ple_overlap_worker_count, read_host_meminfo_mib, serve_ipc_ring_turn,
+    submit_prompt_over_ipc_ring, validate_tool_calls_in_text, BackgroundReclaimReport,
+    HeterogeneousInferenceEngine, IncrementalUtf8StreamDecoder, InferenceTurnReport,
+    PromptTurnOptions, SleepBankTelemetry, TurnPhaseTimings,
 };
 pub use ipc_ring::{
     next_logical_ipc_client_id, pack_state_epoch, shared_ipc_ring_byte_len, unpack_state_epoch,
@@ -77,9 +78,14 @@ pub use ppl_eval::{
     PplDomainMetrics, DEFAULT_PPL_EVAL_CORPUS, DEFAULT_PPL_MAX_TOKENS_PER_DOMAIN,
     V34_PPL_DELTA_GATE_PCT,
 };
+pub use endocrine_tick::{
+    compute_vram_util_fail_closed, step_live_endocrine_tick, EndocrineLiveSample,
+    EndocrineTickOutcome, IdlePowerFsmTelemetry,
+};
 pub use psi::{
-    fg_p99_tail_inflation_ms, parse_proc_pressure, read_live_linux_psi, ElasticHugePagePolicy,
-    PsiControlDecision, PsiSample, PsiScheduler, CPU_PSI_SPIN_YIELD_THRESHOLD_PCT,
+    compute_psi_delta_pct, fg_p99_tail_inflation_ms, parse_proc_pressure, read_live_linux_psi,
+    ElasticHugePagePolicy, PsiControlDecision, PsiSample, PsiScheduler,
+    CPU_PSI_SPIN_YIELD_THRESHOLD_PCT,
 };
 pub use sensory_slots::{
     derive_multi_sensory_ring_path, parse_sensory_uri, resolve_sensory_slot_name,
