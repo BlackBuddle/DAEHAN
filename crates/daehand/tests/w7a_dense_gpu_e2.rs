@@ -1167,3 +1167,161 @@ fn w7a_moe_experts_gt_zero_non_regression_sanity() {
     rt.release(&mut *cortex).expect("release MoE rt");
     assert_eq!(cortex.allocated_device_bytes(), 0);
 }
+
+#[test]
+fn w7a_dense_gpu_live_gbnf_and_universal_fail_closed() {
+    use daehand::PromptTurnOptions;
+
+    // 1. DenseGpu enforces live GBNF grammar (root ::= "ok") and terminates on EOS (`</s>` / `<|im_end|>`).
+    let (image, ref_model) =
+        build_dense_v3_image_and_ref(DenseTestQuant::W4(WeightQuantKind::Iq4Xs), false, true, false, false);
+    let tmp_dense = TempDirGuard::new("dense_gbnf");
+    fs::write(tmp_dense.path().join("model.daehan-hot"), &image).expect("write hot");
+    fs::write(
+        tmp_dense.path().join("tokenizer.json"),
+        tiny_bpe_tokenizer_json(ref_model.vocab),
+    )
+    .expect("write tokenizer");
+
+    let mut eng = UnifiedComposableEngine::load(tmp_dense.path(), true, 32)
+        .expect("load DenseGpu for GBNF check");
+    assert!(eng.is_dense_gpu());
+    let gbnf_opts = PromptTurnOptions {
+        gbnf_grammar: Some("root ::= \"ok\""),
+        ..PromptTurnOptions::default()
+    };
+    let rep = eng
+        .run_prompt_turn_multimodal_unified(None, "hello", &[], 6, 0.0, false, &gbnf_opts, None)
+        .expect("DenseGpu live GBNF turn");
+    assert_eq!(rep.response_text, "ok");
+    assert!(rep.finish_by_stop);
+    assert_eq!(eng.release_gpu_resources().expect("release dense"), 0);
+
+    // 2. UniversalGraph fails closed when live GBNF grammar is requested.
+    let tmp_uni = TempDirGuard::new("uni_gbnf_fc");
+    let h = 8usize;
+    let inter = 8usize;
+    let vocab = 16usize;
+    fs::write(
+        tmp_uni.path().join("config.json"),
+        format!(
+            r#"{{"model_type":"llama","architectures":["LlamaForCausalLM"],"hidden_size":{h},"intermediate_size":{inter},"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":2,"head_dim":4,"vocab_size":{vocab},"max_position_embeddings":64,"rms_norm_eps":1e-5,"rope_theta":10000.0,"tie_word_embeddings":false}}"#
+        ),
+    )
+    .expect("write cfg");
+    fs::write(tmp_uni.path().join("tokenizer.json"), tiny_bpe_tokenizer_json(vocab))
+        .expect("write tok");
+    let ones_h = vec![1.0f32; h];
+    let zeros_hh = vec![0.0f32; h * h];
+    let zeros_ih = vec![0.0f32; inter * h];
+    let zeros_hi = vec![0.0f32; h * inter];
+    let mut tensors = BTreeMap::new();
+    tensors.insert("model.embed_tokens.weight".to_owned(), (vec![vocab, h], vec![0.1f32; vocab * h]));
+    tensors.insert("model.norm.weight".to_owned(), (vec![h], ones_h.clone()));
+    tensors.insert("lm_head.weight".to_owned(), (vec![vocab, h], vec![0.0f32; vocab * h]));
+    tensors.insert("model.layers.0.input_layernorm.weight".to_owned(), (vec![h], ones_h.clone()));
+    tensors.insert("model.layers.0.post_attention_layernorm.weight".to_owned(), (vec![h], ones_h));
+    tensors.insert("model.layers.0.self_attn.q_proj.weight".to_owned(), (vec![h, h], zeros_hh.clone()));
+    tensors.insert("model.layers.0.self_attn.k_proj.weight".to_owned(), (vec![h, h], zeros_hh.clone()));
+    tensors.insert("model.layers.0.self_attn.v_proj.weight".to_owned(), (vec![h, h], zeros_hh.clone()));
+    tensors.insert("model.layers.0.self_attn.o_proj.weight".to_owned(), (vec![h, h], zeros_hh));
+    tensors.insert("model.layers.0.mlp.gate_proj.weight".to_owned(), (vec![inter, h], zeros_ih.clone()));
+    tensors.insert("model.layers.0.mlp.up_proj.weight".to_owned(), (vec![inter, h], zeros_ih));
+    tensors.insert("model.layers.0.mlp.down_proj.weight".to_owned(), (vec![h, inter], zeros_hi));
+    write_safetensors_f32(&tmp_uni.path().join("model.safetensors"), &tensors);
+
+    let mut uni = UnifiedComposableEngine::load(tmp_uni.path(), true, 32)
+        .expect("load UniversalGraph");
+    let err = uni
+        .run_prompt_turn_multimodal_unified(None, "hello", &[], 4, 0.0, false, &gbnf_opts, None)
+        .expect_err("UniversalGraph must fail closed on live GBNF grammar");
+    assert!(err.contains("GBNF"), "unexpected error: {err}");
+}
+
+#[test]
+fn w7a_virtual_moe_unweighted_sidecar_loaded_and_no_softmax_collapse() {
+    use daehan_contract::{
+        AttentionKind, ChatTemplateKind, ModelArchSpec, ResidualKind,
+    };
+    use daehan_slab::{
+        convert_safetensors_to_daehan, emit_deterministic_4l_fixture, ModelArchSidecar,
+        MODEL_ARCH_SIDECAR_FILENAME,
+    };
+    use daehand::HeterogeneousInferenceEngine;
+
+    let tmp = TempDirGuard::new("vmoe_sidecar");
+    let fix_dir = tmp.path().join("fix_4l");
+    let dir_vmoe = tmp.path().join("model_vmoe");
+    let dir_std = tmp.path().join("model_std");
+    fs::create_dir_all(&dir_vmoe).expect("mkdir vmoe");
+    fs::create_dir_all(&dir_std).expect("mkdir std");
+    let _ = emit_deterministic_4l_fixture(&fix_dir).expect("emit 4L fixture");
+    let _ = convert_safetensors_to_daehan(&fix_dir, &dir_vmoe, 0.5).expect("convert vmoe");
+    let _ = convert_safetensors_to_daehan(&fix_dir, &dir_std, 0.5).expect("convert std");
+
+    let write_sidecar = |dir: &Path, vmoe: bool| {
+        let spec = ModelArchSpec {
+            arch_name: "llama".to_owned(),
+            num_layers: 4,
+            hidden_dim: 64,
+            intermediate_dim: 64,
+            vocab_size: 64,
+            layer_attention: vec![AttentionKind::Gqa; 4],
+            residual_kind: ResidualKind::Standard,
+            hc_count: 1,
+            hc_lowrank: 0,
+            ffn_kind: FfnKind::SparseMoe,
+            experts_per_layer: 4,
+            active_top_k: 2,
+            has_ple: false,
+            ple_layer_indices: Vec::new(),
+            qsa_indexer_budget: 0,
+            qsa_compress_ratio: 0,
+            mtp_num_layers: 0,
+            chat_template: ChatTemplateKind::Raw,
+            gemma_rms_norm_offset: false,
+            deltanet_output_gate_sigmoid: false,
+        };
+        let sidecar = ModelArchSidecar {
+            model_type: "llama".to_owned(),
+            spec,
+            has_q_gate_proj: false,
+            has_qk_norm: false,
+            tie_word_embeddings: false,
+            eos_token_id: 2,
+            qsa_indexer_heads: 0,
+            qsa_indexer_head_dim: 0,
+            virtual_moe_enabled: vmoe,
+            virtual_moe_experts: if vmoe { 4 } else { 0 },
+            virtual_moe_topk: if vmoe { 2 } else { 0 },
+        };
+        fs::write(dir.join(MODEL_ARCH_SIDECAR_FILENAME), sidecar.to_json())
+            .expect("write sidecar");
+    };
+    write_sidecar(&dir_vmoe, true);
+    write_sidecar(&dir_std, false);
+
+    let mut eng_vmoe = HeterogeneousInferenceEngine::load_with_headroom(&dir_vmoe, true, 64, 12.0)
+        .expect("load vmoe engine");
+    let mut eng_std = HeterogeneousInferenceEngine::load_with_headroom(&dir_std, true, 64, 12.0)
+        .expect("load std engine");
+    assert!(eng_vmoe.is_virtual_moe_enabled());
+    assert!(!eng_std.is_virtual_moe_enabled());
+
+    let rep_vmoe = eng_vmoe
+        .run_prompt_turn(None, "pick red cube", 1, 0.0, false)
+        .expect("vmoe turn");
+    let rep_std = eng_std
+        .run_prompt_turn(None, "pick red cube", 1, 0.0, false)
+        .expect("std turn");
+    let max_diff = rep_vmoe
+        .first_token_logits
+        .iter()
+        .zip(rep_std.first_token_logits.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff > 1e-4,
+        "virtual_moe_enabled=true must bypass Softmax (~1/K) scaling; diff was {max_diff}"
+    );
+}

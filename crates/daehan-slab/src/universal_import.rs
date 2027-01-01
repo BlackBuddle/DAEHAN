@@ -75,9 +75,6 @@ impl AtomicImportFile {
     }
 
     fn commit(mut self) -> Result<(), String> {
-        if self.final_path.exists() {
-            let _ = fs::remove_file(&self.final_path);
-        }
         fs::rename(&self.tmp_path, &self.final_path).map_err(|e| {
             format!(
                 "atomic rename '{}' -> '{}' failed: {e}",
@@ -2274,8 +2271,10 @@ pub fn import_huggingface_model(
                 virtual_moe_experts: vmoe_plan.map_or(0, |(k, _, _)| k),
                 virtual_moe_topk: vmoe_plan.map_or(0, |(_, m, _)| m),
             };
-            fs::write(output_dir.join(MODEL_ARCH_SIDECAR_FILENAME), sidecar.to_json())
-                .map_err(|e| format!("failed to write model_arch.json: {e}"))?;
+            let sidecar_guard = AtomicImportFile::new(output_dir.join(MODEL_ARCH_SIDECAR_FILENAME));
+            fs::write(sidecar_guard.tmp_path(), sidecar.to_json())
+                .map_err(|e| format!("failed to write model_arch.json.tmp: {e}"))?;
+            sidecar_guard.commit()?;
             copy_tokenizer_if_present(input_dir, output_dir)?;
             let vis_bytes = maybe_convert_vision(input_dir, output_dir);
 
@@ -2587,8 +2586,10 @@ pub fn import_huggingface_model(
                 virtual_moe_experts: 0,
                 virtual_moe_topk: 0,
             };
-            fs::write(output_dir.join(MODEL_ARCH_SIDECAR_FILENAME), sidecar.to_json())
-                .map_err(|e| format!("failed to write model_arch.json: {e}"))?;
+            let sidecar_guard = AtomicImportFile::new(output_dir.join(MODEL_ARCH_SIDECAR_FILENAME));
+            fs::write(sidecar_guard.tmp_path(), sidecar.to_json())
+                .map_err(|e| format!("failed to write model_arch.json.tmp: {e}"))?;
+            sidecar_guard.commit()?;
             copy_tokenizer_if_present(input_dir, output_dir)?;
 
             Ok(UniversalImportReport {
@@ -3930,8 +3931,10 @@ pub fn import_huggingface_model(
                 virtual_moe_experts: 0,
                 virtual_moe_topk: 0,
             };
-            fs::write(output_dir.join(MODEL_ARCH_SIDECAR_FILENAME), sidecar.to_json())
-                .map_err(|e| format!("failed to write model_arch.json: {e}"))?;
+            let sidecar_guard = AtomicImportFile::new(output_dir.join(MODEL_ARCH_SIDECAR_FILENAME));
+            fs::write(sidecar_guard.tmp_path(), sidecar.to_json())
+                .map_err(|e| format!("failed to write model_arch.json.tmp: {e}"))?;
+            sidecar_guard.commit()?;
             copy_tokenizer_if_present(input_dir, output_dir)?;
             let vis_bytes = if let Some(rdir) = reuse_dir {
                 verify_and_reuse_dhvis001_if_present(rdir, output_dir)?

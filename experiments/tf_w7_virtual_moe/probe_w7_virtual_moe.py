@@ -19,6 +19,7 @@ Exposes `get_invariants()` for `check_invariants.py --module probe_w7_virtual_mo
 from __future__ import annotations
 
 import json
+import importlib
 import math
 import os
 import random
@@ -37,8 +38,8 @@ SCRIPTS_DIR = (
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-import check_invariants  # noqa: E402
-import probe_gate  # noqa: E402
+check_invariants = importlib.import_module("check_invariants")
+probe_gate = importlib.import_module("probe_gate")
 
 N_SEEDS = 12
 HIDDEN_DIM = 32

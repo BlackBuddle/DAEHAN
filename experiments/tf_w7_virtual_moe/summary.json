@@ -21,8 +21,8 @@
     "probe_gate_verdict": "PASS",
     "probe_gate_failed_ks": [],
     "wilcoxon_p": null,
-    "baseline_latency_ms": 3.0716083333333333,
-    "candidate_latency_ms": 3.145675
+    "baseline_latency_ms": 2.993,
+    "candidate_latency_ms": 3.8149583333333332
   },
   "sparse_topk_3q": {
     "top_k": 3,
@@ -36,8 +36,8 @@
     "probe_gate_verdict": "PASS",
     "probe_gate_failed_ks": [],
     "wilcoxon_p": null,
-    "baseline_latency_ms": 4.743325,
-    "candidate_latency_ms": 5.288175
+    "baseline_latency_ms": 4.456008333333333,
+    "candidate_latency_ms": 4.168633333333333
   },
   "invariants_verdict": "PASS"
 }

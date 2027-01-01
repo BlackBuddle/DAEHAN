@@ -66,9 +66,6 @@ impl AtomicTempFile {
     }
 
     fn commit(mut self) -> Result<(), GgufImportError> {
-        if self.final_path.exists() {
-            let _ = fs::remove_file(&self.final_path);
-        }
         fs::rename(&self.tmp_path, &self.final_path).map_err(|e| {
             GgufImportError::Io(format!(
                 "atomic rename '{}' -> '{}': {e}",

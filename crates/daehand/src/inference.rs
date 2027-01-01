@@ -184,6 +184,7 @@ pub struct TokenGbnfMasker {
     raw_bytes: Vec<u8>,
     im_end_id: Option<u32>,
     eot_id: Option<u32>,
+    extra_stop_ids: Vec<u32>,
 }
 
 impl TokenGbnfMasker {
@@ -245,7 +246,16 @@ impl TokenGbnfMasker {
             raw_bytes,
             im_end_id: tokenizer.im_end_id(),
             eot_id: tokenizer.endoftext_id(),
+            extra_stop_ids: Vec::new(),
         })
+    }
+
+    /// Register additional model-specific EOS token IDs (e.g. `<|eot_id|>`, `</s>`, `<eos>`).
+    #[must_use]
+    pub fn with_extra_stop_ids(mut self, ids: &[u32]) -> Self {
+        self.extra_stop_ids.clear();
+        self.extra_stop_ids.extend_from_slice(ids);
+        self
     }
 
     #[inline]
@@ -257,7 +267,9 @@ impl TokenGbnfMasker {
     #[inline]
     #[must_use]
     pub fn is_stop(&self, tok: u32) -> bool {
-        Some(tok) == self.im_end_id || Some(tok) == self.eot_id
+        Some(tok) == self.im_end_id
+            || Some(tok) == self.eot_id
+            || self.extra_stop_ids.contains(&tok)
     }
 
     #[inline]
@@ -1214,6 +1226,7 @@ pub struct HeterogeneousInferenceEngine {
     mtp_slab_q4_quant: Option<WeightQuantKind>,
     // Orthogonal PEFT `lm_head` LoRA adapter + preallocated final-norm mirror scratch (`0 B` when None).
     hot_path: PathBuf,
+    virtual_moe_enabled: bool,
     lm_head_lora: Option<LmHeadLoraAdapter>,
     final_norm_mirror: Option<FinalNormMirror>,
     final_h_norm_scratch: Vec<f32>,
@@ -1980,6 +1993,14 @@ impl HeterogeneousInferenceEngine {
             (None, None)
         };
 
+        let virtual_moe_enabled = {
+            let sidecar_path = model_dir.join(daehan_slab::MODEL_ARCH_SIDECAR_FILENAME);
+            fs::read_to_string(&sidecar_path)
+                .ok()
+                .and_then(|json| daehan_slab::ModelArchSidecar::from_json(&json).ok())
+                .is_some_and(|s| s.virtual_moe_enabled)
+        };
+
         let mut engine = Self {
             tokenizer,
             cortex,
@@ -2118,6 +2139,7 @@ impl HeterogeneousInferenceEngine {
             slab_q4_quant,
             mtp_slab_q4_quant,
             hot_path,
+            virtual_moe_enabled,
             lm_head_lora: None,
             final_norm_mirror: None,
             final_h_norm_scratch: Vec::new(),
@@ -2160,6 +2182,12 @@ impl HeterogeneousInferenceEngine {
     #[must_use]
     pub fn allocated_device_bytes(&self) -> u64 {
         self.cortex.allocated_device_bytes()
+    }
+
+    /// Returns `true` when loaded from a Virtual-MoE `model_arch.json` sidecar (unweighted `1.0` sum).
+    #[must_use]
+    pub const fn is_virtual_moe_enabled(&self) -> bool {
+        self.virtual_moe_enabled
     }
 
     /// Current KV sequence position (forwarded tokens in the active turn).
@@ -4504,7 +4532,11 @@ impl HeterogeneousInferenceEngine {
                 {
                     for k_idx in 0..active_top_k {
                         let eid = self.topk_ids_batch[m][k_idx];
-                        let weight = self.topk_weights_batch[m][k_idx];
+                        let weight = if self.virtual_moe_enabled {
+                            1.0f32
+                        } else {
+                            self.topk_weights_batch[m][k_idx]
+                        };
                         if let Some(ref mut usage) = self.usage_stats {
                             usage.record_hit(l, eid as usize, conv_id);
                         }
@@ -4527,7 +4559,11 @@ impl HeterogeneousInferenceEngine {
                 }
                 for k_idx in 0..active_top_k {
                     let eid = self.topk_ids_batch[m][k_idx];
-                    let weight = self.topk_weights_batch[m][k_idx];
+                    let weight = if self.virtual_moe_enabled {
+                        1.0f32
+                    } else {
+                        self.topk_weights_batch[m][k_idx]
+                    };
                     if (eid as usize) >= experts_per_layer {
                         continue;
                     }

@@ -3795,6 +3795,7 @@ struct DenseGpuBackend {
     pos: usize,
     pending_extended_sampling: Option<ExtendedSamplingParams>,
     pending_allowed_token_ids: Vec<u32>,
+    pending_gbnf_grammar: Option<String>,
     last_turn_timings: TurnTimingsReport,
     last_kv_free_pct: f32,
     last_hidden_single: Vec<f32>,
@@ -3925,6 +3926,7 @@ impl DenseGpuBackend {
             pos: 0,
             pending_extended_sampling: None,
             pending_allowed_token_ids: Vec::new(),
+            pending_gbnf_grammar: None,
             last_turn_timings: TurnTimingsReport::default(),
             last_kv_free_pct: 100.0,
             last_hidden_single: vec![0.0f32; h_dim],
@@ -3988,6 +3990,10 @@ impl DenseGpuBackend {
     fn set_pending_allowed_token_ids(&mut self, allowed: &[u32]) {
         self.pending_allowed_token_ids.clear();
         self.pending_allowed_token_ids.extend_from_slice(allowed);
+    }
+
+    fn set_pending_gbnf_grammar(&mut self, grammar: Option<&str>) {
+        self.pending_gbnf_grammar = grammar.map(str::to_owned);
     }
 
     fn last_turn_timings(&self) -> TurnTimingsReport {
@@ -4217,6 +4223,14 @@ impl DenseGpuBackend {
 
         let ext_sampling = self.pending_extended_sampling.take();
         let allowed_ids_turn = std::mem::take(&mut self.pending_allowed_token_ids);
+        let gbnf_grammar_src = self.pending_gbnf_grammar.take();
+        let mut gbnf_masker = match gbnf_grammar_src.as_deref() {
+            Some(src) if !src.is_empty() => Some(
+                crate::inference::TokenGbnfMasker::compile(src, &self.tokenizer, vocab_size)?
+                    .with_extra_stop_ids(&self.eos_token_ids),
+            ),
+            _ => None,
+        };
         let is_greedy = !temperature.is_finite() || temperature <= 1e-5;
         self.turn_counter = self.turn_counter.wrapping_add(1);
         let mut rng_state = seed.unwrap_or(0x9E37_79B9_7F4A_7C15u64 ^ self.turn_counter);
@@ -4395,6 +4409,9 @@ impl DenseGpuBackend {
         for step in 0..max_new_tokens {
             let next_tok = if step == 0 {
                 mask_logits_into(&first_token_logits, &self.valid_vocab_mask, &mut masked_logits);
+                if let Some(ref masker) = gbnf_masker {
+                    masker.mask_logits(&mut masked_logits, &self.valid_vocab_mask)?;
+                }
                 if has_ext_penalties {
                     let mut p = ext_params;
                     p.temperature = temperature;
@@ -4412,7 +4429,7 @@ impl DenseGpuBackend {
                 let prev_tok = last_tok.unwrap_or(first_valid_id as u32);
                 let cur_pos = self.pos;
                 let p_u32 = cur_pos as u32;
-                if !allowed_ids_turn.is_empty() {
+                if !allowed_ids_turn.is_empty() || gbnf_masker.is_some() {
                     self.gpu
                         .run_dense_token_forward_logits_on_device(
                             &mut *self.cortex,
@@ -4426,6 +4443,9 @@ impl DenseGpuBackend {
                     self.telemetry.dense_gpu_ffn_launches += num_layers_u64;
                     self.pos += 1;
                     mask_logits_into(&self.logits_scratch, &self.valid_vocab_mask, &mut masked_logits);
+                    if let Some(ref masker) = gbnf_masker {
+                        masker.mask_logits(&mut masked_logits, &self.valid_vocab_mask)?;
+                    }
                     if has_ext_penalties {
                         let mut p = ext_params;
                         p.temperature = temperature;
@@ -4490,7 +4510,18 @@ impl DenseGpuBackend {
                 }
             };
 
-            if self.eos_token_ids.contains(&next_tok) {
+            if let Some(ref mut masker) = gbnf_masker {
+                masker.advance_token(next_tok)?;
+                if masker.is_stop(next_tok) || self.eos_token_ids.contains(&next_tok) {
+                    if masker.can_terminate() {
+                        finish_by_stop = true;
+                        break;
+                    }
+                    return Err(
+                        "GBNF masking error: EOS sampled before grammar can terminate".to_owned(),
+                    );
+                }
+            } else if self.eos_token_ids.contains(&next_tok) {
                 finish_by_stop = true;
                 break;
             }
@@ -5872,6 +5903,7 @@ impl UnifiedComposableEngine {
                     return Err("active DenseGpu model does not have a vision encoder".to_owned());
                 }
                 eng.set_pending_allowed_token_ids(opts.allowed_token_ids);
+                eng.set_pending_gbnf_grammar(opts.gbnf_grammar);
                 let dialect = chat_template_to_dialect(chat_template, &self.arch_spec.arch_name);
                 let full_prompt = format_chat_prompt(
                     dialect,
@@ -5930,6 +5962,12 @@ impl UnifiedComposableEngine {
                 })
             }
             UnifiedEngineCore::CompactComposable(eng) => {
+                if opts.gbnf_grammar.is_some_and(|s| !s.is_empty()) {
+                    return Err(
+                        "live GBNF response_format requires HeterogeneousGpu or DenseGpu backend"
+                            .to_owned(),
+                    );
+                }
                 eng.set_pending_allowed_token_ids(opts.allowed_token_ids);
                 let dialect = chat_template_to_dialect(chat_template, &self.arch_spec.arch_name);
                 let full_prompt = format_chat_prompt(
@@ -5993,6 +6031,12 @@ impl UnifiedComposableEngine {
                 })
             }
             UnifiedEngineCore::UniversalGraph(rt) => {
+                if opts.gbnf_grammar.is_some_and(|s| !s.is_empty()) {
+                    return Err(
+                        "live GBNF response_format requires HeterogeneousGpu or DenseGpu backend"
+                            .to_owned(),
+                    );
+                }
                 let mut was_cancelled = false;
                 let has_stream_cb = on_token.is_some();
                 let mut stream_cb = on_token;
