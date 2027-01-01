@@ -18,6 +18,8 @@ use crate::channel::ChannelKind;
 use crate::error::GateError;
 use crate::gate::{DaehanGate, GateOutcome};
 use crate::motor::DEFAULT_HOLDOFF_COOLDOWN_MS;
+use crate::parallel_workspace::ParallelWorkspacePool;
+use crate::port_ctl::OsPortController;
 
 use super::codec::normalize_rollback_telemetry;
 use super::{sd_notify_state, GateRpcRequest, GateRpcResponse, GateServerConfig};
@@ -49,6 +51,8 @@ pub(super) struct ServerCounters {
     pub(super) sd_notify_watchdog_count: u64,
     tx_owners: HashMap<String, (ChannelKind, String)>,
     tx_owner_order: VecDeque<String>,
+    workspaces: ParallelWorkspacePool,
+    ports: OsPortController,
 }
 
 impl ServerCounters {
@@ -346,6 +350,79 @@ fn dispatch_request(
                 .spawn_confined_readonly_cli(&session_id, &payload, daemon_now_ms)
                 .map_err(|e| e.to_string());
             GateRpcResponse::ConfinedCliOutcome(res)
+        }
+        GateRpcRequest::OsGuardGet => GateRpcResponse::OsGuardStatus {
+            mode: gate.guard_mode(),
+            profile: gate.guard_profile(),
+            audit_count: gate.guard_audit_events().len() as u64,
+        },
+        GateRpcRequest::OsGuardSet { mode } => {
+            if channel != ChannelKind::ApproveSock {
+                counters.rejected_smuggling_attempts =
+                    counters.rejected_smuggling_attempts.saturating_add(1);
+                return GateRpcResponse::Error(
+                    GateError::PermissionDenied(
+                        "OsGuardSet is only permitted on approve.sock".into(),
+                    )
+                    .to_string(),
+                );
+            }
+            gate.set_guard_mode(mode);
+            if mode == daehan_contract::GuardMode::Off {
+                let _ = gate.drain_guard_audit_events();
+            }
+            GateRpcResponse::OsGuardStatus {
+                mode: gate.guard_mode(),
+                profile: gate.guard_profile(),
+                audit_count: gate.guard_audit_events().len() as u64,
+            }
+        }
+        GateRpcRequest::OsWorkspaceList => {
+            let list = counters.workspaces.list_workspaces();
+            let items: Vec<String> = list
+                .iter()
+                .map(|ws| {
+                    format!(
+                        "{{\"id\":{},\"label\":{},\"backend\":{},\"wayland_display\":{},\"seat_id\":{},\"pid\":{},\"alive\":{},\"seat0_isolated\":{},\"inputs_dispatched\":{}}}",
+                        ws.id.get(),
+                        json_escape_str(&ws.label),
+                        json_escape_str(ws.backend.as_str()),
+                        json_escape_str(&ws.wayland_display),
+                        json_escape_str(&ws.seat_id),
+                        ws.pid,
+                        ws.alive,
+                        ws.seat0_isolated,
+                        ws.inputs_dispatched
+                    )
+                })
+                .collect();
+            GateRpcResponse::OsJsonPayload(format!(
+                "{{\"workspaces\":[{}],\"count\":{}}}",
+                items.join(","),
+                items.len()
+            ))
+        }
+        GateRpcRequest::OsPortScan => {
+            let entries = counters.ports.scan_ports();
+            let items: Vec<String> = entries
+                .iter()
+                .map(|p| {
+                    let pid_json = p.pid.map_or_else(|| "null".to_owned(), |v| v.to_string());
+                    format!(
+                        "{{\"proto\":{},\"local_addr\":{},\"local_port\":{},\"state\":{},\"pid\":{pid_json},\"managed_by_daehan\":{}}}",
+                        json_escape_str(&p.proto),
+                        json_escape_str(&p.local_addr),
+                        p.local_port,
+                        json_escape_str(&p.state),
+                        p.managed_by_daehan
+                    )
+                })
+                .collect();
+            GateRpcResponse::OsJsonPayload(format!(
+                "{{\"ports\":[{}],\"count\":{}}}",
+                items.join(","),
+                items.len()
+            ))
         }
     }
 }

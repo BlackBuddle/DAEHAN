@@ -52,8 +52,9 @@ pub use fast_lane::{
     FastLaneMemory,
 };
 pub use goal_hijack::{
-    detect_prompt_injection_signals, evaluate_goal_hijack, generate_spoken_challenge_code,
-    is_valid_spoken_challenge_code, parse_spoken_approval_code, GoalHijackVerdict,
+    detect_prompt_injection_signals, evaluate_goal_hijack, evaluate_with_mode,
+    generate_spoken_challenge_code, is_valid_spoken_challenge_code, parse_spoken_approval_code,
+    GoalHijackVerdict,
 };
 pub use pointer_motion::{
     clamp01, clamp_max_slots, clip_sprite_to_window, cubic_ease_out, enqueue_overlay_event,

@@ -10,12 +10,14 @@ pub const WORKSPACE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod arch_spec;
 pub mod crypto;
 pub mod gguf;
+pub mod guard_harness;
 pub mod host_profile;
 pub mod hot_format;
 pub mod ipc;
 pub mod layout_tag;
 pub mod logprob_wire;
 pub mod neural_graph;
+pub mod os_bus;
 pub mod ple_format;
 pub mod provenance;
 pub mod routing;
@@ -45,6 +47,15 @@ pub use gguf::{
     GGUF_DEFAULT_ALIGNMENT, GGUF_HEADER_PREAMBLE_BYTES, GGUF_MAGIC, GGUF_MAX_METADATA_KV_COUNT,
     GGUF_MAX_STRING_BYTES, GGUF_MAX_TENSOR_COUNT, GGUF_MAX_TENSOR_DIMS, GGUF_VERSION_V2,
     GGUF_VERSION_V3,
+};
+pub use guard_harness::{
+    GuardAuditEvent, GuardCheckKind, GuardMode, GuardProfile, GuardVerdict,
+};
+pub use os_bus::{
+    OsAppSurface, OsPortAllocRequest, OsPortAllocResult, OsPortEntry, OsPortProxyRequest,
+    ParallelInputBatch, ParallelInputOp, ParallelInputResult, ParallelWorkspaceId,
+    ParallelWorkspaceSpec, ParallelWorkspaceStatus, WorkspaceBackendKind,
+    DAEHAN_PARALLEL_DISPLAY_PREFIX, DAEHAN_PARALLEL_SEAT_ID, MAX_PARALLEL_WORKSPACES,
 };
 pub use host_profile::{
     CpuIsaTier, DisplayServerKind, GpuDeviceSummary, GpuVendorKind, HippocampusTier, HostProfile,

@@ -5,7 +5,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use daehan_contract::{SpawnConfinedReadOnlyCliPayload, SpawnConfinedReadOnlyCliResult};
+use daehan_contract::{
+    GuardMode, GuardProfile, SpawnConfinedReadOnlyCliPayload, SpawnConfinedReadOnlyCliResult,
+};
 
 use crate::cfg::ActionPacket;
 use crate::channel::{
@@ -213,6 +215,49 @@ impl GateSocketClient {
             GateRpcResponse::ConfinedCliOutcome(res) => res,
             GateRpcResponse::Error(e) => Err(e),
             other => Err(format!("unexpected SpawnConfinedReadOnlyCli response: {other:?}")),
+        }
+    }
+
+    pub fn os_guard_get(&mut self) -> Result<(GuardMode, GuardProfile, u64), String> {
+        match self.send_request(&GateRpcRequest::OsGuardGet)? {
+            GateRpcResponse::OsGuardStatus {
+                mode,
+                profile,
+                audit_count,
+            } => Ok((mode, profile, audit_count)),
+            GateRpcResponse::Error(e) => Err(e),
+            other => Err(format!("unexpected OsGuardGet response: {other:?}")),
+        }
+    }
+
+    pub fn os_guard_set(
+        &mut self,
+        mode: GuardMode,
+    ) -> Result<(GuardMode, GuardProfile, u64), String> {
+        match self.send_request(&GateRpcRequest::OsGuardSet { mode })? {
+            GateRpcResponse::OsGuardStatus {
+                mode,
+                profile,
+                audit_count,
+            } => Ok((mode, profile, audit_count)),
+            GateRpcResponse::Error(e) => Err(e),
+            other => Err(format!("unexpected OsGuardSet response: {other:?}")),
+        }
+    }
+
+    pub fn os_workspace_list(&mut self) -> Result<String, String> {
+        match self.send_request(&GateRpcRequest::OsWorkspaceList)? {
+            GateRpcResponse::OsJsonPayload(json) => Ok(json),
+            GateRpcResponse::Error(e) => Err(e),
+            other => Err(format!("unexpected OsWorkspaceList response: {other:?}")),
+        }
+    }
+
+    pub fn os_port_scan(&mut self) -> Result<String, String> {
+        match self.send_request(&GateRpcRequest::OsPortScan)? {
+            GateRpcResponse::OsJsonPayload(json) => Ok(json),
+            GateRpcResponse::Error(e) => Err(e),
+            other => Err(format!("unexpected OsPortScan response: {other:?}")),
         }
     }
 }
