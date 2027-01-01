@@ -129,7 +129,7 @@ fn print_usage() {
            daehanctl convert-checkpoint [--safetensors-dir <DIR> | --emit-fixture-4l <DIR>] --out-dir <DIR> [--hot-ratio <FLOAT>] [--weight-quant iq4_xs|q4_k|i8] [--trunk-quant iq4_xs|q4_k|i8|mixed_q4k]\n  \
            daehanctl convert-vision [--safetensors-dir <DIR> | --emit-fixture-vis <DIR>] --out-dir <DIR>\n  \
            daehanctl import --input <HF_DIR|GGUF_FILE> --output <OUT_DIR> [--mode mmap|native] [--hot-ratio <FLOAT>] [--ple-quant nf4|i8] [--weight-quant iq4_xs|q4_k|i8] [--trunk-quant iq4_xs|q4_k|i8|mixed_q4k] [--virtual-moe-experts <K>] [--virtual-moe-topk <M>] [--reuse-slab-ple-from <DIR>] [--emit-fixture-dense-llama <DIR> | --emit-fixture-dense-gemma <DIR> | --emit-fixture-qwen4 <DIR>]\n  \
-           daehanctl serve-openai [--bind 127.0.0.1:8088] [--profile desktop|coding|saebyeok] [--token-store <PATH>] [--models-pin <PATH>] [--ros2-state-file <PATH>] [--allow-host <HOST>] [--health-hmac-key-file <PATH>] [--model-dir <DIR> | --ipc-ring <PATH> | --backend openai --openai-endpoint <URL> --openai-model <NAME>] [--gate-sock <PATH>] [--hmac-key-file <PATH>] [--sim] [--max-seq-len <N>] [--max-requests <N>] [--kv-quant rht_int8|f32|biphasic_q2|biphasic_q3|biphasic_q4] [--queue-timeout <SECS>]\n  \
+           daehanctl serve-openai [--bind 127.0.0.1:8080] [--profile desktop|coding|saebyeok] [--token-store <PATH>] [--models-pin <PATH>] [--ros2-state-file <PATH>] [--allow-host <HOST>] [--health-hmac-key-file <PATH>] [--model-dir <DIR> | --ipc-ring <PATH> | --backend openai --openai-endpoint <URL> --openai-model <NAME>] [--gate-sock <PATH>] [--hmac-key-file <PATH>] [--sim] [--max-seq-len <N>] [--max-requests <N>] [--kv-quant rht_int8|f32|biphasic_q2|biphasic_q3|biphasic_q4] [--queue-timeout <SECS>]\n  \
            daehanctl handoff <export|import|verify> --path <FILE> [--ipc-ring <PATH> | --model-dir <DIR> | --endpoint <URL>] [--sim] [--max-seq-len <N>] [--tainted] [--expected-fp <U32|0xHEX>] [--kv-quant rht_int8|f32|biphasic_q2|biphasic_q3|biphasic_q4]\n  \
            daehanctl mcp-serve [--bridge-url http://127.0.0.1:8080] [--profile desktop|saebyeok] [--token-file <0600 PATH>]\n  \
            daehanctl acp [--endpoint http://127.0.0.1:8080] [--token-file <0600 PATH>] [--model daehan-saebyeok]\n  \
@@ -3006,9 +3006,17 @@ fn cmd_serve_openai(args: &[String]) -> Result<(), String> {
             }
             "--workspace-root" => {
                 i += 1;
-                cfg.workspace_root = Some(PathBuf::from(
-                    args.get(i).ok_or("--workspace-root requires a directory path")?,
-                ));
+                let raw = args
+                    .get(i)
+                    .ok_or("--workspace-root requires a directory path")?;
+                let ws_path = PathBuf::from(raw);
+                if !ws_path.is_dir() {
+                    return Err(format!(
+                        "--workspace-root '{}' does not exist or is not a directory",
+                        ws_path.display()
+                    ));
+                }
+                cfg.workspace_root = Some(ws_path);
             }
             "--kv-quant" => {
                 i += 1;

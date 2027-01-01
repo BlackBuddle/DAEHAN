@@ -225,7 +225,11 @@ fn decode_lowbit_elem(codes: &[u8], params: &[f32], d_idx: usize, kv_bits: u8) -
         4 => (codes[d_idx >> 1] >> ((d_idx & 1) * 4)) & 0x0F,
         _ => return 0.0,
     };
-    let val = f64::from(q) * f64::from(params[g * 2]) + f64::from(params[g * 2 + 1]);
+    let sc = params[g * 2];
+    let zero = params[g * 2 + 1];
+    let scale = if sc.is_finite() && sc >= 0.0 { sc } else { 0.0 };
+    let z = if zero.is_finite() { zero } else { 0.0 };
+    let val = f64::from(q) * f64::from(scale) + f64::from(z);
     val.clamp(f64::from(-f32::MAX), f64::from(f32::MAX)) as f32
 }
 
@@ -325,7 +329,7 @@ pub fn attend_split_kv_lowbit_lse_reference_f32(
         }
 
         let out_h = &mut out_f32[h * head_dim..(h + 1) * head_dim];
-        if l_cur > 0.0 && l_cur.is_finite() {
+        if l_cur > 0.0 && l_cur.is_finite() && m_cur.is_finite() {
             let inv_l = 1.0 / l_cur;
             for d in 0..head_dim {
                 out_h[d] = acc[d] * inv_l;
@@ -387,7 +391,8 @@ pub fn merge_split_kv_lse_f32(
             for d in 0..head_dim {
                 let mut val = o_hot[off + d];
                 if let Some(qg) = q_gate {
-                    val *= sigmoid_f32(qg[off + d]);
+                    let g = qg[off + d];
+                    val = if g.is_nan() { 0.0 } else { val * sigmoid_f32(g) };
                 }
                 out[off + d] = val;
             }
@@ -395,7 +400,8 @@ pub fn merge_split_kv_lse_f32(
             for d in 0..head_dim {
                 let mut val = o_cold[off + d];
                 if let Some(qg) = q_gate {
-                    val *= sigmoid_f32(qg[off + d]);
+                    let g = qg[off + d];
+                    val = if g.is_nan() { 0.0 } else { val * sigmoid_f32(g) };
                 }
                 out[off + d] = val;
             }
@@ -413,7 +419,8 @@ pub fn merge_split_kv_lse_f32(
             for d in 0..head_dim {
                 let mut val = wc_eff * o_cold[off + d] + wh_eff * o_hot[off + d];
                 if let Some(qg) = q_gate {
-                    val *= sigmoid_f32(qg[off + d]);
+                    let g = qg[off + d];
+                    val = if g.is_nan() { 0.0 } else { val * sigmoid_f32(g) };
                 }
                 out[off + d] = val;
             }
@@ -449,9 +456,18 @@ pub fn launch_gqa_attn_split_kv_lowbit_lse_f32(
     kv_bits: u8,
     target_layer: usize,
 ) -> Result<(), CortexError> {
+    if num_heads == 0 || num_kv_heads == 0 || num_heads % num_kv_heads != 0
+        || head_dim == 0 || head_dim > 512 || head_dim % BIPHASIC_GROUP_SIZE != 0
+        || !matches!(kv_bits, 2 | 3 | 4 | 8)
+    {
+        return Err(CortexError::InvalidKernelLaunchConfig);
+    }
+    let to_u32 = |v: usize| u32::try_from(v).map_err(|_| CortexError::InvalidKernelLaunchConfig);
+    let (num_tokens_u32, num_heads_u32, num_kv_heads_u32, head_dim_u32) =
+        (to_u32(num_tokens)?, to_u32(num_heads)?, to_u32(num_kv_heads)?, to_u32(head_dim)?);
     let spec = KernelLaunchSpec::single_layer_1d(
         BUILTIN_GQA_ATTN_SPLIT_KV_LOWBIT_LSE_F32_MODULE_ID,
-        num_heads as u32,
+        num_heads_u32,
         32,
         target_layer,
     );
@@ -464,10 +480,10 @@ pub fn launch_gqa_attn_split_kv_lowbit_lse_f32(
         KernelArg::DeviceBuffer { buffer_id: out_buf, byte_offset: out_offset },
         KernelArg::DeviceBuffer { buffer_id: m_out_buf, byte_offset: m_out_offset },
         KernelArg::DeviceBuffer { buffer_id: l_out_buf, byte_offset: l_out_offset },
-        KernelArg::U32(num_tokens as u32),
-        KernelArg::U32(num_heads as u32),
-        KernelArg::U32(num_kv_heads as u32),
-        KernelArg::U32(head_dim as u32),
+        KernelArg::U32(num_tokens_u32),
+        KernelArg::U32(num_heads_u32),
+        KernelArg::U32(num_kv_heads_u32),
+        KernelArg::U32(head_dim_u32),
         KernelArg::U32(u32::from(kv_bits)),
     ];
     cortex.launch_kernel_with_args(&spec, &args)
@@ -498,13 +514,20 @@ pub fn launch_split_kv_lse_merge_f32(
     use_q_gate: bool,
     target_layer: usize,
 ) -> Result<(), CortexError> {
+    if num_heads == 0 || head_dim == 0 || head_dim > 0xFFFF {
+        return Err(CortexError::InvalidKernelLaunchConfig);
+    }
+    let num_heads_u32 =
+        u32::try_from(num_heads).map_err(|_| CortexError::InvalidKernelLaunchConfig)?;
+    let head_dim_u32 =
+        u32::try_from(head_dim).map_err(|_| CortexError::InvalidKernelLaunchConfig)?;
     let spec = KernelLaunchSpec::single_layer_1d(
         BUILTIN_SPLIT_KV_LSE_MERGE_F32_MODULE_ID,
-        num_heads as u32,
+        num_heads_u32,
         32,
         target_layer,
     );
-    let dim_and_flags = (head_dim as u32 & 0xFFFF) | (if use_q_gate { 1u32 << 16 } else { 0u32 });
+    let dim_and_flags = (head_dim_u32 & 0xFFFF) | (if use_q_gate { 1u32 << 16 } else { 0u32 });
     let args = [
         KernelArg::DeviceBuffer { buffer_id: o_cold_buf, byte_offset: o_cold_offset },
         KernelArg::DeviceBuffer { buffer_id: m_cold_buf, byte_offset: m_cold_offset },
@@ -514,7 +537,7 @@ pub fn launch_split_kv_lse_merge_f32(
         KernelArg::DeviceBuffer { buffer_id: l_hot_buf, byte_offset: l_hot_offset },
         KernelArg::DeviceBuffer { buffer_id: q_gate_buf, byte_offset: q_gate_offset },
         KernelArg::DeviceBuffer { buffer_id: out_buf, byte_offset: out_offset },
-        KernelArg::U32(num_heads as u32),
+        KernelArg::U32(num_heads_u32),
         KernelArg::U32(dim_and_flags),
     ];
     cortex.launch_kernel_with_args(&spec, &args)
@@ -583,6 +606,8 @@ L_kd:\n    setp.ge.u32 %p0, %r7, %r5; @%p0 bra L_kred;\n\
     @%p5 bra L_k8;\n\
     shr.u32 %r15, %r7, 5; shl.b32 %r15, %r15, 3; cvt.u64.u32 %rd18, %r15; add.u64 %rd18, %rd15, %rd18;\n\
     ld.global.f32 %f8, [%rd18]; ld.global.f32 %f9, [%rd18+4];\n\
+    testp.finite.f32 %p6, %f8; setp.ge.f32 %p7, %f8, %f0; and.pred %p6, %p6, %p7; selp.f32 %f8, %f8, %f0, %p6;\n\
+    testp.finite.f32 %p6, %f9; selp.f32 %f9, %f9, %f0, %p6;\n\
     @%p2 bra L_k2;\n    @%p3 bra L_k3;\n\
     shr.u32 %r16, %r7, 1; cvt.u64.u32 %rd19, %r16; add.u64 %rd19, %rd14, %rd19; ld.global.u8 %r17, [%rd19];\n\
     and.b32 %r18, %r7, 1; shl.b32 %r18, %r18, 2; shr.u32 %r17, %r17, %r18; and.b32 %r17, %r17, 15; bra L_kdq;\n\
@@ -593,9 +618,9 @@ L_k3:\n    shr.u32 %r16, %r7, 3; mul.lo.u32 %r16, %r16, 3; cvt.u64.u32 %rd19, %r
     shl.b32 %r18, %r18, 8; shl.b32 %r19, %r19, 16; or.b32 %r17, %r17, %r18; or.b32 %r17, %r17, %r19;\n\
     and.b32 %r18, %r7, 7; mul.lo.u32 %r18, %r18, 3; shr.u32 %r17, %r17, %r18; and.b32 %r17, %r17, 7;\n\
 L_kdq:\n    cvt.rn.f32.u32 %f10, %r17; fma.rn.f32 %f10, %f10, %f8, %f9; bra L_kacc;\n\
-L_k8:\n    ld.global.f32 %f8, [%rd15]; setp.lt.f32 %p6, %f8, %f0;\n\
+L_k8:\n    ld.global.f32 %f8, [%rd15]; testp.finite.f32 %p6, %f8; setp.ge.f32 %p7, %f8, %f0; and.pred %p6, %p6, %p7;\n\
     cvt.u64.u32 %rd19, %r7; add.u64 %rd19, %rd14, %rd19; ld.global.s8 %r17, [%rd19];\n\
-    cvt.rn.f32.s32 %f10, %r17; mul.rn.f32 %f10, %f10, %f8; selp.f32 %f10, %f0, %f10, %p6;\n\
+    cvt.rn.f32.s32 %f10, %r17; mul.rn.f32 %f10, %f10, %f8; selp.f32 %f10, %f10, %f0, %p6;\n\
 L_kacc:\n    mul.wide.u32 %rd20, %r7, 4; add.u64 %rd20, %rd10, %rd20; ld.shared.f32 %f11, [%rd20];\n\
     fma.rn.f32 %f7, %f11, %f10, %f7; add.u32 %r7, %r7, 32; bra L_kd;\n\
 L_kred:\n    mov.u32 %r20, 16;\n\
@@ -604,17 +629,23 @@ L_kw:\n    setp.eq.u32 %p0, %r20, 0; @%p0 bra L_lse;\n\
     shfl.sync.bfly.b32 %r22, %r21, %r20, 31, 0xffffffff;\n\
     mov.b32 %f11, %r22;\n\
     add.rn.f32 %f7, %f7, %f11; shr.u32 %r20, %r20, 1; bra L_kw;\n\
-L_lse:\n    mul.rn.f32 %f7, %f7, %f4; max.f32 %f12, %f5, %f7;\n\
+L_lse:\n    mul.rn.f32 %f7, %f7, %f4; testp.finite.f32 %p7, %f7; @!%p7 bra L_lse_nf;\n\
+    max.f32 %f12, %f5, %f7;\n\
     mov.f32 %f13, 0f3FB8AA3B; mov.f32 %f14, 0fC2FC0000;\n\
     setp.eq.u32 %p6, %r13, 0; @%p6 bra L_a0;\n\
     sub.rn.f32 %f15, %f5, %f12; mul.rn.f32 %f15, %f15, %f13; max.f32 %f15, %f15, %f14; ex2.approx.f32 %f15, %f15; bra L_b0;\n\
 L_a0:\n    mov.f32 %f15, 0f00000000;\n\
 L_b0:\n    sub.rn.f32 %f16, %f7, %f12; mul.rn.f32 %f16, %f16, %f13; max.f32 %f16, %f16, %f14; ex2.approx.f32 %f16, %f16;\n\
-    fma.rn.f32 %f6, %f15, %f6, %f16; mov.f32 %f5, %f12; mov.u32 %r7, %r1;\n\
+    fma.rn.f32 %f6, %f15, %f6, %f16; mov.f32 %f5, %f12; mov.u32 %r7, %r1; bra L_vd;\n\
+L_lse_nf:\n    mov.f32 %f12, 0fFF800000; setp.eq.f32 %p7, %f7, %f12;\n\
+    setp.ne.u32 %p8, %r13, 0; and.pred %p7, %p7, %p8; testp.finite.f32 %p8, %f5; and.pred %p7, %p7, %p8;\n\
+    @%p7 bra L_tnext; mov.f32 %f6, 0f7FC00000; bra L_tnext;\n\
 L_vd:\n    setp.ge.u32 %p0, %r7, %r5; @%p0 bra L_tnext;\n\
     @%p5 bra L_v8;\n\
     shr.u32 %r15, %r7, 5; shl.b32 %r15, %r15, 3; cvt.u64.u32 %rd18, %r15; add.u64 %rd18, %rd17, %rd18;\n\
     ld.global.f32 %f8, [%rd18]; ld.global.f32 %f9, [%rd18+4];\n\
+    testp.finite.f32 %p6, %f8; setp.ge.f32 %p7, %f8, %f0; and.pred %p6, %p6, %p7; selp.f32 %f8, %f8, %f0, %p6;\n\
+    testp.finite.f32 %p6, %f9; selp.f32 %f9, %f9, %f0, %p6;\n\
     @%p2 bra L_v2;\n    @%p3 bra L_v3;\n\
     shr.u32 %r16, %r7, 1; cvt.u64.u32 %rd19, %r16; add.u64 %rd19, %rd16, %rd19; ld.global.u8 %r17, [%rd19];\n\
     and.b32 %r18, %r7, 1; shl.b32 %r18, %r18, 2; shr.u32 %r17, %r17, %r18; and.b32 %r17, %r17, 15; bra L_vdq;\n\
@@ -625,27 +656,26 @@ L_v3:\n    shr.u32 %r16, %r7, 3; mul.lo.u32 %r16, %r16, 3; cvt.u64.u32 %rd19, %r
     shl.b32 %r18, %r18, 8; shl.b32 %r19, %r19, 16; or.b32 %r17, %r17, %r18; or.b32 %r17, %r17, %r19;\n\
     and.b32 %r18, %r7, 7; mul.lo.u32 %r18, %r18, 3; shr.u32 %r17, %r17, %r18; and.b32 %r17, %r17, 7;\n\
 L_vdq:\n    cvt.rn.f32.u32 %f10, %r17; fma.rn.f32 %f10, %f10, %f8, %f9; bra L_vacc;\n\
-L_v8:\n    ld.global.f32 %f8, [%rd17]; setp.lt.f32 %p6, %f8, %f0;\n\
+L_v8:\n    ld.global.f32 %f8, [%rd17]; testp.finite.f32 %p6, %f8; setp.ge.f32 %p7, %f8, %f0; and.pred %p6, %p6, %p7;\n\
     cvt.u64.u32 %rd19, %r7; add.u64 %rd19, %rd16, %rd19; ld.global.s8 %r17, [%rd19];\n\
-    cvt.rn.f32.s32 %f10, %r17; mul.rn.f32 %f10, %f10, %f8; selp.f32 %f10, %f0, %f10, %p6;\n\
+    cvt.rn.f32.s32 %f10, %r17; mul.rn.f32 %f10, %f10, %f8; selp.f32 %f10, %f10, %f0, %p6;\n\
 L_vacc:\n    mul.wide.u32 %rd20, %r7, 4; add.u64 %rd20, %rd11, %rd20; ld.shared.f32 %f11, [%rd20];\n\
     mul.rn.f32 %f11, %f11, %f15; fma.rn.f32 %f11, %f16, %f10, %f11; st.shared.f32 [%rd20], %f11;\n\
     add.u32 %r7, %r7, 32; bra L_vd;\n\
 L_tnext:\n    add.u32 %r13, %r13, 1; bra L_tok;\n\
 L_norm:\n    bar.warp.sync 0xffffffff;\n\
-    setp.gt.f32 %p6, %f6, %f0; mov.b32 %r23, %f6; setp.lt.u32 %p7, %r23, 0x7f800000; and.pred %p6, %p6, %p7;\n\
+    testp.finite.f32 %p7, %f6; testp.finite.f32 %p8, %f5; and.pred %p7, %p7, %p8;\n\
+    setp.gt.f32 %p6, %f6, %f0; and.pred %p6, %p6, %p7;\n\
     div.rn.f32 %f17, %f3, %f6; selp.f32 %f17, %f17, %f0, %p6;\n\
     mov.f32 %f12, 0fFF800000; selp.f32 %f5, %f5, %f12, %p6; selp.f32 %f6, %f6, %f0, %p6;\n\
     mov.u32 %r7, %r1;\n\
 L_store:\n    setp.ge.u32 %p0, %r7, %r5; @%p0 bra L_sml;\n\
     mul.wide.u32 %rd20, %r7, 4; add.u64 %rd21, %rd11, %rd20; ld.shared.f32 %f11, [%rd21];\n\
-    mul.rn.f32 %f11, %f11, %f17; add.u64 %rd21, %rd5, %rd20; st.global.f32 [%rd21], %f11;\n\
+    mul.rn.f32 %f11, %f11, %f17; selp.f32 %f11, %f11, %f0, %p6; add.u64 %rd21, %rd5, %rd20; st.global.f32 [%rd21], %f11;\n\
     add.u32 %r7, %r7, 32; bra L_store;\n\
 L_sml:\n    setp.eq.u32 %p0, %r1, 0; @!%p0 bra L_done;\n\
     st.global.f32 [%rd6], %f5; st.global.f32 [%rd7], %f6;\n\
 L_done:\n    ret;\n}\n\0";
-
-
 
 /// Null-terminated PTX 7.0 (`sm_80+`, `0` `.local` spill, `<= 128` regs) Split-KV LSE merger
 /// with empty-partition guards and optional `sigmoid(q_gate)` output gate.
@@ -674,11 +704,9 @@ pub const SPLIT_KV_LSE_MERGE_F32_PTX: &[u8] = b"\
     add.u64 %rd9, %rd4, %rd8; ld.global.f32 %f2, [%rd9];\n\
     add.u64 %rd9, %rd5, %rd8; ld.global.f32 %f3, [%rd9];\n\
     mov.f32 %f4, 0f00000000; mov.f32 %f5, 0f3F800000;\n\
-    abs.f32 %f6, %f0; mov.b32 %r5, %f6; setp.lt.u32 %p0, %r5, 0x7f800000;\n\
-    abs.f32 %f6, %f1; mov.b32 %r5, %f6; setp.lt.u32 %p1, %r5, 0x7f800000; and.pred %p0, %p0, %p1;\n\
+    testp.finite.f32 %p0, %f0; testp.finite.f32 %p1, %f1; and.pred %p0, %p0, %p1;\n\
     setp.gt.f32 %p1, %f1, %f4; and.pred %p0, %p0, %p1;\n\
-    abs.f32 %f6, %f2; mov.b32 %r5, %f6; setp.lt.u32 %p1, %r5, 0x7f800000;\n\
-    abs.f32 %f6, %f3; mov.b32 %r5, %f6; setp.lt.u32 %p2, %r5, 0x7f800000; and.pred %p1, %p1, %p2;\n\
+    testp.finite.f32 %p1, %f2; testp.finite.f32 %p2, %f3; and.pred %p1, %p1, %p2;\n\
     setp.gt.f32 %p2, %f3, %f4; and.pred %p1, %p1, %p2;\n\
     and.pred %p2, %p0, %p1; @%p2 bra L_both; bra L_apply;\n\
 L_both:\n    max.f32 %f9, %f0, %f2;\n\
@@ -687,8 +715,8 @@ L_both:\n    max.f32 %f9, %f0, %f2;\n\
     mul.rn.f32 %f12, %f12, %f1;\n\
     sub.rn.f32 %f13, %f2, %f9; mul.rn.f32 %f13, %f13, %f10; max.f32 %f13, %f13, %f11; ex2.approx.f32 %f13, %f13;\n\
     mul.rn.f32 %f13, %f13, %f3;\n\
-    add.rn.f32 %f14, %f12, %f13; abs.f32 %f6, %f14; mov.b32 %r5, %f6;\n\
-    setp.gt.f32 %p3, %f14, %f4; setp.lt.u32 %p4, %r5, 0x7f800000; and.pred %p3, %p3, %p4;\n\
+    add.rn.f32 %f14, %f12, %f13; testp.finite.f32 %p4, %f14;\n\
+    setp.gt.f32 %p3, %f14, %f4; and.pred %p3, %p3, %p4;\n\
     div.rn.f32 %f15, %f5, %f14; selp.f32 %f15, %f15, %f4, %p3;\n\
     mul.rn.f32 %f7, %f12, %f15; mul.rn.f32 %f8, %f13, %f15;\n\
 L_apply:\n    mul.wide.u32 %rd10, %r0, %r3; shl.b64 %rd10, %rd10, 2;\n\
@@ -706,7 +734,9 @@ L_lboth:\n    add.u64 %rd12, %rd0, %rd11; ld.global.f32 %f12, [%rd12];\n\
     mul.rn.f32 %f14, %f7, %f12; fma.rn.f32 %f14, %f8, %f13, %f14;\n\
 L_lgate:\n    @!%p5 bra L_st;\n\
     add.u64 %rd14, %rd6, %rd11; ld.global.f32 %f17, [%rd14];\n\
+    testp.number.f32 %p6, %f17;\n\
     neg.f32 %f17, %f17; mul.rn.f32 %f17, %f17, %f10; max.f32 %f17, %f17, %f11; min.f32 %f17, %f17, %f16;\n\
-    ex2.approx.f32 %f17, %f17; add.rn.f32 %f17, %f5, %f17; div.rn.f32 %f17, %f5, %f17; mul.rn.f32 %f14, %f14, %f17;\n\
+    ex2.approx.f32 %f17, %f17; add.rn.f32 %f17, %f5, %f17; div.rn.f32 %f17, %f5, %f17;\n\
+    mul.rn.f32 %f14, %f14, %f17; selp.f32 %f14, %f14, %f4, %p6;\n\
 L_st:\n    add.u64 %rd15, %rd7, %rd11; st.global.f32 [%rd15], %f14; add.u32 %r6, %r6, 32; bra L_loop;\n\
 L_done:\n    ret;\n}\n\0";

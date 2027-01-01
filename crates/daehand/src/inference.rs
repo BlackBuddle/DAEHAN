@@ -40,9 +40,10 @@ use daehan_contract::{
 use daehan_core::{
     build_byte_to_unicode, build_unicode_to_byte, build_universal_shortlist_for_tokenizer,
     chunks_to_global_vq_slots_dynamic,
-    compute_free_vram_floor_mib_pct, endocrine_controller_step, eval_sleep_micro_expert_into_f32,
-    extract_tool_calls, f32_to_q24_40, find_pre_answer_anchor, format_chatml_prompt_with_thinking,
-    has_unclosed_tool_call, plan_elastic_chunks_dynamic, plan_elastic_chunks_v37,
+    compute_free_vram_floor_mib_pct, effective_handoff_taint_level, endocrine_controller_step,
+    eval_sleep_micro_expert_into_f32, extract_tool_calls, f32_to_q24_40, find_pre_answer_anchor,
+    format_chatml_prompt_with_thinking, handoff_allows_clean_persistence, has_unclosed_tool_call,
+    plan_elastic_chunks_dynamic, plan_elastic_chunks_v37, propagate_handoff_taint,
     quantize_row_symmetric_i8, round_robin_start_layer, safe_utf8_slice,
     sample_logits_extended_f32, sample_token_f32, sample_token_top_p_f32,
     speculation::{
@@ -67,9 +68,10 @@ use daehan_core::{check_stop_sequences, StopMatchOutcome};
 use daehan_cortex_gpu::{
     open_hot_cortex_with_config, xorshift64star_step, CortexBackendKind, CortexPipelineConfig,
     DeltaNetSlotBStorageMode, GpuParallelSampler, GpuSamplerParams, HotCortexPort,
-    HotGpuModelRuntime, MtpPrefixCompanion, PowerTransitionReport, PrefixStateSnapshot,
-    VisionGpuModelRuntime, DEFAULT_HC4_COUNT, DEFAULT_VQ_CACHE_CHUNK_BYTES, MAX_BATCH_M,
-    MAX_LAYER_ACTIVATION_DMA_BYTES, MAX_ROUTER_TOP_K, MIN_LAYER_ACTIVATION_DMA_BYTES,
+    HotGpuModelRuntime, MtpPrefixCompanion, PagedKvDtype, PowerTransitionReport,
+    PrefixStateSnapshot, VisionGpuModelRuntime, DEFAULT_HC4_COUNT, DEFAULT_VQ_CACHE_CHUNK_BYTES,
+    KV_PAGE_TOKENS, MAX_BATCH_M, MAX_LAYER_ACTIVATION_DMA_BYTES, MAX_ROUTER_TOP_K,
+    MIN_LAYER_ACTIVATION_DMA_BYTES, RHT_RUNTIME_FALLBACK_SLOTS,
 };
 use daehan_gate::{parse_safe_exec_request, ActionPacket, ActionTier, TaintTag};
 use daehan_slab::{
@@ -1160,6 +1162,7 @@ pub struct HeterogeneousInferenceEngine {
     state_dirty: bool,
     handoff_tainted: bool,
     last_turn_tainted: bool,
+    has_image_prefix: bool,
     imported_handoff_tokens: Option<Vec<u32>>,
     committed_kv_tokens: Vec<u32>,
     last_committed_src_m: usize,
@@ -2084,6 +2087,7 @@ impl HeterogeneousInferenceEngine {
             state_dirty: false,
             handoff_tainted: false,
             last_turn_tainted: false,
+            has_image_prefix: false,
             imported_handoff_tokens: None,
             committed_kv_tokens: Vec::with_capacity(max_seq_cap),
             last_committed_src_m: 0,
@@ -2351,9 +2355,8 @@ impl HeterogeneousInferenceEngine {
         self.last_main_turn_checkpoint = None;
         self.last_prefix_match_tier = None;
         self.cached_multimodal_prefix = None;
+        self.has_image_prefix = false;
         self.confidence_spec_gate = ConfidenceSpecGate::new();
-        self.handoff_tainted = false;
-        self.last_turn_tainted = false;
         self.imported_handoff_tokens = None;
         self.committed_kv_tokens.clear();
         self.last_committed_src_m = 0;
@@ -2428,6 +2431,15 @@ impl HeterogeneousInferenceEngine {
     /// Capture the live GPU KV/DeltaNet/PLE/MTP [`PrefixStateSnapshot`] at `self.pos` when active,
     /// falling back to [`Self::export_prefix_snapshot_for_handoff`] when idle.
     pub fn export_live_prefix_snapshot_for_handoff(&mut self) -> Result<PrefixStateSnapshot, String> {
+        if self.has_image_prefix
+            || self.cached_multimodal_prefix.is_some()
+            || (self.pos > 0 && self.mrope_next_pos != self.pos as u32)
+        {
+            return Err(
+                "handoff export of image-containing multimodal sessions is not yet supported"
+                    .to_owned(),
+            );
+        }
         if self.pos > 0 && self.committed_kv_tokens.len() == self.pos {
             let tokens = self.committed_kv_tokens.clone();
             let src_m = self.last_committed_src_m.min(MAX_BATCH_M - 1);
@@ -2437,15 +2449,9 @@ impl HeterogeneousInferenceEngine {
             .ok_or_else(|| "no live or cached prefix state available for handoff export".to_owned())
     }
 
-    /// Import a verified [`PrefixStateSnapshot`] for `0`-prefill / suffix-only continuation (R3),
-    /// switching `kv_quant_mode` if needed, restoring GPU KV/DeltaNet/PLE/MTP, seeding BOTH
-    /// `self.sam` and `self.prompt_lookup_ring`, inserting into `radix_cache`, and propagating
-    /// `tainted` monotonically (`Clause 20`).
-    pub fn import_prefix_snapshot_for_handoff(
-        &mut self,
-        snap: PrefixStateSnapshot,
-        tainted: bool,
-    ) -> Result<(), String> {
+    /// Side-effect-free structural & byte-size validation of a [`PrefixStateSnapshot`] prior to
+    /// mutating `kv_quant_mode` or live session state (`H2`: failed import must leave live session intact).
+    fn validate_handoff_snapshot_structure(&self, snap: &PrefixStateSnapshot) -> Result<(), String> {
         if snap.token_ids.is_empty()
             || snap.seq_len != snap.token_ids.len()
             || snap.seq_len > self.gpu.max_seq_len()
@@ -2462,9 +2468,15 @@ impl HeterogeneousInferenceEngine {
                 snap.model_fingerprint_crc32c
             ));
         }
-        let h_dim = self.gpu.header().hidden_dim as usize;
+        let hdr = self.gpu.header();
+        let h_dim = hdr.hidden_dim as usize;
         let h_bytes = h_dim.saturating_mul(4);
-        let hc_flat_bytes = (DEFAULT_HC4_COUNT as usize).saturating_mul(h_bytes);
+        let hc_count = if self.gpu.is_hc4() {
+            DEFAULT_HC4_COUNT as usize
+        } else {
+            1usize
+        };
+        let hc_flat_bytes = hc_count.saturating_mul(h_bytes);
         let lh_len = snap.last_hidden_bytes.len();
         if lh_len != 0 && lh_len != h_bytes && lh_len != hc_flat_bytes {
             return Err(format!(
@@ -2472,7 +2484,225 @@ impl HeterogeneousInferenceEngine {
             ));
         }
 
-        let effective_tainted = self.handoff_tainted || self.last_turn_tainted || tainted;
+        let seq_len = snap.seq_len;
+        let gqa_kv_dim = hdr.gqa_kv_dim();
+        let num_kv_heads = hdr.num_kv_heads as usize;
+        let head_dim = hdr.head_dim as usize;
+        let is_rht_family =
+            snap.kv_quant_mode == KvQuantMode::RhtInt8 || snap.kv_quant_mode.is_biphasic();
+        let (kv_prefix_bytes, kv_scales_bytes, kv_fallback_bytes) = if is_rht_family {
+            (
+                seq_len
+                    .checked_mul(gqa_kv_dim)
+                    .ok_or_else(|| "kv_prefix_bytes overflow".to_owned())?,
+                seq_len
+                    .checked_mul(num_kv_heads)
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or_else(|| "kv_scales_bytes overflow".to_owned())?,
+                RHT_RUNTIME_FALLBACK_SLOTS
+                    .checked_mul(gqa_kv_dim)
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or_else(|| "kv_fallback_bytes overflow".to_owned())?,
+            )
+        } else {
+            (
+                seq_len
+                    .checked_mul(gqa_kv_dim)
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or_else(|| "kv_prefix_bytes overflow".to_owned())?,
+                0usize,
+                0usize,
+            )
+        };
+        let conv_state_bytes = (hdr.conv_kernel_dim as usize)
+            .saturating_sub(1)
+            .checked_mul(hdr.delta_conv_dim())
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| "conv_state_bytes overflow".to_owned())?;
+        let delta_head_dim = hdr.delta_head_dim as usize;
+        let deltanet_state_bytes = (hdr.delta_num_v_heads as usize)
+            .checked_mul(delta_head_dim)
+            .and_then(|n| n.checked_mul(delta_head_dim))
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| "deltanet_state_bytes overflow".to_owned())?;
+        let ple_state_bytes = if self.gpu.ple_layer_idx().is_some() {
+            let raw = 9usize
+                .checked_mul(hc_flat_bytes)
+                .ok_or_else(|| "ple_state_bytes overflow".to_owned())?;
+            raw.checked_add(63)
+                .map(|n| n & !63usize)
+                .ok_or_else(|| "ple_state_bytes align overflow".to_owned())?
+        } else {
+            0usize
+        };
+        if snap.ple_conv_state.len() != ple_state_bytes {
+            return Err(format!(
+                "handoff snapshot ple_conv_state len {} != expected {ple_state_bytes}",
+                snap.ple_conv_state.len()
+            ));
+        }
+
+        let mut gqa_idx = 0usize;
+        let mut dn_idx = 0usize;
+        for l_idx in 0..(hdr.num_layers as usize) {
+            let expected_layer = u16::try_from(l_idx)
+                .map_err(|_| "layer index overflow".to_owned())?;
+            if hdr.is_deltanet_layer(expected_layer) {
+                let Some((snap_l, conv_bytes, state_bytes)) = snap.deltanet_layers.get(dn_idx)
+                else {
+                    return Err(format!("missing DeltaNet layer {l_idx} in handoff snapshot"));
+                };
+                if *snap_l != expected_layer
+                    || conv_bytes.len() != conv_state_bytes
+                    || state_bytes.len() != deltanet_state_bytes
+                {
+                    return Err(format!(
+                        "handoff DeltaNet layer {l_idx} shape mismatch (conv {} vs {conv_state_bytes}, state {} vs {deltanet_state_bytes})",
+                        conv_bytes.len(),
+                        state_bytes.len()
+                    ));
+                }
+                dn_idx += 1;
+            } else {
+                let Some((snap_l, k_bytes, v_bytes)) = snap.gqa_kv_layers.get(gqa_idx) else {
+                    return Err(format!("missing GQA layer {l_idx} in handoff snapshot"));
+                };
+                if snap.kv_quant_mode.is_biphasic() {
+                    if *snap_l != expected_layer {
+                        return Err(format!(
+                            "handoff GQA layer {l_idx} index mismatch ({snap_l} vs {expected_layer})"
+                        ));
+                    }
+                    // Biphasic snapshots store KV in `biphasic_kv_layers` (no flat int8 duplication).
+                    if !(k_bytes.is_empty() && v_bytes.is_empty())
+                        && (k_bytes.len() != kv_prefix_bytes || v_bytes.len() != kv_prefix_bytes)
+                    {
+                        return Err(format!(
+                            "handoff GQA layer {l_idx} KV shape mismatch (k {} v {} vs 0 or {kv_prefix_bytes})",
+                            k_bytes.len(),
+                            v_bytes.len()
+                        ));
+                    }
+                    let Some(bl) = snap.biphasic_kv_layers.get(gqa_idx) else {
+                        return Err(format!("missing biphasic KV layer {l_idx}"));
+                    };
+                    if bl.layer_idx != expected_layer
+                        || bl.page_dtypes.len() != bl.page_valid_tokens.len()
+                        || bl.page_dtypes.len() != bl.page_payloads.len()
+                    {
+                        return Err(format!(
+                            "handoff biphasic KV metadata mismatch at layer {l_idx}"
+                        ));
+                    }
+                    let mut covered_tokens = 0usize;
+                    for ((&dt_raw, &vt), payload) in bl
+                        .page_dtypes
+                        .iter()
+                        .zip(bl.page_valid_tokens.iter())
+                        .zip(bl.page_payloads.iter())
+                    {
+                        let dt = PagedKvDtype::from_u8(dt_raw)
+                            .ok_or_else(|| format!("invalid biphasic page dtype {dt_raw}"))?;
+                        if usize::from(vt) > KV_PAGE_TOKENS
+                            || payload.len() != dt.page_bytes_per_layer(num_kv_heads, head_dim)
+                        {
+                            return Err(format!(
+                                "handoff biphasic KV page payload mismatch at layer {l_idx}"
+                            ));
+                        }
+                        covered_tokens = covered_tokens.saturating_add(usize::from(vt));
+                    }
+                    if covered_tokens != seq_len {
+                        return Err(format!(
+                            "handoff biphasic KV layer {l_idx} token coverage mismatch ({covered_tokens} vs {seq_len})"
+                        ));
+                    }
+                } else {
+                    if *snap_l != expected_layer
+                        || k_bytes.len() != kv_prefix_bytes
+                        || v_bytes.len() != kv_prefix_bytes
+                    {
+                        return Err(format!(
+                            "handoff GQA layer {l_idx} KV shape mismatch (k {} v {} vs {kv_prefix_bytes})",
+                            k_bytes.len(),
+                            v_bytes.len()
+                        ));
+                    }
+                    if is_rht_family {
+                        let Some((s_l, ks_bytes, vs_bytes)) = snap.gqa_kv_scales.get(gqa_idx)
+                        else {
+                            return Err(format!("missing GQA scales layer {l_idx}"));
+                        };
+                        let Some((f_l, kf_bytes, vf_bytes)) = snap.gqa_kv_fallback.get(gqa_idx)
+                        else {
+                            return Err(format!("missing GQA fallback layer {l_idx}"));
+                        };
+                        if *s_l != expected_layer
+                            || *f_l != expected_layer
+                            || ks_bytes.len() != kv_scales_bytes
+                            || vs_bytes.len() != kv_scales_bytes
+                            || kf_bytes.len() != kv_fallback_bytes
+                            || vf_bytes.len() != kv_fallback_bytes
+                        {
+                            return Err(format!("handoff GQA RHT aux mismatch at layer {l_idx}"));
+                        }
+                    }
+                }
+                gqa_idx += 1;
+            }
+        }
+
+        let expected_rht_aux = if snap.kv_quant_mode == KvQuantMode::RhtInt8 {
+            gqa_idx
+        } else {
+            0
+        };
+        if gqa_idx != snap.gqa_kv_layers.len()
+            || dn_idx != snap.deltanet_layers.len()
+            || snap.gqa_kv_scales.len() != expected_rht_aux
+            || snap.gqa_kv_fallback.len() != expected_rht_aux
+        {
+            return Err("handoff snapshot layer count mismatch".to_owned());
+        }
+        if !snap.kv_quant_mode.is_biphasic() && !snap.biphasic_kv_layers.is_empty() {
+            return Err("non-biphasic handoff snapshot contains biphasic_kv_layers".to_owned());
+        }
+        if snap.kv_quant_mode.is_biphasic() && snap.biphasic_kv_layers.len() != gqa_idx {
+            return Err("handoff snapshot biphasic_kv_layers count mismatch".to_owned());
+        }
+        if self.mtp_enabled && self.mtp_gpu.is_some() {
+            let has_hc_hidden = !self.gpu.is_hc4() || !snap.last_hidden_bytes.is_empty();
+            let mtp_valid = match snap.mtp_companion.as_ref() {
+                Some(comp) if seq_len == 1 => comp.mtp_seq_pos == 0 && has_hc_hidden,
+                Some(comp) if seq_len >= 2 => {
+                    comp.mtp_seq_pos == seq_len - 1
+                        && has_hc_hidden
+                        && comp
+                            .mtp_snapshot
+                            .as_ref()
+                            .is_some_and(|ms| ms.verify_crc32c())
+                }
+                _ => false,
+            };
+            if !mtp_valid {
+                return Err("handoff snapshot missing valid MTP companion state".to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    /// Import a verified [`PrefixStateSnapshot`] for `0`-prefill / suffix-only continuation (R3),
+    /// validating snapshot structure BEFORE mutating live state or `kv_quant_mode`, restoring GPU
+    /// KV/DeltaNet/PLE/MTP, seeding BOTH `self.sam` and `self.prompt_lookup_ring`, inserting into
+    /// `radix_cache`, and propagating `tainted` monotonically (`Clause 20`).
+    pub fn import_prefix_snapshot_for_handoff(
+        &mut self,
+        snap: PrefixStateSnapshot,
+        tainted: bool,
+    ) -> Result<(), String> {
+        self.validate_handoff_snapshot_structure(&snap)?;
+
+        let effective_tainted = propagate_handoff_taint(self.is_handoff_tainted(), tainted);
         if snap.kv_quant_mode != self.gpu.kv_quant_mode() {
             self.set_kv_quant_mode(snap.kv_quant_mode)?;
         }
@@ -3372,6 +3602,7 @@ impl HeterogeneousInferenceEngine {
         self.last_prefix_match_tier = None;
         self.cached_vision_embed = None;
         self.cached_multimodal_prefix = None;
+        self.has_image_prefix = false;
         self.handoff_tainted = false;
         self.last_turn_tainted = false;
         self.imported_handoff_tokens = None;
@@ -3429,6 +3660,15 @@ impl HeterogeneousInferenceEngine {
         &mut self,
         dir: &Path,
     ) -> Result<(PathBuf, SessionPeekHeader), RadixStoreError> {
+        if !handoff_allows_clean_persistence(
+            ProviderOrigin::LocalAirGapped,
+            TaintLevel::Clean,
+            self.is_handoff_tainted(),
+        ) {
+            return Err(RadixStoreError::InvalidHeaderField(
+                "tainted_session_cannot_pin_clean_root",
+            ));
+        }
         let fp = self.gpu.model_fingerprint_crc32c();
         let Some((tokens, cp)) = self.radix_cache.find_pinned_root(fp, false) else {
             return Err(RadixStoreError::InvalidHeaderField(
@@ -4058,6 +4298,7 @@ impl HeterogeneousInferenceEngine {
     fn clear_turn_bookkeeping(&mut self) {
         self.pos = 0;
         self.mrope_next_pos = 0;
+        self.has_image_prefix = false;
         self.mtp_pos = 0;
         self.state_dirty = false;
         self.ple_prev_tok1 = self.ple_eos_id;
@@ -5443,11 +5684,7 @@ impl HeterogeneousInferenceEngine {
             return;
         };
         for item in evicted {
-            let taint = if item.tainted {
-                TaintLevel::UntrustedRead
-            } else {
-                TaintLevel::Clean
-            };
+            let taint = effective_handoff_taint_level(TaintLevel::Clean, item.tainted);
             let session_id = item
                 .session_id
                 .as_deref()
@@ -5516,7 +5753,13 @@ impl HeterogeneousInferenceEngine {
         };
         let (_, evicted) = self.radix_cache.insert(prefix_tokens, snap, opts);
         self.spill_evicted_entries_to_nvme(evicted);
-        if pinned_immutable_root && !tainted {
+        if pinned_immutable_root
+            && handoff_allows_clean_persistence(
+                ProviderOrigin::LocalAirGapped,
+                TaintLevel::Clean,
+                propagate_handoff_taint(self.is_handoff_tainted(), tainted),
+            )
+        {
             if let Some(dir) = self.radix_spill_store.as_ref().map(|s| s.root_dir().to_path_buf()) {
                 let _ = self.save_pinned_root_to_dir(&dir);
             }
@@ -7127,9 +7370,8 @@ impl HeterogeneousInferenceEngine {
                             last_committed_m = accepted_tau.saturating_sub(1);
                             self.commit_final_layer_telemetry(accepted_tau, &out.sleep_hits_per_tok);
                             self.pos += accepted_tau;
-                            self.committed_kv_tokens.push(cur_tok);
                             self.committed_kv_tokens
-                                .extend_from_slice(&draft_buf[..accepted_tau.saturating_sub(1)]);
+                                .extend_from_slice(&committed_ple[..accepted_tau]);
                             self.last_committed_src_m = last_committed_m;
                             self.mrope_next_pos =
                                 self.mrope_next_pos.saturating_add(accepted_tau as u32);
@@ -7820,9 +8062,8 @@ impl HeterogeneousInferenceEngine {
                                 last_committed_m = accepted_tau.saturating_sub(1);
                                 self.commit_final_layer_telemetry(accepted_tau, &out.sleep_hits_per_tok);
                                 self.pos += accepted_tau;
-                                self.committed_kv_tokens.push(cur_tok);
                                 self.committed_kv_tokens
-                                    .extend_from_slice(&draft_buf[..accepted_tau.saturating_sub(1)]);
+                                    .extend_from_slice(&committed_ple[..accepted_tau]);
                                 self.last_committed_src_m = last_committed_m;
                                 self.mrope_next_pos =
                                     self.mrope_next_pos.saturating_add(accepted_tau as u32);
@@ -8210,6 +8451,7 @@ impl HeterogeneousInferenceEngine {
         }
         let stride = (vis_out.grid_t.max(vis_out.merged_h).max(vis_out.merged_w).max(1)) as u32;
         self.mrope_next_pos = start_pos.saturating_add(stride);
+        self.has_image_prefix = true;
         Ok((last_batch_len, false))
     }
 }

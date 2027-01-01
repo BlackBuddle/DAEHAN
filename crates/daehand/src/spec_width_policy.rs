@@ -72,7 +72,10 @@ pub fn allow_t_gt_0_mtp_spec(
     spec_accept_ema: f64,
     h_gpu_ema: f64,
 ) -> bool {
-    if !temperature.is_finite() || temperature < T_GT_0_MTP_TEMP_THRESHOLD {
+    if !temperature.is_finite() {
+        return false;
+    }
+    if temperature < T_GT_0_MTP_TEMP_THRESHOLD {
         return true;
     }
     if !cur_top1_prob.is_finite() || !spec_accept_ema.is_finite() || !h_gpu_ema.is_finite() {
@@ -232,8 +235,8 @@ pub fn query_lookup_drafts_decoupled_with_gates(
             );
             if prop.len > 0 {
                 prop.matched_ngram_len = sam_suffix_len;
+                return prop;
             }
-            return prop;
         }
     }
 
@@ -311,7 +314,10 @@ mod tests {
         // Low h_gpu_ema or low spec_accept_ema must also gate off.
         assert!(!allow_t_gt_0_mtp_spec(0.7, 0.90, 0.60, 0.81));
         assert!(!allow_t_gt_0_mtp_spec(0.7, 0.90, 0.44, 0.95));
-        // Non-finite fail-closed.
+        // Non-finite fail-closed (including temperature).
+        assert!(!allow_t_gt_0_mtp_spec(f32::NAN, 0.95, 0.95, 0.95));
+        assert!(!allow_t_gt_0_mtp_spec(f32::INFINITY, 0.95, 0.95, 0.95));
+        assert!(!allow_t_gt_0_mtp_spec(f32::NEG_INFINITY, 0.95, 0.95, 0.95));
         assert!(!allow_t_gt_0_mtp_spec(0.7, f32::NAN, 0.60, 0.95));
         assert!(!allow_t_gt_0_mtp_spec(0.7, 0.90, f64::NAN, 0.95));
         assert!(!allow_t_gt_0_mtp_spec(0.7, 0.90, 0.60, f64::INFINITY));

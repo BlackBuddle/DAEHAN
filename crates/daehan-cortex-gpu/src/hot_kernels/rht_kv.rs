@@ -66,28 +66,36 @@ pub const fn f32_kv_token_bytes(num_kv_heads: usize, head_dim: usize) -> usize {
     num_kv_heads * head_dim * 4
 }
 
-/// Byte savings ratio `(1.0 - rht_bytes / f32_bytes)` for a given `KvQuantMode` and `head_dim`.
+/// True effective bits per KV element for a given `KvQuantMode` and `head_dim`, including
+/// per-head/per-group `f32` metadata (`32.0` for `F32`, `8 + 32/D` for `RhtInt8`, and
+/// `4.0 / 5.0 / 6.0` bpe for cold `BiphasicQ2/Q3/Q4` at `D % 32 == 0` due to `group_size = 32`
+/// `f32 (scale, zero_min)` overhead).
+#[inline]
+#[must_use]
+pub fn kv_mode_effective_bits_per_elem(mode: KvQuantMode, head_dim: usize) -> f64 {
+    if head_dim == 0 {
+        return 0.0;
+    }
+    match mode {
+        KvQuantMode::F32 => 32.0,
+        KvQuantMode::RhtInt8 => 8.0 + 32.0 / (head_dim as f64),
+        KvQuantMode::BiphasicQ2 | KvQuantMode::BiphasicQ3 | KvQuantMode::BiphasicQ4 => {
+            let code_bits = mode.cold_bits().unwrap_or(3) as f64;
+            let param_bits = (head_dim.div_ceil(32) as f64) * 64.0 / (head_dim as f64);
+            code_bits + param_bits
+        }
+    }
+}
+
+/// Steady-state cold-tier byte savings ratio `(1.0 - effective_bpe / 32.0)` vs `F32` for a given
+/// `KvQuantMode` and `head_dim`, accounting for `f32` scale/zero metadata overhead.
 #[inline]
 #[must_use]
 pub fn kv_mode_byte_savings_fraction(mode: KvQuantMode, head_dim: usize) -> f64 {
-    match mode {
-        KvQuantMode::F32 => 0.0,
-        KvQuantMode::RhtInt8 => {
-            if head_dim == 0 {
-                return 0.0;
-            }
-            1.0 - ((head_dim as f64) + 4.0) / ((head_dim as f64) * 4.0)
-        }
-        KvQuantMode::BiphasicQ2 | KvQuantMode::BiphasicQ3 | KvQuantMode::BiphasicQ4 => {
-            if head_dim == 0 {
-                return 0.0;
-            }
-            let bits = mode.cold_bits().unwrap_or(3) as f64;
-            let data_bytes = (head_dim as f64) * bits / 8.0;
-            let param_bytes = ((head_dim / 32).max(1) as f64) * 8.0;
-            1.0 - (data_bytes + param_bytes) / ((head_dim as f64) * 4.0)
-        }
+    if head_dim == 0 || mode == KvQuantMode::F32 {
+        return 0.0;
     }
+    1.0 - kv_mode_effective_bits_per_elem(mode, head_dim) / 32.0
 }
 
 #[inline]

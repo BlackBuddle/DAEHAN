@@ -23,19 +23,18 @@ use daehan_contract::{
 };
 use daehan_core::{
     allows_hippocampus_or_sleep_write, format_multiturn_chatml_messages, json_escape_str,
-    json_schema_gbnf::compile_response_format_to_gbnf_source, parse_json,
-    parse_structured_tool_calls_with_policy, BackendCapabilities, BackendError,
-    BackendFinishReason, BackendInferRequest, BackendInferResponse, BackendKind, BackendToolCall,
-    BackendToolDef, CascadeRouteDecision, CascadeRouterPolicy, ExtendedSamplingParams,
-    GbnfGrammar, InferenceBackendPort, JsonValue, ModelDescriptor, StreamTokenChunk,
-    TokenLogprobEntry, ToolChoicePolicy,
+    json_schema_gbnf::compile_response_format_to_gbnf_source, parse_json, BackendCapabilities,
+    BackendError, BackendFinishReason, BackendInferRequest, BackendInferResponse, BackendKind,
+    BackendToolCall, BackendToolDef, CascadeRouteDecision, CascadeRouterPolicy,
+    ExtendedSamplingParams, GbnfGrammar, InferenceBackendPort, JsonValue, ModelDescriptor,
+    StreamTokenChunk, TokenLogprobEntry, ToolChoicePolicy,
 };
 use crate::apps::saebyeok::{
     compute_healthz_hmac, evaluate_pre_body_shield, load_or_create_health_hmac_key, now_unix_secs,
     read_ros2_state_http_response, required_scope_for_route, resolve_wire_model_alias,
     validate_loopback_bind_addr, AuthFailure, AuthFailureLimiter, GatewayProfile, ModelPinError,
     ModelPinRegistry, PerTokenRateLimiter, PreBodyHead, RouteScopeRequirement, TokenStore,
-    SCOPE_INFER,
+    SCOPE_ADMIN, SCOPE_INFER,
 };
 use crate::apps::vlm::{
     smart_resize_for_slot_cap, MAX_IMAGES_PER_REQUEST, MAX_MULTIMODAL_BODY_BYTES,
@@ -45,9 +44,10 @@ use crate::openai_wire::{
     format_timings_json, format_tool_call_sse_delta_chunks, format_usage_json,
     format_wire_error_json, http_status_text, map_backend_error_to_wire,
     parse_bare_xml_tool_calls_with_declared_tools, parse_chat_request_v36,
-    probe_tcp_peer_disconnected, resolve_coding_model_alias, split_non_stream_reasoning,
-    validate_http_json_body_bounds, GatewayAdmissionControl, SseReasoningAndToolSplitter,
-    CODING_MODEL_ALIASES, DEFAULT_QUEUE_TIMEOUT_SECS, MAX_OPENAI_BODY_BYTES,
+    parse_structured_tool_calls_safe, probe_tcp_peer_disconnected, resolve_coding_model_alias,
+    split_non_stream_reasoning, validate_http_json_body_bounds, GatewayAdmissionControl,
+    SseReasoningAndToolSplitter, CODING_MODEL_ALIASES, DEFAULT_QUEUE_TIMEOUT_SECS,
+    MAX_OPENAI_BODY_BYTES,
 };
 use daehan_gate::{
     ActionPacket, ApprovalToken, ChannelKind, DaehanGate, GateError, GateOutcome, TaintSource,
@@ -159,7 +159,7 @@ pub struct OpenAiServerConfig {
 impl Default for OpenAiServerConfig {
     fn default() -> Self {
         Self {
-            bind_addr: "127.0.0.1:8088".to_owned(),
+            bind_addr: "127.0.0.1:8080".to_owned(),
             backend_mode: OpenAiServerBackendMode::Native,
             model_dir: None,
             ipc_ring_path: None,
@@ -575,28 +575,31 @@ impl InferenceBackendPort for IpcRingOpenAiBackend {
             return Err(classify_ipc_backend_error(&err));
         }
 
-        let (cleaned, tool_calls) = if !req.tools.is_empty()
-            || content.contains("<tool_call>")
-            || content.contains("<|tool_call|>")
-            || content.contains("<function=")
+        let (thinking, visible) = split_non_stream_reasoning(&content);
+        let (cleaned_visible, tool_calls) = if !req.tools.is_empty()
+            && !matches!(req.tool_choice, ToolChoicePolicy::None)
         {
             let (mut cleaned, mut parsed) =
-                parse_structured_tool_calls_with_policy(&content, &req.tools, &req.tool_choice);
-            if parsed.is_empty() && content.contains("<function=") {
+                parse_structured_tool_calls_safe(&visible, &req.tools, &req.tool_choice);
+            if parsed.is_empty() && visible.contains("<function=") {
                 (cleaned, parsed) = parse_bare_xml_tool_calls_with_declared_tools(
-                    &content,
+                    &visible,
                     &req.tools,
                     &req.tool_choice,
                 );
             }
             (cleaned, parsed)
         } else {
-            (content.clone(), Vec::new())
+            (visible, Vec::new())
         };
         let final_content = if tool_calls.is_empty() {
             content
+        } else if thinking.is_empty() {
+            cleaned_visible
+        } else if cleaned_visible.is_empty() {
+            format!("<think>{thinking}</think>")
         } else {
-            cleaned
+            format!("<think>{thinking}</think>\n{cleaned_visible}")
         };
         if !tool_calls.is_empty() && finish_reason != BackendFinishReason::Cancelled {
             finish_reason = BackendFinishReason::ToolCalls;
@@ -2120,6 +2123,18 @@ pub fn handle_http_connection_v4_with_workspace(
             let _ = write_http_json(&mut stream, code, text, &json);
         }
         ("POST", "/v1/handoff/export") => {
+            if !enforce_handoff_http_security(
+                &mut stream,
+                is_loopback_peer,
+                security,
+                workspace_root,
+                env_head.authorization.as_deref(),
+                env_head.x_api_key.as_deref(),
+                env_head.x_goog_api_key.as_deref(),
+                body_str,
+            ) {
+                return Ok(());
+            }
             let ctx = HandoffHttpContext {
                 is_loopback_peer,
                 security,
@@ -2132,6 +2147,18 @@ pub fn handle_http_connection_v4_with_workspace(
             return handle_http_handoff_export(&mut stream, body_str, &ctx);
         }
         ("POST", "/v1/handoff/import") => {
+            if !enforce_handoff_http_security(
+                &mut stream,
+                is_loopback_peer,
+                security,
+                workspace_root,
+                env_head.authorization.as_deref(),
+                env_head.x_api_key.as_deref(),
+                env_head.x_goog_api_key.as_deref(),
+                body_str,
+            ) {
+                return Ok(());
+            }
             let ctx = HandoffHttpContext {
                 is_loopback_peer,
                 security,
@@ -2329,19 +2356,23 @@ pub fn handle_http_connection_v4_with_workspace(
                     return Ok(());
                 }
             };
-            let _multimodal_stage_guard =
-                match apply_saebyeok_infer_guards(security, &mut infer_req, &cur_default) {
-                    Ok(g) => g,
-                    Err((status, text, err_type, msg)) => {
-                        let json = format!(
-                            "{{\"type\":\"error\",\"error\":{{\"type\":{},\"message\":{}}}}}",
-                            json_escape_str(err_type),
-                            json_escape_str(msg),
-                        );
-                        let _ = write_http_json(&mut stream, status, text, &json);
-                        return Ok(());
-                    }
-                };
+            let _multimodal_stage_guard = match apply_saebyeok_infer_guards(
+                security,
+                &mut infer_req,
+                &cur_default,
+                backend.backend_kind(),
+            ) {
+                Ok(g) => g,
+                Err((status, text, err_type, msg)) => {
+                    let json = format!(
+                        "{{\"type\":\"error\",\"error\":{{\"type\":{},\"message\":{}}}}}",
+                        json_escape_str(err_type),
+                        json_escape_str(msg),
+                    );
+                    let _ = write_http_json(&mut stream, status, text, &json);
+                    return Ok(());
+                }
+            };
             let get_timings = || -> TurnTimingsReport {
                 native_backend
                     .map(NativeDaehanBackend::last_turn_timings)
@@ -2414,19 +2445,23 @@ pub fn handle_http_connection_v4_with_workspace(
                     return Ok(());
                 }
             };
-            let _multimodal_stage_guard =
-                match apply_saebyeok_infer_guards(security, &mut infer_req, &cur_default) {
-                    Ok(g) => g,
-                    Err((status, text, code, msg)) => {
-                        let json = format!(
-                            "{{\"error\":{{\"code\":{},\"message\":{}}}}}",
-                            json_escape_str(code),
-                            json_escape_str(msg),
-                        );
-                        let _ = write_http_json(&mut stream, status, text, &json);
-                        return Ok(());
-                    }
-                };
+            let _multimodal_stage_guard = match apply_saebyeok_infer_guards(
+                security,
+                &mut infer_req,
+                &cur_default,
+                backend.backend_kind(),
+            ) {
+                Ok(g) => g,
+                Err((status, text, code, msg)) => {
+                    let json = format!(
+                        "{{\"error\":{{\"code\":{},\"message\":{}}}}}",
+                        json_escape_str(code),
+                        json_escape_str(msg),
+                    );
+                    let _ = write_http_json(&mut stream, status, text, &json);
+                    return Ok(());
+                }
+            };
             let get_timings = || -> TurnTimingsReport {
                 native_backend
                     .map(NativeDaehanBackend::last_turn_timings)
@@ -2553,19 +2588,23 @@ pub fn handle_http_connection_v4_with_workspace(
                 .include_usage_explicit
                 .unwrap_or(coding_dx && !security.profile.is_saebyeok());
             let extended_sampling = parsed.extended_sampling;
-            let _multimodal_stage_guard =
-                match apply_saebyeok_infer_guards(security, &mut infer_req, &cur_default) {
-                    Ok(g) => g,
-                    Err((status, text, code, msg)) => {
-                        let json = format!(
-                            "{{\"error\":{{\"code\":{},\"message\":{}}}}}",
-                            json_escape_str(code),
-                            json_escape_str(msg),
-                        );
-                        let _ = write_http_json(&mut stream, status, text, &json);
-                        return Ok(());
-                    }
-                };
+            let _multimodal_stage_guard = match apply_saebyeok_infer_guards(
+                security,
+                &mut infer_req,
+                &cur_default,
+                backend.backend_kind(),
+            ) {
+                Ok(g) => g,
+                Err((status, text, code, msg)) => {
+                    let json = format!(
+                        "{{\"error\":{{\"code\":{},\"message\":{}}}}}",
+                        json_escape_str(code),
+                        json_escape_str(msg),
+                    );
+                    let _ = write_http_json(&mut stream, status, text, &json);
+                    return Ok(());
+                }
+            };
             if let Err(err) = validate_gateway_infer_request(&infer_req) {
                 let (_, code, text, json) = map_backend_error_to_wire(&err);
                 let _ = write_http_json(&mut stream, code, text, &json);
@@ -2631,7 +2670,9 @@ pub fn handle_http_connection_v4_with_workspace(
                 let mut sse_started = false;
                 let mut write_failed = false;
                 let mut first_token_ms: Option<f64> = None;
-                let mut splitter = SseReasoningAndToolSplitter::new();
+                let holdback_tools = !routed_req.infer_req.tools.is_empty()
+                    && !matches!(routed_req.infer_req.tool_choice, ToolChoicePolicy::None);
+                let mut splitter = SseReasoningAndToolSplitter::with_tool_holdback(holdback_tools);
 
                 let mut stream_cb = |chunk: &StreamTokenChunk| -> bool {
                     if !sse_started {
@@ -2711,12 +2752,10 @@ pub fn handle_http_connection_v4_with_workspace(
                             let resp = &mut routed_resp.response;
                             let (_, visible_content) = split_non_stream_reasoning(&resp.content);
                             if resp.tool_calls.is_empty()
-                                && (!routed_req.infer_req.tools.is_empty()
-                                    || visible_content.contains("<tool_call>")
-                                    || visible_content.contains("<|tool_call|>")
-                                    || visible_content.contains("<function="))
+                                && !routed_req.infer_req.tools.is_empty()
+                                && !matches!(routed_req.infer_req.tool_choice, ToolChoicePolicy::None)
                             {
-                                let (_, mut parsed_tc) = parse_structured_tool_calls_with_policy(
+                                let (_, mut parsed_tc) = parse_structured_tool_calls_safe(
                                     &visible_content,
                                     &routed_req.infer_req.tools,
                                     &routed_req.infer_req.tool_choice,
@@ -2733,6 +2772,16 @@ pub fn handle_http_connection_v4_with_workspace(
                                     if resp.finish_reason != BackendFinishReason::Cancelled {
                                         resp.finish_reason = BackendFinishReason::ToolCalls;
                                     }
+                                }
+                            }
+                            if resp.tool_calls.is_empty() {
+                                let suppressed = splitter.take_suppressed_blocks();
+                                if !suppressed.is_empty() {
+                                    let ev = format!(
+                                        "data: {{\"id\":{id_js},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model_js},\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n",
+                                        json_escape_str(&suppressed),
+                                    );
+                                    let _ = stream.write_all(ev.as_bytes());
                                 }
                             }
                             let resp_model_js = json_escape_str(&resp.model_id);
@@ -2875,17 +2924,14 @@ pub fn handle_http_connection_v4_with_workspace(
                             }
                         }
                         if resp.tool_calls.is_empty()
-                            && (!routed_req.infer_req.tools.is_empty()
-                                || visible_content.contains("<tool_call>")
-                                || visible_content.contains("<|tool_call|>")
-                                || visible_content.contains("<function="))
+                            && !routed_req.infer_req.tools.is_empty()
+                            && !matches!(routed_req.infer_req.tool_choice, ToolChoicePolicy::None)
                         {
-                            let (mut cleaned_vis, mut parsed_tc) =
-                                parse_structured_tool_calls_with_policy(
-                                    &visible_content,
-                                    &routed_req.infer_req.tools,
-                                    &routed_req.infer_req.tool_choice,
-                                );
+                            let (mut cleaned_vis, mut parsed_tc) = parse_structured_tool_calls_safe(
+                                &visible_content,
+                                &routed_req.infer_req.tools,
+                                &routed_req.infer_req.tool_choice,
+                            );
                             if parsed_tc.is_empty() && visible_content.contains("<function=") {
                                 (cleaned_vis, parsed_tc) =
                                     parse_bare_xml_tool_calls_with_declared_tools(
@@ -3026,15 +3072,127 @@ pub fn handle_http_connection_v4_with_workspace(
     res
 }
 
+/// Enforce fail-closed security on `/v1/handoff/{export,import}` when exposed outside `saebyeok`:
+/// 1. Require loopback peer.
+/// 2. Require `SCOPE_ADMIN` bearer authentication via `security.token_store`.
+/// 3. Require explicit `--workspace-root` confinement.
+/// 4. Reject non-boolean `"tainted"` JSON values with HTTP 400.
+#[allow(clippy::too_many_arguments)]
+fn enforce_handoff_http_security(
+    stream: &mut TcpStream,
+    is_loopback_peer: bool,
+    security: &SaebyeokGatewaySecurity,
+    workspace_root: Option<&Path>,
+    authorization: Option<&str>,
+    x_api_key: Option<&str>,
+    x_goog_api_key: Option<&str>,
+    body_str: &str,
+) -> bool {
+    if security.profile.is_saebyeok() {
+        return true;
+    }
+    if !is_loopback_peer {
+        let _ = write_http_json(
+            stream,
+            403,
+            "Forbidden",
+            "{\"error\":{\"code\":\"loopback_required\",\"message\":\"/v1/handoff/* restricted to loopback peers (127.0.0.1 / ::1)\"}}",
+        );
+        return false;
+    }
+    let Some(ref store) = security.token_store else {
+        let _ = write_http_json_with_extra_headers(
+            stream,
+            401,
+            "Unauthorized",
+            &[("WWW-Authenticate", "Bearer realm=\"daehan-handoff\"".to_owned())],
+            "{\"error\":{\"code\":\"handoff_auth_required\",\"message\":\"/v1/handoff/* requires bearer authentication with SCOPE_ADMIN\"}}",
+        );
+        return false;
+    };
+    let now_s = now_unix_secs();
+    match store.authenticate_headers(
+        &security.auth_limiter,
+        authorization,
+        x_api_key,
+        x_goog_api_key,
+        now_s,
+    ) {
+        Ok(principal) => {
+            if !RouteScopeRequirement::AllOf(SCOPE_ADMIN).is_satisfied_by(principal.scope_mask) {
+                let json = format!(
+                    "{{\"error\":{{\"code\":\"insufficient_scope\",\"message\":\"token lacks required SCOPE_ADMIN for /v1/handoff/*\",\"required_mask\":{},\"token_mask\":{}}}}}",
+                    SCOPE_ADMIN,
+                    principal.scope_mask.bits()
+                );
+                let _ = write_http_json(stream, 403, "Forbidden", &json);
+                return false;
+            }
+        }
+        Err(AuthFailure::RateLimited { retry_after_s }) => {
+            let json = format!(
+                "{{\"error\":{{\"code\":\"auth_rate_limited\",\"retryable\":true,\"retry_after_s\":{retry_after_s},\"message\":\"too many failed authentication attempts\"}}}}"
+            );
+            let _ = write_http_json_with_extra_headers(
+                stream,
+                429,
+                "Too Many Requests",
+                &[("Retry-After", retry_after_s.to_string())],
+                &json,
+            );
+            return false;
+        }
+        Err(err) => {
+            let (code, text) = err.http_status();
+            let json = format!(
+                "{{\"error\":{{\"code\":{},\"message\":\"authentication required for /v1/handoff/*\"}}}}",
+                json_escape_str(err.error_code())
+            );
+            let _ = write_http_json_with_extra_headers(
+                stream,
+                code,
+                text,
+                &[("WWW-Authenticate", "Bearer realm=\"daehan-handoff\"".to_owned())],
+                &json,
+            );
+            return false;
+        }
+    }
+    if workspace_root.is_none() {
+        let _ = write_http_json(
+            stream,
+            403,
+            "Forbidden",
+            "{\"error\":{\"code\":\"workspace_root_required\",\"message\":\"/v1/handoff/* requires explicit --workspace-root confinement\"}}",
+        );
+        return false;
+    }
+    if let Ok(root) = parse_json(body_str) {
+        if let Some(t_val) = root.get("tainted") {
+            if !matches!(t_val, JsonValue::Bool(_)) {
+                let json = format_wire_error_json(
+                    OpenAiErrorCode::InvalidRequest,
+                    "'tainted' field must be a JSON boolean",
+                );
+                let _ = write_http_json(stream, 400, "Bad Request", &json);
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Enforce shared `saebyeok` profile inference guards across `/v1/chat/completions`,
 /// `/v1/messages`, and `/v1/responses`:
 /// 1. Hard-reject `cloud/` & `sub/` external escalation (`403 Forbidden`).
-/// 2. Resolve `"daehan-saebyeok"` / `"saebyeok-resident"` wire aliases to active resident model.
+/// 2. Resolve `"daehan-saebyeok"` / `"saebyeok-resident"` wire aliases to active resident model,
+///    and coding-agent aliases ONLY on local native/IPC backends (never on companion `--backend openai`).
 /// 3. Acquire `multimodal_stage_lock` fail-closed (`503 Service Unavailable` on `PoisonError`).
 fn apply_saebyeok_infer_guards<'a>(
     security: &'a SaebyeokGatewaySecurity,
     infer_req: &mut BackendInferRequest,
     cur_default: &str,
+    backend_kind: BackendKind,
 ) -> Result<Option<std::sync::MutexGuard<'a, ()>>, (u16, &'static str, &'static str, &'static str)> {
     let low_model = infer_req.model_id.trim().to_ascii_lowercase();
     if security.profile.is_saebyeok()
@@ -3048,7 +3206,10 @@ fn apply_saebyeok_infer_guards<'a>(
         ));
     }
     infer_req.model_id = resolve_wire_model_alias(&infer_req.model_id, cur_default).to_owned();
-    if !security.profile.is_saebyeok() && security.model_pins.is_none() {
+    if !security.profile.is_saebyeok()
+        && security.model_pins.is_none()
+        && matches!(backend_kind, BackendKind::NativeDaehan)
+    {
         infer_req.model_id =
             resolve_coding_model_alias(&infer_req.model_id, cur_default).to_owned();
     }
@@ -3073,6 +3234,14 @@ pub fn run_openai_server(
     cfg: &OpenAiServerConfig,
     shutdown_flag: Arc<AtomicBool>,
 ) -> Result<(SocketAddr, u64), String> {
+    if let Some(ref ws) = cfg.workspace_root {
+        if !ws.is_dir() {
+            return Err(format!(
+                "--workspace-root '{}' does not exist or is not a directory",
+                ws.display()
+            ));
+        }
+    }
     let effective_profile = if cfg.token_store_path.is_some() {
         GatewayProfile::Saebyeok
     } else {

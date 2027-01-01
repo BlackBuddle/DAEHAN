@@ -31,10 +31,10 @@ use daehan_contract::{
 };
 use daehan_core::{
     evaluate_motor_reflex_step, json_escape_str, parse_json,
-    parse_structured_tool_calls_with_policy, split_thinking_and_content, BackendFinishReason,
-    BackendToolCall, BackendToolDef, BackgroundReclaimPolicy, JsonValue, LyapunovDeficitQueues,
-    ReclaimSignals, RgbImage, ToolChoicePolicy, DEFAULT_VRAM_HEADROOM_PCT, MAX_VRAM_HEADROOM_PCT,
-    MIN_VRAM_HEADROOM_PCT,
+    parse_structured_tool_calls_with_policy, propagate_handoff_taint, split_thinking_and_content,
+    BackendFinishReason, BackendToolCall, BackendToolDef, BackgroundReclaimPolicy, JsonValue,
+    LyapunovDeficitQueues, ReclaimSignals, RgbImage, ToolChoicePolicy, DEFAULT_VRAM_HEADROOM_PCT,
+    MAX_VRAM_HEADROOM_PCT, MIN_VRAM_HEADROOM_PCT,
 };
 use daehan_gate::{
     parse_safe_exec_request, sd_notify_state, to_hex, ActionPacket, ActionTier, FileMutationOp,
@@ -2629,7 +2629,7 @@ pub fn run_resident_daemon(
                                                 Some(het) => {
                                                     match het.export_live_prefix_snapshot_for_handoff() {
                                                         Ok(snap) => {
-                                                            out_tainted = het.is_handoff_tainted() || ctrl.tainted;
+                                                            out_tainted = propagate_handoff_taint(het.is_handoff_tainted(), ctrl.tainted);
                                                             let now_s = SystemTime::now()
                                                                 .duration_since(UNIX_EPOCH)
                                                                 .map(|d| d.as_secs())
@@ -2703,7 +2703,12 @@ pub fn run_resident_daemon(
                                                         None,
                                                     ) {
                                                         Ok(decoded) => {
-                                                            let pkt_tainted = decoded.header.is_tainted() || ctrl.tainted;
+                                                            // Unkeyed SHA-256 cannot authenticate external files against tampering;
+                                                            // fail-closed to tainted on IPC external file import (`Clause 20`).
+                                                            let pkt_tainted = propagate_handoff_taint(
+                                                                propagate_handoff_taint(decoded.header.is_tainted(), ctrl.tainted),
+                                                                true,
+                                                            );
                                                             let payload_hex = to_hex_lower(&decoded.header.payload_sha256);
                                                             let dn_hex = to_hex_lower(&decoded.header.deltanet_digest_sha256);
                                                             let gqa_layers = decoded.header.gqa_layer_count;

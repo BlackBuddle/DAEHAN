@@ -16,10 +16,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use daehan_contract::{to_hex_lower, ChatTemplateKind, KvQuantMode, ModelArchSpec, TurnTimingsReport};
 use daehan_core::{
     format_multiturn_chatml_messages, parse_structured_tool_calls_with_policy,
-    split_thinking_and_content, BackendCapabilities, BackendChatMessage, BackendChatRole,
-    BackendError, BackendFinishReason, BackendInferRequest, BackendInferResponse, BackendKind,
-    BackendToolDef, ExtendedSamplingParams, InferenceBackendPort, ModelDescriptor, RgbImage,
-    StreamTokenChunk, ToolChoicePolicy, DEFAULT_VRAM_HEADROOM_PCT,
+    propagate_handoff_taint, split_thinking_and_content, BackendCapabilities, BackendChatMessage,
+    BackendChatRole, BackendError, BackendFinishReason, BackendInferRequest, BackendInferResponse,
+    BackendKind, BackendToolDef, ExtendedSamplingParams, InferenceBackendPort, ModelDescriptor,
+    RgbImage, StreamTokenChunk, ToolChoicePolicy, DEFAULT_VRAM_HEADROOM_PCT,
 };
 
 fn sanitize_backend_internal_err(raw: String) -> String {
@@ -44,8 +44,8 @@ fn sanitize_backend_internal_err(raw: String) -> String {
 use crate::composable_engine::{ComposableV3Telemetry, UnifiedComposableEngine};
 use crate::inference::{HeterogeneousInferenceEngine, PromptTurnOptions};
 use crate::radix_store::{
-    read_handoff_packet_verified, write_handoff_packet_atomic, HandoffExportOptions,
-    HandoffFileSummary, RadixStoreError,
+    read_handoff_packet_verified_confined, write_handoff_packet_atomic_confined,
+    HandoffExportOptions, HandoffFileSummary, RadixStoreError,
 };
 
 /// Summary returned after fail-closed `DHHAND01` import into [`NativeDaehanBackend`].
@@ -433,10 +433,23 @@ impl NativeDaehanBackend {
         self.strict_model_pin.store(strict, Ordering::Release);
     }
 
-    /// Export live KV + `30L` DeltaNet + PLE/QSA/MTP session state into a SHA-256 `DHHAND01` file.
+    /// Export live KV + `30L` DeltaNet + PLE/QSA/MTP session state into a SHA-256 `DHHAND01` file
+    /// confined to `default_handoff_state_dir()`.
     pub fn export_session_handoff(
         &self,
         path: &Path,
+        tainted_override: bool,
+        source_session_hash: u64,
+    ) -> Result<HandoffFileSummary, BackendError> {
+        self.export_session_handoff_in_root(path, None, tainted_override, source_session_hash)
+    }
+
+    /// Export live session state into a SHA-256 `DHHAND01` file confined to `allowed_root`
+    /// (or `default_handoff_state_dir()` when `None`).
+    pub fn export_session_handoff_in_root(
+        &self,
+        path: &Path,
+        allowed_root: Option<&Path>,
         tainted_override: bool,
         source_session_hash: u64,
     ) -> Result<HandoffFileSummary, BackendError> {
@@ -455,13 +468,14 @@ impl NativeDaehanBackend {
         let snap = het
             .export_live_prefix_snapshot_for_handoff()
             .map_err(|e| BackendError::InvalidRequest(sanitize_backend_internal_err(e)))?;
-        let effective_tainted = het.is_handoff_tainted() || tainted_override;
+        let effective_tainted = propagate_handoff_taint(het.is_handoff_tainted(), tainted_override);
         let created_unix_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        write_handoff_packet_atomic(
+        write_handoff_packet_atomic_confined(
             path,
+            allowed_root,
             &snap,
             &HandoffExportOptions {
                 tainted: effective_tainted,
@@ -477,14 +491,29 @@ impl NativeDaehanBackend {
     }
 
     /// Import and fail-closed SHA-256 verify a `DHHAND01` handoff file for `0`-prefill restoration.
+    /// Unauthenticated external files default to tainted (`Clause 20`).
     pub fn import_session_handoff(&self, path: &Path) -> Result<HandoffImportSummary, BackendError> {
-        self.import_session_handoff_with_taint(path, false)
+        self.import_session_handoff_in_root(path, None, false)
     }
 
     /// Import and fail-closed SHA-256 verify a `DHHAND01` handoff file with monotonic `tainted_override`.
+    /// Unauthenticated external files default to tainted (`Clause 20`).
     pub fn import_session_handoff_with_taint(
         &self,
         path: &Path,
+        tainted_override: bool,
+    ) -> Result<HandoffImportSummary, BackendError> {
+        self.import_session_handoff_in_root(path, None, tainted_override)
+    }
+
+    /// Import and fail-closed SHA-256 verify a `DHHAND01` handoff file confined to `allowed_root`
+    /// (or `default_handoff_state_dir()` when `None`). Because unkeyed SHA-256 only detects
+    /// accidental corruption and cannot authenticate untrusted external files against tampering,
+    /// external file imports always propagate taint (`Clause 20`).
+    pub fn import_session_handoff_in_root(
+        &self,
+        path: &Path,
+        allowed_root: Option<&Path>,
         tainted_override: bool,
     ) -> Result<HandoffImportSummary, BackendError> {
         let mut guard = self
@@ -500,14 +529,25 @@ impl NativeDaehanBackend {
             )
         })?;
         let expected_fp = het.model_fingerprint_crc32c();
-        let decoded =
-            read_handoff_packet_verified(path, Some(expected_fp), None).map_err(|e| match e {
-                RadixStoreError::ConfinedPathRejected(msg) => BackendError::InvalidRequest(msg),
-                other => BackendError::InvalidRequest(sanitize_backend_internal_err(
-                    format!("DHHAND01 verification failed: {other}"),
-                )),
-            })?;
-        let packet_tainted = decoded.header.is_tainted() || tainted_override;
+        let decoded = read_handoff_packet_verified_confined(
+            path,
+            allowed_root,
+            Some(expected_fp),
+            None,
+        )
+        .map_err(|e| match e {
+            RadixStoreError::ConfinedPathRejected(msg) => BackendError::InvalidRequest(msg),
+            other => BackendError::InvalidRequest(sanitize_backend_internal_err(
+                format!("DHHAND01 verification failed: {other}"),
+            )),
+        })?;
+        // Unkeyed SHA-256 cannot authenticate untrusted external files against local tampering;
+        // fail-closed to tainted unless verified under a trusted keyed HMAC.
+        let unauthenticated_external = true;
+        let packet_tainted = propagate_handoff_taint(
+            propagate_handoff_taint(decoded.header.is_tainted(), tainted_override),
+            unauthenticated_external,
+        );
         let payload_sha256_hex = to_hex_lower(&decoded.header.payload_sha256);
         let deltanet_digest_sha256_hex = to_hex_lower(&decoded.header.deltanet_digest_sha256);
         let gqa_layer_count = decoded.header.gqa_layer_count;
@@ -516,14 +556,14 @@ impl NativeDaehanBackend {
         let seq_len = decoded.snapshot.seq_len;
         let fp = decoded.snapshot.model_fingerprint_crc32c;
 
-        het.import_prefix_snapshot_for_handoff(decoded.snapshot, packet_tainted)
-            .map_err(|e| BackendError::InferenceFailed(sanitize_backend_internal_err(e)))?;
-
+        let res = het.import_prefix_snapshot_for_handoff(decoded.snapshot, packet_tainted);
         let new_kv = het.kv_quant_mode();
-        let effective_tainted = het.is_handoff_tainted();
         if let Ok(mut g) = self.kv_quant_mode.write() {
             *g = new_kv;
         }
+        res.map_err(|e| BackendError::InferenceFailed(sanitize_backend_internal_err(e)))?;
+
+        let effective_tainted = het.is_handoff_tainted();
         Ok(HandoffImportSummary {
             path: path.to_path_buf(),
             seq_len,

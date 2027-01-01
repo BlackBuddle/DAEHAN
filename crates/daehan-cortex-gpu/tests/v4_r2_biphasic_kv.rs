@@ -13,7 +13,8 @@
 use daehan_contract::{BiphasicKvConfig, KvQuantMode, MAX_HOT_PTX_KERNEL_REGS};
 use daehan_core::forward_oracle::quantize_matrix_symmetric_i8;
 use daehan_cortex_gpu::{
-    attend_split_kv_lowbit_lse_reference_f32, launch_gqa_attn_split_kv_lowbit_lse_f32,
+    attend_split_kv_lowbit_lse_reference_f32, kv_mode_byte_savings_fraction,
+    kv_mode_effective_bits_per_elem, launch_gqa_attn_split_kv_lowbit_lse_f32,
     launch_split_kv_lse_merge_f32, load_builtin_hot_kernels, lowbit_row_code_bytes,
     lowbit_row_param_bytes, lowbit_row_param_f32_count, merge_split_kv_lse_f32,
     open_hot_cortex_auto, pack_lowbit_group32_f32, sigmoid_f32, unpack_lowbit_group32_f32,
@@ -106,9 +107,27 @@ fn r2_kv_quant_mode_parse_as_str_biphasic_and_config_clamping() {
     assert_eq!(low_clamp.cold_bits, 2);
     assert_eq!(low_clamp.group_size, 32);
 
-    let hi_clamp = BiphasicKvConfig::new(8, 4096, 8, 32);
+    let hi_clamp = BiphasicKvConfig::new(512, 4096, 8, 64);
+    assert_eq!(hi_clamp.sink_tokens, 256);
     assert_eq!(hi_clamp.hot_window_tokens, 1024);
     assert_eq!(hi_clamp.cold_bits, 4);
+    assert_eq!(hi_clamp.group_size, 32);
+
+    // L7 / Haiku L6: try_new strictly rejects unsupported group_size, sink_tokens > 256, etc.
+    assert!(BiphasicKvConfig::try_new(4, 512, 3, 32).is_ok());
+    assert!(BiphasicKvConfig::try_new(257, 512, 3, 32).is_err());
+    assert!(BiphasicKvConfig::try_new(4, 512, 3, 16).is_err());
+    assert!(BiphasicKvConfig::try_new(4, 256, 3, 32).is_err());
+    assert!(BiphasicKvConfig::try_new(4, 512, 5, 32).is_err());
+
+    // L8: effective bpe accounts for group-32 f32 (scale, zero_min) overhead (4/5/6 bpe)
+    assert!((kv_mode_effective_bits_per_elem(KvQuantMode::BiphasicQ2, 256) - 4.0).abs() < 1e-9);
+    assert!((kv_mode_effective_bits_per_elem(KvQuantMode::BiphasicQ3, 256) - 5.0).abs() < 1e-9);
+    assert!((kv_mode_effective_bits_per_elem(KvQuantMode::BiphasicQ4, 256) - 6.0).abs() < 1e-9);
+    assert!((kv_mode_effective_bits_per_elem(KvQuantMode::RhtInt8, 256) - 8.125).abs() < 1e-9);
+    assert!((kv_mode_byte_savings_fraction(KvQuantMode::BiphasicQ2, 256) - 0.875).abs() < 1e-9);
+    assert!((kv_mode_byte_savings_fraction(KvQuantMode::BiphasicQ3, 256) - 0.84375).abs() < 1e-9);
+    assert!((kv_mode_byte_savings_fraction(KvQuantMode::BiphasicQ4, 256) - 0.8125).abs() < 1e-9);
 }
 
 #[test]
@@ -509,4 +528,234 @@ fn r2_ptx_clause21_zero_spill_gpu_dispatch_and_runtime_biphasic_snapshot() {
     for id in [q_buf, qg_buf, kc_buf, kp_buf, vc_buf, vp_buf, khc_buf, khs_buf, vhc_buf, vhs_buf, oc_buf, mc_buf, lc_buf, oh_buf, mh_buf, lh_buf, out_buf] {
         cortex.free_device_buffer(id).unwrap();
     }
+}
+
+#[test]
+fn r2_launch_wrapper_rejects_invalid_args_and_u32_overflow() {
+    let mut sim = SimHotCortex::new(2).unwrap();
+    sim.wake_p0_if_needed().unwrap();
+    load_builtin_hot_kernels(&mut sim).unwrap();
+    let b = sim.alloc_device_buffer(4096).unwrap();
+
+    // num_heads % num_kv_heads != 0
+    assert_eq!(
+        launch_gqa_attn_split_kv_lowbit_lse_f32(&mut sim, b, 0, b, 0, b, 0, b, 0, b, 0, b, 0, b, 0, b, 0, 4, 5, 2, 64, 3, 0),
+        Err(CortexError::InvalidKernelLaunchConfig)
+    );
+    // kv_bits not in {2, 3, 4, 8}
+    assert_eq!(
+        launch_gqa_attn_split_kv_lowbit_lse_f32(&mut sim, b, 0, b, 0, b, 0, b, 0, b, 0, b, 0, b, 0, b, 0, 4, 4, 2, 64, 5, 0),
+        Err(CortexError::InvalidKernelLaunchConfig)
+    );
+    // head_dim % 32 != 0
+    assert_eq!(
+        launch_gqa_attn_split_kv_lowbit_lse_f32(&mut sim, b, 0, b, 0, b, 0, b, 0, b, 0, b, 0, b, 0, b, 0, 4, 4, 2, 48, 3, 0),
+        Err(CortexError::InvalidKernelLaunchConfig)
+    );
+    // num_kv_heads == 0
+    assert_eq!(
+        launch_gqa_attn_split_kv_lowbit_lse_f32(&mut sim, b, 0, b, 0, b, 0, b, 0, b, 0, b, 0, b, 0, b, 0, 4, 4, 0, 64, 3, 0),
+        Err(CortexError::InvalidKernelLaunchConfig)
+    );
+    // merge wrapper invalid args
+    assert_eq!(
+        launch_split_kv_lse_merge_f32(&mut sim, b, 0, b, 0, b, 0, b, 0, b, 0, b, 0, b, 0, b, 0, 0, 64, false, 0),
+        Err(CortexError::InvalidKernelLaunchConfig)
+    );
+    assert_eq!(
+        launch_split_kv_lse_merge_f32(&mut sim, b, 0, b, 0, b, 0, b, 0, b, 0, b, 0, b, 0, b, 0, 4, 70000, false, 0),
+        Err(CortexError::InvalidKernelLaunchConfig)
+    );
+    sim.free_device_buffer(b).unwrap();
+}
+
+#[test]
+fn r2_ptx_nan_inf_parity_cpu_vs_gpu_and_clause21() {
+    let mut cortex = open_hot_cortex_auto(true, 2).unwrap();
+    cortex.wake_p0_if_needed().unwrap();
+    load_builtin_hot_kernels(cortex.as_mut()).unwrap();
+
+    // Clause 21 gate re-check after PTX NaN/Inf fixes
+    for mid in [
+        BUILTIN_GQA_ATTN_SPLIT_KV_LOWBIT_LSE_F32_MODULE_ID,
+        BUILTIN_SPLIT_KV_LSE_MERGE_F32_MODULE_ID,
+    ] {
+        let attr = cortex.query_kernel_jit_attr(mid).unwrap();
+        assert_eq!(attr.local_size_bytes, 0, "{mid} spilled local memory");
+        assert!(attr.num_regs <= MAX_HOT_PTX_KERNEL_REGS, "{mid} regs {} > 128", attr.num_regs);
+    }
+
+    let (num_heads, num_kv_heads, head_dim, num_tokens) = (4usize, 2usize, 64usize, 4usize);
+    let f32_bytes = |v: &[f32]| -> Vec<u8> {
+        let mut b = Vec::with_capacity(v.len() * 4);
+        for &x in v { b.extend_from_slice(&x.to_le_bytes()); }
+        b
+    };
+    let read_f32s = |cx: &mut dyn HotCortexPort, buf: daehan_cortex_gpu::DeviceBufferId, n: usize| -> Vec<f32> {
+        let mut raw = vec![0u8; n * 4];
+        cx.download_device_buffer(buf, 0, &mut raw).unwrap();
+        raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    };
+
+    for &bits in &[2u8, 3, 4, 8] {
+        let row_c = if bits == 8 { head_dim } else { lowbit_row_code_bytes(head_dim, bits) };
+        let row_p = if bits == 8 { 1 } else { lowbit_row_param_f32_count(head_dim) };
+        let mut kc = vec![0x55u8; num_tokens * num_kv_heads * row_c];
+        let mut vc = vec![0x33u8; num_tokens * num_kv_heads * row_c];
+        let mut kp = vec![0.125f32; num_tokens * num_kv_heads * row_p];
+        let mut vp = vec![0.25f32; num_tokens * num_kv_heads * row_p];
+        // Inject NaN / +Inf / negative scale into token 1 to verify scale/zero parity
+        kp[num_kv_heads * row_p] = f32::NAN;
+        vp[num_kv_heads * row_p] = -1.0;
+        if row_p >= 2 {
+            kp[num_kv_heads * row_p + 1] = f32::INFINITY;
+        }
+        // Head 0: normal finite q; Head 1: NaN in q; Head 2: +Inf in q; Head 3: -Inf in q
+        let mut q = vec![0.5f32; num_heads * head_dim];
+        q[1 * head_dim] = f32::NAN;
+        q[2 * head_dim] = f32::INFINITY;
+        q[3 * head_dim] = f32::NEG_INFINITY;
+        // Ensure K for token 0..3 is positive so +Inf*K -> +Inf, -Inf*K -> -Inf
+        if bits == 8 {
+            kc.fill(20u8);
+            vc.fill(16u8);
+        }
+
+        let (mut cpu_o, mut cpu_m, mut cpu_l) = (
+            vec![0.0f32; num_heads * head_dim],
+            vec![0.0f32; num_heads],
+            vec![0.0f32; num_heads],
+        );
+        attend_split_kv_lowbit_lse_reference_f32(
+            &q, &kc, &kp, &vc, &vp, &mut cpu_o, &mut cpu_m, &mut cpu_l,
+            num_tokens, num_heads, num_kv_heads, head_dim, bits,
+        ).unwrap();
+
+        let alloc_up = |cx: &mut dyn HotCortexPort, bytes: &[u8]| {
+            let id = cx.alloc_device_buffer(bytes.len().max(64)).unwrap();
+            cx.upload_device_buffer(id, 0, bytes).unwrap();
+            id
+        };
+        let q_b = alloc_up(cortex.as_mut(), &f32_bytes(&q));
+        let kc_b = alloc_up(cortex.as_mut(), &kc);
+        let kp_b = alloc_up(cortex.as_mut(), &f32_bytes(&kp));
+        let vc_b = alloc_up(cortex.as_mut(), &vc);
+        let vp_b = alloc_up(cortex.as_mut(), &f32_bytes(&vp));
+        let o_b = cortex.alloc_device_buffer(num_heads * head_dim * 4).unwrap();
+        let m_b = cortex.alloc_device_buffer(num_heads * 4).unwrap();
+        let l_b = cortex.alloc_device_buffer(num_heads * 4).unwrap();
+
+        launch_gqa_attn_split_kv_lowbit_lse_f32(
+            cortex.as_mut(), q_b, 0, kc_b, 0, kp_b, 0, vc_b, 0, vp_b, 0,
+            o_b, 0, m_b, 0, l_b, 0, num_tokens, num_heads, num_kv_heads, head_dim, bits, 0,
+        ).unwrap();
+        let mut sync_out = vec![0u8; 16384];
+        cortex.sync_token_pipeline(&mut sync_out).unwrap();
+
+        let gpu_o = read_f32s(cortex.as_mut(), o_b, num_heads * head_dim);
+        let gpu_m = read_f32s(cortex.as_mut(), m_b, num_heads);
+        let gpu_l = read_f32s(cortex.as_mut(), l_b, num_heads);
+
+        for h in 0..num_heads {
+            assert_eq!(
+                gpu_m[h].is_infinite() && gpu_m[h].is_sign_negative(),
+                cpu_m[h].is_infinite() && cpu_m[h].is_sign_negative(),
+                "bits={bits} head={h}: m mismatch gpu={} cpu={}", gpu_m[h], cpu_m[h]
+            );
+            if cpu_m[h].is_finite() {
+                assert!((gpu_m[h] - cpu_m[h]).abs() <= 1e-3, "bits={bits} head={h}: m drift");
+            }
+            assert!((gpu_l[h] - cpu_l[h]).abs() <= 1e-3, "bits={bits} head={h}: l mismatch gpu={} cpu={}", gpu_l[h], cpu_l[h]);
+            for d in 0..head_dim {
+                let g = gpu_o[h * head_dim + d];
+                let c = cpu_o[h * head_dim + d];
+                assert!(g.is_finite(), "bits={bits} head={h} d={d}: non-finite GPU output {g}");
+                assert!((g - c).abs() <= 1e-3, "bits={bits} head={h} d={d}: o mismatch gpu={g} cpu={c}");
+            }
+        }
+        // Explicitly confirm NaN & +Inf heads fail closed to (0, -inf, 0) on GPU
+        for &bad_h in &[1usize, 2, 3] {
+            assert_eq!(gpu_l[bad_h], 0.0, "bits={bits} head={bad_h} must have l=0");
+            assert_eq!(gpu_m[bad_h], f32::NEG_INFINITY, "bits={bits} head={bad_h} must have m=-inf");
+            assert!(gpu_o[bad_h * head_dim..(bad_h + 1) * head_dim].iter().all(|&x| x == 0.0));
+        }
+
+        for id in [q_b, kc_b, kp_b, vc_b, vp_b, o_b, m_b, l_b] {
+            cortex.free_device_buffer(id).unwrap();
+        }
+    }
+}
+
+#[test]
+fn r2_paged_kv_m4_repromote_m5_cow_m6_atomic_restore() {
+    let mut sim = SimHotCortex::new(2).unwrap();
+    sim.wake_p0_if_needed().unwrap();
+    let (num_layers, num_kv_heads, head_dim) = (1usize, 2usize, 64usize);
+    let mut pool = PagedKvPool::new(
+        num_layers,
+        num_kv_heads,
+        head_dim,
+        PagedKvDtype::RhtInt8,
+        KvPlacement::DeviceVram,
+    ).unwrap();
+
+    // Write 4 pages (1024 tokens) and demote Page 1 to PackedQ3
+    let kv_dim = num_kv_heads * head_dim;
+    for t in 0..1024usize {
+        let k = deterministic_vec(kv_dim, t as u64 + 1, 1.0);
+        let v = deterministic_vec(kv_dim, t as u64 + 5001, 1.0);
+        pool.write_token_kv_f32(&mut sim, 0, t, &k, &v).unwrap();
+    }
+    let rep = pool.demote_cold_pages_biphasic(&mut sim, 4, 512, PagedKvDtype::PackedQ3).unwrap();
+    assert_eq!(rep.demoted_pages, 1);
+    let cold_pid = pool.layer_page_ids(0)[1];
+    assert_eq!(pool.page_dtype(cold_pid), Some(PagedKvDtype::PackedQ3));
+
+    // M4: truncate into cold Page 1 (seq_len=300) and write token 300 -> must re-promote to RhtInt8!
+    pool.truncate_seq_len(&mut sim, 300).unwrap();
+    let new_k = deterministic_vec(kv_dim, 99999, 1.0);
+    let new_v = deterministic_vec(kv_dim, 88888, 1.0);
+    pool.write_token_kv_f32(&mut sim, 0, 300, &new_k, &new_v).unwrap();
+    let promoted_pid = pool.layer_page_ids(0)[1];
+    assert_eq!(
+        pool.page_dtype(promoted_pid),
+        Some(PagedKvDtype::RhtInt8),
+        "M4: writing after truncate into cold page must re-promote page to RhtInt8"
+    );
+
+    // M5: CoW on write and truncate when refcount > 1
+    assert_eq!(pool.inc_ref(promoted_pid).unwrap(), 2);
+    let before_valid = pool.page_valid_tokens(promoted_pid).unwrap();
+    pool.truncate_seq_len(&mut sim, 270).unwrap();
+    let cow_trunc_pid = pool.layer_page_ids(0)[1];
+    assert_ne!(cow_trunc_pid, promoted_pid, "M5: truncate must CoW-clone shared page");
+    assert_eq!(pool.page_refcount(promoted_pid), Some(1));
+    assert_eq!(pool.page_valid_tokens(promoted_pid), Some(before_valid));
+    assert_eq!(pool.page_valid_tokens(cow_trunc_pid), Some(14));
+    assert_eq!(pool.inc_ref(cow_trunc_pid).unwrap(), 2);
+    pool.write_token_kv_f32(&mut sim, 0, 270, &new_k, &new_v).unwrap();
+    let cow_write_pid = pool.layer_page_ids(0)[1];
+    assert_ne!(cow_write_pid, cow_trunc_pid, "M5: write must CoW-clone shared page");
+    assert_eq!(pool.page_refcount(cow_trunc_pid), Some(1));
+    // Release extra test refs
+    pool.dec_ref(&mut sim, promoted_pid).unwrap();
+    pool.dec_ref(&mut sim, cow_trunc_pid).unwrap();
+
+    // M6: atomic restore_layer_pages_raw — failure leaves existing pages intact & leaks 0 bytes
+    let bytes_before = pool.allocated_vram_bytes();
+    let table_before = pool.layer_page_ids(0).to_vec();
+    let seq_before = pool.seq_len();
+    let bad_restore = pool.restore_layer_pages_raw(
+        &mut sim,
+        0,
+        &[PagedKvDtype::RhtInt8 as u8, 99u8],
+        &[256, 10],
+        &[vec![0u8; PagedKvDtype::RhtInt8.page_bytes_per_layer(num_kv_heads, head_dim)], vec![0u8; 4]],
+        266,
+    );
+    assert!(bad_restore.is_err(), "M6: invalid dtype in restore must fail");
+    assert_eq!(pool.layer_page_ids(0), table_before.as_slice(), "M6: existing page table must remain intact");
+    assert_eq!(pool.allocated_vram_bytes(), bytes_before, "M6: failed restore must leak 0 bytes");
+    assert_eq!(pool.seq_len(), seq_before);
+    pool.release_all(&mut sim).unwrap();
 }

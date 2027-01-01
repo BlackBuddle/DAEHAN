@@ -19,10 +19,13 @@ use daehan_core::{
     ModelDescriptor, StreamTokenChunk,
 };
 use daehan_slab::{convert_safetensors_to_daehan, emit_deterministic_4l_fixture};
+use daehanctl::apps::saebyeok::{
+    now_unix_secs, ScopeMask, TokenStore, TokenStoreSnapshot, SCOPE_ADMIN, TOKEN_PREFIX_DAEHAN,
+};
 use daehanctl::apps::solace::SolaceBridgeState;
 use daehanctl::openai_server::{
-    handle_http_connection_v4, run_openai_server, OpenAiServerBackendMode, OpenAiServerConfig,
-    SaebyeokGatewaySecurity,
+    handle_http_connection_v4_with_workspace, run_openai_server, OpenAiServerBackendMode,
+    OpenAiServerConfig, SaebyeokGatewaySecurity,
 };
 use daehanctl::openai_wire::{
     format_tool_call_sse_delta_chunks, GatewayAdmissionControl, SseReasoningAndToolSplitter,
@@ -105,12 +108,25 @@ fn call_v4(
     path: &str,
     body: &str,
 ) -> String {
-    call_v4_with_native(backend, None, coding_dx, method, path, body)
+    call_v4_with_native_auth_ws(
+        backend,
+        None,
+        Arc::new(SaebyeokGatewaySecurity::desktop_default()),
+        None,
+        None,
+        coding_dx,
+        method,
+        path,
+        body,
+    )
 }
 
-fn call_v4_with_native(
+fn call_v4_with_native_auth_ws(
     backend: Arc<dyn InferenceBackendPort>,
     native_backend: Option<Arc<NativeDaehanBackend>>,
+    security: Arc<SaebyeokGatewaySecurity>,
+    workspace_root: Option<PathBuf>,
+    bearer: Option<&str>,
     coding_dx: bool,
     method: &str,
     path: &str,
@@ -126,8 +142,7 @@ fn call_v4_with_native(
         let solace = SolaceBridgeState::new(None, None, true);
         let router = CascadeRouter::local_only();
         let admission = GatewayAdmissionControl::new(1, KvQuantMode::RhtInt8);
-        let security = SaebyeokGatewaySecurity::desktop_default();
-        handle_http_connection_v4(
+        handle_http_connection_v4_with_workspace(
             stream,
             backend.as_ref(),
             native_backend.as_deref(),
@@ -140,14 +155,18 @@ fn call_v4_with_native(
             &router,
             &admission,
             Duration::from_secs(DEFAULT_QUEUE_TIMEOUT_SECS),
-            &security,
+            security.as_ref(),
             coding_dx,
+            workspace_root.as_deref(),
         )
         .unwrap();
     });
     let mut client = TcpStream::connect(addr).unwrap();
+    let auth_hdr = bearer
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{auth_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         addr.port(),
         body.len(),
         body
@@ -337,8 +356,16 @@ fn probe_r3_http_handoff_respects_workspace_root_confinement() {
     let _ = fs::remove_dir_all(&tmp);
 
     assert!(
-        resp.starts_with("HTTP/1.1 403 "),
-        "workspace_root confinement bypassed! Expected 403 Forbidden for path outside --workspace-root, got: {resp}"
+        resp.starts_with("HTTP/1.1 401 ") || resp.starts_with("HTTP/1.1 403 "),
+        "unauthenticated or out-of-workspace handoff must be rejected (401/403), got: {resp}"
+    );
+
+    // Non-existent --workspace-root must be rejected fail-closed at startup (Haiku L8)
+    let mut bad_cfg = OpenAiServerConfig::default();
+    bad_cfg.workspace_root = Some(PathBuf::from("/nonexistent_daehan_ws_root_dir_12345"));
+    assert!(
+        run_openai_server(&bad_cfg, Arc::new(AtomicBool::new(true))).is_err(),
+        "run_openai_server must reject non-existent --workspace-root at startup"
     );
 }
 
@@ -371,11 +398,28 @@ fn probe_r3_http_handoff_import_tainted_true_propagates_to_native_backend() {
     emit_deterministic_4l_fixture(&fix).unwrap();
     convert_safetensors_to_daehan(&fix, &mod_dir, 0.5).unwrap();
     let native = Arc::new(NativeDaehanBackend::load(&mod_dir, true, 256).unwrap());
+    let ts = TokenStore::in_memory(TokenStoreSnapshot::default());
+    let (admin_tok, _) = ts
+        .issue_token_with_prefix(
+            TOKEN_PREFIX_DAEHAN,
+            "handoff-admin",
+            ScopeMask::new(SCOPE_ADMIN),
+            None,
+            None,
+            now_unix_secs(),
+        )
+        .unwrap();
+    let mut sec = SaebyeokGatewaySecurity::desktop_default();
+    sec.token_store = Some(Arc::new(ts));
+    let sec = Arc::new(sec);
 
     // 1. Run a clean turn so live session state exists
-    let r_infer = call_v4_with_native(
+    let r_infer = call_v4_with_native_auth_ws(
         native.clone(),
         Some(native.clone()),
+        sec.clone(),
+        Some(tmp.clone()),
+        Some(&admin_tok),
         false,
         "POST",
         "/v1/chat/completions",
@@ -386,9 +430,12 @@ fn probe_r3_http_handoff_import_tainted_true_propagates_to_native_backend() {
     // 2. Export clean handoff packet (`tainted: false`)
     let pkt_clean = tmp.join("clean.dhhand");
     let exp_body = format!(r#"{{"path":"{}"}}"#, pkt_clean.display());
-    let r_exp = call_v4_with_native(
+    let r_exp = call_v4_with_native_auth_ws(
         native.clone(),
         Some(native.clone()),
+        sec.clone(),
+        Some(tmp.clone()),
+        Some(&admin_tok),
         false,
         "POST",
         "/v1/handoff/export",
@@ -400,9 +447,12 @@ fn probe_r3_http_handoff_import_tainted_true_propagates_to_native_backend() {
 
     // 3. Import via HTTP `/v1/handoff/import` with `"tainted": true` -> must mark session tainted
     let imp_body = format!(r#"{{"path":"{}","tainted":true}}"#, pkt_clean.display());
-    let r_imp = call_v4_with_native(
+    let r_imp = call_v4_with_native_auth_ws(
         native.clone(),
         Some(native.clone()),
+        sec.clone(),
+        Some(tmp.clone()),
+        Some(&admin_tok),
         false,
         "POST",
         "/v1/handoff/import",
@@ -420,9 +470,12 @@ fn probe_r3_http_handoff_import_tainted_true_propagates_to_native_backend() {
     // 4. Subsequent export (without tainted param) must monotonically retain tainted=true
     let pkt_after = tmp.join("after.dhhand");
     let exp2_body = format!(r#"{{"path":"{}"}}"#, pkt_after.display());
-    let r_exp2 = call_v4_with_native(
+    let r_exp2 = call_v4_with_native_auth_ws(
         native.clone(),
         Some(native),
+        sec,
+        Some(tmp.clone()),
+        Some(&admin_tok),
         false,
         "POST",
         "/v1/handoff/export",

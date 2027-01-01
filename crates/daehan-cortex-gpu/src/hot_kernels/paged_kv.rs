@@ -568,7 +568,7 @@ impl PagedKvPool {
             let pid = self.alloc_page(store, layer_idx, None)?;
             self.layer_page_tables[layer_idx].push(pid);
         }
-        let pid = self.layer_page_tables[layer_idx][page_slot];
+        let pid = self.ensure_writable_hot_page(store, layer_idx, page_slot)?;
         let (buf_id, page_dtype) = {
             let p = self.pages.get(&pid).ok_or_else(S::invalid_config_error)?;
             (p.raw_buf_id, p.dtype)
@@ -577,8 +577,12 @@ impl PagedKvPool {
             self.plane_offsets_for(page_dtype);
         let row_data_bytes = page_dtype.token_data_plane_bytes(self.num_kv_heads, self.head_dim);
         let row_param_bytes = page_dtype.token_param_plane_bytes(self.num_kv_heads, self.head_dim);
-        let (k_bytes, k_params) = self.encode_kv_row_for(page_dtype, k_f32);
-        let (v_bytes, v_params) = self.encode_kv_row_for(page_dtype, v_f32);
+        let (k_bytes, k_params) = self
+            .encode_kv_row_for(page_dtype, k_f32)
+            .map_err(|()| S::invalid_config_error())?;
+        let (v_bytes, v_params) = self
+            .encode_kv_row_for(page_dtype, v_f32)
+            .map_err(|()| S::invalid_config_error())?;
         store.upload_kv_page_bytes(buf_id, k_data_base + row_in_page * row_data_bytes, &k_bytes)?;
         store.upload_kv_page_bytes(buf_id, v_data_base + row_in_page * row_data_bytes, &v_bytes)?;
         if !k_params.is_empty() {
@@ -628,9 +632,139 @@ impl PagedKvPool {
             store.download_kv_page_bytes(buf_id, k_param_base + row_in_page * row_param_bytes, &mut kp_raw)?;
             store.download_kv_page_bytes(buf_id, v_param_base + row_in_page * row_param_bytes, &mut vp_raw)?;
         }
-        self.decode_kv_row_for(page_dtype, &k_raw, &kp_raw, k_out);
-        self.decode_kv_row_for(page_dtype, &v_raw, &vp_raw, v_out);
+        self.decode_kv_row_for(page_dtype, &k_raw, &kp_raw, k_out)
+            .map_err(|()| S::invalid_config_error())?;
+        self.decode_kv_row_for(page_dtype, &v_raw, &vp_raw, v_out)
+            .map_err(|()| S::invalid_config_error())?;
         Ok(())
+    }
+
+    /// Ensure `(layer_idx, page_slot)` is uniquely owned (`refcount == 1`) and stored in hot
+    /// `self.dtype` (re-promoting demoted low-bit pages to `self.dtype` and CoW-cloning shared
+    /// pages before mutation).
+    fn ensure_writable_hot_page<S: PagedKvBackingStore + ?Sized>(
+        &mut self,
+        store: &mut S,
+        layer_idx: usize,
+        page_slot: usize,
+    ) -> Result<KvPageId, S::Error> {
+        let pid = self.layer_page_tables[layer_idx][page_slot];
+        let page_snap = self.pages.get(&pid).cloned().ok_or_else(S::invalid_config_error)?;
+        let needs_promote = page_snap.dtype.is_packed_lowbit() && page_snap.dtype != self.dtype;
+        let needs_cow = page_snap.refcount > 1;
+        if !needs_promote && !needs_cow {
+            return Ok(pid);
+        }
+        let target_dtype = if needs_promote { self.dtype } else { page_snap.dtype };
+        let new_len = target_dtype.page_bytes_per_layer(self.num_kv_heads, self.head_dim);
+        let new_buf_id = store.alloc_kv_page_buffer(new_len, self.placement)?;
+        let copy_res: Result<(), S::Error> = if !needs_promote {
+            let mut raw = vec![0u8; page_snap.byte_len];
+            store.download_kv_page_bytes(page_snap.raw_buf_id, 0, &mut raw)?;
+            store.upload_kv_page_bytes(new_buf_id, 0, &raw)
+        } else {
+            let valid_rows = page_snap.valid_tokens.min(KV_PAGE_TOKENS);
+            let (sk_b, sv_b, skp_b, svp_b) = self.plane_offsets_for(page_snap.dtype);
+            let (dk_b, dv_b, dkp_b, dvp_b) = self.plane_offsets_for(target_dtype);
+            let s_db = page_snap.dtype.token_data_plane_bytes(self.num_kv_heads, self.head_dim);
+            let s_pb = page_snap.dtype.token_param_plane_bytes(self.num_kv_heads, self.head_dim);
+            let d_db = target_dtype.token_data_plane_bytes(self.num_kv_heads, self.head_dim);
+            let d_pb = target_dtype.token_param_plane_bytes(self.num_kv_heads, self.head_dim);
+            let kv_dim = self.num_kv_heads * self.head_dim;
+            let (mut sk_raw, mut sv_raw) = (vec![0u8; s_db], vec![0u8; s_db]);
+            let (mut skp_raw, mut svp_raw) = (vec![0u8; s_pb], vec![0u8; s_pb]);
+            let (mut k_f32, mut v_f32) = (vec![0.0f32; kv_dim], vec![0.0f32; kv_dim]);
+            (|| -> Result<(), S::Error> {
+                for row in 0..valid_rows {
+                    store.download_kv_page_bytes(page_snap.raw_buf_id, sk_b + row * s_db, &mut sk_raw)?;
+                    store.download_kv_page_bytes(page_snap.raw_buf_id, sv_b + row * s_db, &mut sv_raw)?;
+                    if s_pb > 0 {
+                        store.download_kv_page_bytes(page_snap.raw_buf_id, skp_b + row * s_pb, &mut skp_raw)?;
+                        store.download_kv_page_bytes(page_snap.raw_buf_id, svp_b + row * s_pb, &mut svp_raw)?;
+                    }
+                    self.decode_kv_row_for(page_snap.dtype, &sk_raw, &skp_raw, &mut k_f32)
+                        .map_err(|()| S::invalid_config_error())?;
+                    self.decode_kv_row_for(page_snap.dtype, &sv_raw, &svp_raw, &mut v_f32)
+                        .map_err(|()| S::invalid_config_error())?;
+                    let (dk_bytes, dk_params) = self
+                        .encode_kv_row_for(target_dtype, &k_f32)
+                        .map_err(|()| S::invalid_config_error())?;
+                    let (dv_bytes, dv_params) = self
+                        .encode_kv_row_for(target_dtype, &v_f32)
+                        .map_err(|()| S::invalid_config_error())?;
+                    store.upload_kv_page_bytes(new_buf_id, dk_b + row * d_db, &dk_bytes)?;
+                    store.upload_kv_page_bytes(new_buf_id, dv_b + row * d_db, &dv_bytes)?;
+                    if d_pb > 0 {
+                        store.upload_kv_page_bytes(new_buf_id, dkp_b + row * d_pb, &dk_params)?;
+                        store.upload_kv_page_bytes(new_buf_id, dvp_b + row * d_pb, &dv_params)?;
+                    }
+                }
+                Ok(())
+            })()
+        };
+        if let Err(e) = copy_res {
+            let _ = store.free_kv_page_buffer(new_buf_id);
+            return Err(e);
+        }
+        if needs_cow {
+            let next_id = self.next_page_id.checked_add(1).ok_or_else(|| {
+                let _ = store.free_kv_page_buffer(new_buf_id);
+                S::invalid_config_error()
+            })?;
+            let new_pid = KvPageId(self.next_page_id);
+            self.next_page_id = next_id;
+            match self.placement {
+                KvPlacement::DeviceVram => {
+                    self.allocated_vram_bytes = self.allocated_vram_bytes.saturating_add(new_len as u64);
+                }
+                KvPlacement::HostMappedZeroCopy => {
+                    self.allocated_host_mapped_bytes =
+                        self.allocated_host_mapped_bytes.saturating_add(new_len as u64);
+                }
+            }
+            self.pages.insert(
+                new_pid,
+                PagedKvBlock {
+                    id: new_pid,
+                    raw_buf_id: new_buf_id,
+                    dtype: target_dtype,
+                    byte_len: new_len,
+                    placement: self.placement,
+                    refcount: 1,
+                    pinned: false,
+                    valid_tokens: page_snap.valid_tokens,
+                    block_key: None,
+                },
+            );
+            self.layer_page_tables[layer_idx][page_slot] = new_pid;
+            let _ = self.dec_ref(store, pid)?;
+            Ok(new_pid)
+        } else {
+            let old_buf = page_snap.raw_buf_id;
+            let old_len = page_snap.byte_len;
+            if let Some(p) = self.pages.get_mut(&pid) {
+                p.raw_buf_id = new_buf_id;
+                p.dtype = target_dtype;
+                p.byte_len = new_len;
+                p.block_key = None;
+            }
+            match page_snap.placement {
+                KvPlacement::DeviceVram => {
+                    self.allocated_vram_bytes = self
+                        .allocated_vram_bytes
+                        .saturating_sub(old_len as u64)
+                        .saturating_add(new_len as u64);
+                }
+                KvPlacement::HostMappedZeroCopy => {
+                    self.allocated_host_mapped_bytes = self
+                        .allocated_host_mapped_bytes
+                        .saturating_sub(old_len as u64)
+                        .saturating_add(new_len as u64);
+                }
+            }
+            store.free_kv_page_buffer(old_buf)?;
+            Ok(pid)
+        }
     }
 
     /// Causal GQA attention over paged KV blocks `0..self.seq_len` + optional fused gate epilogue.
@@ -781,10 +915,16 @@ impl PagedKvPool {
                                 &mut svp_raw,
                             )?;
                         }
-                        self.decode_kv_row_for(page_snap.dtype, &sk_raw, &skp_raw, &mut k_f32);
-                        self.decode_kv_row_for(page_snap.dtype, &sv_raw, &svp_raw, &mut v_f32);
-                        let (ck_bytes, ck_params) = self.encode_kv_row_for(cold_dtype, &k_f32);
-                        let (cv_bytes, cv_params) = self.encode_kv_row_for(cold_dtype, &v_f32);
+                        self.decode_kv_row_for(page_snap.dtype, &sk_raw, &skp_raw, &mut k_f32)
+                            .map_err(|()| S::invalid_config_error())?;
+                        self.decode_kv_row_for(page_snap.dtype, &sv_raw, &svp_raw, &mut v_f32)
+                            .map_err(|()| S::invalid_config_error())?;
+                        let (ck_bytes, ck_params) = self
+                            .encode_kv_row_for(cold_dtype, &k_f32)
+                            .map_err(|()| S::invalid_config_error())?;
+                        let (cv_bytes, cv_params) = self
+                            .encode_kv_row_for(cold_dtype, &v_f32)
+                            .map_err(|()| S::invalid_config_error())?;
                         store.upload_kv_page_bytes(
                             new_buf_id,
                             ck_base + row * c_data_bytes,
@@ -972,8 +1112,12 @@ impl PagedKvPool {
                 let (mut k_row, mut v_row) = (vec![0.0f32; kv_dim], vec![0.0f32; kv_dim]);
                 for row in 0..n_tok {
                     self.read_token_kv_f32(store, layer_idx, page_start_tok + row, &mut k_row, &mut v_row)?;
-                    let (kb, kp) = self.encode_kv_row_for(self.dtype, &k_row);
-                    let (vb, vp) = self.encode_kv_row_for(self.dtype, &v_row);
+                    let (kb, kp) = self
+                        .encode_kv_row_for(self.dtype, &k_row)
+                        .map_err(|()| S::invalid_config_error())?;
+                    let (vb, vp) = self
+                        .encode_kv_row_for(self.dtype, &v_row)
+                        .map_err(|()| S::invalid_config_error())?;
                     hot.k_codes.extend_from_slice(&kb);
                     hot.v_codes.extend_from_slice(&vb);
                     for c in kp.chunks_exact(4) {
@@ -1015,7 +1159,8 @@ impl PagedKvPool {
         Ok((dtypes, valids, payloads))
     }
 
-    /// Restore raw heterogeneous pages of `layer_idx` from a validated snapshot.
+    /// Restore raw heterogeneous pages of `layer_idx` from a validated snapshot atomically
+    /// (on any allocation/upload failure, releases newly allocated pages and leaves prior table intact).
     pub fn restore_layer_pages_raw<S: PagedKvBackingStore + ?Sized>(
         &mut self,
         store: &mut S,
@@ -1031,34 +1176,50 @@ impl PagedKvPool {
         {
             return Err(S::invalid_config_error());
         }
-        let prev = core::mem::take(&mut self.layer_page_tables[layer_idx]);
-        for pid in prev {
-            let _ = self.dec_ref(store, pid)?;
-        }
-        let mut next_table = Vec::with_capacity(dtypes.len());
+        // Pre-validate every page descriptor before mutating any allocation or table.
+        let mut parsed = Vec::with_capacity(dtypes.len());
         for ((&dt_raw, &vt), payload) in dtypes.iter().zip(valids.iter()).zip(payloads.iter()) {
             let dtype = PagedKvDtype::from_u8(dt_raw).ok_or_else(S::invalid_config_error)?;
             let expected_len = dtype.page_bytes_per_layer(self.num_kv_heads, self.head_dim);
             if payload.len() != expected_len || usize::from(vt) > KV_PAGE_TOKENS {
-                for pid in next_table {
-                    let _ = self.dec_ref(store, pid)?;
-                }
                 return Err(S::invalid_config_error());
             }
-            let pid = self.alloc_page_with_dtype(store, layer_idx, dtype, None)?;
+            parsed.push((dtype, usize::from(vt), payload.as_slice()));
+        }
+        let mut next_table = Vec::with_capacity(parsed.len());
+        for (dtype, vt, payload) in parsed {
+            let pid = match self.alloc_page_with_dtype(store, layer_idx, dtype, None) {
+                Ok(pid) => pid,
+                Err(e) => {
+                    for old_new in next_table {
+                        let _ = self.dec_ref(store, old_new);
+                    }
+                    return Err(e);
+                }
+            };
             let raw_buf_id = self.pages.get(&pid).ok_or_else(S::invalid_config_error)?.raw_buf_id;
-            store.upload_kv_page_bytes(raw_buf_id, 0, payload)?;
+            if let Err(e) = store.upload_kv_page_bytes(raw_buf_id, 0, payload) {
+                let _ = self.dec_ref(store, pid);
+                for old_new in next_table {
+                    let _ = self.dec_ref(store, old_new);
+                }
+                return Err(e);
+            }
             if let Some(p) = self.pages.get_mut(&pid) {
-                p.valid_tokens = usize::from(vt);
+                p.valid_tokens = vt;
             }
             next_table.push(pid);
         }
-        self.layer_page_tables[layer_idx] = next_table;
+        let prev = core::mem::replace(&mut self.layer_page_tables[layer_idx], next_table);
+        for pid in prev {
+            let _ = self.dec_ref(store, pid)?;
+        }
         self.seq_len = seq_len;
         Ok(())
     }
 
-    /// Truncate `seq_len` down to `new_seq_len <= self.seq_len`, releasing tail pages.
+    /// Truncate `seq_len` down to `new_seq_len <= self.seq_len`, releasing tail pages and
+    /// CoW-cloning any shared (`refcount > 1`) boundary page before shrinking `valid_tokens`.
     pub fn truncate_seq_len<S: PagedKvBackingStore + ?Sized>(
         &mut self,
         store: &mut S,
@@ -1080,7 +1241,55 @@ impl PagedKvPool {
                 }
             }
             if let Some(&last_pid) = self.layer_page_tables[layer_idx].last() {
-                if let Some(p) = self.pages.get_mut(&last_pid) {
+                let needs_cow = self
+                    .pages
+                    .get(&last_pid)
+                    .is_some_and(|p| p.refcount > 1 && p.valid_tokens > last_valid);
+                if needs_cow {
+                    let page_snap = self.pages.get(&last_pid).cloned().ok_or_else(S::invalid_config_error)?;
+                    let new_buf_id = store.alloc_kv_page_buffer(page_snap.byte_len, self.placement)?;
+                    let mut raw = vec![0u8; page_snap.byte_len];
+                    if let Err(e) = store
+                        .download_kv_page_bytes(page_snap.raw_buf_id, 0, &mut raw)
+                        .and_then(|()| store.upload_kv_page_bytes(new_buf_id, 0, &raw))
+                    {
+                        let _ = store.free_kv_page_buffer(new_buf_id);
+                        return Err(e);
+                    }
+                    let next_id = self.next_page_id.checked_add(1).ok_or_else(|| {
+                        let _ = store.free_kv_page_buffer(new_buf_id);
+                        S::invalid_config_error()
+                    })?;
+                    let new_pid = KvPageId(self.next_page_id);
+                    self.next_page_id = next_id;
+                    match self.placement {
+                        KvPlacement::DeviceVram => {
+                            self.allocated_vram_bytes =
+                                self.allocated_vram_bytes.saturating_add(page_snap.byte_len as u64);
+                        }
+                        KvPlacement::HostMappedZeroCopy => {
+                            self.allocated_host_mapped_bytes =
+                                self.allocated_host_mapped_bytes.saturating_add(page_snap.byte_len as u64);
+                        }
+                    }
+                    self.pages.insert(
+                        new_pid,
+                        PagedKvBlock {
+                            id: new_pid,
+                            raw_buf_id: new_buf_id,
+                            dtype: page_snap.dtype,
+                            byte_len: page_snap.byte_len,
+                            placement: self.placement,
+                            refcount: 1,
+                            pinned: false,
+                            valid_tokens: page_snap.valid_tokens.min(last_valid),
+                            block_key: None,
+                        },
+                    );
+                    let last_idx = self.layer_page_tables[layer_idx].len() - 1;
+                    self.layer_page_tables[layer_idx][last_idx] = new_pid;
+                    let _ = self.dec_ref(store, last_pid)?;
+                } else if let Some(p) = self.pages.get_mut(&last_pid) {
                     p.valid_tokens = p.valid_tokens.min(last_valid);
                 }
             }
@@ -1150,8 +1359,12 @@ impl PagedKvPool {
                     }
                 } else {
                     self.read_token_kv_f32(store, layer_idx, src_tok, &mut k_f32, &mut v_f32)?;
-                    let (kb, kp) = self.encode_kv_row_for(self.dtype, &k_f32);
-                    let (vb, vp) = self.encode_kv_row_for(self.dtype, &v_f32);
+                    let (kb, kp) = self
+                        .encode_kv_row_for(self.dtype, &k_f32)
+                        .map_err(|()| S::invalid_config_error())?;
+                    let (vb, vp) = self
+                        .encode_kv_row_for(self.dtype, &v_f32)
+                        .map_err(|()| S::invalid_config_error())?;
                     store.upload_kv_page_bytes(dst_buf, k_data_base + dst_row * row_data_bytes, &kb)?;
                     store.upload_kv_page_bytes(dst_buf, v_data_base + dst_row * row_data_bytes, &vb)?;
                     if row_param_bytes > 0 {
@@ -1198,19 +1411,19 @@ impl PagedKvPool {
         Ok(before)
     }
 
-    fn encode_kv_row_for(&self, dtype: PagedKvDtype, vals: &[f32]) -> (Vec<u8>, Vec<u8>) {
+    fn encode_kv_row_for(&self, dtype: PagedKvDtype, vals: &[f32]) -> Result<(Vec<u8>, Vec<u8>), ()> {
         match dtype {
             PagedKvDtype::F32 => {
                 let mut out = Vec::with_capacity(vals.len() * 4);
                 for &v in vals { out.extend_from_slice(&v.to_le_bytes()); }
-                (out, Vec::new())
+                Ok((out, Vec::new()))
             }
             PagedKvDtype::F16 => {
                 let mut out = Vec::with_capacity(vals.len() * 2);
                 for &v in vals { out.extend_from_slice(&f64_to_f16_clamped_bits(f64::from(v)).to_le_bytes()); }
-                (out, Vec::new())
+                Ok((out, Vec::new()))
             }
-            PagedKvDtype::Fp8E4m3 => (vals.iter().map(|&v| f32_to_fp8_e4m3_clamped(v)).collect(), Vec::new()),
+            PagedKvDtype::Fp8E4m3 => Ok((vals.iter().map(|&v| f32_to_fp8_e4m3_clamped(v)).collect(), Vec::new())),
             PagedKvDtype::RhtInt8 => {
                 let (mut codes, mut scales) = (vec![0u8; vals.len()], vec![0u8; self.num_kv_heads * 4]);
                 let mut rot = vec![0.0f32; self.head_dim];
@@ -1226,10 +1439,10 @@ impl PagedKvPool {
                     }
                     scales[h * 4..h * 4 + 4].copy_from_slice(&scale.to_le_bytes());
                 }
-                (codes, scales)
+                Ok((codes, scales))
             }
             PagedKvDtype::PackedQ2 | PagedKvDtype::PackedQ3 | PagedKvDtype::PackedQ4 => {
-                let bits = dtype.cold_bits().unwrap_or(3);
+                let bits = dtype.cold_bits().ok_or(())?;
                 let row_code = lowbit_row_code_bytes(self.head_dim, bits);
                 let row_param_f32 = lowbit_row_param_f32_count(self.head_dim);
                 let mut codes = vec![0u8; self.num_kv_heads * row_code];
@@ -1245,24 +1458,31 @@ impl PagedKvPool {
                     } else {
                         &vals[h_off..h_off + self.head_dim]
                     };
-                    let _ = pack_lowbit_group32_f32(
+                    pack_lowbit_group32_f32(
                         src_h,
                         bits,
                         &mut codes[h * row_code..(h + 1) * row_code],
                         &mut params_f32,
-                    );
+                    )
+                    .map_err(|_| ())?;
                     let p_byte_off = h * row_param_f32 * 4;
                     for (idx, &pf) in params_f32.iter().enumerate() {
                         params_bytes[p_byte_off + idx * 4..p_byte_off + idx * 4 + 4]
                             .copy_from_slice(&pf.to_le_bytes());
                     }
                 }
-                (codes, params_bytes)
+                Ok((codes, params_bytes))
             }
         }
     }
 
-    fn decode_kv_row_for(&self, dtype: PagedKvDtype, raw: &[u8], param_raw: &[u8], out: &mut [f32]) {
+    fn decode_kv_row_for(
+        &self,
+        dtype: PagedKvDtype,
+        raw: &[u8],
+        param_raw: &[u8],
+        out: &mut [f32],
+    ) -> Result<(), ()> {
         match dtype {
             PagedKvDtype::F32 => {
                 for (c, dst) in raw.chunks_exact(4).zip(out.iter_mut()) {
@@ -1286,7 +1506,7 @@ impl PagedKvPool {
                 }
             }
             PagedKvDtype::PackedQ2 | PagedKvDtype::PackedQ3 | PagedKvDtype::PackedQ4 => {
-                let bits = dtype.cold_bits().unwrap_or(3);
+                let bits = dtype.cold_bits().ok_or(())?;
                 let row_code = lowbit_row_code_bytes(self.head_dim, bits);
                 let row_param_f32 = lowbit_row_param_f32_count(self.head_dim);
                 let mut params_f32 = vec![0.0f32; row_param_f32];
@@ -1300,24 +1520,27 @@ impl PagedKvPool {
                         *pf = f32::from_le_bytes([param_raw[o], param_raw[o + 1], param_raw[o + 2], param_raw[o + 3]]);
                     }
                     if use_rht {
-                        let _ = unpack_lowbit_group32_f32(
+                        unpack_lowbit_group32_f32(
                             &raw[h * row_code..(h + 1) * row_code],
                             &params_f32,
                             bits,
                             &mut rot,
-                        );
+                        )
+                        .map_err(|_| ())?;
                         leaf_rht_transform(&rot, &mut out[h_off..h_off + self.head_dim], true);
                     } else {
-                        let _ = unpack_lowbit_group32_f32(
+                        unpack_lowbit_group32_f32(
                             &raw[h * row_code..(h + 1) * row_code],
                             &params_f32,
                             bits,
                             &mut out[h_off..h_off + self.head_dim],
-                        );
+                        )
+                        .map_err(|_| ())?;
                     }
                 }
             }
         }
+        Ok(())
     }
 }
 

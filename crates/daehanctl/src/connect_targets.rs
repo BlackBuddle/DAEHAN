@@ -443,14 +443,21 @@ pub fn merge_cline_mcp_json_config(
     };
 
     let (cmd, args) = mcp_command_and_args(opts);
-    let mut entry = BTreeMap::new();
+    let mut entry = match servers_map.remove("daehan") {
+        Some(JsonValue::Object(map)) => map,
+        _ => BTreeMap::new(),
+    };
     entry.insert("command".to_owned(), JsonValue::String(cmd));
     entry.insert(
         "args".to_owned(),
         JsonValue::Array(args.into_iter().map(JsonValue::String).collect()),
     );
-    entry.insert("disabled".to_owned(), JsonValue::Bool(false));
-    entry.insert("alwaysAllow".to_owned(), JsonValue::Array(Vec::new()));
+    entry
+        .entry("disabled".to_owned())
+        .or_insert(JsonValue::Bool(false));
+    entry
+        .entry("alwaysAllow".to_owned())
+        .or_insert_with(|| JsonValue::Array(Vec::new()));
     servers_map.insert("daehan".to_owned(), JsonValue::Object(entry));
     root_map.insert("mcpServers".to_owned(), JsonValue::Object(servers_map));
 
@@ -460,9 +467,12 @@ pub fn merge_cline_mcp_json_config(
 }
 
 /// Idempotently merge `# BEGIN DAEHAN MANAGED ... # END DAEHAN MANAGED` instructions into
-/// workspace `.clinerules` while preserving user-authored rules outside the markers.
-#[must_use]
-pub fn merge_cline_clinerules(existing_text: Option<&str>, opts: &ConnectOptions) -> String {
+/// workspace `.clinerules` while preserving user-authored rules outside the markers and
+/// rejecting unbalanced or duplicate managed markers fail-closed.
+pub fn merge_cline_clinerules(
+    existing_text: Option<&str>,
+    opts: &ConnectOptions,
+) -> Result<String, String> {
     let base_url = format!("{}/v1", opts.endpoint.trim_end_matches('/'));
     let block = format!(
         "{TOML_BEGIN_MARKER}\n\
@@ -475,23 +485,41 @@ pub fn merge_cline_clinerules(existing_text: Option<&str>, opts: &ConnectOptions
         opts.model, opts.endpoint,
     );
     let Some(raw) = existing_text.filter(|t| !t.trim().is_empty()) else {
-        return format!("{block}\n");
+        return Ok(format!("{block}\n"));
     };
     let lines: Vec<&str> = raw.lines().collect();
-    let begin = lines.iter().position(|l| l.trim() == TOML_BEGIN_MARKER);
-    let end = lines.iter().position(|l| l.trim() == TOML_END_MARKER);
-    if let (Some(b), Some(e)) = (begin, end) {
-        if b <= e {
+    let begin_positions: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, l)| (l.trim() == TOML_BEGIN_MARKER).then_some(idx))
+        .collect();
+    let end_positions: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, l)| (l.trim() == TOML_END_MARKER).then_some(idx))
+        .collect();
+    if begin_positions.len() > 1 || end_positions.len() > 1 {
+        return Err(format!(
+            "duplicate '{TOML_BEGIN_MARKER}' / '{TOML_END_MARKER}' markers in .clinerules"
+        ));
+    }
+    match (begin_positions.first().copied(), end_positions.first().copied()) {
+        (Some(b), Some(e)) if b <= e => {
             let mut out: Vec<String> = lines[..b].iter().map(|s| (*s).to_owned()).collect();
             out.extend(block.lines().map(str::to_owned));
             out.extend(lines[e + 1..].iter().map(|s| (*s).to_owned()));
             let mut joined = out.join("\n");
             joined.push('\n');
-            return joined;
+            Ok(joined)
         }
+        (None, None) => {
+            let trimmed = raw.trim_end_matches(['\r', '\n']);
+            Ok(format!("{trimmed}\n\n{block}\n"))
+        }
+        _ => Err(format!(
+            "unbalanced '{TOML_BEGIN_MARKER}' / '{TOML_END_MARKER}' markers in .clinerules"
+        )),
     }
-    let trimmed = raw.trim_end_matches(['\r', '\n']);
-    format!("{trimmed}\n\n{block}\n")
 }
 
 /// Render deterministic Herdr agent-detection manifest (`~/.config/herdr/agent-detection/daehan.toml`).

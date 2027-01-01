@@ -14,12 +14,14 @@ use std::fs;
 use std::path::PathBuf;
 
 use daehan_core::{
-    compose_spec_gate_with_prompt_lookup, speculative_verify_sam_point_mass_exact,
-    CausalSuffixAutomatonDrafter, CompositeDraftKind, ConfidenceSpecGate, PromptLookupRing,
-    SpeculativeMissGate,
+    compose_spec_gate_with_prompt_lookup, spec_gate_pick_p,
+    speculative_verify_sam_point_mass_exact, CausalSuffixAutomatonDrafter, CompositeDraftKind,
+    ConfidenceSpecGate, PromptLookupRing, SpeculativeMissGate,
 };
 use daehan_slab::{convert_safetensors_to_daehan, emit_deterministic_4l_fixture};
-use daehand::{query_lookup_drafts_decoupled_with_gates, HeterogeneousInferenceEngine};
+use daehand::{
+    allow_t_gt_0_mtp_spec, query_lookup_drafts_decoupled_with_gates, HeterogeneousInferenceEngine,
+};
 
 #[test]
 fn r4_prompt_lookup_propose_with_confidence_on_repetitive_context() {
@@ -211,4 +213,142 @@ fn r4_engine_t_gt_0_decoupled_lookup_decode_smoke() {
     assert!(turn.generated_tokens >= 1);
     assert!(eng.prompt_lookup_ring().total_ingested() > 0);
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn r4_confidence_gate_reopens_after_consecutive_rejections() {
+    let mut gate = ConfidenceSpecGate::new();
+    gate.observe_forward(&[], 0, 1, 1.0);
+    gate.observe_forward(&[0.85], 0, 2, 1.20);
+
+    // 24 consecutive rejections close the gate on bin 8 (0.8..0.9).
+    for _ in 0..24 {
+        gate.observe_forward(&[0.85], 0, 2, 1.20);
+    }
+    let probs = [0.85, 0.85, 0.85];
+    assert_eq!(
+        spec_gate_pick_p(&gate, &probs, 4),
+        1,
+        "gate must close after 24 consecutive rejections"
+    );
+
+    // When matching drafts resume, periodic M=2 probing + prior decay must reopen the gate.
+    let mut probes = 0usize;
+    let mut reopened_step = None;
+    for step in 0..200 {
+        let m = spec_gate_pick_p(&gate, &probs, 4);
+        if m == 1 {
+            gate.observe_forward(&[], 0, 1, 1.0);
+        } else {
+            probes += 1;
+            let drafts = m - 1;
+            let ms = 1.0 + 0.10 * (drafts as f64);
+            gate.observe_forward(&probs[..drafts], drafts, m, ms);
+            if reopened_step.is_none() && spec_gate_pick_p(&gate, &probs, 4) >= 2 {
+                reopened_step = Some(step);
+                break;
+            }
+        }
+    }
+    assert!(probes >= 1, "closed gate must periodically probe M=2");
+    assert!(
+        reopened_step.is_some(),
+        "gate must reopen when matching drafts resume instead of staying permanently locked at M=1"
+    );
+
+    // Conversely, if probes keep failing, the gate stays closed between periodic probes.
+    let mut stay_closed_gate = ConfidenceSpecGate::new();
+    stay_closed_gate.observe_forward(&[], 0, 1, 1.0);
+    for _ in 0..24 {
+        stay_closed_gate.observe_forward(&[0.85], 0, 2, 1.20);
+    }
+    let mut probe_count = 0usize;
+    for _ in 0..64 {
+        let m = spec_gate_pick_p(&stay_closed_gate, &probs, 4);
+        assert!(m <= 2, "rejected probes must never reopen to M={m}");
+        if m == 1 {
+            stay_closed_gate.observe_forward(&[], 0, 1, 1.0);
+        } else {
+            probe_count += 1;
+            stay_closed_gate.observe_forward(&[0.85], 0, 2, 1.20);
+        }
+    }
+    assert!(
+        (1..=4).contains(&probe_count),
+        "expected sparse periodic probes over 64 closed steps, got {probe_count}"
+    );
+}
+
+#[test]
+fn r4_allow_t_gt_0_mtp_spec_fails_closed_on_non_finite_temperature() {
+    assert!(!allow_t_gt_0_mtp_spec(f32::NAN, 0.99, 0.99, 0.99));
+    assert!(!allow_t_gt_0_mtp_spec(f32::INFINITY, 0.99, 0.99, 0.99));
+    assert!(!allow_t_gt_0_mtp_spec(f32::NEG_INFINITY, 0.99, 0.99, 0.99));
+    // Finite low temperature still permits MTP.
+    assert!(allow_t_gt_0_mtp_spec(0.0, 0.10, 0.10, 0.50));
+    assert!(allow_t_gt_0_mtp_spec(0.39, 0.10, 0.10, 0.50));
+}
+
+#[test]
+fn r4_sam_empty_or_gated_m1_falls_through_to_prompt_lookup() {
+    let healthy_miss = SpeculativeMissGate::with_initial_and_alpha(0.95, 1.0);
+
+    // Case 1: SAM has no draft (empty), PromptLookup has a match -> falls through to PromptLookup.
+    let empty_sam = CausalSuffixAutomatonDrafter::new();
+    let mut ring = PromptLookupRing::new();
+    let pl_seq = [
+        10, 20, 30, 40, 50, 60, 70, 99, 10, 20, 30, 40, 50, 60, 70, 88, 10, 20, 30, 40,
+    ];
+    ring.ingest_slice(&pl_seq);
+    let conf_gate = ConfidenceSpecGate::new();
+    let prop_empty = query_lookup_drafts_decoupled_with_gates(
+        &empty_sam,
+        &ring,
+        &healthy_miss,
+        &conf_gate,
+        true,
+        true,
+        true,
+        8,
+        8,
+        0.95,
+    );
+    assert_eq!(prop_empty.source, CompositeDraftKind::PromptLookupNgram);
+    assert!(prop_empty.len >= 1);
+    assert_eq!(prop_empty.as_slice()[0], 50);
+
+    // Case 2: SAM matches a short 2-token suffix (c0 = 0.67 -> bin 6) while PromptLookup has a
+    // stronger 4-token match (higher bin). Close bin 6 via rejections so SAM is gated to M=1;
+    // decoupled query must fall through to PromptLookup instead of returning empty!
+    let mut short_sam = CausalSuffixAutomatonDrafter::new();
+    for &t in &[30u32, 40, 501, 502, 777, 30, 40] {
+        short_sam.insert_token(t);
+    }
+    let mut gated_conf = ConfidenceSpecGate::new();
+    gated_conf.observe_forward(&[], 0, 1, 1.0);
+    for _ in 0..24 {
+        gated_conf.observe_forward(&[0.67], 0, 2, 1.20);
+    }
+    // Confirm bin 6 is closed while PromptLookup's higher bin stays open.
+    assert_eq!(spec_gate_pick_p(&gated_conf, &[0.67, 0.55], 4), 1);
+
+    let prop_fallthrough = query_lookup_drafts_decoupled_with_gates(
+        &short_sam,
+        &ring,
+        &healthy_miss,
+        &gated_conf,
+        true,
+        true,
+        true,
+        8,
+        8,
+        0.95,
+    );
+    assert_eq!(
+        prop_fallthrough.source,
+        CompositeDraftKind::PromptLookupNgram,
+        "when SAM is gated to M=1, query must fall through to PromptLookup"
+    );
+    assert!(prop_fallthrough.len >= 1);
+    assert_eq!(prop_fallthrough.as_slice()[0], 50);
 }

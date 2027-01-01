@@ -5,7 +5,7 @@
 
 use core::fmt;
 
-use crate::crypto::{crc32c, ct_eq, sha256, Sha256};
+use crate::crypto::{crc32c, ct_eq, hmac_sha256, sha256, Sha256};
 use crate::slab_format::{DeltaNetFooterSummary, DELTANET_FOOTER_MAGIC, DELTANET_FOOTER_SIZE};
 use crate::v35_telemetry::KvQuantMode;
 
@@ -210,6 +210,8 @@ impl HandoffHeader {
         let mut flags = params.flags;
         if params.kv_quant_mode.is_biphasic() {
             flags |= HANDOFF_FLAG_BIPHASIC_KV;
+        } else if (flags & HANDOFF_FLAG_BIPHASIC_KV) != 0 {
+            return Err(HandoffFormatError::InvalidHeaderField("flags_biphasic_kv"));
         }
         let mut hdr = Self {
             magic: HANDOFF_MAGIC,
@@ -302,7 +304,7 @@ impl HandoffHeader {
         if cold_kv_bits != mode.cold_bits().unwrap_or(0) {
             return Err(HandoffFormatError::InvalidHeaderField("cold_kv_bits"));
         }
-        if mode.is_biphasic() && (flags & HANDOFF_FLAG_BIPHASIC_KV) == 0 {
+        if mode.is_biphasic() != ((flags & HANDOFF_FLAG_BIPHASIC_KV) != 0) {
             return Err(HandoffFormatError::InvalidHeaderField("flags_biphasic_kv"));
         }
         let seq_len = u64::from_le_bytes([
@@ -528,6 +530,45 @@ pub fn verify_deltanet_footer(
     Ok(())
 }
 
+/// Compute canonical domain-separated SHA-256 binding all non-digest `HandoffHeader` fields
+/// (`[0..96]` + `[128..156]`: `magic`, `version`, `flags`, `model_fingerprint_crc32c`,
+/// `kv_quant_mode`, `cold_kv_bits`, `seq_len`, layer counts, offsets, `deltanet_digest_sha256`,
+/// `source_session_hash`, `created_unix_secs`, `reserved_tail`) together with `payload`.
+#[must_use]
+pub fn compute_handoff_envelope_payload_sha256(
+    header_bytes: &[u8; HANDOFF_HEADER_BYTES],
+    payload: &[u8],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"DHHAND01-ENV-SHA256");
+    h.update(&header_bytes[..96]);
+    h.update(&header_bytes[128..156]);
+    h.update(payload);
+    h.finalize()
+}
+
+/// Compute keyed HMAC-SHA256 authentication tag over a complete `DHHAND01` wire packet.
+/// Unkeyed SHA-256 only detects corruption; external files without a verified HMAC tag
+/// must be imported as tainted (`Clause 20`).
+#[must_use]
+pub fn compute_handoff_packet_hmac_sha256(key: &[u8], packet: &[u8]) -> [u8; 32] {
+    hmac_sha256(key, packet)
+}
+
+/// Constant-time verify a keyed HMAC-SHA256 authentication tag over a complete `DHHAND01` packet.
+#[must_use]
+pub fn verify_handoff_packet_hmac_sha256(
+    key: &[u8],
+    packet: &[u8],
+    expected_tag: &[u8; 32],
+) -> bool {
+    if key.is_empty() {
+        return false;
+    }
+    let actual = hmac_sha256(key, packet);
+    ct_eq(&actual, expected_tag)
+}
+
 /// Assemble a complete `DHHAND01` wire packet from a header template input, DeltaNet footers, and payload.
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_handoff_packet(
@@ -564,7 +605,21 @@ pub fn assemble_handoff_packet(
     out[payload_off..].copy_from_slice(payload);
 
     let deltanet_digest_sha256 = sha256(&out[HANDOFF_HEADER_BYTES..payload_off]);
-    let payload_sha256 = sha256(&out[payload_off..]);
+    let pre_hdr = HandoffHeader::new_sealed(HandoffHeaderParams {
+        flags,
+        model_fingerprint_crc32c,
+        kv_quant_mode,
+        seq_len,
+        gqa_layer_count,
+        deltanet_layer_count: dn_count,
+        payload_bytes: payload.len() as u64,
+        deltanet_digest_sha256,
+        payload_sha256: [0u8; 32],
+        source_session_hash,
+        created_unix_secs,
+    })?;
+    let pre_raw = pre_hdr.to_le_bytes();
+    let payload_sha256 = compute_handoff_envelope_payload_sha256(&pre_raw, &out[payload_off..]);
     let hdr = HandoffHeader::new_sealed(HandoffHeaderParams {
         flags,
         model_fingerprint_crc32c,
@@ -626,7 +681,7 @@ pub fn validate_handoff_packet_envelope(
     }
 
     let payload = &packet[payload_off..expected_total];
-    let actual_payload_digest = sha256(payload);
+    let actual_payload_digest = compute_handoff_envelope_payload_sha256(&hdr_buf, payload);
     if !ct_eq(&actual_payload_digest, &hdr.payload_sha256) {
         return Err(HandoffFormatError::PayloadDigestMismatch);
     }

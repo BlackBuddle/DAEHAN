@@ -23,7 +23,7 @@ use crate::apps::vlm::wire_images::{body_hints_multimodal_image, MAX_MULTIMODAL_
 use crate::openai_wire_tools::parse_chat_message_content_bounded;
 pub use crate::openai_wire_tools::{
     error_type_for_code, format_wire_error_json, parse_bare_xml_tool_calls_with_declared_tools,
-    parse_bare_xml_tool_calls_with_policy, parse_chat_message_content, parse_tool_choice_policy,
+    parse_chat_message_content, parse_structured_tool_calls_safe, parse_tool_choice_policy,
     restore_assistant_tool_calls_content, OpenAiWireError, SseReasoningAndToolSplitter,
 };
 
@@ -439,16 +439,19 @@ pub const CODING_MODEL_ALIASES: &[&str] = &[
     "qwen4-35b-a3b",
     "daehan-coding",
     "claude-*",
-    "gpt-*",
-    "o1*",
-    "o3*",
-    "o4*",
+    "gpt-4*",
+    "gpt-5*",
+    "o1",
+    "o3",
+    "o4",
     "codex-*",
 ];
 
-/// Map standard coding-agent model aliases (`claude-*`, `gpt-*`, `o1*`, `o3*`, `o4*`, `codex-*`,
-/// `qwen4`, `qwen4-35b-a3b`, `daehan-coding`, `auto`, `local`, `daehan`, `default`, or empty)
-/// to `active_resident`. Caller must bypass this when `--models-pin` / `saebyeok` allowlist is active.
+/// Map standard coding-agent model aliases (`claude-*`, `gpt-3.5*`, `gpt-4*`, `gpt-5*`,
+/// `o1`/`o3`/`o4` with `-` or end boundary, `codex-*`, `qwen4`, `qwen4-35b-a3b`,
+/// `daehan-coding`, `auto`, `local`, `daehan`, `default`, or empty) to `active_resident`
+/// without hijacking unrelated real model names such as `gpt-oss:20b` or `o1xyz`.
+/// Caller must apply this only on native/IPC backends and bypass when `--models-pin` / `saebyeok` is active.
 #[must_use]
 pub fn resolve_coding_model_alias<'a>(requested: &'a str, active_resident: &'a str) -> &'a str {
     let trimmed = requested.trim();
@@ -459,14 +462,26 @@ pub fn resolve_coding_model_alias<'a>(requested: &'a str, active_resident: &'a s
         return active_resident;
     }
     let low = trimmed.to_ascii_lowercase();
+    let is_gpt_alias = low == "gpt-4"
+        || low.starts_with("gpt-4-")
+        || low == "gpt-4o"
+        || low.starts_with("gpt-4o-")
+        || low.starts_with("gpt-4.")
+        || low == "gpt-5"
+        || low.starts_with("gpt-5-")
+        || low.starts_with("gpt-5.")
+        || low == "gpt-3.5"
+        || low.starts_with("gpt-3.5-");
+    let is_o_series_alias = matches!(low.as_str(), "o1" | "o3" | "o4")
+        || low.starts_with("o1-")
+        || low.starts_with("o3-")
+        || low.starts_with("o4-");
     let is_alias = matches!(
         low.as_str(),
         "default" | "daehan" | "local" | "auto" | "qwen4" | "qwen4-35b-a3b" | "daehan-coding"
     ) || low.starts_with("claude-")
-        || low.starts_with("gpt-")
-        || low.starts_with("o1")
-        || low.starts_with("o3")
-        || low.starts_with("o4")
+        || is_gpt_alias
+        || is_o_series_alias
         || low.starts_with("codex-");
     if is_alias {
         active_resident

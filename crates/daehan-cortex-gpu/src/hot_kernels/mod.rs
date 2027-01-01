@@ -6,6 +6,7 @@
 //! `DHHOT002` [`HotGpuModelRuntime`] with Host-Tail `BF16` `TokenEmbed` isolation and CRC32C-sealed
 //! [`PrefixStateSnapshot`] (`100%` safe Rust, `0` `unsafe`, `0 B` steady-state per-token allocation).
 
+mod biphasic_cache;
 pub mod biphasic_kv;
 pub mod borrow_vram;
 pub mod cuda_graph;
@@ -135,7 +136,8 @@ pub use gpu_sampler_ptx::{
 };
 pub use rht_kv::{
     f32_kv_token_bytes, gqa_attn_step_rht_i8_kv_reference_f32, is_supported_rht_head_dim,
-    kv_mode_byte_savings_fraction, launch_rht_kv_write_planar_i8_f32, launch_rht_transform_f32,
+    kv_mode_byte_savings_fraction, kv_mode_effective_bits_per_elem,
+    launch_rht_kv_write_planar_i8_f32, launch_rht_transform_f32,
     planar_rht_kv_token_bytes, rht_kv_write_head_planar_i8_f32, rht_transform_head_f32,
     BUILTIN_GQA_ATTN_STEP_RHT_I8_KV_F32_MODULE_ID, BUILTIN_RHT_KV_WRITE_PLANAR_I8_F32_MODULE_ID,
     BUILTIN_RHT_TRANSFORM_F32_MODULE_ID, GQA_ATTN_STEP_RHT_I8_KV_F32_ENTRY_SYMBOL,

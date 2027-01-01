@@ -12,9 +12,11 @@ use std::time::Duration;
 use daehan_contract::{to_hex_lower, IpcControlOp, IpcControlPacket, KvQuantMode, OpenAiErrorCode};
 use daehan_core::{json_escape_str, parse_json, BackendError, JsonValue};
 use daehand::radix_store::{
-    read_handoff_packet_verified, validate_confined_handoff_path, RadixStoreError,
+    read_handoff_packet_verified_confined, validate_confined_handoff_path, RadixStoreError,
 };
-use daehand::{send_control_over_shared_ipc, NativeDaehanBackend, DEFAULT_IPC_RING_PATH};
+use daehand::{send_control_over_shared_ipc, DEFAULT_IPC_RING_PATH};
+
+use daehand::NativeDaehanBackend;
 
 use crate::apps::saebyeok::validate_loopback_bind_addr;
 use crate::http_gateway_util::{unix_epoch_secs, write_http_json};
@@ -104,7 +106,20 @@ fn parse_handoff_http_body(
             ),
         },
     )?;
-    let tainted = matches!(root.get("tainted"), Some(JsonValue::Bool(true)));
+    let tainted = match root.get("tainted") {
+        None => false,
+        Some(JsonValue::Bool(b)) => *b,
+        Some(_) => {
+            return Err((
+                400,
+                "Bad Request",
+                format_wire_error_json(
+                    OpenAiErrorCode::InvalidRequest,
+                    "'tainted' field in handoff request body must be a JSON boolean",
+                ),
+            ));
+        }
+    };
     let source_session_hash = root
         .get("source_session_hash")
         .and_then(JsonValue::as_u64)
@@ -181,7 +196,12 @@ pub fn handle_http_handoff_export(
     };
 
     if let Some(nb) = ctx.native_backend {
-        match nb.export_session_handoff(&parsed.path, parsed.tainted, parsed.source_session_hash) {
+        match nb.export_session_handoff_in_root(
+            &parsed.path,
+            ctx.workspace_root,
+            parsed.tainted,
+            parsed.source_session_hash,
+        ) {
             Ok(sum) => {
                 let json = format!(
                     "{{\"status\":\"ok\",\"exported\":true,\"path\":{},\"seq_len\":{},\"model_fingerprint_crc32c\":{},\"kv_quant\":{},\"cold_kv_bits\":{},\"gqa_layer_count\":{},\"deltanet_layer_count\":{},\"tainted\":{},\"bytes_written\":{},\"payload_sha256\":{},\"deltanet_digest_sha256\":{}}}",
@@ -290,7 +310,7 @@ pub fn handle_http_handoff_import(
     };
 
     if let Some(nb) = ctx.native_backend {
-        match nb.import_session_handoff_with_taint(&parsed.path, parsed.tainted) {
+        match nb.import_session_handoff_in_root(&parsed.path, ctx.workspace_root, parsed.tainted) {
             Ok(sum) => {
                 let json = format!(
                     "{{\"status\":\"ok\",\"imported\":true,\"path\":{},\"seq_len\":{},\"model_fingerprint_crc32c\":{},\"kv_quant\":{},\"cold_kv_bits\":{},\"gqa_layer_count\":{},\"deltanet_layer_count\":{},\"tainted\":{},\"payload_sha256\":{},\"deltanet_digest_sha256\":{}}}",
@@ -415,8 +435,44 @@ fn parse_u32_hex_or_dec(raw: &str) -> Result<u32, String> {
 
 fn print_handoff_usage() {
     println!(
-        "usage: daehanctl handoff <export|import|verify> --path <FILE> [--ipc-ring <PATH> | --model-dir <DIR> | --endpoint <URL>] [--sim] [--max-seq-len <N>] [--tainted] [--expected-fp <U32|0xHEX>] [--kv-quant <MODE>]"
+        "usage:\n  daehanctl handoff export --path <FILE> [--ipc-ring <PATH> | --endpoint <URL>] [--tainted]\n  daehanctl handoff import --path <FILE> [--ipc-ring <PATH> | --endpoint <URL>] [--tainted]\n  daehanctl handoff verify --path <FILE> [--expected-fp <U32|0xHEX>] [--kv-quant <MODE>]"
     );
+}
+
+fn resolve_cli_handoff_path(raw: &Path) -> Result<PathBuf, String> {
+    let raw_str = raw
+        .to_str()
+        .ok_or_else(|| "handoff --path must be valid UTF-8".to_owned())?
+        .trim();
+    if raw_str.is_empty() {
+        return Err("handoff --path must not be empty".to_owned());
+    }
+    if raw_str.bytes().any(|b| b == 0) {
+        return Err("handoff --path contains forbidden NUL byte".to_owned());
+    }
+    let clean = Path::new(raw_str);
+    for comp in clean.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err("handoff --path traversal '..' is forbidden".to_owned());
+        }
+    }
+    if clean.is_absolute() {
+        Ok(clean.to_path_buf())
+    } else {
+        let cwd = std::env::current_dir()
+            .map_err(|e| format!("failed to resolve current working directory: {e}"))?;
+        let joined = cwd.join(clean);
+        let canon = if joined.exists() {
+            std::fs::canonicalize(&joined)
+                .map_err(|e| format!("failed to canonicalize handoff --path: {e}"))?
+        } else if let (Some(parent), Some(name)) = (joined.parent(), joined.file_name()) {
+            let canon_parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+            canon_parent.join(name)
+        } else {
+            joined
+        };
+        Ok(canon)
+    }
 }
 
 /// CLI entrypoint for `daehanctl handoff <export|import|verify> ...`.
@@ -439,7 +495,7 @@ pub fn cmd_handoff(args: &[String]) -> Result<(), String> {
     let mut model_dir: Option<PathBuf> = None;
     let mut endpoint: Option<String> = None;
     let mut prefer_sim = false;
-    let mut max_seq_len: usize = 32_768;
+    let mut max_seq_len_set = false;
     let mut tainted = false;
     let mut expected_fp: Option<u32> = None;
     let mut pinned_kv: Option<KvQuantMode> = None;
@@ -477,9 +533,10 @@ pub fn cmd_handoff(args: &[String]) -> Result<(), String> {
             "--max-seq-len" => {
                 i += 1;
                 let v = rest.get(i).ok_or("--max-seq-len requires an integer")?;
-                max_seq_len = v
+                let _ = v
                     .parse::<usize>()
                     .map_err(|_| format!("invalid --max-seq-len '{v}'"))?;
+                max_seq_len_set = true;
             }
             "--tainted" => tainted = true,
             "--expected-fp" => {
@@ -498,20 +555,36 @@ pub fn cmd_handoff(args: &[String]) -> Result<(), String> {
     }
 
     let target_path = path.ok_or("handoff requires --path <FILE>")?;
-    let confined_path = validate_confined_handoff_path(&target_path, None)
-        .map_err(|e| format!("invalid handoff path: {e}"))?;
+    let abs_path = resolve_cli_handoff_path(&target_path)?;
 
     match sub {
         "verify" => {
-            let decoded = read_handoff_packet_verified(&confined_path, expected_fp, pinned_kv)
-                .map_err(|e| format!("DHHAND01 verification failed: {e}"))?;
+            if model_dir.is_some()
+                || endpoint.is_some()
+                || ipc_ring.is_some()
+                || tainted
+                || prefer_sim
+                || max_seq_len_set
+            {
+                return Err(
+                    "handoff verify only accepts --path, --expected-fp, and --kv-quant".to_owned(),
+                );
+            }
+            let verify_root = abs_path.parent().ok_or("handoff --path missing parent directory")?;
+            let decoded = read_handoff_packet_verified_confined(
+                &abs_path,
+                Some(verify_root),
+                expected_fp,
+                pinned_kv,
+            )
+            .map_err(|e| format!("DHHAND01 verification failed: {e}"))?;
             let kv_str = decoded
                 .header
                 .kv_quant_mode_enum()
                 .map_or("unknown", KvQuantMode::as_str);
             println!(
                 "daehanctl handoff verify ok: path={} seq_len={} fp=0x{:08x} kv_quant={} cold_bits={} gqa_layers={} deltanet_layers={} tainted={} payload_sha256={} deltanet_digest_sha256={}",
-                confined_path.display(),
+                abs_path.display(),
                 decoded.header.seq_len,
                 decoded.header.model_fingerprint_crc32c,
                 kv_str,
@@ -525,28 +598,26 @@ pub fn cmd_handoff(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "export" => {
+            if model_dir.is_some() || prefer_sim || max_seq_len_set {
+                return Err(
+                    "handoff export does not support --model-dir (ephemeral engine has no live session); use --endpoint <URL> or --ipc-ring <PATH>"
+                        .to_owned(),
+                );
+            }
+            if expected_fp.is_some() || pinned_kv.is_some() {
+                return Err(
+                    "handoff export does not support --expected-fp or --kv-quant (use 'daehanctl handoff verify')"
+                        .to_owned(),
+                );
+            }
             if let Some(ep) = endpoint {
                 let body = format!(
                     "{{\"path\":{},\"tainted\":{}}}",
-                    json_escape_str(&confined_path.to_string_lossy()),
+                    json_escape_str(&abs_path.to_string_lossy()),
                     tainted
                 );
                 let resp = post_loopback_handoff_http(&ep, "/v1/handoff/export", &body)?;
                 println!("daehanctl handoff export ok (endpoint={ep}): {resp}");
-                return Ok(());
-            }
-            if let Some(mdir) = model_dir {
-                let backend = NativeDaehanBackend::load(&mdir, prefer_sim, max_seq_len)?;
-                let sum = backend
-                    .export_session_handoff(&confined_path, tainted, 0)
-                    .map_err(|e| e.to_string())?;
-                println!(
-                    "daehanctl handoff export ok: path={} seq_len={} bytes={} payload_sha256={}",
-                    sum.path.display(),
-                    sum.seq_len,
-                    sum.bytes_written,
-                    sum.payload_sha256_hex
-                );
                 return Ok(());
             }
             let ring = ipc_ring.unwrap_or_else(|| PathBuf::from(DEFAULT_IPC_RING_PATH));
@@ -557,7 +628,7 @@ pub fn cmd_handoff(args: &[String]) -> Result<(), String> {
                 temperature_milli: 0,
                 tainted,
                 use_sensory_ring: false,
-                prompt_utf8: confined_path.to_string_lossy().into_owned(),
+                prompt_utf8: abs_path.to_string_lossy().into_owned(),
                 image_path_utf8: String::new(),
             };
             let (resp, rtt_ms) =
@@ -574,28 +645,26 @@ pub fn cmd_handoff(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "import" => {
+            if model_dir.is_some() || prefer_sim || max_seq_len_set {
+                return Err(
+                    "handoff import does not support --model-dir (ephemeral engine discards state on exit); use --endpoint <URL>, --ipc-ring <PATH>, or 'daehanctl handoff verify'"
+                        .to_owned(),
+                );
+            }
+            if expected_fp.is_some() || pinned_kv.is_some() {
+                return Err(
+                    "handoff import does not support --expected-fp or --kv-quant (use 'daehanctl handoff verify')"
+                        .to_owned(),
+                );
+            }
             if let Some(ep) = endpoint {
                 let body = format!(
-                    "{{\"path\":{}}}",
-                    json_escape_str(&confined_path.to_string_lossy())
+                    "{{\"path\":{},\"tainted\":{}}}",
+                    json_escape_str(&abs_path.to_string_lossy()),
+                    tainted
                 );
                 let resp = post_loopback_handoff_http(&ep, "/v1/handoff/import", &body)?;
                 println!("daehanctl handoff import ok (endpoint={ep}): {resp}");
-                return Ok(());
-            }
-            if let Some(mdir) = model_dir {
-                let backend = NativeDaehanBackend::load(&mdir, prefer_sim, max_seq_len)?;
-                let sum = backend
-                    .import_session_handoff(&confined_path)
-                    .map_err(|e| e.to_string())?;
-                println!(
-                    "daehanctl handoff import ok: path={} seq_len={} kv_quant={} tainted={} payload_sha256={}",
-                    sum.path.display(),
-                    sum.seq_len,
-                    sum.kv_quant_mode.as_str(),
-                    sum.tainted,
-                    sum.payload_sha256_hex
-                );
                 return Ok(());
             }
             let ring = ipc_ring.unwrap_or_else(|| PathBuf::from(DEFAULT_IPC_RING_PATH));
@@ -606,7 +675,7 @@ pub fn cmd_handoff(args: &[String]) -> Result<(), String> {
                 temperature_milli: 0,
                 tainted,
                 use_sensory_ring: false,
-                prompt_utf8: confined_path.to_string_lossy().into_owned(),
+                prompt_utf8: abs_path.to_string_lossy().into_owned(),
                 image_path_utf8: String::new(),
             };
             let (resp, rtt_ms) =
@@ -625,5 +694,45 @@ pub fn cmd_handoff(args: &[String]) -> Result<(), String> {
         other => Err(format!(
             "unknown handoff subcommand '{other}': expected export, import, or verify"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_handoff_http_body_rejects_non_bool_tainted_with_400() {
+        let dir = std::env::temp_dir();
+        let file = dir.join("test_handoff_non_bool.dhhand");
+        let body_str_val = format!(
+            "{{\"path\":{},\"tainted\":\"true\"}}",
+            json_escape_str(&file.to_string_lossy())
+        );
+        let err = parse_handoff_http_body(&body_str_val, Some(&dir)).unwrap_err();
+        assert_eq!(err.0, 400);
+
+        let body_int_val = format!(
+            "{{\"path\":{},\"tainted\":1}}",
+            json_escape_str(&file.to_string_lossy())
+        );
+        let err2 = parse_handoff_http_body(&body_int_val, Some(&dir)).unwrap_err();
+        assert_eq!(err2.0, 400);
+
+        let body_ok = format!(
+            "{{\"path\":{},\"tainted\":true}}",
+            json_escape_str(&file.to_string_lossy())
+        );
+        let parsed = parse_handoff_http_body(&body_ok, Some(&dir)).expect("valid bool tainted");
+        assert!(parsed.tainted);
+    }
+
+    #[test]
+    fn cmd_handoff_rejects_ephemeral_model_dir_and_unsupported_flags() {
+        let args = |xs: &[&str]| -> Vec<String> { xs.iter().map(|s| (*s).to_owned()).collect() };
+        assert!(cmd_handoff(&args(&["export", "--path", "a.dhhand", "--model-dir", "/tmp"])).is_err());
+        assert!(cmd_handoff(&args(&["import", "--path", "a.dhhand", "--model-dir", "/tmp"])).is_err());
+        assert!(cmd_handoff(&args(&["export", "--path", "a.dhhand", "--expected-fp", "0x1234"])).is_err());
+        assert!(cmd_handoff(&args(&["import", "--path", "a.dhhand", "--kv-quant", "rht_int8"])).is_err());
     }
 }

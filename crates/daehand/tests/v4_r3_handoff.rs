@@ -14,17 +14,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use daehan_contract::{
-    assemble_handoff_packet, build_deltanet_footer, validate_handoff_packet_envelope,
-    verify_deltanet_layers_against_footers, HandoffFormatError, KvQuantMode, HANDOFF_FLAG_TAINTED,
-    HANDOFF_HEADER_BYTES, HANDOFF_MAGIC,
+    assemble_handoff_packet, build_deltanet_footer, crc32c, validate_handoff_packet_envelope,
+    verify_deltanet_layers_against_footers, HandoffFormatError, KvQuantMode, HANDOFF_FLAG_HAS_PLE,
+    HANDOFF_FLAG_TAINTED, HANDOFF_HEADER_BYTES, HANDOFF_MAGIC,
 };
 use daehan_core::{BackendChatMessage, BackendChatRole, BackendInferRequest};
 use daehan_cortex_gpu::{BiphasicPagedLayerSnapshot, PrefixStateSnapshot};
 use daehan_slab::{convert_safetensors_to_daehan, emit_deterministic_4l_fixture};
 use daehand::radix_store::{
-    decode_handoff_packet, encode_handoff_packet, read_handoff_packet_verified,
-    validate_confined_handoff_path, write_handoff_packet_atomic, HandoffExportOptions,
-    RadixStoreError,
+    decode_handoff_packet, encode_handoff_packet, read_handoff_packet_verified_confined,
+    validate_confined_handoff_path, write_handoff_packet_atomic,
+    write_handoff_packet_atomic_confined, HandoffExportOptions, RadixStoreError,
+    SessionPeekHeader, SessionPeekMeta, SESSION_PEEK_VERSION,
 };
 use daehand::{HeterogeneousInferenceEngine, NativeDaehanBackend};
 
@@ -233,8 +234,9 @@ fn r3_zero_prefill_continuation_and_prompt_lookup_seeding() {
     assert!(expected_seq_len > 0);
     assert_eq!(snap.token_ids.len(), expected_seq_len);
 
-    let sum = write_handoff_packet_atomic(
+    let sum = write_handoff_packet_atomic_confined(
         &handoff_file,
+        Some(tmp.path()),
         &snap,
         &HandoffExportOptions {
             tainted: false,
@@ -247,9 +249,13 @@ fn r3_zero_prefill_continuation_and_prompt_lookup_seeding() {
     assert_eq!(sum.seq_len, expected_seq_len);
     assert!(!sum.tainted);
 
-    let decoded =
-        read_handoff_packet_verified(&handoff_file, Some(eng_a.model_fingerprint_crc32c()), None)
-            .expect("verify handoff file");
+    let decoded = read_handoff_packet_verified_confined(
+        &handoff_file,
+        Some(tmp.path()),
+        Some(eng_a.model_fingerprint_crc32c()),
+        None,
+    )
+    .expect("verify handoff file");
 
     let mut eng_b = HeterogeneousInferenceEngine::load(&mod_dir, true, 256).unwrap();
     eng_b.set_speculative_decoding_enabled(false);
@@ -267,6 +273,31 @@ fn r3_zero_prefill_continuation_and_prompt_lookup_seeding() {
         "PromptLookupRing must be seeded from imported snapshot"
     );
     let _ = pl_prop;
+
+    // Exact 0-prefill continuation: run a 1-token turn so live KV == prompt tokens, export, import,
+    // and assert `prefix_cache_hit_tokens == seq_len` on continuation!
+    let mut eng_exact_a = HeterogeneousInferenceEngine::load(&mod_dir, true, 256).unwrap();
+    eng_exact_a.set_speculative_decoding_enabled(false);
+    let t1 = eng_exact_a
+        .run_prompt_turn(Some("sys"), rep_prompt, 1, 0.0, false)
+        .expect("exact_a turn");
+    let exact_snap = eng_exact_a
+        .export_live_prefix_snapshot_for_handoff()
+        .expect("export exact_a");
+    let exact_seq_len = exact_snap.seq_len;
+    assert_eq!(t1.prompt_tokens, exact_seq_len);
+    let mut eng_exact_b = HeterogeneousInferenceEngine::load(&mod_dir, true, 256).unwrap();
+    eng_exact_b.set_speculative_decoding_enabled(false);
+    eng_exact_b
+        .import_prefix_snapshot_for_handoff(exact_snap, false)
+        .expect("import exact_a into exact_b");
+    let exact_cont = eng_exact_b
+        .run_prompt_turn(Some("sys"), rep_prompt, 3, 0.0, false)
+        .expect("exact_b 0-prefill continuation");
+    assert_eq!(
+        exact_cont.prefix_cache_hit_tokens, exact_seq_len,
+        "0-prefill continuation must hit all seq_len imported tokens"
+    );
 
     let cont_a = eng_a
         .run_prompt_turn(Some("sys"), rep_prompt, 3, 0.0, false)
@@ -312,22 +343,38 @@ fn r3_native_backend_handoff_and_taint_monotonicity() {
     let _ = daehan_core::InferenceBackendPort::infer(&backend_a, &req).expect("backend_a infer");
     let tainted_file = tmp.path().join("tainted.dhhand");
     let exp_tainted = backend_a
-        .export_session_handoff(&tainted_file, true, 99)
+        .export_session_handoff_in_root(&tainted_file, Some(tmp.path()), true, 99)
         .expect("export tainted");
     assert!(exp_tainted.tainted);
 
     let imp_tainted = backend_b
-        .import_session_handoff(&tainted_file)
+        .import_session_handoff_in_root(&tainted_file, Some(tmp.path()), false)
         .expect("import tainted");
     assert!(imp_tainted.tainted);
 
     let reexported_file = tmp.path().join("reexported.dhhand");
     let reexp = backend_b
-        .export_session_handoff(&reexported_file, false, 100)
+        .export_session_handoff_in_root(&reexported_file, Some(tmp.path()), false, 100)
         .expect("reexport");
     assert!(
         reexp.tainted,
         "taint must propagate monotonically across handoff re-export"
+    );
+
+    // Unauthenticated external file exported with tainted=false must still default to tainted
+    // on external file import (H1: unkeyed SHA-256 is integrity-only, not authentication).
+    let clean_file = tmp.path().join("unauth_clean.dhhand");
+    let exp_clean = backend_a
+        .export_session_handoff_in_root(&clean_file, Some(tmp.path()), false, 101)
+        .expect("export clean");
+    assert!(!exp_clean.tainted);
+    let backend_c = NativeDaehanBackend::load(&mod_dir, true, 256).unwrap();
+    let imp_unauth = backend_c
+        .import_session_handoff_in_root(&clean_file, Some(tmp.path()), false)
+        .expect("import unauthenticated external file");
+    assert!(
+        imp_unauth.tainted,
+        "unauthenticated external handoff file must default to tainted"
     );
 }
 
@@ -355,6 +402,15 @@ fn r3_confined_path_traversal_rejection() {
     assert!(validate_confined_handoff_path(Path::new("../escape.dhhand"), None).is_err());
     assert!(validate_confined_handoff_path(Path::new("sub/../../escape.dhhand"), None).is_err());
     assert!(validate_confined_handoff_path(Path::new(""), None).is_err());
+    // H8 / Sonnet H1: unconstrained absolute paths and double-slash pseudo-FS paths must be rejected
+    assert!(matches!(
+        validate_confined_handoff_path(Path::new("//etc/passwd"), None),
+        Err(RadixStoreError::ConfinedPathRejected(_))
+    ));
+    assert!(matches!(
+        validate_confined_handoff_path(Path::new("//proc/self/environ"), None),
+        Err(RadixStoreError::ConfinedPathRejected(_))
+    ));
 
     let tmp = TempDirGuard::new("confined");
     let snap = make_30l_biphasic_snapshot(0x1111_2222, 8);
@@ -363,5 +419,210 @@ fn r3_confined_path_traversal_rejection() {
         write_handoff_packet_atomic(&outside, &snap, &HandoffExportOptions::default()),
         Err(RadixStoreError::ConfinedPathRejected(_))
     ));
-    let _ = tmp.path();
+
+    // Sonnet H1: refuse to overwrite an existing non-DHHAND01 file even inside allowed_root
+    let existing_non_handoff = tmp.path().join("important.txt");
+    fs::write(&existing_non_handoff, b"ssh-ed25519 AAAA user@host\n").unwrap();
+    assert!(matches!(
+        write_handoff_packet_atomic_confined(
+            &existing_non_handoff,
+            Some(tmp.path()),
+            &snap,
+            &HandoffExportOptions::default(),
+        ),
+        Err(RadixStoreError::ConfinedPathRejected(_))
+    ));
+    assert_eq!(
+        fs::read(&existing_non_handoff).unwrap(),
+        b"ssh-ed25519 AAAA user@host\n",
+        "existing non-DHHAND01 file must remain untouched"
+    );
+}
+
+#[test]
+fn r3_c1_speculative_committed_kv_tokens_match_consumed_tokens() {
+    let tmp = TempDirGuard::new("c1_spec_tokens");
+    let mod_dir = build_4l_model_dir(tmp.path());
+    let prompt = "alpha beta gamma delta alpha beta gamma delta alpha beta gamma";
+
+    // Run T=0 with speculative decoding ON vs OFF and verify `token_ids` matches exact consumed tokens
+    // `[prompt_tokens..., generated_ids[..generated_ids.len() - 1]]` (NOT shifted by +1!).
+    let mut eng_ref = HeterogeneousInferenceEngine::load(&mod_dir, true, 256).unwrap();
+    eng_ref.set_speculative_decoding_enabled(false);
+    let rep_ref = eng_ref
+        .run_prompt_turn(Some("sys"), prompt, 6, 0.0, false)
+        .expect("ref T=0 turn");
+    let snap_ref = eng_ref
+        .export_live_prefix_snapshot_for_handoff()
+        .expect("ref export");
+    assert!(rep_ref.generated_ids.len() >= 2);
+    let prompt_len = rep_ref.prompt_tokens;
+    let expected_consumed_tail = &rep_ref.generated_ids[..rep_ref.generated_ids.len() - 1];
+    assert_eq!(
+        &snap_ref.token_ids[prompt_len..],
+        expected_consumed_tail,
+        "T=0 non-speculative committed_kv_tokens must equal consumed input tokens"
+    );
+
+    let mut eng_spec = HeterogeneousInferenceEngine::load(&mod_dir, true, 256).unwrap();
+    eng_spec.set_speculative_decoding_enabled(true);
+    let rep_spec = eng_spec
+        .run_prompt_turn(Some("sys"), prompt, 6, 0.0, false)
+        .expect("spec T=0 turn");
+    let snap_spec = eng_spec
+        .export_live_prefix_snapshot_for_handoff()
+        .expect("spec export");
+    assert_eq!(rep_spec.generated_ids, rep_ref.generated_ids);
+    assert_eq!(
+        snap_spec.token_ids, snap_ref.token_ids,
+        "C1 regression: speculative T=0 committed_kv_tokens must match actual consumed input tokens"
+    );
+
+    // Also verify T > 0 speculative path records consumed tokens, not overwritten next token
+    let mut eng_tpos = HeterogeneousInferenceEngine::load(&mod_dir, true, 256).unwrap();
+    eng_tpos.set_speculative_decoding_enabled(true);
+    let rep_tpos = eng_tpos
+        .run_prompt_turn(Some("sys"), prompt, 6, 0.8, false)
+        .expect("spec T>0 turn");
+    let snap_tpos = eng_tpos
+        .export_live_prefix_snapshot_for_handoff()
+        .expect("spec T>0 export");
+    if rep_tpos.generated_ids.len() >= 2 {
+        assert_eq!(
+            &snap_tpos.token_ids[rep_tpos.prompt_tokens..],
+            &rep_tpos.generated_ids[..rep_tpos.generated_ids.len() - 1],
+            "C1 regression: speculative T>0 committed_kv_tokens must equal consumed input tokens"
+        );
+    }
+}
+
+#[test]
+fn r3_h2_failed_mode_switch_import_preserves_live_session_and_taint() {
+    let tmp = TempDirGuard::new("h2_failed_import");
+    let mod_dir = build_4l_model_dir(tmp.path());
+    let prompt = "alpha beta gamma delta alpha beta gamma";
+
+    // Build a valid BiphasicQ3 snapshot, then truncate 1 byte of a DeltaNet state and reseal CRC.
+    let mut eng_bi = HeterogeneousInferenceEngine::load(&mod_dir, true, 256).unwrap();
+    eng_bi.set_kv_quant_mode(KvQuantMode::BiphasicQ3).unwrap();
+    eng_bi.run_prompt_turn(None, prompt, 3, 0.0, false).unwrap();
+    let mut bad_bi_snap = eng_bi.export_live_prefix_snapshot_for_handoff().unwrap();
+    assert!(!bad_bi_snap.deltanet_layers.is_empty());
+    bad_bi_snap.deltanet_layers[0].2.pop();
+    bad_bi_snap.snapshot_crc32c = bad_bi_snap.compute_crc32c();
+
+    // Start a live TAINTED RhtInt8 session.
+    let mut eng_live = HeterogeneousInferenceEngine::load(&mod_dir, true, 256).unwrap();
+    eng_live
+        .run_prompt_turn(None, prompt, 4, 0.0, true)
+        .expect("tainted live turn");
+    assert!(eng_live.is_handoff_tainted());
+    assert_eq!(eng_live.kv_quant_mode(), KvQuantMode::RhtInt8);
+    let before_snap = eng_live
+        .export_live_prefix_snapshot_for_handoff()
+        .expect("live export before failed import");
+
+    // Failed import with different kv_quant_mode and tainted=false must:
+    // 1. Return Err
+    // 2. Preserve taint monotonically (`is_handoff_tainted() == true`)
+    // 3. Preserve original kv_quant_mode (`RhtInt8`)
+    // 4. Preserve live session state (export still succeeds with identical tokens)
+    let err = eng_live
+        .import_prefix_snapshot_for_handoff(bad_bi_snap, false)
+        .expect_err("corrupted DeltaNet snapshot must be rejected");
+    assert!(
+        err.contains("DeltaNet") || err.contains("mismatch"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        eng_live.is_handoff_tainted(),
+        "H2 regression: failed mode-switch import must NOT wipe taint"
+    );
+    assert_eq!(
+        eng_live.kv_quant_mode(),
+        KvQuantMode::RhtInt8,
+        "H2 regression: failed mode-switch import must NOT mutate kv_quant_mode"
+    );
+    let after_snap = eng_live
+        .export_live_prefix_snapshot_for_handoff()
+        .expect("H2 regression: live session must remain intact after failed import");
+    assert_eq!(after_snap.token_ids, before_snap.token_ids);
+}
+
+#[test]
+fn r3_h1_header_flag_tampering_and_session_peek_v2_rejection() {
+    let fp = 0x55AA_1234;
+    let snap = make_30l_biphasic_snapshot(fp, 32);
+    let opts = HandoffExportOptions {
+        tainted: true,
+        source_session_hash: 42,
+        created_unix_secs: 1_770_000_999,
+        boundary_deviations_q16: vec![],
+    };
+    let (_, packet) = encode_handoff_packet(&snap, &opts).unwrap();
+
+    // H1: Attacker clears HANDOFF_FLAG_TAINTED and recomputes header_crc32c -> must be rejected
+    // because payload_sha256 now binds header fields (`flags`, `source_session_hash`, etc.).
+    let mut forged = packet.clone();
+    let orig_flags = u32::from_le_bytes([forged[12], forged[13], forged[14], forged[15]]);
+    let cleared_flags = orig_flags & !HANDOFF_FLAG_TAINTED;
+    forged[12..16].copy_from_slice(&cleared_flags.to_le_bytes());
+    let new_crc = crc32c(&forged[..156]);
+    forged[156..160].copy_from_slice(&new_crc.to_le_bytes());
+    assert!(matches!(
+        decode_handoff_packet(&forged, Some(fp), None),
+        Err(RadixStoreError::HandoffFormat(
+            HandoffFormatError::PayloadDigestMismatch
+        ))
+    ));
+
+    // L5: Header flag HAS_PLE cleared while payload has ple_conv_state -> rejected even if
+    // packet is freshly assembled with matching SHA-256.
+    let raw_payload = daehand::radix_store::encode_prefix_snapshot(&snap).unwrap();
+    let footers: Vec<_> = snap
+        .deltanet_layers
+        .iter()
+        .map(|(l, c, s)| build_deltanet_footer(32, u32::from(*l), true, c, s, 0))
+        .collect();
+    let bad_flags = orig_flags & !HANDOFF_FLAG_HAS_PLE;
+    let (_, bad_flag_pkt) = assemble_handoff_packet(
+        bad_flags,
+        fp,
+        KvQuantMode::BiphasicQ3,
+        32,
+        10,
+        &footers,
+        &raw_payload,
+        42,
+        1_770_000_999,
+    )
+    .unwrap();
+    assert!(matches!(
+        decode_handoff_packet(&bad_flag_pkt, Some(fp), None),
+        Err(RadixStoreError::InvalidHeaderField("flags_has_ple"))
+    ));
+
+    // M7: SESSION_PEEK_VERSION must be 2 and reject legacy v1 headers cleanly
+    assert_eq!(SESSION_PEEK_VERSION, 2);
+    let hdr_v2 = SessionPeekHeader::new_sealed(SessionPeekMeta {
+        model_fingerprint_crc32c: fp,
+        token_len: 16,
+        clean_token_len: 16,
+        prefix_hash: 0x1234,
+        state_bytes: 64,
+        is_pinned_root: true,
+        tainted: false,
+        kv_quant_mode: KvQuantMode::RhtInt8,
+        last_batch_len: 1,
+        payload_crc32c: 0x5678,
+        session_id_hash: 99,
+    });
+    let mut raw_v1 = hdr_v2.to_bytes_with_crc();
+    raw_v1[8..12].copy_from_slice(&1u32.to_le_bytes());
+    let v1_crc = crc32c(&raw_v1[..1020]);
+    raw_v1[1020..1024].copy_from_slice(&v1_crc.to_le_bytes());
+    assert!(matches!(
+        SessionPeekHeader::from_bytes(&raw_v1),
+        Err(RadixStoreError::UnsupportedVersion(1))
+    ));
 }

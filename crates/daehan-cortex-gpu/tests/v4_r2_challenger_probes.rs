@@ -18,8 +18,9 @@ use daehan_core::forward_oracle::{
 use daehan_cortex_gpu::{
     attend_split_kv_lowbit_lse_reference_f32, launch_split_kv_lse_merge_f32,
     load_builtin_hot_kernels, lowbit_row_code_bytes, lowbit_row_param_f32_count,
-    merge_split_kv_lse_f32, pack_lowbit_group32_f32, unpack_lowbit_group32_f32, HotCortexPort,
-    HotGpuModelRuntime, KvPlacement, PagedKvDtype, PagedKvPool, SimHotCortex, KV_PAGE_TOKENS,
+    merge_split_kv_lse_f32, open_hot_cortex_auto, pack_lowbit_group32_f32,
+    unpack_lowbit_group32_f32, HotCortexPort, HotGpuModelRuntime, KvPlacement, PagedKvDtype,
+    PagedKvPool, SimHotCortex, KV_PAGE_TOKENS,
 };
 
 fn write_f32_slice_le(src: &[f32], dst: &mut [u8]) {
@@ -580,27 +581,24 @@ fn probe_r2_speculative_rejection_truncates_paged_kv_and_keeps_split_kv_active()
     let mut logits_batch = vec![0.0f32; 4 * cfg.vocab_size];
     rt.run_final_lm_head_batch_logits_on_device(&mut sim, 4, &mut logits_batch)
         .unwrap();
-    assert_eq!(rt.paged_kv_pool().unwrap().seq_len(), 1028);
+    assert_eq!(rt.biphasic_seq_len(0), 1028);
 
-    // Partial acceptance tau=2 < m_width=4 must truncate paged_kv back to 1026
+    // Partial acceptance tau=2 < m_width=4 must truncate biphasic cache back to 1026
     rt.commit_speculative_deltanet_step_on_device(&mut sim, 4, 2).unwrap();
     assert_eq!(
-        rt.paged_kv_pool().unwrap().seq_len(),
+        rt.biphasic_seq_len(0),
         1026,
-        "accepted_tau=2 < m_width=4 must truncate paged_kv.seq_len() from 1028 to 1026"
+        "accepted_tau=2 < m_width=4 must truncate biphasic_seq_len from 1028 to 1026"
     );
 
     // Cold PackedQ2 pages must still exist and subsequent Split-KV step at pos=1026 must match ref
-    let (cold, hot_part) = rt
-        .paged_kv_pool()
-        .unwrap()
-        .gather_biphasic_partitions(&mut sim, 0, PagedKvDtype::PackedQ2)
-        .unwrap();
-    assert!(cold.num_tokens >= KV_PAGE_TOKENS, "cold demoted pages lost after truncation");
-    assert_eq!(cold.num_tokens + hot_part.num_tokens, 1026);
+    let (cold_toks, hot_toks) = rt.biphasic_partition_tokens(0);
+    assert!(cold_toks >= KV_PAGE_TOKENS, "cold demoted pages lost after truncation");
+    assert_eq!(cold_toks + hot_toks, 1026);
+    assert_eq!(rt.biphasic_host_roundtrip_count(), 0);
 
     let got_next_logits = step_one(&mut sim, &mut rt, 1026, 37);
-    assert_eq!(rt.paged_kv_pool().unwrap().seq_len(), 1027);
+    assert_eq!(rt.biphasic_seq_len(0), 1027);
     let max_diff = ref_next_logits
         .iter()
         .zip(got_next_logits.iter())
@@ -610,4 +608,146 @@ fn probe_r2_speculative_rejection_truncates_paged_kv_and_keeps_split_kv_active()
         max_diff < 1e-3,
         "post-truncation biphasic Split-KV logits diverged from clean reference (max_diff={max_diff})"
     );
+}
+
+#[test]
+fn probe_r2_cuda_long_seq_vram_reduction_zero_host_roundtrip_and_snapshot_integrity() {
+    let cfg = ReferenceModelConfig {
+        vocab_size: 48,
+        num_layers: 2,
+        deltanet_stride: 1,
+        hidden_dim: 256,
+        intermediate_dim: 256,
+        num_heads: 4,
+        num_kv_heads: 2,
+        head_dim: 128,
+        rotary_dim: 64,
+        delta_num_k_heads: 2,
+        delta_num_v_heads: 2,
+        delta_head_dim: 64,
+        conv_kernel_dim: 4,
+        experts_per_layer: 8,
+        active_top_k: 4,
+        rope_theta: 10_000_000.0,
+        rms_eps: 1e-6,
+    };
+    let hot = build_2l_pure_gqa_hot_image(&cfg);
+    let max_seq_len = 2048usize;
+    let run_tokens = 1536usize;
+
+    let step_one = |cx: &mut dyn HotCortexPort, rt: &mut HotGpuModelRuntime, pos: usize, tok: u32| {
+        let mut h_in = vec![0.0f32; cfg.hidden_dim];
+        rt.begin_token_hidden(tok, &mut h_in).unwrap();
+        rt.begin_token_batch_on_device(cx, &[&h_in[..]], &[[pos as u32; 3]], 1)
+            .unwrap();
+        let mut topk_ids = [[0u32; 16]; 4];
+        let mut topk_w = [[0.0f32; 16]; 4];
+        let mut disp = [0.0f32; 4];
+        for l in 0..cfg.num_layers {
+            rt.run_layer_attn_and_router_topk_batch_on_device(
+                cx, l, pos, 1, cfg.active_top_k, &mut topk_ids, &mut topk_w, &mut disp,
+            )
+            .unwrap();
+            let pairs: [(u32, f32); 2] = [(0, 0.5), (1, 0.5)];
+            rt.enqueue_layer_gpu_experts_2d_q24_40_on_device(cx, l, 1, &[&pairs[..]], true)
+                .unwrap();
+            rt.enqueue_commit_layer_q24_40_on_device(cx, l, 1, None, 0).unwrap();
+        }
+        let mut logits = vec![0.0f32; cfg.vocab_size];
+        rt.run_final_lm_head_on_device(cx, &mut logits).unwrap();
+        logits
+    };
+
+    let mut cortex = open_hot_cortex_auto(true, 2).unwrap();
+    cortex.wake_p0_if_needed().unwrap();
+
+    // Baseline RhtInt8 allocated KV VRAM
+    let mut rt_i8 = HotGpuModelRuntime::load_from_bytes(cortex.as_mut(), &hot, max_seq_len).unwrap();
+    rt_i8.set_kv_quant_mode(cortex.as_mut(), KvQuantMode::RhtInt8).unwrap();
+    let i8_kv_bytes = rt_i8.kv_cache_allocated_bytes();
+    rt_i8.release(cortex.as_mut()).unwrap();
+
+    // BiphasicQ2 over 1536 tokens (>1024 -> 3 cold PackedQ2 pages per layer)
+    let mut rt_bi = HotGpuModelRuntime::load_from_bytes(cortex.as_mut(), &hot, max_seq_len).unwrap();
+    rt_bi.set_kv_quant_mode(cortex.as_mut(), KvQuantMode::BiphasicQ2).unwrap();
+    rt_bi.set_biphasic_kv_config(BiphasicKvConfig::new(4, 512, 2, 32));
+    rt_bi.reset_state(cortex.as_mut()).unwrap();
+
+    let mut token_ids = Vec::with_capacity(run_tokens);
+    for pos in 0..run_tokens {
+        let tok = (pos % 40) as u32;
+        token_ids.push(tok);
+        let _ = step_one(cortex.as_mut(), &mut rt_bi, pos, tok);
+    }
+
+    // H4: Biphasic KV VRAM MUST be strictly less than RhtInt8 at 1536 tokens
+    let bi_kv_bytes = rt_bi.kv_cache_allocated_bytes();
+    assert!(
+        bi_kv_bytes < i8_kv_bytes,
+        "H4: BiphasicQ2 KV VRAM ({bi_kv_bytes} B) must be strictly less than RhtInt8 ({i8_kv_bytes} B)"
+    );
+
+    // H5: 3 cold pages demoted per layer, 0 per-token host roundtrips
+    assert_eq!(rt_bi.biphasic_cold_page_count(0), 3);
+    assert_eq!(rt_bi.biphasic_cold_page_count(1), 3);
+    assert_eq!(rt_bi.biphasic_host_roundtrip_count(), 0);
+
+    // L4: snapshot has 0 flat int8 KV duplication and full biphasic_kv_layers
+    let snap = rt_bi
+        .snapshot_prefix_state(cortex.as_mut(), &token_ids, &[], &[])
+        .unwrap();
+    assert_eq!(snap.gqa_kv_layers.len(), 2);
+    assert!(snap.gqa_kv_layers.iter().all(|(_, k, v)| k.is_empty() && v.is_empty()));
+    assert!(snap.gqa_kv_scales.is_empty());
+    assert!(snap.gqa_kv_fallback.is_empty());
+    assert_eq!(snap.biphasic_kv_layers.len(), 2);
+    for bl in &snap.biphasic_kv_layers {
+        let sum_toks: usize = bl.page_valid_tokens.iter().map(|&v| usize::from(v)).sum();
+        assert_eq!(sum_toks, run_tokens);
+    }
+
+    // Reference next-token logits before restore
+    let ref_next = step_one(cortex.as_mut(), &mut rt_bi, run_tokens, 37);
+
+    // H3: empty biphasic_kv_layers must be REJECTED
+    let mut empty_snap = snap.clone();
+    empty_snap.biphasic_kv_layers.clear();
+    empty_snap.snapshot_crc32c = empty_snap.compute_crc32c();
+    assert!(
+        rt_bi.restore_prefix_state(cortex.as_mut(), &empty_snap).is_err(),
+        "H3: restore_prefix_state must reject empty biphasic_kv_layers in biphasic mode"
+    );
+
+    // H3: mismatched valid_tokens sum must be REJECTED
+    let mut bad_sum_snap = snap.clone();
+    bad_sum_snap.biphasic_kv_layers[0].page_valid_tokens[0] = 200;
+    bad_sum_snap.snapshot_crc32c = bad_sum_snap.compute_crc32c();
+    assert!(
+        rt_bi.restore_prefix_state(cortex.as_mut(), &bad_sum_snap).is_err(),
+        "H3: restore_prefix_state must reject biphasic_kv_layers not covering seq_len"
+    );
+
+    // Valid restore into fresh runtime must reproduce next-token logits bit-for-bit
+    let mut rt_restored =
+        HotGpuModelRuntime::load_from_bytes(cortex.as_mut(), &hot, max_seq_len).unwrap();
+    rt_restored
+        .set_kv_quant_mode(cortex.as_mut(), KvQuantMode::BiphasicQ2)
+        .unwrap();
+    rt_restored.set_biphasic_kv_config(BiphasicKvConfig::new(4, 512, 2, 32));
+    rt_restored
+        .restore_prefix_state(cortex.as_mut(), &snap)
+        .unwrap();
+    let got_next = step_one(cortex.as_mut(), &mut rt_restored, run_tokens, 37);
+    let max_diff = ref_next
+        .iter()
+        .zip(got_next.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff < 1e-4,
+        "restored >1024-token demoted biphasic runtime diverged (max_diff={max_diff})"
+    );
+
+    rt_bi.release(cortex.as_mut()).unwrap();
+    rt_restored.release(cortex.as_mut()).unwrap();
 }

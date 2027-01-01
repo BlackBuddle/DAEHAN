@@ -4,15 +4,19 @@
 //! NVMe Radix Spillover Store (`M21`) (`#![forbid(unsafe_code)]`, air-gapped `0` sockets, `0` external crates).
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use daehan_contract::handoff_format::{
     assemble_handoff_packet, build_deltanet_footer, decode_handoff_kv_quant_mode,
     validate_handoff_packet_envelope, verify_deltanet_layers_against_footers, HandoffFormatError,
     HandoffHeader, HANDOFF_FLAG_BIPHASIC_KV, HANDOFF_FLAG_HAS_MTP, HANDOFF_FLAG_HAS_PLE,
-    HANDOFF_FLAG_HAS_QSA, HANDOFF_FLAG_TAINTED, HANDOFF_HEADER_BYTES,
+    HANDOFF_FLAG_HAS_QSA, HANDOFF_FLAG_TAINTED, HANDOFF_HEADER_BYTES, HANDOFF_MAGIC,
     HANDOFF_MAX_DELTANET_LAYERS, HANDOFF_MAX_PAYLOAD_BYTES,
 };
 use daehan_contract::{
@@ -30,7 +34,9 @@ use crate::hippocampus::{authorize_radix_spillover_write, DailyTbwBudgetGuard, S
 
 pub const SESSION_PEEK_HEADER_BYTES: usize = 1024;
 pub const SESSION_PEEK_MAGIC: [u8; 8] = *b"DHRT0001";
-pub const SESSION_PEEK_VERSION: u32 = 1;
+/// Bumped to `2` when `biphasic_kv_layers` was added to the binary snapshot payload codec;
+/// legacy `v1` files are rejected cleanly with `RadixStoreError::UnsupportedVersion(1)`.
+pub const SESSION_PEEK_VERSION: u32 = 2;
 pub const DEFAULT_ROOT_CACHE_FILENAME: &str = ".dh_root.bin";
 pub const MAX_RADIX_SNAPSHOT_PAYLOAD_BYTES: usize = 512 * 1024 * 1024;
 
@@ -638,8 +644,76 @@ pub struct HandoffFileSummary {
     pub deltanet_digest_sha256_hex: String,
 }
 
+static HANDOFF_TMP_NONCE: AtomicU64 = AtomicU64::new(1);
+
+/// Default confined directory for portable `DHHAND01` handoff files when no explicit
+/// `allowed_root` is supplied (`DAEHAN_HANDOFF_DIR` env override, else
+/// `$HOME/.local/state/daehan/handoff`, else `<temp_dir>/daehan_handoff`).
+#[must_use]
+pub fn default_handoff_state_dir() -> PathBuf {
+    if let Some(env_dir) = std::env::var_os("DAEHAN_HANDOFF_DIR") {
+        if !env_dir.is_empty() {
+            return PathBuf::from(env_dir);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        if !home.is_empty() {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("state")
+                .join("daehan")
+                .join("handoff");
+        }
+    }
+    std::env::temp_dir().join("daehan_handoff")
+}
+
+fn is_forbidden_pseudo_fs_path(path: &Path) -> bool {
+    let mut comps = path.components();
+    if matches!(comps.next(), Some(Component::RootDir)) {
+        if let Some(Component::Normal(first)) = comps.next() {
+            if first == "proc" || first == "sys" || first == "dev" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn canonicalize_allowing_missing_tail(path: &Path) -> Result<PathBuf, RadixStoreError> {
+    let mut existing = path.to_path_buf();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return Err(RadixStoreError::ConfinedPathRejected(
+                "handoff path has no existing ancestor directory".to_owned(),
+            ));
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            return Err(RadixStoreError::ConfinedPathRejected(
+                "handoff path has no existing ancestor directory".to_owned(),
+            ));
+        };
+        if parent.as_os_str().is_empty() {
+            existing = PathBuf::from(".");
+            break;
+        }
+        existing = parent.to_path_buf();
+    }
+    let mut canon = fs::canonicalize(&existing).map_err(|e| {
+        RadixStoreError::ConfinedPathRejected(format!("handoff ancestor canonicalize failed: {e}"))
+    })?;
+    for seg in tail.into_iter().rev() {
+        canon.push(seg);
+    }
+    Ok(canon)
+}
+
 /// Validate a handoff file path against traversal (`..`), NUL bytes, special OS pseudo-FS
-/// prefixes, and optional `allowed_root` symlink confinement.
+/// prefixes (including `//proc`, `//sys`, `//dev` and symlinks into them), and strict root
+/// confinement. When `allowed_root` is `None`, paths are confined to [`default_handoff_state_dir`]
+/// so arbitrary absolute filesystem paths (e.g. `//etc/passwd`) are never accepted unconstrained.
 pub fn validate_confined_handoff_path(
     raw: &Path,
     allowed_root: Option<&Path>,
@@ -660,58 +734,56 @@ pub fn validate_confined_handoff_path(
     }
     let clean = Path::new(trimmed);
     for comp in clean.components() {
-        if matches!(comp, std::path::Component::ParentDir) {
+        if matches!(comp, Component::ParentDir) {
             return Err(RadixStoreError::ConfinedPathRejected(
                 "handoff path traversal '..' is forbidden".to_owned(),
             ));
         }
     }
-    if trimmed == "/proc"
-        || trimmed.starts_with("/proc/")
-        || trimmed == "/sys"
-        || trimmed.starts_with("/sys/")
-        || trimmed == "/dev"
-        || trimmed.starts_with("/dev/")
-    {
+    if is_forbidden_pseudo_fs_path(clean) {
         return Err(RadixStoreError::ConfinedPathRejected(
             "special OS device/proc/sys paths are forbidden for handoff".to_owned(),
         ));
     }
 
-    if let Some(root) = allowed_root {
-        let canon_root = fs::canonicalize(root).map_err(|e| {
+    let canon_root = if let Some(root) = allowed_root {
+        fs::canonicalize(root).map_err(|e| {
             RadixStoreError::ConfinedPathRejected(format!("allowed_root canonicalize failed: {e}"))
-        })?;
-        let candidate = if clean.is_absolute() {
-            clean.to_path_buf()
-        } else {
-            canon_root.join(clean)
-        };
-        let parent = candidate.parent().ok_or_else(|| {
-            RadixStoreError::ConfinedPathRejected("handoff path missing parent directory".to_owned())
-        })?;
-        let file_name = candidate.file_name().ok_or_else(|| {
-            RadixStoreError::ConfinedPathRejected("handoff path missing file name".to_owned())
-        })?;
-        let canon_target = if candidate.exists() {
-            fs::canonicalize(&candidate).map_err(|e| {
-                RadixStoreError::ConfinedPathRejected(format!("handoff target canonicalize failed: {e}"))
-            })?
-        } else {
-            let canon_parent = fs::canonicalize(parent).map_err(|e| {
-                RadixStoreError::ConfinedPathRejected(format!("handoff parent canonicalize failed: {e}"))
-            })?;
-            canon_parent.join(file_name)
-        };
-        if !canon_target.starts_with(&canon_root) {
-            return Err(RadixStoreError::ConfinedPathRejected(
-                "handoff path escapes confined workspace root".to_owned(),
-            ));
-        }
-        return Ok(canon_target);
-    }
+        })?
+    } else {
+        canonicalize_allowing_missing_tail(&default_handoff_state_dir())?
+    };
 
-    Ok(clean.to_path_buf())
+    let candidate = if clean.is_absolute() {
+        clean.to_path_buf()
+    } else {
+        canon_root.join(clean)
+    };
+    let parent = candidate.parent().ok_or_else(|| {
+        RadixStoreError::ConfinedPathRejected("handoff path missing parent directory".to_owned())
+    })?;
+    let file_name = candidate.file_name().ok_or_else(|| {
+        RadixStoreError::ConfinedPathRejected("handoff path missing file name".to_owned())
+    })?;
+    let canon_target = if candidate.symlink_metadata().is_ok() {
+        fs::canonicalize(&candidate).map_err(|e| {
+            RadixStoreError::ConfinedPathRejected(format!("handoff target canonicalize failed: {e}"))
+        })?
+    } else {
+        let canon_parent = canonicalize_allowing_missing_tail(parent)?;
+        canon_parent.join(file_name)
+    };
+    if is_forbidden_pseudo_fs_path(&canon_target) {
+        return Err(RadixStoreError::ConfinedPathRejected(
+            "canonical handoff path resolves into forbidden OS pseudo-FS".to_owned(),
+        ));
+    }
+    if !canon_target.starts_with(&canon_root) || canon_target == canon_root {
+        return Err(RadixStoreError::ConfinedPathRejected(
+            "handoff path escapes confined workspace/state root".to_owned(),
+        ));
+    }
+    Ok(canon_target)
 }
 
 /// Encode a [`PrefixStateSnapshot`] (KV + biphasic pages + `30L` DeltaNet + PLE/QSA/MTP) into
@@ -737,8 +809,10 @@ pub fn encode_handoff_packet(
     if !snap.qsa_k_blocks.is_empty() {
         flags |= HANDOFF_FLAG_HAS_QSA;
     }
-    if snap.kv_quant_mode.is_biphasic() || !snap.biphasic_kv_layers.is_empty() {
+    if snap.kv_quant_mode.is_biphasic() {
         flags |= HANDOFF_FLAG_BIPHASIC_KV;
+    } else if !snap.biphasic_kv_layers.is_empty() {
+        return Err(RadixStoreError::InvalidHeaderField("flags_biphasic_kv"));
     }
 
     let mut footers = Vec::with_capacity(snap.deltanet_layers.len());
@@ -809,6 +883,22 @@ pub fn decode_handoff_packet(
     if snapshot.gqa_kv_layers.len() != header.gqa_layer_count as usize {
         return Err(RadixStoreError::InvalidHeaderField("gqa_layer_count_mismatch"));
     }
+    let payload_has_mtp = snapshot.mtp_companion.is_some() || snapshot.mtp_seq_pos > 0;
+    if header.has_mtp() != payload_has_mtp {
+        return Err(RadixStoreError::InvalidHeaderField("flags_has_mtp"));
+    }
+    if header.has_ple() != !snapshot.ple_conv_state.is_empty() {
+        return Err(RadixStoreError::InvalidHeaderField("flags_has_ple"));
+    }
+    if header.has_qsa() != !snapshot.qsa_k_blocks.is_empty() {
+        return Err(RadixStoreError::InvalidHeaderField("flags_has_qsa"));
+    }
+    if header.is_biphasic_kv() != snapshot.kv_quant_mode.is_biphasic() {
+        return Err(RadixStoreError::InvalidHeaderField("flags_biphasic_kv"));
+    }
+    if !snapshot.kv_quant_mode.is_biphasic() && !snapshot.biphasic_kv_layers.is_empty() {
+        return Err(RadixStoreError::InvalidHeaderField("biphasic_kv_layers_unexpected"));
+    }
 
     verify_deltanet_layers_against_footers(&header, &deltanet_footers, &snapshot.deltanet_layers)
         .map_err(RadixStoreError::HandoffFormat)?;
@@ -832,13 +922,47 @@ pub fn decode_handoff_packet(
     })
 }
 
-/// Atomically serialize and fsync a `DHHAND01` handoff packet to `path`.
-pub fn write_handoff_packet_atomic(
+fn unique_handoff_tmp_suffix() -> String {
+    let seq = HANDOFF_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut seed = [0u8; 28];
+    seed[0..4].copy_from_slice(&pid.to_le_bytes());
+    seed[4..12].copy_from_slice(&seq.to_le_bytes());
+    seed[12..28].copy_from_slice(&nanos.to_le_bytes());
+    let digest = daehan_contract::sha256(&seed);
+    to_hex_lower(&digest[..8])
+}
+
+/// Atomically serialize and fsync a `DHHAND01` handoff packet to `path` confined to
+/// `allowed_root` (or [`default_handoff_state_dir`] when `None`). Refuses to overwrite existing
+/// non-`DHHAND01` files or symlinks, and creates temp files with `create_new` + `0o600` + random suffix.
+pub fn write_handoff_packet_atomic_confined(
     path: &Path,
+    allowed_root: Option<&Path>,
     snap: &PrefixStateSnapshot,
     opts: &HandoffExportOptions,
 ) -> Result<HandoffFileSummary, RadixStoreError> {
-    let confined = validate_confined_handoff_path(path, None)?;
+    let confined = validate_confined_handoff_path(path, allowed_root)?;
+    if let Ok(existing_meta) = fs::symlink_metadata(&confined) {
+        if existing_meta.file_type().is_symlink() || !existing_meta.is_file() {
+            return Err(RadixStoreError::ConfinedPathRejected(
+                "refusing to overwrite symlink or non-regular file".to_owned(),
+            ));
+        }
+        let mut existing =
+            File::open(&confined).map_err(|e| RadixStoreError::Io(e.to_string()))?;
+        let mut magic = [0u8; 8];
+        if existing.read_exact(&mut magic).is_err() || magic != HANDOFF_MAGIC {
+            return Err(RadixStoreError::ConfinedPathRejected(
+                "refusing to overwrite existing non-DHHAND01 file".to_owned(),
+            ));
+        }
+    }
+
     let (hdr, packet) = encode_handoff_packet(snap, opts)?;
     if let Some(parent) = confined.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| RadixStoreError::Io(e.to_string()))?;
@@ -849,25 +973,30 @@ pub fn write_handoff_packet_atomic(
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("handoff"),
-        std::process::id()
+        unique_handoff_tmp_suffix()
     );
     let tmp_path = match confined.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.join(tmp_name),
         _ => PathBuf::from(tmp_name),
     };
-    {
-        let mut f = File::create(&tmp_path).map_err(|e| RadixStoreError::Io(e.to_string()))?;
-        f.write_all(&packet)
-            .and_then(|()| f.sync_data())
-            .map_err(|e| RadixStoreError::Io(e.to_string()))?;
+    let mut open_opts = OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    open_opts.mode(0o600);
+    let mut f = open_opts
+        .open(&tmp_path)
+        .map_err(|e| RadixStoreError::Io(e.to_string()))?;
+    if let Err(e) = f.write_all(&packet).and_then(|()| f.sync_data()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(RadixStoreError::Io(e.to_string()));
     }
+    drop(f);
     fs::rename(&tmp_path, &confined).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
         RadixStoreError::Io(e.to_string())
     })?;
-    let kv_mode = hdr
-        .kv_quant_mode_enum()
-        .unwrap_or(snap.kv_quant_mode);
+    let kv_mode = hdr.kv_quant_mode_enum().unwrap_or(snap.kv_quant_mode);
     Ok(HandoffFileSummary {
         path: confined,
         seq_len: snap.seq_len,
@@ -883,14 +1012,27 @@ pub fn write_handoff_packet_atomic(
     })
 }
 
-/// Bounded read and fail-closed SHA-256 verification of a `DHHAND01` handoff packet on disk.
-pub fn read_handoff_packet_verified(
+/// Atomically serialize and fsync a `DHHAND01` handoff packet to `path` confined to
+/// [`default_handoff_state_dir`].
+pub fn write_handoff_packet_atomic(
     path: &Path,
+    snap: &PrefixStateSnapshot,
+    opts: &HandoffExportOptions,
+) -> Result<HandoffFileSummary, RadixStoreError> {
+    write_handoff_packet_atomic_confined(path, None, snap, opts)
+}
+
+/// Bounded TOCTOU-safe read and fail-closed SHA-256 verification of a `DHHAND01` handoff packet
+/// confined to `allowed_root` (or [`default_handoff_state_dir`] when `None`).
+pub fn read_handoff_packet_verified_confined(
+    path: &Path,
+    allowed_root: Option<&Path>,
     expected_fp: Option<u32>,
     pinned_kv: Option<KvQuantMode>,
 ) -> Result<DecodedHandoffPacket, RadixStoreError> {
-    let confined = validate_confined_handoff_path(path, None)?;
-    let meta = fs::metadata(&confined).map_err(|e| RadixStoreError::Io(e.to_string()))?;
+    let confined = validate_confined_handoff_path(path, allowed_root)?;
+    let f = File::open(&confined).map_err(|e| RadixStoreError::Io(e.to_string()))?;
+    let meta = f.metadata().map_err(|e| RadixStoreError::Io(e.to_string()))?;
     if !meta.is_file() {
         return Err(RadixStoreError::ConfinedPathRejected(
             "handoff source path must be a regular file".to_owned(),
@@ -905,11 +1047,27 @@ pub fn read_handoff_packet_verified(
             actual: meta.len(),
         });
     }
-    let mut f = File::open(&confined).map_err(|e| RadixStoreError::Io(e.to_string()))?;
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    f.read_to_end(&mut bytes)
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(16 * 1024 * 1024));
+    f.take(max_file_bytes + 1)
+        .read_to_end(&mut bytes)
         .map_err(|e| RadixStoreError::Io(e.to_string()))?;
+    if (bytes.len() as u64) < HANDOFF_HEADER_BYTES as u64 || (bytes.len() as u64) > max_file_bytes {
+        return Err(RadixStoreError::FileLengthMismatch {
+            expected: max_file_bytes,
+            actual: bytes.len() as u64,
+        });
+    }
     decode_handoff_packet(&bytes, expected_fp, pinned_kv)
+}
+
+/// Bounded TOCTOU-safe read and fail-closed SHA-256 verification of a `DHHAND01` handoff packet
+/// confined to [`default_handoff_state_dir`].
+pub fn read_handoff_packet_verified(
+    path: &Path,
+    expected_fp: Option<u32>,
+    pinned_kv: Option<KvQuantMode>,
+) -> Result<DecodedHandoffPacket, RadixStoreError> {
+    read_handoff_packet_verified_confined(path, None, expected_fp, pinned_kv)
 }
 
 #[cfg(test)]

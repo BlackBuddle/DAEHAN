@@ -21,7 +21,7 @@ fn print_usage() {
            daehand [--backend native] --model-dir <DIR> [--lm-head-lora <PATH>] \
            [--ipc-ring <PATH>] [--sensory-ring <PATH>] [--multi-sensory-ring <PATH>] [--gate-sock <PATH>] [--sim] \
            [--max-seq-len <N>] [--l3-bytes <N>] [--idle-deepsleep-sec <F64>] [--scanout-active <0|1>] \
-           [--vram-headroom-pct <F64>] [--idle-reclaim-secs <U64>] [--kv-quant rht_int8|f32]",
+           [--vram-headroom-pct <F64>] [--idle-reclaim-secs <U64>] [--kv-quant rht_int8|f32|biphasic_q2|biphasic_q3|biphasic_q4]",
         daehand::WORKSPACE_VERSION
     );
 }
@@ -158,7 +158,7 @@ fn parse_args_with_env(
                 i += 1;
                 let v = args
                     .get(i)
-                    .ok_or("--kv-quant requires 'rht_int8' or 'f32'")?;
+                    .ok_or("--kv-quant requires 'rht_int8', 'f32', 'biphasic_q2', 'biphasic_q3', or 'biphasic_q4'")?;
                 cfg.kv_quant_mode = KvQuantMode::parse_str(v)?;
             }
             other => return Err(format!("unknown daehand option '{other}'")),

@@ -269,24 +269,69 @@ fn apply_claude_code(opts: &ConnectOptions) -> Result<(), String> {
     Ok(())
 }
 
-fn apply_cline(opts: &ConnectOptions) -> Result<(), String> {
-    let mcp_path = opts
-        .home_dir
-        .join(".config")
-        .join("Code")
-        .join("User")
+fn cline_mcp_settings_path(home_dir: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    let base = home_dir
+        .join("Library")
+        .join("Application Support")
+        .join("Code");
+    #[cfg(target_os = "windows")]
+    let base = env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir.join("AppData").join("Roaming"))
+        .join("Code");
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let base = home_dir.join(".config").join("Code");
+
+    base.join("User")
         .join("globalStorage")
         .join("saoudrizwan.claude-dev")
         .join("settings")
-        .join("cline_mcp_settings.json");
+        .join("cline_mcp_settings.json")
+}
+
+fn apply_cline(opts: &ConnectOptions) -> Result<(), String> {
+    let mcp_path = cline_mcp_settings_path(&opts.home_dir);
     let snap = read_existing_config_once(&mcp_path)?;
     let merged = merge_cline_mcp_json_config(snap.content.as_deref(), opts)?;
-    process_target_file("cline-mcp", &snap, &merged, opts.apply)?;
 
-    if let Some(ref ws) = opts.workspace_dir {
+    // Validate & merge `.clinerules` BEFORE mutating MCP settings so partial failure leaves 0 writes.
+    let rules_plan = if let Some(ref ws) = opts.workspace_dir {
+        let canon_ws = fs::canonicalize(ws)
+            .map_err(|e| format!("failed to resolve workspace '{}': {e}", ws.display()))?;
         let rules_path = ws.join(".clinerules");
+        if fs::symlink_metadata(&rules_path).is_ok() {
+            let resolved_rules = fs::canonicalize(&rules_path).map_err(|e| {
+                format!(
+                    "failed to resolve '{}': {e}",
+                    rules_path.display()
+                )
+            })?;
+            if !resolved_rules.starts_with(&canon_ws) {
+                return Err(format!(
+                    "refusing to follow '.clinerules' symlink '{}' outside workspace '{}'",
+                    rules_path.display(),
+                    canon_ws.display()
+                ));
+            }
+            let meta = fs::metadata(&resolved_rules)
+                .map_err(|e| format!("failed to stat '{}': {e}", resolved_rules.display()))?;
+            if meta.is_dir() {
+                return Err(format!(
+                    "'.clinerules' at '{}' is a directory, not a file",
+                    resolved_rules.display()
+                ));
+            }
+        }
         let rules_snap = read_existing_config_once(&rules_path)?;
-        let rules_merged = merge_cline_clinerules(rules_snap.content.as_deref(), opts);
+        let rules_merged = merge_cline_clinerules(rules_snap.content.as_deref(), opts)?;
+        Some((rules_snap, rules_merged))
+    } else {
+        None
+    };
+
+    process_target_file("cline-mcp", &snap, &merged, opts.apply)?;
+    if let Some((rules_snap, rules_merged)) = rules_plan {
         process_target_file("cline-workspace", &rules_snap, &rules_merged, opts.apply)?;
     }
     let base_url = format!("{}/v1", opts.endpoint.trim_end_matches('/'));

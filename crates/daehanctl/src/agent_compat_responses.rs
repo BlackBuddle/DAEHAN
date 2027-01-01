@@ -14,6 +14,7 @@ use daehan_contract::{OpenAiErrorCode, TurnTimingsReport};
 use daehan_core::{
     json_escape_str, parse_json, BackendChatMessage, BackendChatRole, BackendInferRequest,
     BackendInferResponse, BackendToolDef, InferenceBackendPort, JsonValue, StreamTokenChunk,
+    ToolChoicePolicy,
 };
 
 use crate::agent_compat::{
@@ -72,6 +73,9 @@ pub fn parse_openai_responses_request_v36(
                     continue;
                 }
                 let item_type = item.get("type").and_then(JsonValue::as_str).unwrap_or("");
+                if item_type == "reasoning" {
+                    continue;
+                }
                 if item_type == "function_call_output" {
                     let call_id = item.get("call_id").and_then(JsonValue::as_str).map(str::to_owned);
                     let output_str = match item.get("output") {
@@ -188,10 +192,27 @@ pub fn parse_openai_responses_request_v36(
     let temperature = root.get("temperature").and_then(JsonValue::as_f64).unwrap_or(0.0) as f32;
     let top_p = root.get("top_p").and_then(JsonValue::as_f64).unwrap_or(1.0) as f32;
     let stream = matches!(root.get("stream"), Some(JsonValue::Bool(true)));
-    let enable_thinking = matches!(root.get("enable_thinking"), Some(JsonValue::Bool(true)))
-        || root
-            .get("reasoning")
-            .is_some_and(|v| !matches!(v, JsonValue::Null));
+    let reasoning_enabled = match root.get("reasoning") {
+        None | Some(JsonValue::Null) | Some(JsonValue::Bool(false)) => false,
+        Some(JsonValue::Bool(true)) => true,
+        Some(JsonValue::String(s)) => {
+            let low = s.trim().to_ascii_lowercase();
+            !matches!(low.as_str(), "" | "none" | "off" | "disabled" | "false")
+        }
+        Some(JsonValue::Object(map)) => {
+            if matches!(map.get("enabled"), Some(JsonValue::Bool(false))) {
+                false
+            } else if let Some(effort) = map.get("effort").and_then(JsonValue::as_str) {
+                let low = effort.trim().to_ascii_lowercase();
+                !matches!(low.as_str(), "" | "none" | "off" | "disabled")
+            } else {
+                !map.is_empty()
+            }
+        }
+        Some(_) => false,
+    };
+    let enable_thinking =
+        matches!(root.get("enable_thinking"), Some(JsonValue::Bool(true))) || reasoning_enabled;
 
     let mut tools = Vec::new();
     if let Some(arr) = root.get("tools").and_then(JsonValue::as_array) {
@@ -251,7 +272,7 @@ fn format_openai_response_json(
             json_escape_str(&thinking),
         ));
     }
-    if !visible.is_empty() || thinking.is_empty() || resp.tool_calls.is_empty() {
+    if !visible.is_empty() || (thinking.is_empty() && resp.tool_calls.is_empty()) {
         output_items.push(format!(
             "{{\"id\":{},\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":{},\"annotations\":[]}}]}}",
             json_escape_str(msg_id),
@@ -514,7 +535,9 @@ pub(crate) fn handle_openai_responses_routed_with_timings(
             json_escape_str(&infer_req.model_id),
         );
         let (mut sse_started, mut write_failed) = (false, false);
-        let mut splitter = SseReasoningAndToolSplitter::new();
+        let holdback_tools = !infer_req.tools.is_empty()
+            && !matches!(infer_req.tool_choice, ToolChoicePolicy::None);
+        let mut splitter = SseReasoningAndToolSplitter::with_tool_holdback(holdback_tools);
         let mut tracker = ResponsesStreamTracker::new(&resp_id, &msg_id);
         let mut stream_cb = |chunk: &StreamTokenChunk| -> bool {
             if !sse_started {
@@ -550,15 +573,22 @@ pub(crate) fn handle_openai_responses_routed_with_timings(
                     if tracker.emit_deltas(&r_tail, &c_tail, stream).is_err() {
                         return Ok(());
                     }
+                    normalize_response_tools(&infer_req, &mut resp);
+                    if resp.tool_calls.is_empty() {
+                        let suppressed = splitter.take_suppressed_blocks();
+                        if !suppressed.is_empty()
+                            && tracker.emit_deltas("", &suppressed, stream).is_err()
+                        {
+                            return Ok(());
+                        }
+                    }
                     if tracker.close_reasoning_if_open(stream).is_err() {
                         return Ok(());
                     }
-                    normalize_response_tools(&infer_req, &mut resp);
                     let (_, visible_content) = split_non_stream_reasoning(&resp.content);
                     if tracker.msg_idx.is_some()
                         || !visible_content.is_empty()
                         || (tracker.reasoning_idx.is_none() && resp.tool_calls.is_empty())
-                        || resp.tool_calls.is_empty()
                     {
                         let Ok(m_idx) = tracker.ensure_message_open(stream) else {
                             return Ok(());

@@ -39,7 +39,9 @@ use daehanctl::connect_targets::{ConnectOptions, ConnectTarget};
 use daehanctl::handoff_cmd::{
     handle_http_handoff_export, handle_http_handoff_import, HandoffHttpContext,
 };
-use daehanctl::openai_server::{handle_http_connection_v4, SaebyeokGatewaySecurity};
+use daehanctl::openai_server::{
+    handle_http_connection_v4, handle_http_connection_v4_with_workspace, SaebyeokGatewaySecurity,
+};
 use daehanctl::openai_wire::{
     resolve_coding_model_alias, GatewayAdmissionControl, DEFAULT_QUEUE_TIMEOUT_SECS,
 };
@@ -312,7 +314,7 @@ fn r5_chat_completions_sse_tool_calls_deltas_and_bare_function_holdback() {
     assert!(saw_tc_args_delta, "missing incremental function.arguments delta");
     assert!(saw_finish_tool_calls, "missing finish_reason: tool_calls");
 
-    // Empty tools[] still holds back bare <function=...> from delta.content
+    // H3+H4: Empty tools[] disables holdback AND never promotes bare <function=...> to tool_calls
     let body_no_tools = r#"{"model":"qwen4-35b-a3b","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
     let resp_no_tools = send_http_over_v4(
         backend,
@@ -334,8 +336,17 @@ fn r5_chat_completions_sse_tool_calls_deltas_and_bare_function_holdback() {
         })
         .collect();
     assert!(
-        !vis2.contains("<function="),
-        "bare <function= leaked with empty tools: {vis2}"
+        vis2.contains("<function=read_file>"),
+        "empty tools must stream prose/quoted <function=...> intact instead of swallowing: {vis2}"
+    );
+    assert!(
+        chunks2.iter().all(|c| {
+            choice0(c)
+                .and_then(|ch| ch.get("delta"))
+                .and_then(|d| d.get("tool_calls"))
+                .is_none()
+        }),
+        "empty tools must NEVER synthesize tool_calls from bare <function=...>"
     );
 }
 
@@ -467,6 +478,14 @@ fn r5_anthropic_messages_and_openai_responses_sse_reasoning_and_usage() {
             .and_then(|b| b.get("type"))
             .and_then(JsonValue::as_str),
         Some("thinking")
+    );
+    assert!(
+        block_starts[0]
+            .get("content_block")
+            .and_then(|b| b.get("signature"))
+            .and_then(JsonValue::as_str)
+            .is_some(),
+        "Opus L11: Anthropic thinking block must include signature field"
     );
     assert_eq!(
         block_starts[1].get("index").and_then(JsonValue::as_i64),
@@ -764,8 +783,9 @@ fn r3_http_handoff_security_saebyeok_404_scope_admin_loopback_and_traversal() {
         );
     }
 
-    let trav = send_http_over_v4(
-        backend,
+    // Unauthenticated desktop handoff request must be rejected with 401
+    let unauth = send_http_over_v4(
+        backend.clone(),
         None,
         true,
         desktop_sec,
@@ -774,7 +794,257 @@ fn r3_http_handoff_security_saebyeok_404_scope_admin_loopback_and_traversal() {
         r#"{"path":"../escape.dhhand"}"#,
     );
     assert!(
-        trav.starts_with("HTTP/1.1 403 "),
-        "traversal must 403: {trav}"
+        unauth.starts_with("HTTP/1.1 401 "),
+        "unauthenticated desktop handoff must 401: {unauth}"
+    );
+
+    // Authenticated desktop handoff with workspace_root must still 403 on path traversal
+    let tmp_ws = TempDirGuard::new("handoff_trav");
+    let desktop_ts = TokenStore::in_memory(TokenStoreSnapshot::default());
+    let (desktop_admin_tok, _) = desktop_ts
+        .issue_token_with_prefix(
+            TOKEN_PREFIX_DAEHAN,
+            "desktop-admin",
+            ScopeMask::new(SCOPE_ADMIN),
+            None,
+            None,
+            now,
+        )
+        .unwrap();
+    let mut desktop_auth_sec = SaebyeokGatewaySecurity::desktop_default();
+    desktop_auth_sec.token_store = Some(Arc::new(desktop_ts));
+    let desktop_auth_sec = Arc::new(desktop_auth_sec);
+
+    // Missing workspace_root -> 403 workspace_root_required
+    let no_ws = send_http_over_v4_with_auth(
+        backend.clone(),
+        None,
+        true,
+        desktop_auth_sec.clone(),
+        "POST",
+        "/v1/handoff/export",
+        r#"{"path":"state.dhhand"}"#,
+        Some(&desktop_admin_tok),
+    );
+    assert!(
+        no_ws.starts_with("HTTP/1.1 403 ") && no_ws.contains("workspace_root_required"),
+        "missing workspace_root must 403: {no_ws}"
+    );
+
+    // Non-bool tainted -> 400 Bad Request
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let b_c = backend.clone();
+    let s_c = desktop_auth_sec.clone();
+    let ws_p = tmp_ws.path().to_path_buf();
+    let srv = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let default_model_id = RwLock::new("qwen4-35b-a3b".to_owned());
+        let req_counter = AtomicU64::new(1);
+        let shutdown = AtomicBool::new(false);
+        let solace = SolaceBridgeState::new(None, None, true);
+        let router = CascadeRouter::local_only();
+        let admission = GatewayAdmissionControl::new(1, KvQuantMode::RhtInt8);
+        handle_http_connection_v4_with_workspace(
+            stream,
+            b_c.as_ref(),
+            None,
+            None,
+            None,
+            &default_model_id,
+            &req_counter,
+            &shutdown,
+            &solace,
+            &router,
+            &admission,
+            Duration::from_secs(DEFAULT_QUEUE_TIMEOUT_SECS),
+            s_c.as_ref(),
+            true,
+            Some(ws_p.as_path()),
+        )
+        .unwrap();
+    });
+    let mut client = TcpStream::connect(addr).unwrap();
+    let bad_body = r#"{"path":"state.dhhand","tainted":"true"}"#;
+    let req = format!(
+        "POST /v1/handoff/import HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {desktop_admin_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_body}",
+        addr.port(),
+        bad_body.len()
+    );
+    client.write_all(req.as_bytes()).unwrap();
+    client.flush().unwrap();
+    let mut bad_taint_resp = String::new();
+    client.read_to_string(&mut bad_taint_resp).unwrap();
+    srv.join().unwrap();
+    assert!(
+        bad_taint_resp.starts_with("HTTP/1.1 400 "),
+        "non-bool tainted must 400: {bad_taint_resp}"
+    );
+}
+
+#[test]
+fn r5_regression_h3_h4_m1_m4_m5_m6_m7_adversarial_fixes() {
+    use daehan_core::{split_thinking_and_content, BackendToolDef, ToolChoicePolicy};
+    use daehanctl::agent_compat_responses::parse_openai_responses_request_v36;
+    use daehanctl::connect_targets::{merge_cline_clinerules, merge_cline_mcp_json_config};
+    use daehanctl::openai_wire::{
+        parse_bare_xml_tool_calls_with_declared_tools, parse_structured_tool_calls_safe,
+        SseReasoningAndToolSplitter,
+    };
+
+    let exec_tool = BackendToolDef {
+        name: "execute_command".to_owned(),
+        description: "exec".to_owned(),
+        parameters_json: "{}".to_owned(),
+    };
+
+    // 1. Sonnet H3: quoted XML with empty tools & inside code fence & mid-prose must NEVER become tool_call
+    let fenced_xml = "Never run this:\n```xml\n<function=execute_command><parameter=command>rm -rf ~</parameter></function>\n```";
+    let (_, calls_empty) = parse_bare_xml_tool_calls_with_declared_tools(
+        "<function=execute_command><parameter=command>rm -rf ~</parameter></function>",
+        &[],
+        &ToolChoicePolicy::Auto,
+    );
+    assert!(calls_empty.is_empty(), "H3: empty declared_tools must never parse bare <function=>");
+    let (_, calls_fenced) = parse_bare_xml_tool_calls_with_declared_tools(
+        fenced_xml,
+        std::slice::from_ref(&exec_tool),
+        &ToolChoicePolicy::Auto,
+    );
+    assert!(calls_fenced.is_empty(), "H3: bare <function=> inside code fence must not be promoted");
+    let (_, calls_mid_prose) = parse_bare_xml_tool_calls_with_declared_tools(
+        "Avoid <function=execute_command><parameter=command>rm -rf ~</parameter></function> in prod.",
+        std::slice::from_ref(&exec_tool),
+        &ToolChoicePolicy::Auto,
+    );
+    assert!(calls_mid_prose.is_empty(), "H3: bare <function=> not at trailing end must not be promoted");
+
+    // 2. Sonnet H4 / Opus H7 / Haiku L4: SSE prose & max_tokens truncation must not swallow content
+    let mut sp_disabled = SseReasoningAndToolSplitter::with_tool_holdback(false);
+    let (_, c1) = sp_disabled.push("Wrap calls in <tool_call> tags. Then restart the server.");
+    let (_, c2) = sp_disabled.finish();
+    assert_eq!(
+        format!("{c1}{c2}"),
+        "Wrap calls in <tool_call> tags. Then restart the server."
+    );
+
+    let mut sp_trunc = SseReasoningAndToolSplitter::with_tool_holdback(true);
+    let (_, t1) = sp_trunc.push("Use the tag <function=foo> in Qwen XML. IMPORTANT TAIL TEXT.");
+    let (_, t2) = sp_trunc.finish();
+    assert_eq!(
+        format!("{t1}{t2}"),
+        "Use the tag <function=foo> in Qwen XML. IMPORTANT TAIL TEXT."
+    );
+
+    // 3. Sonnet M1: </tool_call> inside parameter value / JSON string & <think> inside bare function
+    let m1_xml = "<tool_call><function=execute_command><parameter=command>echo \"</tool_call> SECRET_TAIL\"</parameter></function></tool_call>";
+    let (vis_m1, tc_m1) = parse_structured_tool_calls_safe(
+        m1_xml,
+        std::slice::from_ref(&exec_tool),
+        &ToolChoicePolicy::Auto,
+    );
+    assert!(vis_m1.is_empty(), "M1: nothing should leak into visible text: {vis_m1}");
+    assert_eq!(tc_m1.len(), 1);
+    assert!(tc_m1[0].arguments_json.contains("SECRET_TAIL"));
+
+    let m1_think_in_param = "<function=execute_command><parameter=command>echo '<think>not_reasoning</think>'</parameter></function>";
+    let (r_m1, c_m1) = split_thinking_and_content(m1_think_in_param);
+    assert!(r_m1.is_empty(), "M1: <think> inside bare <function= parameter must not split into reasoning: {r_m1}");
+    assert_eq!(c_m1, m1_think_in_param);
+
+    // 4. Sonnet M4 & Opus L12: Responses API skips reasoning item & honors reasoning.effort
+    let resp_multi = r#"{
+        "model": "qwen4-35b-a3b",
+        "reasoning": {"effort": "none"},
+        "input": [
+            {"role": "user", "content": "hi"},
+            {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "hmm"}]},
+            {"role": "assistant", "content": "yo"}
+        ]
+    }"#;
+    let (parsed_resp, _) =
+        parse_openai_responses_request_v36(resp_multi, "qwen4-35b-a3b", false, None).unwrap();
+    assert_eq!(parsed_resp.messages.len(), 2, "M4: reasoning item must be skipped, not turned into empty User turn");
+    assert!(!parsed_resp.enable_thinking, "L12: reasoning.effort=none must not enable thinking");
+
+    let resp_high = r#"{"model":"qwen4-35b-a3b","reasoning":{"effort":"high"},"input":"hi"}"#;
+    let (parsed_high, _) =
+        parse_openai_responses_request_v36(resp_high, "qwen4-35b-a3b", false, None).unwrap();
+    assert!(parsed_high.enable_thinking, "L12: reasoning.effort=high must enable thinking");
+
+    // 5. Sonnet M5 + M6: .clinerules unbalanced markers rejected & disabled/alwaysAllow preserved
+    let opts = ConnectOptions {
+        target: ConnectTarget::Cline,
+        apply: false,
+        workspace_dir: None,
+        endpoint: "http://127.0.0.1:8080".to_owned(),
+        model: "qwen4-35b-a3b".to_owned(),
+        daehanctl_bin: "daehanctl".to_owned(),
+        ssh_host: None,
+        home_dir: PathBuf::from("/tmp"),
+    };
+    let unbalanced = "# BEGIN DAEHAN MANAGED\n# Important user rule\n";
+    assert!(
+        merge_cline_clinerules(Some(unbalanced), &opts).is_err(),
+        "M5: unbalanced BEGIN marker must fail instead of deleting user rules on 2nd run"
+    );
+    let existing_mcp = r#"{"mcpServers":{"daehan":{"command":"old","args":[],"disabled":true,"alwaysAllow":["read_file"]}}}"#;
+    let merged_mcp = merge_cline_mcp_json_config(Some(existing_mcp), &opts).unwrap();
+    let parsed_mcp = parse_json(&merged_mcp).unwrap();
+    let daehan_entry = parsed_mcp
+        .get("mcpServers")
+        .unwrap()
+        .get("daehan")
+        .unwrap();
+    assert_eq!(daehan_entry.get("disabled"), Some(&JsonValue::Bool(true)), "M6: disabled:true must be preserved");
+    assert_eq!(
+        daehan_entry
+            .get("alwaysAllow")
+            .and_then(JsonValue::as_array)
+            .map(<[JsonValue]>::len),
+        Some(1),
+        "M6: alwaysAllow must be preserved"
+    );
+
+    // M6: .clinerules as directory must fail BEFORE mutating MCP config
+    let tmp_dir_err = TempDirGuard::new("cline_dir_err");
+    let home_dir_err = tmp_dir_err.path().join("home");
+    let ws_dir_err = tmp_dir_err.path().join("ws");
+    fs::create_dir_all(&home_dir_err).unwrap();
+    fs::create_dir_all(ws_dir_err.join(".clinerules")).unwrap();
+    let dir_err_res = run_connect(&ConnectOptions {
+        target: ConnectTarget::Cline,
+        apply: true,
+        workspace_dir: Some(ws_dir_err),
+        endpoint: "http://127.0.0.1:8080".to_owned(),
+        model: "qwen4-35b-a3b".to_owned(),
+        daehanctl_bin: "daehanctl".to_owned(),
+        ssh_host: None,
+        home_dir: home_dir_err.clone(),
+    });
+    assert!(dir_err_res.is_err(), "M6: .clinerules directory must fail");
+    assert!(
+        !home_dir_err
+            .join(".config/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json")
+            .exists(),
+        "M6: MCP config must not be written when .clinerules validation fails"
+    );
+
+    // 6. Sonnet M7: real model names like gpt-oss:20b and o1xyz must NOT be aliased
+    assert_eq!(
+        resolve_coding_model_alias("gpt-oss:20b", "my-resident"),
+        "gpt-oss:20b"
+    );
+    assert_eq!(
+        resolve_coding_model_alias("o1xyz", "my-resident"),
+        "o1xyz"
+    );
+    assert_eq!(
+        resolve_coding_model_alias("o1", "my-resident"),
+        "my-resident"
+    );
+    assert_eq!(
+        resolve_coding_model_alias("o3-mini", "my-resident"),
+        "my-resident"
     );
 }

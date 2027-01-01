@@ -15,10 +15,10 @@ use std::sync::RwLock;
 
 use daehan_contract::TurnTimingsReport;
 use daehan_core::{
-    check_stop_sequences, json_escape_str, parse_json, parse_structured_tool_calls_with_policy,
-    BackendChatMessage, BackendChatRole, BackendError, BackendFinishReason, BackendInferRequest,
-    BackendInferResponse, BackendToolCall, BackendToolDef, InferenceBackendPort, JsonValue,
-    StopMatchOutcome, StreamTokenChunk,
+    check_stop_sequences, json_escape_str, parse_json, BackendChatMessage, BackendChatRole,
+    BackendError, BackendFinishReason, BackendInferRequest, BackendInferResponse, BackendToolCall,
+    BackendToolDef, InferenceBackendPort, JsonValue, StopMatchOutcome, StreamTokenChunk,
+    ToolChoicePolicy,
 };
 
 use crate::apps::vlm::wire_images::{
@@ -29,9 +29,10 @@ use crate::http_gateway_util::{
     validate_gateway_infer_request, write_http_json, ParsedHttpHead,
 };
 use crate::openai_wire::{
-    http_status_text, parse_bare_xml_tool_calls_with_declared_tools, parse_tool_choice_policy,
-    sanitize_external_error_message, split_non_stream_reasoning, validate_http_json_body_bounds,
-    OpenAiWireError, SseReasoningAndToolSplitter, MAX_OPENAI_BODY_BYTES,
+    http_status_text, parse_bare_xml_tool_calls_with_declared_tools,
+    parse_structured_tool_calls_safe, parse_tool_choice_policy, sanitize_external_error_message,
+    split_non_stream_reasoning, validate_http_json_body_bounds, OpenAiWireError,
+    SseReasoningAndToolSplitter, MAX_OPENAI_BODY_BYTES,
 };
 use crate::providers::{CascadeDispatchError, CascadeRouter};
 
@@ -56,12 +57,10 @@ pub(crate) fn normalize_response_tools(
 ) {
     let (thinking, visible) = split_non_stream_reasoning(&resp.content);
     if resp.tool_calls.is_empty()
-        && (!infer_req.tools.is_empty()
-            || visible.contains("<tool_call>")
-            || visible.contains("<|tool_call|>")
-            || visible.contains("<function="))
+        && !infer_req.tools.is_empty()
+        && !matches!(infer_req.tool_choice, ToolChoicePolicy::None)
     {
-        let (mut cleaned, mut parsed) = parse_structured_tool_calls_with_policy(
+        let (mut cleaned, mut parsed) = parse_structured_tool_calls_safe(
             &visible,
             &infer_req.tools,
             &infer_req.tool_choice,
@@ -325,7 +324,7 @@ fn format_anthropic_message_json(
     let mut blocks = Vec::new();
     if !thinking.is_empty() {
         blocks.push(format!(
-            "{{\"type\":\"thinking\",\"thinking\":{}}}",
+            "{{\"type\":\"thinking\",\"thinking\":{},\"signature\":\"\"}}",
             json_escape_str(&thinking)
         ));
     }
@@ -347,13 +346,13 @@ fn format_anthropic_message_json(
         anthropic_stop_reason(resp.finish_reason, &resp.tool_calls, matched_stop_sequence);
     let stop_seq_json = format_anthropic_stop_sequence_json(matched_stop_sequence);
     let safe_cached = cached_input_tokens.min(resp.prompt_tokens);
+    let uncached_input = resp.prompt_tokens.saturating_sub(safe_cached);
     format!(
-        "{{\"id\":{},\"type\":\"message\",\"role\":\"assistant\",\"model\":{},\"content\":[{}],\"stop_reason\":{},\"stop_sequence\":{stop_seq_json},\"usage\":{{\"input_tokens\":{},\"output_tokens\":{},\"cache_read_input_tokens\":{safe_cached}}}}}",
+        "{{\"id\":{},\"type\":\"message\",\"role\":\"assistant\",\"model\":{},\"content\":[{}],\"stop_reason\":{},\"stop_sequence\":{stop_seq_json},\"usage\":{{\"input_tokens\":{uncached_input},\"output_tokens\":{},\"cache_read_input_tokens\":{safe_cached}}}}}",
         json_escape_str(msg_id),
         json_escape_str(&resp.model_id),
         blocks.join(","),
         json_escape_str(stop_reason),
-        resp.prompt_tokens,
         resp.completion_tokens,
     )
 }
@@ -386,6 +385,14 @@ impl AnthropicStreamBlocks {
             if cur_kind == kind {
                 return Ok(idx);
             }
+            if cur_kind == AnthropicBlockKind::Thinking {
+                let sig_ev = format!(
+                    "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{idx},\"delta\":{{\"type\":\"signature_delta\",\"signature\":\"\"}}}}\n\n"
+                );
+                if stream.write_all(sig_ev.as_bytes()).is_err() {
+                    return Err(());
+                }
+            }
             let stop_ev = format!(
                 "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{idx}}}\n\n"
             );
@@ -398,7 +405,7 @@ impl AnthropicStreamBlocks {
         self.next_idx += 1;
         let start_ev = match kind {
             AnthropicBlockKind::Thinking => format!(
-                "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{idx},\"content_block\":{{\"type\":\"thinking\",\"thinking\":\"\"}}}}\n\n"
+                "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{idx},\"content_block\":{{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}}}\n\n"
             ),
             AnthropicBlockKind::Text => format!(
                 "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{idx},\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n"
@@ -412,7 +419,15 @@ impl AnthropicStreamBlocks {
     }
 
     fn close_active(&mut self, stream: &mut TcpStream) -> Result<(), ()> {
-        if let Some((idx, _)) = self.active.take() {
+        if let Some((idx, cur_kind)) = self.active.take() {
+            if cur_kind == AnthropicBlockKind::Thinking {
+                let sig_ev = format!(
+                    "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{idx},\"delta\":{{\"type\":\"signature_delta\",\"signature\":\"\"}}}}\n\n"
+                );
+                if stream.write_all(sig_ev.as_bytes()).is_err() {
+                    return Err(());
+                }
+            }
             let stop_ev = format!(
                 "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{idx}}}\n\n"
             );
@@ -598,7 +613,9 @@ pub(crate) fn handle_anthropic_messages_routed_with_timings(
             )
         };
         let (mut sse_started, mut write_failed) = (false, false);
-        let mut splitter = SseReasoningAndToolSplitter::new();
+        let holdback_tools = !infer_req.tools.is_empty()
+            && !matches!(infer_req.tool_choice, ToolChoicePolicy::None);
+        let mut splitter = SseReasoningAndToolSplitter::with_tool_holdback(holdback_tools);
         let mut blocks = AnthropicStreamBlocks::new();
         let mut accumulated = String::new();
         let mut emitted_stop_len = 0usize;
@@ -681,14 +698,22 @@ pub(crate) fn handle_anthropic_messages_routed_with_timings(
                     if blocks.emit_split_deltas(&r_tail, &c_tail, stream).is_err() {
                         return Ok(());
                     }
-                    if blocks.close_active(stream).is_err() {
-                        return Ok(());
-                    }
                     if matched_stop.is_some() {
                         resp.content = accumulated;
                         resp.finish_reason = BackendFinishReason::Stop;
                     }
                     normalize_response_tools(&infer_req, &mut resp);
+                    if resp.tool_calls.is_empty() {
+                        let suppressed = splitter.take_suppressed_blocks();
+                        if !suppressed.is_empty()
+                            && blocks.emit_split_deltas("", &suppressed, stream).is_err()
+                        {
+                            return Ok(());
+                        }
+                    }
+                    if blocks.close_active(stream).is_err() {
+                        return Ok(());
+                    }
                     if blocks.next_idx == 0 && resp.tool_calls.is_empty() {
                         if blocks.ensure_block(AnthropicBlockKind::Text, stream).is_err()
                             || blocks.close_active(stream).is_err()
@@ -721,13 +746,13 @@ pub(crate) fn handle_anthropic_messages_routed_with_timings(
                     }
                     let timings = get_timings.map_or_else(TurnTimingsReport::default, |f| f());
                     let cached_tokens = timings.cached_prompt_tokens.min(resp.prompt_tokens);
+                    let uncached_input = resp.prompt_tokens.saturating_sub(cached_tokens);
                     let stop_reason =
                         anthropic_stop_reason(resp.finish_reason, &resp.tool_calls, matched_stop.as_deref());
                     let stop_seq_json = format_anthropic_stop_sequence_json(matched_stop.as_deref());
                     let msg_delta = format!(
-                        "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":{},\"stop_sequence\":{stop_seq_json}}},\"usage\":{{\"input_tokens\":{},\"output_tokens\":{},\"cache_read_input_tokens\":{cached_tokens}}}}}\n\n",
+                        "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":{},\"stop_sequence\":{stop_seq_json}}},\"usage\":{{\"input_tokens\":{uncached_input},\"output_tokens\":{},\"cache_read_input_tokens\":{cached_tokens}}}}}\n\n",
                         json_escape_str(stop_reason),
-                        resp.prompt_tokens,
                         resp.completion_tokens,
                     );
                     let _ = stream.write_all(msg_delta.as_bytes());

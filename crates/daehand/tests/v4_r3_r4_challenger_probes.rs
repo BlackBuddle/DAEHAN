@@ -94,6 +94,27 @@ fn probe_r3_adversarial_packets_truncated_trailing_flags_payload_cap_and_conv1d_
         Err(HandoffFormatError::InvalidHeaderField("flags_biphasic_kv"))
     ));
 
+    // 5b. Non-biphasic mode (RhtInt8) with HANDOFF_FLAG_BIPHASIC_KV set -> rejected (Haiku L2)
+    let (_, rht_pkt) = assemble_handoff_packet(
+        0,
+        fp,
+        KvQuantMode::RhtInt8,
+        128,
+        10,
+        &footers,
+        b"payload-bytes-ok",
+        7,
+        100,
+    )
+    .unwrap();
+    let mut spurious_bi_flag = rht_pkt;
+    spurious_bi_flag[12..16].copy_from_slice(&HANDOFF_FLAG_BIPHASIC_KV.to_le_bytes());
+    reseal_hdr(&mut spurious_bi_flag);
+    assert!(matches!(
+        validate_handoff_packet_envelope(&spurious_bi_flag, Some(fp)),
+        Err(HandoffFormatError::InvalidHeaderField("flags_biphasic_kv"))
+    ));
+
     // 6. seq_len = 0
     let mut zero_seq = pkt.clone();
     zero_seq[24..32].copy_from_slice(&0u64.to_le_bytes());
@@ -136,11 +157,15 @@ fn probe_r3_adversarial_packets_truncated_trailing_flags_payload_cap_and_conv1d_
         true
     ));
 
-    // 11. Path traversal variants
+    // 11. Path traversal & confinement variants: unconstrained //etc/passwd and //proc/self must fail
     assert!(matches!(
         validate_confined_handoff_path(Path::new("//etc/passwd"), None),
-        Ok(_)
-    )); // Note: without allowed_root, //etc/passwd has no '..' and is not /proc|/sys|/dev
+        Err(RadixStoreError::ConfinedPathRejected(_))
+    ));
+    assert!(matches!(
+        validate_confined_handoff_path(Path::new("//proc/self/environ"), None),
+        Err(RadixStoreError::ConfinedPathRejected(_))
+    ));
     assert!(matches!(
         validate_confined_handoff_path(Path::new("a/../../b.dhhand"), None),
         Err(RadixStoreError::ConfinedPathRejected(_))
