@@ -10,6 +10,7 @@ pub mod borrow_vram;
 pub mod cuda_graph;
 pub mod deltanet_fused;
 pub mod deltanet_wy;
+mod dense_gpu;
 pub mod fused_epilogue;
 pub mod gpu_sampler;
 pub mod gpu_sampler_ptx;

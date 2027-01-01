@@ -56,6 +56,9 @@ use super::borrow_vram::{
     select_coldest_chunk_mask, sort_evicted_by_heat_desc, EvictedHotExpertRef,
     VramLifecycleStateStore, VramLifecycleTransitionReport,
 };
+use super::dense_gpu::{
+    finish_layer_dense_and_router, init_q_gate_passthrough_buffer, DenseFfnTensors,
+};
 use super::fused_epilogue::{
     launch_fused_hc4_pre_mix_q8_1_f32, launch_fused_residual_rmsnorm_q8_1_f32,
     launch_fused_swiglu_q8_1_f32,
@@ -125,7 +128,7 @@ pub(super) fn read_f32_slice_le(src: &[u8], dst: &mut [f32]) {
 }
 
 #[inline]
-fn hot_err(reason: &'static str) -> CortexError {
+pub(super) fn hot_err(reason: &'static str) -> CortexError {
     CortexError::ModuleImageInvalid {
         module_id: "daehan-hot".to_string(),
         reason,
@@ -143,7 +146,7 @@ pub(super) struct TensorRef {
 
 impl TensorRef {
     #[inline]
-    fn q4_quant_kind(&self) -> Option<WeightQuantKind> {
+    pub(super) fn q4_quant_kind(&self) -> Option<WeightQuantKind> {
         match self.dtype {
             HotTensorDtypeV3::Iq4Xs => Some(WeightQuantKind::Iq4Xs),
             HotTensorDtypeV3::Q4K => Some(WeightQuantKind::Q4K),
@@ -152,7 +155,7 @@ impl TensorRef {
     }
 
     #[inline]
-    fn is_quantized_linear(&self) -> bool {
+    pub(super) fn is_quantized_linear(&self) -> bool {
         matches!(
             self.dtype,
             HotTensorDtypeV3::I8RowScale | HotTensorDtypeV3::Iq4Xs | HotTensorDtypeV3::Q4K
@@ -176,7 +179,7 @@ impl TensorRef {
         })
     }
 
-    fn require_f32_vec(&self, expected_len: usize) -> Result<(), CortexError> {
+    pub(super) fn require_f32_vec(&self, expected_len: usize) -> Result<(), CortexError> {
         if self.dtype != HotTensorDtypeV3::F32 {
             return Err(hot_err("vector/norm tensor must have HotTensorDtypeV3::F32"));
         }
@@ -199,7 +202,7 @@ impl TensorRef {
         Ok(())
     }
 
-    fn require_linear(&self, expected_rows: usize, expected_cols: usize) -> Result<(), CortexError> {
+    pub(super) fn require_linear(&self, expected_rows: usize, expected_cols: usize) -> Result<(), CortexError> {
         if matches!(self.dtype, HotTensorDtypeV3::BF16 | HotTensorDtypeV3::F16) {
             return Err(hot_err(
                 "GPU linear projection does not support BF16/F16 dtype",
@@ -230,7 +233,7 @@ pub(super) struct ExpertTensors {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum LayerAttentionTensors {
+pub(super) enum LayerAttentionTensors {
     DeltaNet {
         in_proj_qkv: TensorRef,
         conv1d: TensorRef,
@@ -249,11 +252,11 @@ enum LayerAttentionTensors {
     },
     Gqa {
         q_proj: TensorRef,
-        q_gate_proj: TensorRef,
+        q_gate_proj: Option<TensorRef>,
         k_proj: TensorRef,
         v_proj: TensorRef,
-        q_norm: TensorRef,
-        k_norm: TensorRef,
+        q_norm: Option<TensorRef>,
+        k_norm: Option<TensorRef>,
         o_proj: TensorRef,
         k_cache_offset: usize,
         v_cache_offset: usize,
@@ -290,14 +293,15 @@ struct MtpCombineTensors {
 }
 
 #[derive(Debug, Clone)]
-struct LayerTensors {
-    attn_norm: Option<TensorRef>,
-    post_attn_norm: Option<TensorRef>,
+pub(super) struct LayerTensors {
+    pub(super) attn_norm: Option<TensorRef>,
+    pub(super) post_attn_norm: Option<TensorRef>,
     attn_hc: Option<HcBlockTensors>,
     mlp_hc: Option<HcBlockTensors>,
     ple: Option<PleLayerTensors>,
-    attn: LayerAttentionTensors,
-    router_gate: TensorRef,
+    pub(super) attn: LayerAttentionTensors,
+    pub(super) router_gate: Option<TensorRef>,
+    pub(super) dense_ffn: Option<DenseFfnTensors>,
     shared_expert: Option<ExpertTensors>,
     shared_expert_scalar_gate: Option<TensorRef>,
     hot_experts: BTreeMap<u32, ExpertTensors>,
@@ -308,14 +312,16 @@ struct LayerTensors {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ScratchOffsets {
     /// `[4, h_dim]` `f32` batched hidden state (`m = 0` at offset 0 for legacy `M=1` parity).
-    hidden: usize,
+    pub(super) hidden: usize,
     /// `[4, h_dim]` `f32` batched pre-attention / final RMSNorm output.
-    norm: usize,
+    pub(super) norm: usize,
     /// `[4, max(gqa_attn_dim, delta_conv_dim)]` `f32` batched `Q` or `QKV` projection output.
     q_or_qkv_raw: usize,
     q_or_qkv_stride_elems: usize,
     /// `[4, max(gqa_attn_dim, delta_conv_dim)]` `f32` batched `Q_gate` or `Conv1D+SiLU` output.
     q_gate_or_conv_out: usize,
+    /// `[gqa_attn_dim]` constant `+100.0f32` passthrough buffer (`sigmoid == 1.0`) when `q_gate_proj` is `None`.
+    pub(super) q_gate_passthrough: usize,
     /// `[4, delta_v_dim]` `f32` batched `DeltaNet` gate `z`.
     z: usize,
     /// `[4, delta_v_heads]` `f32` batched `DeltaNet` `b_raw`.
@@ -326,12 +332,12 @@ pub(super) struct ScratchOffsets {
     attn_inner: usize,
     attn_inner_stride_elems: usize,
     /// `[4, h_dim]` `f32` batched attention output projection.
-    attn_out: usize,
+    pub(super) attn_out: usize,
     /// Legacy `M=1` contiguous `[post_norm | router]` span (`router == post_norm + h_dim * 4`).
     pub(super) post_norm: usize,
     pub(super) router: usize,
     /// `[4, h_dim]` `f32` batched post-attention RMSNorm output (on-demand DtoH).
-    post_norm_batch: usize,
+    pub(super) post_norm_batch: usize,
     /// `[4, experts_per_layer]` `f32` batched MoE router logits.
     router_batch: usize,
     /// `[4]` × `144 B` compact GPU router Top-K output records.
@@ -351,18 +357,18 @@ pub(super) struct ScratchOffsets {
     scores: usize,
     /// `[4, post_norm_i8_stride]` `i8` + `[4]` `f32` scales for batched post-attention norm.
     pub(super) post_norm_i8: usize,
-    post_norm_i8_stride: usize,
+    pub(super) post_norm_i8_stride: usize,
     pub(super) post_norm_scale: usize,
     /// `[4, quant_i8_stride]` `i8` + `[4]` `f32` scales for general batched `dp4a` inputs.
     pub(super) quant_i8: usize,
-    quant_i8_stride: usize,
+    pub(super) quant_i8_stride: usize,
     pub(super) quant_scale: usize,
     /// `[MAX_FUSED_EXPERT_PAIRS, i_dim]` `f32` fused 2D SwiGLU intermediate outputs.
-    fused_act_f32: usize,
+    pub(super) fused_act_f32: usize,
     /// `[MAX_FUSED_EXPERT_PAIRS, fused_act_i8_stride]` `i8` + `[MAX_FUSED_EXPERT_PAIRS]` `f32` scales.
-    fused_act_i8: usize,
-    fused_act_i8_stride: usize,
-    fused_act_scale: usize,
+    pub(super) fused_act_i8: usize,
+    pub(super) fused_act_i8_stride: usize,
+    pub(super) fused_act_scale: usize,
     /// `[4, h_dim]` `i64` GPU `Q24.40` associative MoE accumulator (zeroed after commit).
     q24_40_accum: usize,
     /// `[4, h_dim]` `i64` host cold-expert `Q24.40` delta upload slot.
@@ -404,12 +410,12 @@ pub(super) struct ScratchOffsets {
     shortlist_logits: usize,
     shortlist_partials: usize,
     /// Unified `4-bit` (`IQ4_XS` / `Q4_K`) `Q8_1` activation & 2D pointer staging scratch (`C1`).
-    q8_1_quant: usize,
-    q8_1_quant_stride: usize,
-    q8_1_post_norm: usize,
-    q8_1_post_norm_stride: usize,
-    q8_1_fused_act: usize,
-    q8_1_fused_act_stride: usize,
+    pub(super) q8_1_quant: usize,
+    pub(super) q8_1_quant_stride: usize,
+    pub(super) q8_1_post_norm: usize,
+    pub(super) q8_1_post_norm_stride: usize,
+    pub(super) q8_1_fused_act: usize,
+    pub(super) q8_1_fused_act_stride: usize,
     q4_gate_ptrs: usize,
     q4_up_ptrs: usize,
     q4_down_ptrs: usize,
@@ -529,6 +535,12 @@ impl ScratchOffsets {
         let norm = alloc(h_batch_bytes)?;
         let q_or_qkv_raw = alloc(q_or_qkv_batch_bytes)?;
         let q_gate_or_conv_out = alloc(q_or_qkv_batch_bytes)?;
+        let q_gate_passthrough = alloc(
+            gqa_attn_dim
+                .max(1)
+                .checked_mul(4)
+                .ok_or(CortexError::InvalidKernelLaunchConfig)?,
+        )?;
         let z = alloc(z_batch_bytes)?;
         let b_raw = alloc(vh_batch_bytes)?;
         let a_raw = alloc(vh_batch_bytes)?;
@@ -746,6 +758,7 @@ impl ScratchOffsets {
             q_or_qkv_raw,
             q_or_qkv_stride_elems,
             q_gate_or_conv_out,
+            q_gate_passthrough,
             z,
             b_raw,
             a_raw,
@@ -870,7 +883,7 @@ pub struct HotGpuModelRuntime {
     rope_theta: f32,
     gpu_upload_bytes: usize,
     host_tail_embed_bytes: u64,
-    weights_buf: DeviceBufferId,
+    pub(super) weights_buf: DeviceBufferId,
     pub(super) state_buf: DeviceBufferId,
     pub(super) state_buf_bytes: usize,
     /// Dedicated GQA/QSA KV cache VRAM buffer (`RhtInt8` planar `int8 + f32 scale` by default,
@@ -886,7 +899,7 @@ pub struct HotGpuModelRuntime {
     deltanet_slot_b_mode: DeltaNetSlotBStorageMode,
     active_deltanet_slot: u8,
     num_deltanet_layers: usize,
-    scratch_buf: DeviceBufferId,
+    pub(super) scratch_buf: DeviceBufferId,
     pub(super) scratch: ScratchOffsets,
     pub(super) vq_cache: Option<GpuVqExpertCache>,
     pub(super) paged_kv: Option<PagedKvPool>,
@@ -896,14 +909,15 @@ pub struct HotGpuModelRuntime {
     gpu_lm_head_lora: Option<GpuLmHeadLoraState>,
     pub(super) released: bool,
     token_embed: Option<HostTokenEmbed>,
-    final_norm: Option<TensorRef>,
+    pub(super) final_norm: Option<TensorRef>,
     lm_head: Option<TensorRef>,
     hc_final: Option<HcBlockTensors>,
     mtp_combine: Option<MtpCombineTensors>,
     hc_count: usize,
     hc_lowrank: usize,
     is_hc4: bool,
-    zero_centered_rms_norm: bool,
+    pub(super) zero_centered_rms_norm: bool,
+    pub(super) dense_ffn_kind: FfnKind,
     deltanet_output_gate_sigmoid: bool,
     ple_layer_idx: Option<usize>,
     ple_conv_state_a_offset: usize,
@@ -914,8 +928,8 @@ pub struct HotGpuModelRuntime {
     lm_head_shortlist_hits: u64,
     lm_head_shortlist_fallbacks: u64,
     post_norm_q8_1_ready: bool,
-    layers: Vec<LayerTensors>,
-    layer_block_configs: Vec<GpuLayerBlockConfig>,
+    pub(super) layers: Vec<LayerTensors>,
+    pub(super) layer_block_configs: Vec<GpuLayerBlockConfig>,
     // Pre-allocated host staging scratch (`0 B` steady-state per-token heap allocation).
     pub(super) host_byte_scratch: Vec<u8>,
     host_rope_cos: Vec<f32>,
@@ -926,14 +940,14 @@ pub struct HotGpuModelRuntime {
 }
 
 #[derive(Default)]
-struct PartialExpert {
+pub(super) struct PartialExpert {
     gate: Option<TensorRef>,
     up: Option<TensorRef>,
     down: Option<TensorRef>,
 }
 
 impl PartialExpert {
-    fn finish(self, hidden_dim: usize, intermediate_dim: usize) -> Result<ExpertTensors, CortexError> {
+    pub(super) fn finish(self, hidden_dim: usize, intermediate_dim: usize) -> Result<ExpertTensors, CortexError> {
         let gate = self
             .gate
             .ok_or_else(|| hot_err("incomplete expert FFN: missing gate projection"))?;
@@ -1066,6 +1080,8 @@ struct PartialLayer {
     delta_gated_norm: Option<TensorRef>,
     delta_out: Option<TensorRef>,
     router_gate: Option<TensorRef>,
+    dense: PartialExpert,
+    dense_any: bool,
     shared: PartialExpert,
     shared_any: bool,
     shared_scalar_gate: Option<TensorRef>,
@@ -1408,12 +1424,17 @@ fn parse_hot_descriptors_layout(
                 ) => {
                     return Err(hot_err("global tensor must use HOT_LAYER_GLOBAL"));
                 }
-                HotTensorRoleV3::Ext(
-                    HotTensorRoleExt::DenseGateProj
-                    | HotTensorRoleExt::DenseUpProj
-                    | HotTensorRoleExt::DenseDownProj,
-                ) => {
-                    return Err(hot_err("DenseFFN roles belong to ComposableV3Engine"));
+                HotTensorRoleV3::Ext(HotTensorRoleExt::DenseGateProj) => {
+                    pl.dense_any = true;
+                    set_unique_tensor(&mut pl.dense.gate, tref)?;
+                }
+                HotTensorRoleV3::Ext(HotTensorRoleExt::DenseUpProj) => {
+                    pl.dense_any = true;
+                    set_unique_tensor(&mut pl.dense.up, tref)?;
+                }
+                HotTensorRoleV3::Ext(HotTensorRoleExt::DenseDownProj) => {
+                    pl.dense_any = true;
+                    set_unique_tensor(&mut pl.dense.down, tref)?;
                 }
             }
         }
@@ -1584,10 +1605,18 @@ fn parse_hot_descriptors_layout(
             }
             pl.post_attn_norm
         };
-        let router_gate = pl
-            .router_gate
-            .ok_or_else(|| hot_err("missing MoeRouterGate"))?;
-        router_gate.require_linear(experts_per_layer, h_dim)?;
+        let (router_gate, dense_ffn, shared_expert, shared_expert_scalar_gate) =
+            finish_layer_dense_and_router(
+                experts_per_layer,
+                h_dim,
+                i_dim,
+                pl.router_gate,
+                pl.dense,
+                pl.dense_any,
+                pl.shared,
+                pl.shared_any,
+                pl.shared_scalar_gate,
+            )?;
 
         let attn = if header.is_deltanet_layer(l_idx as u16) {
             let in_proj_qkv = pl
@@ -1670,21 +1699,25 @@ fn parse_hot_descriptors_layout(
             }
         } else {
             let q_proj = pl.gqa_q.ok_or_else(|| hot_err("missing GqaQProj"))?;
-            let q_gate_proj = pl
-                .gqa_q_gate
-                .ok_or_else(|| hot_err("missing GqaQGateProj"))?;
+            let q_gate_proj = pl.gqa_q_gate;
             let k_proj = pl.gqa_k.ok_or_else(|| hot_err("missing GqaKProj"))?;
             let v_proj = pl.gqa_v.ok_or_else(|| hot_err("missing GqaVProj"))?;
-            let q_norm = pl.gqa_q_norm.ok_or_else(|| hot_err("missing GqaQNorm"))?;
-            let k_norm = pl.gqa_k_norm.ok_or_else(|| hot_err("missing GqaKNorm"))?;
+            let q_norm = pl.gqa_q_norm;
+            let k_norm = pl.gqa_k_norm;
             let o_proj = pl.gqa_o.ok_or_else(|| hot_err("missing GqaOProj"))?;
 
             q_proj.require_linear(gqa_attn_dim, h_dim)?;
-            q_gate_proj.require_linear(gqa_attn_dim, h_dim)?;
+            if let Some(qg) = q_gate_proj {
+                qg.require_linear(gqa_attn_dim, h_dim)?;
+            }
             k_proj.require_linear(gqa_kv_dim, h_dim)?;
             v_proj.require_linear(gqa_kv_dim, h_dim)?;
-            q_norm.require_f32_vec(head_dim)?;
-            k_norm.require_f32_vec(head_dim)?;
+            if let Some(qn) = q_norm {
+                qn.require_f32_vec(head_dim)?;
+            }
+            if let Some(kn) = k_norm {
+                kn.require_f32_vec(head_dim)?;
+            }
             o_proj.require_linear(h_dim, gqa_attn_dim)?;
 
             let gqa_layer_idx = gqa_layer_count;
@@ -1706,22 +1739,6 @@ fn parse_hot_descriptors_layout(
             }
         };
 
-        let shared_expert = if pl.shared_any {
-            Some(pl.shared.finish(h_dim, i_dim)?)
-        } else {
-            None
-        };
-        let shared_expert_scalar_gate = match pl.shared_scalar_gate {
-            Some(sg) => {
-                if shared_expert.is_none() {
-                    return Err(hot_err("SharedExpertScalarGate present without shared_expert"));
-                }
-                sg.require_linear(1, h_dim)?;
-                Some(sg)
-            }
-            None => None,
-        };
-
         let mut hot_experts = BTreeMap::new();
         for (expert_id, p_exp) in pl.hot_experts {
             if expert_id as usize >= experts_per_layer {
@@ -1735,7 +1752,8 @@ fn parse_hot_descriptors_layout(
             }
         }
 
-        let need_post_norm_i8 = router_gate.dtype == HotTensorDtypeV3::I8RowScale
+        let need_post_norm_i8 = router_gate.is_some_and(|rg| rg.dtype == HotTensorDtypeV3::I8RowScale)
+            || dense_ffn.is_some_and(|d| d.need_post_norm_i8())
             || shared_expert_scalar_gate.is_some_and(|sg| sg.dtype == HotTensorDtypeV3::I8RowScale)
             || shared_expert.is_some_and(|s| {
                 s.gate.dtype == HotTensorDtypeV3::I8RowScale
@@ -1745,7 +1763,8 @@ fn parse_hot_descriptors_layout(
                 e.gate.dtype == HotTensorDtypeV3::I8RowScale
                     || e.up.dtype == HotTensorDtypeV3::I8RowScale
             });
-        let need_post_norm_q8_1 = router_gate.q4_quant_kind().is_some()
+        let need_post_norm_q8_1 = router_gate.is_some_and(|rg| rg.q4_quant_kind().is_some())
+            || dense_ffn.is_some_and(|d| d.need_post_norm_q8_1())
             || shared_expert_scalar_gate.is_some_and(|sg| sg.q4_quant_kind().is_some())
             || shared_expert.is_some_and(|s| {
                 s.gate.q4_quant_kind().is_some() || s.up.q4_quant_kind().is_some()
@@ -1762,6 +1781,7 @@ fn parse_hot_descriptors_layout(
             ple,
             attn,
             router_gate,
+            dense_ffn,
             shared_expert,
             shared_expert_scalar_gate,
             hot_experts,
@@ -2036,6 +2056,7 @@ impl HotGpuModelRuntime {
             hc_lowrank: layout.hc_lowrank,
             is_hc4,
             zero_centered_rms_norm,
+            dense_ffn_kind: arch_spec.ffn_kind,
             deltanet_output_gate_sigmoid,
             ple_layer_idx: layout.ple_layer_idx,
             ple_conv_state_a_offset: layout.ple_conv_state_a_offset,
@@ -2063,7 +2084,7 @@ impl HotGpuModelRuntime {
             let mut tmp_f32 = vec![0.0f32; head_dim];
             for layer in &rt.layers {
                 if let LayerAttentionTensors::Gqa { q_norm, k_norm, .. } = layer.attn {
-                    for norm_ref in [q_norm, k_norm] {
+                    for norm_ref in [q_norm, k_norm].into_iter().flatten() {
                         if let Err(e) = cortex.download_device_buffer(
                             rt.weights_buf,
                             norm_ref.data_offset,
@@ -2087,6 +2108,28 @@ impl HotGpuModelRuntime {
                         }
                     }
                 }
+            }
+        }
+        // Populate constant `+100.0f32` (`sigmoid == 1.0`) Q-gate passthrough once when any GQA
+        // layer omits `q_gate_proj` (Llama/SmolLM2/Qwen3/Mistral/Gemma).
+        if rt.layers.iter().any(|l| {
+            matches!(
+                l.attn,
+                LayerAttentionTensors::Gqa {
+                    q_gate_proj: None,
+                    ..
+                }
+            )
+        }) {
+            if let Err(e) = init_q_gate_passthrough_buffer(
+                cortex,
+                rt.scratch_buf,
+                rt.scratch.q_gate_passthrough,
+                gqa_attn_dim,
+                &mut rt.host_byte_scratch,
+            ) {
+                let _ = rt.release(cortex);
+                return Err(e);
             }
         }
         // Initialize `valid_vocab_mask` to all-valid (`1u8`) so greedy argmax works out of the box.
@@ -4869,7 +4912,100 @@ impl HotGpuModelRuntime {
         if top_k == 0 || top_k > MAX_ROUTER_TOP_K || top_k > experts_per_layer {
             return Err(CortexError::InvalidKernelLaunchConfig);
         }
+        let router_gate = self.layers[layer_idx]
+            .router_gate
+            .ok_or_else(|| hot_err("missing MoeRouterGate"))?;
+        let h_dim = self.header.hidden_dim as usize;
+        let target_layer = self.clamped_target_layer(cortex, layer_idx);
+        let pn_q8_1 = self.enqueue_layer_attn_and_post_norm_batch_on_device(
+            cortex, layer_idx, base_pos, m_width,
+        )?;
 
+        // 6. Batched MoE router gate logits (`[m_width, E]` -> `router_batch`).
+        self.launch_linear_batch_m4_with_q8_1(
+            cortex,
+            router_gate,
+            self.scratch.post_norm_batch,
+            h_dim,
+            self.scratch.post_norm_i8,
+            self.scratch.post_norm_i8_stride,
+            self.scratch.post_norm_scale,
+            pn_q8_1,
+            self.scratch_buf,
+            self.scratch.router_batch,
+            experts_per_layer,
+            m_width,
+            target_layer,
+        )?;
+
+        // 7. GPU Router Top-K (`<= 144 B/token` compact record, 0 `8 KiB` post_norm DtoH!).
+        let topk_spec = KernelLaunchSpec::single_layer_1d(
+            BUILTIN_MOE_ROUTER_TOPK_F32_MODULE_ID,
+            m_width as u32,
+            256,
+            target_layer,
+        );
+        let topk_args = [
+            KernelArg::DeviceBuffer {
+                buffer_id: self.scratch_buf,
+                byte_offset: self.scratch.router_batch,
+            },
+            KernelArg::DeviceBuffer {
+                buffer_id: self.scratch_buf,
+                byte_offset: self.scratch.router_topk_out,
+            },
+            KernelArg::U32(experts_per_layer as u32),
+            KernelArg::U32(top_k as u32),
+            KernelArg::U32(m_width as u32),
+        ];
+        cortex.launch_kernel_with_args(&topk_spec, &topk_args)?;
+
+        // 8. Download compact `[m_width * 144 B]` router Top-K records in 1 single DtoH transfer.
+        let total_rec_bytes = m_width * ROUTER_TOPK_RECORD_BYTES;
+        cortex.download_device_buffer(
+            self.scratch_buf,
+            self.scratch.router_topk_out,
+            &mut self.host_byte_scratch[..total_rec_bytes],
+        )?;
+        for m in 0..m_width {
+            let base = m * ROUTER_TOPK_RECORD_BYTES;
+            for j in 0..16 {
+                let id_off = base + j * 4;
+                let w_off = base + 64 + j * 4;
+                out_topk_ids[m][j] = u32::from_le_bytes([
+                    self.host_byte_scratch[id_off],
+                    self.host_byte_scratch[id_off + 1],
+                    self.host_byte_scratch[id_off + 2],
+                    self.host_byte_scratch[id_off + 3],
+                ]);
+                out_topk_weights[m][j] = f32::from_le_bytes([
+                    self.host_byte_scratch[w_off],
+                    self.host_byte_scratch[w_off + 1],
+                    self.host_byte_scratch[w_off + 2],
+                    self.host_byte_scratch[w_off + 3],
+                ]);
+            }
+            let d_off = base + 128;
+            out_dispersions[m] = f32::from_le_bytes([
+                self.host_byte_scratch[d_off],
+                self.host_byte_scratch[d_off + 1],
+                self.host_byte_scratch[d_off + 2],
+                self.host_byte_scratch[d_off + 3],
+            ]);
+        }
+        Ok(())
+    }
+
+    /// Execute batched (`m_width in 1..=4`) pre-attention norm + attention (`DeltaNet` or `GQA`
+    /// with optional `q_gate_proj`/`q_norm`/`k_norm`) + residual + post-attention norm + `i8`/`Q8_1`
+    /// quantization, shared by both MoE (`experts_per_layer > 0`) and Dense (`experts_per_layer == 0`).
+    pub(super) fn enqueue_layer_attn_and_post_norm_batch_on_device(
+        &mut self,
+        cortex: &mut dyn HotCortexPort,
+        layer_idx: usize,
+        base_pos: usize,
+        m_width: usize,
+    ) -> Result<Option<(usize, usize)>, CortexError> {
         let h_dim = self.header.hidden_dim as usize;
         let num_heads = self.header.num_heads as usize;
         let num_kv_heads = self.header.num_kv_heads as usize;
@@ -4890,7 +5026,6 @@ impl HotGpuModelRuntime {
         let post_attn_norm = self.layers[layer_idx].post_attn_norm;
         let attn_hc = self.layers[layer_idx].attn_hc;
         let mlp_hc = self.layers[layer_idx].mlp_hc;
-        let router_gate = self.layers[layer_idx].router_gate;
         let attn_kind = self.layers[layer_idx].attn;
         let cache_needs_i8 = self
             .vq_cache
@@ -4904,20 +5039,17 @@ impl HotGpuModelRuntime {
         let need_post_norm_q8_1 = self.layers[layer_idx].need_post_norm_q8_1 || cache_needs_q8_1;
         self.post_norm_q8_1_ready = false;
 
-        // 1. Batched pre-attention norm (`HC4` pre-mix on Qwen4, `RMSNorm` on Qwen3.6).
+        // 1. Batched pre-attention norm (`HC4` pre-mix on Qwen4, `RMSNorm` on Qwen3.6/Dense).
         if let Some(hc) = attn_hc {
             self.enqueue_hc4_pre_mix_batch(cortex, hc, m_width, self.scratch.norm, target_layer)?;
         } else {
             let an = attn_norm.ok_or_else(|| hot_err("missing LayerAttnNorm"))?;
-            self.launch_rmsnorm_multihead(
+            self.launch_rmsnorm_respecting_mode(
                 cortex,
-                self.scratch_buf,
-                self.scratch.hidden,
+                (self.scratch_buf, self.scratch.hidden),
                 an.data_offset,
-                self.scratch_buf,
-                self.scratch.norm,
-                m_width as u32,
-                h_dim as u32,
+                (self.scratch_buf, self.scratch.norm),
+                (m_width as u32, h_dim as u32),
                 rms_eps,
                 target_layer,
             )?;
@@ -5248,11 +5380,11 @@ impl HotGpuModelRuntime {
                 gqa_layer_idx,
             } => {
                 let any_i8 = q_proj.dtype == HotTensorDtypeV3::I8RowScale
-                    || q_gate_proj.dtype == HotTensorDtypeV3::I8RowScale
+                    || q_gate_proj.is_some_and(|t| t.dtype == HotTensorDtypeV3::I8RowScale)
                     || k_proj.dtype == HotTensorDtypeV3::I8RowScale
                     || v_proj.dtype == HotTensorDtypeV3::I8RowScale;
                 let any_q4 = q_proj.q4_quant_kind().is_some()
-                    || q_gate_proj.q4_quant_kind().is_some()
+                    || q_gate_proj.is_some_and(|t| t.q4_quant_kind().is_some())
                     || k_proj.q4_quant_kind().is_some()
                     || v_proj.q4_quant_kind().is_some();
                 if any_i8 {
@@ -5301,21 +5433,23 @@ impl HotGpuModelRuntime {
                     m_width,
                     target_layer,
                 )?;
-                self.launch_linear_batch_m4_with_q8_1(
-                    cortex,
-                    q_gate_proj,
-                    self.scratch.norm,
-                    h_dim,
-                    self.scratch.quant_i8,
-                    self.scratch.quant_i8_stride,
-                    self.scratch.quant_scale,
-                    norm_q8_1,
-                    self.scratch_buf,
-                    self.scratch.q_gate_or_conv_out,
-                    self.scratch.q_or_qkv_stride_elems,
-                    m_width,
-                    target_layer,
-                )?;
+                if let Some(qg_ref) = q_gate_proj {
+                    self.launch_linear_batch_m4_with_q8_1(
+                        cortex,
+                        qg_ref,
+                        self.scratch.norm,
+                        h_dim,
+                        self.scratch.quant_i8,
+                        self.scratch.quant_i8_stride,
+                        self.scratch.quant_scale,
+                        norm_q8_1,
+                        self.scratch_buf,
+                        self.scratch.q_gate_or_conv_out,
+                        self.scratch.q_or_qkv_stride_elems,
+                        m_width,
+                        target_layer,
+                    )?;
+                }
 
                 match self.kv_quant_mode {
                     KvQuantMode::F32 => {
@@ -5361,42 +5495,44 @@ impl HotGpuModelRuntime {
                             target_layer,
                         )?;
 
-                        self.launch_rmsnorm_multihead(
-                            cortex,
-                            self.kv_cache_buf,
-                            k_base_off,
-                            k_norm.data_offset,
-                            self.kv_cache_buf,
-                            k_base_off,
-                            (m_width * num_kv_heads) as u32,
-                            head_dim as u32,
-                            rms_eps,
-                            target_layer,
-                        )?;
+                        if let Some(kn) = k_norm {
+                            self.launch_rmsnorm_respecting_mode(
+                                cortex,
+                                (self.kv_cache_buf, k_base_off),
+                                kn.data_offset,
+                                (self.kv_cache_buf, k_base_off),
+                                ((m_width * num_kv_heads) as u32, head_dim as u32),
+                                rms_eps,
+                                target_layer,
+                            )?;
+                        }
 
                         for m in 0..m_width {
                             let q_off = self.scratch.q_or_qkv_raw
                                 + m * self.scratch.q_or_qkv_stride_elems * 4;
-                            let qg_off = self.scratch.q_gate_or_conv_out
-                                + m * self.scratch.q_or_qkv_stride_elems * 4;
+                            let qg_off = if q_gate_proj.is_some() {
+                                self.scratch.q_gate_or_conv_out
+                                    + m * self.scratch.q_or_qkv_stride_elems * 4
+                            } else {
+                                self.scratch.q_gate_passthrough
+                            };
                             let k_slot_off = k_base_off + m * gqa_kv_dim * 4;
                             let inner_off = self.scratch.attn_inner
                                 + m * self.scratch.attn_inner_stride_elems * 4;
                             let cos_off = self.scratch.rope_cos + m * self.scratch.rope_pair_stride;
                             let sin_off = self.scratch.rope_sin + m * self.scratch.rope_pair_stride;
 
-                            self.launch_rmsnorm_multihead(
-                                cortex,
-                                self.scratch_buf,
-                                q_off,
-                                q_norm.data_offset,
-                                self.scratch_buf,
-                                q_off,
-                                num_heads as u32,
-                                head_dim as u32,
-                                rms_eps,
-                                target_layer,
-                            )?;
+                            if let Some(qn) = q_norm {
+                                self.launch_rmsnorm_respecting_mode(
+                                    cortex,
+                                    (self.scratch_buf, q_off),
+                                    qn.data_offset,
+                                    (self.scratch_buf, q_off),
+                                    (num_heads as u32, head_dim as u32),
+                                    rms_eps,
+                                    target_layer,
+                                )?;
+                            }
                             self.launch_rope_inplace_at(
                                 cortex,
                                 self.scratch_buf,
@@ -5494,29 +5630,33 @@ impl HotGpuModelRuntime {
                             m_width,
                             target_layer,
                         )?;
-                        self.launch_rmsnorm_multihead(
-                            cortex,
-                            self.scratch_buf,
-                            self.scratch.kv_tmp_k,
-                            k_norm.data_offset,
-                            self.scratch_buf,
-                            self.scratch.kv_tmp_k,
-                            (m_width * num_kv_heads) as u32,
-                            head_dim as u32,
-                            rms_eps,
-                            target_layer,
-                        )?;
+                        if let Some(kn) = k_norm {
+                            self.launch_rmsnorm_respecting_mode(
+                                cortex,
+                                (self.scratch_buf, self.scratch.kv_tmp_k),
+                                kn.data_offset,
+                                (self.scratch_buf, self.scratch.kv_tmp_k),
+                                ((m_width * num_kv_heads) as u32, head_dim as u32),
+                                rms_eps,
+                                target_layer,
+                            )?;
+                        }
 
                         let k_fb_off = self.scratch.rht_k_fallback
                             + gqa_layer_idx * self.scratch.rht_fallback_layer_stride;
                         let v_fb_off = self.scratch.rht_v_fallback
                             + gqa_layer_idx * self.scratch.rht_fallback_layer_stride;
+                        let q_gate_flag = if q_gate_proj.is_some() { 1u32 << 16 } else { 0u32 };
 
                         for m in 0..m_width {
                             let q_off = self.scratch.q_or_qkv_raw
                                 + m * self.scratch.q_or_qkv_stride_elems * 4;
-                            let qg_off = self.scratch.q_gate_or_conv_out
-                                + m * self.scratch.q_or_qkv_stride_elems * 4;
+                            let qg_off = if q_gate_proj.is_some() {
+                                self.scratch.q_gate_or_conv_out
+                                    + m * self.scratch.q_or_qkv_stride_elems * 4
+                            } else {
+                                self.scratch.q_gate_passthrough
+                            };
                             let k_tmp_off = self.scratch.kv_tmp_k + m * gqa_kv_dim * 4;
                             let v_tmp_off = self.scratch.kv_tmp_v + m * gqa_kv_dim * 4;
                             let inner_off = self.scratch.attn_inner
@@ -5524,18 +5664,17 @@ impl HotGpuModelRuntime {
                             let cos_off = self.scratch.rope_cos + m * self.scratch.rope_pair_stride;
                             let sin_off = self.scratch.rope_sin + m * self.scratch.rope_pair_stride;
 
-                            self.launch_rmsnorm_multihead(
-                                cortex,
-                                self.scratch_buf,
-                                q_off,
-                                q_norm.data_offset,
-                                self.scratch_buf,
-                                q_off,
-                                num_heads as u32,
-                                head_dim as u32,
-                                rms_eps,
-                                target_layer,
-                            )?;
+                            if let Some(qn) = q_norm {
+                                self.launch_rmsnorm_respecting_mode(
+                                    cortex,
+                                    (self.scratch_buf, q_off),
+                                    qn.data_offset,
+                                    (self.scratch_buf, q_off),
+                                    (num_heads as u32, head_dim as u32),
+                                    rms_eps,
+                                    target_layer,
+                                )?;
+                            }
                             self.launch_rope_inplace_at(
                                 cortex,
                                 self.scratch_buf,
@@ -5655,7 +5794,7 @@ impl HotGpuModelRuntime {
                                 KernelArg::U32(num_heads as u32),
                                 KernelArg::U32(num_kv_heads as u32),
                                 KernelArg::U32(head_dim as u32),
-                                KernelArg::U32((1u32 << 16) | (RHT_RUNTIME_FALLBACK_SLOTS as u32)),
+                                KernelArg::U32(q_gate_flag | (RHT_RUNTIME_FALLBACK_SLOTS as u32)),
                             ];
                             cortex.launch_kernel_with_args(&rht_spec, &rht_args)?;
                         }
@@ -5784,15 +5923,12 @@ impl HotGpuModelRuntime {
                 fuse_q8
             } else {
                 let pn = post_attn_norm.ok_or_else(|| hot_err("missing LayerPostAttnNorm"))?;
-                self.launch_rmsnorm_multihead(
+                self.launch_rmsnorm_respecting_mode(
                     cortex,
-                    self.scratch_buf,
-                    self.scratch.hidden,
+                    (self.scratch_buf, self.scratch.hidden),
                     pn.data_offset,
-                    self.scratch_buf,
-                    self.scratch.post_norm_batch,
-                    m_width as u32,
-                    h_dim as u32,
+                    (self.scratch_buf, self.scratch.post_norm_batch),
+                    (m_width as u32, h_dim as u32),
                     rms_eps,
                     target_layer,
                 )?;
@@ -5841,79 +5977,7 @@ impl HotGpuModelRuntime {
             }
         };
 
-        // 6. Batched MoE router gate logits (`[m_width, E]` -> `router_batch`).
-        self.launch_linear_batch_m4_with_q8_1(
-            cortex,
-            router_gate,
-            self.scratch.post_norm_batch,
-            h_dim,
-            self.scratch.post_norm_i8,
-            self.scratch.post_norm_i8_stride,
-            self.scratch.post_norm_scale,
-            pn_q8_1,
-            self.scratch_buf,
-            self.scratch.router_batch,
-            experts_per_layer,
-            m_width,
-            target_layer,
-        )?;
-
-        // 7. GPU Router Top-K (`<= 144 B/token` compact record, 0 `8 KiB` post_norm DtoH!).
-        let topk_spec = KernelLaunchSpec::single_layer_1d(
-            BUILTIN_MOE_ROUTER_TOPK_F32_MODULE_ID,
-            m_width as u32,
-            256,
-            target_layer,
-        );
-        let topk_args = [
-            KernelArg::DeviceBuffer {
-                buffer_id: self.scratch_buf,
-                byte_offset: self.scratch.router_batch,
-            },
-            KernelArg::DeviceBuffer {
-                buffer_id: self.scratch_buf,
-                byte_offset: self.scratch.router_topk_out,
-            },
-            KernelArg::U32(experts_per_layer as u32),
-            KernelArg::U32(top_k as u32),
-            KernelArg::U32(m_width as u32),
-        ];
-        cortex.launch_kernel_with_args(&topk_spec, &topk_args)?;
-
-        // 8. Download compact `[m_width * 144 B]` router Top-K records in 1 single DtoH transfer.
-        let total_rec_bytes = m_width * ROUTER_TOPK_RECORD_BYTES;
-        cortex.download_device_buffer(
-            self.scratch_buf,
-            self.scratch.router_topk_out,
-            &mut self.host_byte_scratch[..total_rec_bytes],
-        )?;
-        for m in 0..m_width {
-            let base = m * ROUTER_TOPK_RECORD_BYTES;
-            for j in 0..16 {
-                let id_off = base + j * 4;
-                let w_off = base + 64 + j * 4;
-                out_topk_ids[m][j] = u32::from_le_bytes([
-                    self.host_byte_scratch[id_off],
-                    self.host_byte_scratch[id_off + 1],
-                    self.host_byte_scratch[id_off + 2],
-                    self.host_byte_scratch[id_off + 3],
-                ]);
-                out_topk_weights[m][j] = f32::from_le_bytes([
-                    self.host_byte_scratch[w_off],
-                    self.host_byte_scratch[w_off + 1],
-                    self.host_byte_scratch[w_off + 2],
-                    self.host_byte_scratch[w_off + 3],
-                ]);
-            }
-            let d_off = base + 128;
-            out_dispersions[m] = f32::from_le_bytes([
-                self.host_byte_scratch[d_off],
-                self.host_byte_scratch[d_off + 1],
-                self.host_byte_scratch[d_off + 2],
-                self.host_byte_scratch[d_off + 3],
-            ]);
-        }
-        Ok(())
+        Ok(pn_q8_1)
     }
 
     /// Download `post_norm_batch[m]` on-demand ONLY for tokens whose bit `(m_mask & (1 << m))` is
@@ -6109,7 +6173,13 @@ impl HotGpuModelRuntime {
         ); MAX_Q4_BATCH_PAIRS];
         let mut q4_count = 0usize;
 
-        let dummy_tref = self.layers[layer_idx].router_gate;
+        let dummy_tref = self.layers[layer_idx].router_gate.unwrap_or(TensorRef {
+            dtype: HotTensorDtypeV3::F32,
+            rows: 0,
+            cols: 0,
+            data_offset: 0,
+            scale_offset: 0,
+        });
         let dummy_exp = ExpertTensors {
             gate: dummy_tref,
             up: dummy_tref,
@@ -7297,18 +7367,17 @@ impl HotGpuModelRuntime {
                     m_width,
                     target_layer,
                 )?;
-                self.launch_rmsnorm_multihead(
-                    cortex,
-                    self.kv_cache_buf,
-                    k_base_off,
-                    k_norm.data_offset,
-                    self.kv_cache_buf,
-                    k_base_off,
-                    (m_width * num_kv_heads) as u32,
-                    head_dim as u32,
-                    rms_eps,
-                    target_layer,
-                )?;
+                if let Some(kn) = k_norm {
+                    self.launch_rmsnorm_respecting_mode(
+                        cortex,
+                        (self.kv_cache_buf, k_base_off),
+                        kn.data_offset,
+                        (self.kv_cache_buf, k_base_off),
+                        ((m_width * num_kv_heads) as u32, head_dim as u32),
+                        rms_eps,
+                        target_layer,
+                    )?;
+                }
 
                 for m in 0..m_width {
                     let k_slot_off = k_base_off + m * gqa_kv_dim * 4;
@@ -7358,18 +7427,17 @@ impl HotGpuModelRuntime {
                     m_width,
                     target_layer,
                 )?;
-                self.launch_rmsnorm_multihead(
-                    cortex,
-                    self.scratch_buf,
-                    self.scratch.kv_tmp_k,
-                    k_norm.data_offset,
-                    self.scratch_buf,
-                    self.scratch.kv_tmp_k,
-                    (m_width * num_kv_heads) as u32,
-                    head_dim as u32,
-                    rms_eps,
-                    target_layer,
-                )?;
+                if let Some(kn) = k_norm {
+                    self.launch_rmsnorm_respecting_mode(
+                        cortex,
+                        (self.scratch_buf, self.scratch.kv_tmp_k),
+                        kn.data_offset,
+                        (self.scratch_buf, self.scratch.kv_tmp_k),
+                        ((m_width * num_kv_heads) as u32, head_dim as u32),
+                        rms_eps,
+                        target_layer,
+                    )?;
+                }
 
                 let k_fb_off =
                     self.scratch.rht_k_fallback + gqa_layer_idx * self.scratch.rht_fallback_layer_stride;
@@ -8130,15 +8198,12 @@ impl HotGpuModelRuntime {
             self.enqueue_hc4_pre_mix_batch(cortex, hc_final, m_width, self.scratch.norm, target_layer)?;
         } else {
             let fn_ref = self.final_norm.ok_or_else(|| hot_err("missing FinalNorm"))?;
-            self.launch_rmsnorm_multihead(
+            self.launch_rmsnorm_respecting_mode(
                 cortex,
-                self.scratch_buf,
-                self.scratch.hidden,
+                (self.scratch_buf, self.scratch.hidden),
                 fn_ref.data_offset,
-                self.scratch_buf,
-                self.scratch.norm,
-                m_width as u32,
-                h_dim as u32,
+                (self.scratch_buf, self.scratch.norm),
+                (m_width as u32, h_dim as u32),
                 rms_eps,
                 target_layer,
             )?;
@@ -8453,15 +8518,12 @@ impl HotGpuModelRuntime {
             self.enqueue_hc4_pre_mix_batch(cortex, hc_final, m_width, self.scratch.norm, target_layer)?;
         } else {
             let fn_ref = self.final_norm.ok_or_else(|| hot_err("missing FinalNorm"))?;
-            self.launch_rmsnorm_multihead(
+            self.launch_rmsnorm_respecting_mode(
                 cortex,
-                self.scratch_buf,
-                self.scratch.hidden,
+                (self.scratch_buf, self.scratch.hidden),
                 fn_ref.data_offset,
-                self.scratch_buf,
-                self.scratch.norm,
-                m_width as u32,
-                h_dim as u32,
+                (self.scratch_buf, self.scratch.norm),
+                (m_width as u32, h_dim as u32),
                 rms_eps,
                 target_layer,
             )?;
@@ -8852,7 +8914,9 @@ impl HotGpuModelRuntime {
         let post_attn_norm = self.layers[layer_idx]
             .post_attn_norm
             .ok_or_else(|| hot_err("missing LayerPostAttnNorm on legacy M=1 path"))?;
-        let router_gate = self.layers[layer_idx].router_gate;
+        let router_gate = self.layers[layer_idx]
+            .router_gate
+            .ok_or_else(|| hot_err("missing MoeRouterGate"))?;
         let cache_needs_i8 = self
             .vq_cache
             .as_ref()
@@ -9285,15 +9349,12 @@ impl HotGpuModelRuntime {
             self.enqueue_hc4_pre_mix_batch(cortex, hc_final, 1, self.scratch.norm, target_layer)?;
         } else {
             let fn_ref = self.final_norm.ok_or_else(|| hot_err("missing FinalNorm"))?;
-            self.launch_rmsnorm_multihead(
+            self.launch_rmsnorm_respecting_mode(
                 cortex,
-                self.scratch_buf,
-                self.scratch.hidden,
+                (self.scratch_buf, self.scratch.hidden),
                 fn_ref.data_offset,
-                self.scratch_buf,
-                self.scratch.norm,
-                1,
-                h_dim as u32,
+                (self.scratch_buf, self.scratch.norm),
+                (1, h_dim as u32),
                 rms_eps,
                 target_layer,
             )?;
@@ -9481,7 +9542,9 @@ impl HotGpuModelRuntime {
         let post_attn_norm = self.layers[layer_idx]
             .post_attn_norm
             .ok_or_else(|| hot_err("missing LayerPostAttnNorm on legacy M=1 path"))?;
-        let router_gate = self.layers[layer_idx].router_gate;
+        let router_gate = self.layers[layer_idx]
+            .router_gate
+            .ok_or_else(|| hot_err("missing MoeRouterGate"))?;
         let shared_expert = self.layers[layer_idx].shared_expert;
         let shared_scalar_gate = self.layers[layer_idx].shared_expert_scalar_gate;
         let need_post_norm_i8 = self.layers[layer_idx].need_post_norm_i8;
@@ -10051,7 +10114,7 @@ impl HotGpuModelRuntime {
                 gqa_layer_idx,
             } => {
                 let any_i8 = q_proj.dtype == HotTensorDtypeV3::I8RowScale
-                    || q_gate_proj.dtype == HotTensorDtypeV3::I8RowScale
+                    || q_gate_proj.is_some_and(|t| t.dtype == HotTensorDtypeV3::I8RowScale)
                     || k_proj.dtype == HotTensorDtypeV3::I8RowScale
                     || v_proj.dtype == HotTensorDtypeV3::I8RowScale;
                 if any_i8 {
@@ -10065,7 +10128,7 @@ impl HotGpuModelRuntime {
                     )?;
                 }
                 let any_q4 = q_proj.q4_quant_kind().is_some()
-                    || q_gate_proj.q4_quant_kind().is_some()
+                    || q_gate_proj.is_some_and(|t| t.q4_quant_kind().is_some())
                     || k_proj.q4_quant_kind().is_some()
                     || v_proj.q4_quant_kind().is_some();
                 let norm_q8_1 = if any_q4 {
@@ -10097,21 +10160,29 @@ impl HotGpuModelRuntime {
                     self.scratch.q_or_qkv_raw,
                     target_layer,
                 )?;
-                self.launch_linear_dscale_to_buf_with_q8_1(
-                    cortex,
-                    q_gate_proj,
-                    self.scratch.norm,
-                    self.scratch.quant_i8,
-                    self.scratch.quant_scale,
-                    norm_q8_1,
-                    self.scratch_buf,
-                    self.scratch.q_gate_or_conv_out,
-                    target_layer,
-                )?;
+                if let Some(qg_ref) = q_gate_proj {
+                    self.launch_linear_dscale_to_buf_with_q8_1(
+                        cortex,
+                        qg_ref,
+                        self.scratch.norm,
+                        self.scratch.quant_i8,
+                        self.scratch.quant_scale,
+                        norm_q8_1,
+                        self.scratch_buf,
+                        self.scratch.q_gate_or_conv_out,
+                        target_layer,
+                    )?;
+                }
 
                 if let Some(pos_thw) = upload_rope_thw {
                     self.upload_rope_tables_thw(cortex, pos_thw)?;
                 }
+                let qg_off = if q_gate_proj.is_some() {
+                    self.scratch.q_gate_or_conv_out
+                } else {
+                    self.scratch.q_gate_passthrough
+                };
+                let q_gate_flag = if q_gate_proj.is_some() { 1u32 << 16 } else { 0u32 };
 
                 match self.kv_quant_mode {
                     KvQuantMode::F32 => {
@@ -10149,30 +10220,28 @@ impl HotGpuModelRuntime {
                             target_layer,
                         )?;
 
-                        self.launch_rmsnorm_multihead(
-                            cortex,
-                            self.scratch_buf,
-                            self.scratch.q_or_qkv_raw,
-                            q_norm.data_offset,
-                            self.scratch_buf,
-                            self.scratch.q_or_qkv_raw,
-                            num_heads as u32,
-                            head_dim as u32,
-                            rms_eps,
-                            target_layer,
-                        )?;
-                        self.launch_rmsnorm_multihead(
-                            cortex,
-                            self.kv_cache_buf,
-                            k_slot_off,
-                            k_norm.data_offset,
-                            self.kv_cache_buf,
-                            k_slot_off,
-                            num_kv_heads as u32,
-                            head_dim as u32,
-                            rms_eps,
-                            target_layer,
-                        )?;
+                        if let Some(qn) = q_norm {
+                            self.launch_rmsnorm_respecting_mode(
+                                cortex,
+                                (self.scratch_buf, self.scratch.q_or_qkv_raw),
+                                qn.data_offset,
+                                (self.scratch_buf, self.scratch.q_or_qkv_raw),
+                                (num_heads as u32, head_dim as u32),
+                                rms_eps,
+                                target_layer,
+                            )?;
+                        }
+                        if let Some(kn) = k_norm {
+                            self.launch_rmsnorm_respecting_mode(
+                                cortex,
+                                (self.kv_cache_buf, k_slot_off),
+                                kn.data_offset,
+                                (self.kv_cache_buf, k_slot_off),
+                                (num_kv_heads as u32, head_dim as u32),
+                                rms_eps,
+                                target_layer,
+                            )?;
+                        }
                         self.launch_rope_inplace(
                             cortex,
                             self.scratch_buf,
@@ -10210,7 +10279,7 @@ impl HotGpuModelRuntime {
                             },
                             KernelArg::DeviceBuffer {
                                 buffer_id: self.scratch_buf,
-                                byte_offset: self.scratch.q_gate_or_conv_out,
+                                byte_offset: qg_off,
                             },
                             KernelArg::DeviceBuffer {
                                 buffer_id: self.kv_cache_buf,
@@ -10259,30 +10328,28 @@ impl HotGpuModelRuntime {
                             self.scratch.kv_tmp_v,
                             target_layer,
                         )?;
-                        self.launch_rmsnorm_multihead(
-                            cortex,
-                            self.scratch_buf,
-                            self.scratch.q_or_qkv_raw,
-                            q_norm.data_offset,
-                            self.scratch_buf,
-                            self.scratch.q_or_qkv_raw,
-                            num_heads as u32,
-                            head_dim as u32,
-                            rms_eps,
-                            target_layer,
-                        )?;
-                        self.launch_rmsnorm_multihead(
-                            cortex,
-                            self.scratch_buf,
-                            self.scratch.kv_tmp_k,
-                            k_norm.data_offset,
-                            self.scratch_buf,
-                            self.scratch.kv_tmp_k,
-                            num_kv_heads as u32,
-                            head_dim as u32,
-                            rms_eps,
-                            target_layer,
-                        )?;
+                        if let Some(qn) = q_norm {
+                            self.launch_rmsnorm_respecting_mode(
+                                cortex,
+                                (self.scratch_buf, self.scratch.q_or_qkv_raw),
+                                qn.data_offset,
+                                (self.scratch_buf, self.scratch.q_or_qkv_raw),
+                                (num_heads as u32, head_dim as u32),
+                                rms_eps,
+                                target_layer,
+                            )?;
+                        }
+                        if let Some(kn) = k_norm {
+                            self.launch_rmsnorm_respecting_mode(
+                                cortex,
+                                (self.scratch_buf, self.scratch.kv_tmp_k),
+                                kn.data_offset,
+                                (self.scratch_buf, self.scratch.kv_tmp_k),
+                                (num_kv_heads as u32, head_dim as u32),
+                                rms_eps,
+                                target_layer,
+                            )?;
+                        }
                         self.launch_rope_inplace(
                             cortex,
                             self.scratch_buf,
@@ -10365,7 +10432,7 @@ impl HotGpuModelRuntime {
                             },
                             KernelArg::DeviceBuffer {
                                 buffer_id: self.scratch_buf,
-                                byte_offset: self.scratch.q_gate_or_conv_out,
+                                byte_offset: qg_off,
                             },
                             KernelArg::DeviceBuffer {
                                 buffer_id: self.kv_cache_buf,
@@ -10403,7 +10470,7 @@ impl HotGpuModelRuntime {
                             KernelArg::U32(num_heads as u32),
                             KernelArg::U32(num_kv_heads as u32),
                             KernelArg::U32(head_dim as u32),
-                            KernelArg::U32((1u32 << 16) | (RHT_RUNTIME_FALLBACK_SLOTS as u32)),
+                            KernelArg::U32(q_gate_flag | (RHT_RUNTIME_FALLBACK_SLOTS as u32)),
                         ];
                         cortex.launch_kernel_with_args(&rht_spec, &rht_args)?;
                     }
@@ -10452,7 +10519,7 @@ impl HotGpuModelRuntime {
     }
 
     #[inline]
-    fn clamped_target_layer(&self, cortex: &dyn HotCortexPort, layer_idx: usize) -> usize {
+    pub(super) fn clamped_target_layer(&self, cortex: &dyn HotCortexPort, layer_idx: usize) -> usize {
         layer_idx.min(cortex.num_layers().saturating_sub(1))
     }
 
@@ -10471,7 +10538,7 @@ impl HotGpuModelRuntime {
         )
     }
 
-    fn download_f32_from_scratch(
+    pub(super) fn download_f32_from_scratch(
         &mut self,
         cortex: &mut dyn HotCortexPort,
         scratch_offset: usize,
@@ -10580,7 +10647,7 @@ impl HotGpuModelRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn launch_rmsnorm_multihead(
+    pub(super) fn launch_rmsnorm_multihead(
         &self,
         cortex: &mut dyn HotCortexPort,
         x_buf: DeviceBufferId,
@@ -10659,7 +10726,7 @@ impl HotGpuModelRuntime {
         cortex.launch_kernel_with_args(&spec, &args)
     }
 
-    fn launch_swiglu(
+    pub(super) fn launch_swiglu(
         &self,
         cortex: &mut dyn HotCortexPort,
         gate_off: usize,
@@ -10694,7 +10761,7 @@ impl HotGpuModelRuntime {
         cortex.launch_kernel_with_args(&spec, &args)
     }
 
-    fn launch_residual_scale_add(
+    pub(super) fn launch_residual_scale_add(
         &self,
         cortex: &mut dyn HotCortexPort,
         dst_off: usize,
@@ -10972,7 +11039,7 @@ impl HotGpuModelRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn launch_batch_quantize_row_i8(
+    pub(super) fn launch_batch_quantize_row_i8(
         &self,
         cortex: &mut dyn HotCortexPort,
         src_f32_off: usize,
@@ -11045,7 +11112,7 @@ impl HotGpuModelRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn launch_linear_batch_m4_with_q8_1(
+    pub(super) fn launch_linear_batch_m4_with_q8_1(
         &self,
         cortex: &mut dyn HotCortexPort,
         tensor: TensorRef,
