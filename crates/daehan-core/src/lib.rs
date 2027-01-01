@@ -37,6 +37,7 @@ pub mod rht_math;
 pub mod route_predictor;
 pub mod routing;
 pub mod safetensors;
+pub mod shared_kv_hub;
 pub mod shortlist;
 pub mod speculation;
 pub mod speculation_gate;
@@ -285,4 +286,10 @@ pub use hybrid_radix::{
     HybridRadixManager, RadixCacheStats, RadixCheckpoint, RadixInsertOptions, RadixLookupQuery,
     RadixMatch, RadixMatchTier, SpilloverPlan, TurnAnchorRecord, DEFAULT_MAX_RAM_CHECKPOINTS,
     MAX_TURN_ANCHORS, PROTECTED_FRESH_TURNS, RADIX_BLOCK_TOKENS,
+};
+pub use shared_kv_hub::{
+    BranchCommitReport, BranchHandle, HierarchicalHippocampusIndex, HippocampusEpisode,
+    HippocampusHit, HippocampusQueryReport, QuantizedSketch, SharedKvBlock, SharedKvHub,
+    SharedKvHubTelemetry, HIPPO_CLUSTER_FANOUT, HIPPO_SKETCH_DIM, MAX_SPECULATIVE_BRANCHES,
+    MIN_SPECULATIVE_BRANCHES,
 };
