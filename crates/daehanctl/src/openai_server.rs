@@ -33,6 +33,7 @@ use crate::apps::saebyeok::{
     read_ros2_state_http_response, required_scope_for_route, resolve_wire_model_alias,
     validate_loopback_bind_addr, AuthFailure, AuthFailureLimiter, GatewayProfile, ModelPinError,
     ModelPinRegistry, PerTokenRateLimiter, PreBodyHead, RouteScopeRequirement, TokenStore,
+    SCOPE_INFER,
 };
 use crate::apps::vlm::{
     smart_resize_for_slot_cap, MAX_IMAGES_PER_REQUEST, MAX_MULTIMODAL_BODY_BYTES,
@@ -97,6 +98,10 @@ use crate::http_gateway_util::{
 };
 use crate::providers::local_companion::{LocalCompanionClient, LocalCompanionConfig};
 use crate::providers::{CascadeDispatchError, CascadeRouter, HEADER_APPROVAL_TOKEN};
+use crate::systemone_http::{
+    default_gateway_latent_shm, handle_embeddings_http, handle_systemone_http,
+    handle_vla_latent_http,
+};
 
 /// Maximum concurrent HTTP worker threads allowed by `serve-openai` (Clause 14 bounded pool).
 pub const MAX_CONCURRENT_HTTP_WORKERS: usize = 16;
@@ -1548,7 +1553,12 @@ pub fn handle_http_connection_v38(
 
     // Pre-Body `dht_`/`sbt_` Bearer RBAC + per-token sliding-window rate limiter in `saebyeok` profile.
     if security.profile.is_saebyeok() {
-        let req_scope = required_scope_for_route(method, path);
+        let req_scope = match (method, path) {
+            ("POST", "/v1/systemone")
+            | ("POST", "/v1/embeddings")
+            | ("POST", "/v1/vla/latent") => RouteScopeRequirement::AllOf(SCOPE_INFER),
+            _ => required_scope_for_route(method, path),
+        };
         if req_scope != RouteScopeRequirement::Unauthenticated {
             let Some(ref store) = security.token_store else {
                 let _ = write_http_json_with_extra_headers(
@@ -1803,6 +1813,65 @@ pub fn handle_http_connection_v38(
         ("GET", "/v1/ros2/state") => {
             let (code, text, json) =
                 read_ros2_state_http_response(security.ros2_state_file.as_deref());
+            let _ = write_http_json(&mut stream, code, text, &json);
+        }
+        ("POST", "/v1/systemone") => {
+            let wait_stream_clone = stream.try_clone().ok();
+            let disconnected_fn = || {
+                wait_stream_clone
+                    .as_ref()
+                    .is_some_and(probe_tcp_peer_disconnected)
+            };
+            let _slot_guard = match admission.try_acquire_infer(queue_timeout, &disconnected_fn) {
+                Ok(g) => g,
+                Err(wire_err) => {
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(
+                        BUSY_503_WRITE_TIMEOUT_MS,
+                    )));
+                    let _ = write_http_json(
+                        &mut stream,
+                        wire_err.http_status,
+                        http_status_text(wire_err.http_status),
+                        &wire_err.to_json(),
+                    );
+                    return Ok(());
+                }
+            };
+            let cur_default = default_model_id
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| "daehan".to_owned());
+            let (code, text, json) = handle_systemone_http(
+                body_str,
+                &cur_default,
+                backend,
+                security.profile.is_saebyeok(),
+            );
+            let _ = write_http_json(&mut stream, code, text, &json);
+        }
+        ("POST", "/v1/embeddings") => {
+            let cur_default = default_model_id
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| "daehan".to_owned());
+            let (code, text, json) = handle_embeddings_http(
+                body_str,
+                &cur_default,
+                security.profile.is_saebyeok(),
+            );
+            let _ = write_http_json(&mut stream, code, text, &json);
+        }
+        ("POST", "/v1/vla/latent") => {
+            let cur_default = default_model_id
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| "daehan".to_owned());
+            let (code, text, json) = handle_vla_latent_http(
+                body_str,
+                &cur_default,
+                Some(default_gateway_latent_shm()),
+                security.profile.is_saebyeok(),
+            );
             let _ = write_http_json(&mut stream, code, text, &json);
         }
         ("POST", "/v1/models/load") => {

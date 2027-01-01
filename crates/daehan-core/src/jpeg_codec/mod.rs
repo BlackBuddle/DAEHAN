@@ -8,7 +8,13 @@
 //! - Separable even/odd butterfly 8x8 2D IDCT & JFIF Q16 YCbCr -> RGB24 conversion
 //! - Explicit fail-closed rejection on Progressive DCT (`SOF2`) and malformed streams
 
+pub mod exif;
 mod huffman_idct;
+
+pub use exif::{
+    apply_exif_orientation_rgb24, build_exif_app1_payload, extract_jpeg_exif_orientation,
+    parse_exif_app1_orientation, ExifOrientation, EXIF_TAG_ORIENTATION,
+};
 
 use huffman_idct::{
     build_huff_encode_lut, decode_block_8x8, encode_block_zz, fdct_8x8_quantize, ycbcr_to_rgb_pixel,
@@ -52,6 +58,8 @@ pub fn decode_jpeg_rgb8(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String>
     let mut planes: Vec<Vec<u8>> = Vec::new();
     let mut comp_decoded = [false; 3];
     let mut saw_eoi = false;
+    let mut exif_orientation = ExifOrientation::Normal;
+    let mut saw_exif_orientation = false;
 
     while pos < bytes.len() {
         while pos < bytes.len() && bytes[pos] != 0xFF {
@@ -91,7 +99,15 @@ pub fn decode_jpeg_rgb8(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String>
         pos += seg_len;
 
         match marker {
-            0xE0..=0xEF | 0xFE => {}
+            0xE1 => {
+                if !saw_exif_orientation {
+                    if let Some(orient) = parse_exif_app1_orientation(seg) {
+                        exif_orientation = orient;
+                        saw_exif_orientation = true;
+                    }
+                }
+            }
+            0xE0 | 0xE2..=0xEF | 0xFE => {}
             0xDD => {
                 if seg.len() != 2 {
                     return Err("invalid JPEG DRI segment length".to_owned());
@@ -418,7 +434,7 @@ pub fn decode_jpeg_rgb8(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String>
             }
         }
     }
-    Ok((width, height, rgb))
+    apply_exif_orientation_rgb24(width, height, rgb, exif_orientation)
 }
 
 /// Alias for [`decode_jpeg_rgb8`] preserving `decode_jpeg_to_rgb24` compatibility.

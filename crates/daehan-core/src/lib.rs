@@ -35,6 +35,7 @@ pub mod safetensors;
 pub mod shortlist;
 pub mod speculation;
 pub mod speculation_sampling;
+pub mod systemone;
 pub mod thinking_budget;
 pub mod thinking_split;
 pub mod tokenizer;
@@ -96,7 +97,9 @@ pub use image_codec::{
     encode_png_rgb8, MAX_CODEC_IMAGE_DIM, MAX_PNG_DECOMPRESSED_BYTES,
 };
 pub use jpeg_codec::{
-    decode_jpeg_rgb8, decode_jpeg_to_rgb24, encode_baseline_jpeg_rgb24, JPEG_SOI_MAGIC,
+    apply_exif_orientation_rgb24, build_exif_app1_payload, decode_jpeg_rgb8, decode_jpeg_to_rgb24,
+    encode_baseline_jpeg_rgb24, extract_jpeg_exif_orientation, parse_exif_app1_orientation,
+    ExifOrientation, EXIF_TAG_ORIENTATION, JPEG_SOI_MAGIC,
 };
 pub use safetensors::{
     bf16_le_to_f32, decode_tensor_bytes_to_f32, f16_le_to_f32, f32_to_bf16_le, fp8_e4m3fn_to_f32,
@@ -214,6 +217,13 @@ pub use speculation::{
     DEFAULT_SAM_DEPTH_DECAY_GAMMA, DEFAULT_SAM_T_GT_0_MIN_PEAK_PROB, EXPLORE_INTERVAL_ROUNDS,
     MAX_SPECULATIVE_VERIFY_WIDTH, SPEC_EMA_NEW_WEIGHT, SPEC_EMA_OLD_WEIGHT, SPEC_MIN_ROUND_MS,
     SPEC_ZERO_ACCEPT_STREAK_LIMIT,
+};
+pub use systemone::{
+    aggregate_option_logprobs, evaluate_systemone_with_scorer, format_systemone_response_json,
+    normalized_shannon_entropy, parse_systemone_request_json, peak_confidence,
+    softmax_logprobs_f64, LogprobNormalization, SystemOneKind, SystemOneOptionProb,
+    SystemOneRequest, SystemOneResponse, SystemOneValidationError,
+    SYSTEMONE_ESCALATION_ENTROPY_THRESHOLD, SYSTEMONE_MAX_OPTIONS,
 };
 pub use thinking_budget::{
     ThinkCloseReason, ThinkingBudgetAction, ThinkingBudgetConfig, ThinkingBudgetScheduler,

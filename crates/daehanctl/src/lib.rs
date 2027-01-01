@@ -22,5 +22,6 @@ pub mod openai_server;
 pub mod openai_wire;
 pub mod openai_wire_tools;
 pub mod providers;
+pub mod systemone_http;
 
 pub use apps::solace as solace_bridge;
