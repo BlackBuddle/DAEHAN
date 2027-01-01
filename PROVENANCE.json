@@ -6,9 +6,9 @@
   "license_adapters": "Apache-2.0",
   "lineage_id": "HPE-BrainOS/DAEHAN-v3.8-7Crate-DAG",
   "contract_fingerprint_sha256": "11a796e5d52abe66e47b00e9cb0850bb7b8043ab519541b0044b00b0783c601e",
-  "git_head_parent": "5141df4ac21c63fea8b84004f9deb9943ac7ed0c",
+  "git_head_parent": "db557b6fe7617fecce82612176d391be2097ef3e",
   "file_count": 372,
-  "merkle_root_sha256": "80c4c46e7ff89aca107c7428b34b6602b7d35e6f7adc94db7b4dd0e18aab9d25",
+  "merkle_root_sha256": "cde62a9bd3cce4411505809dda392be4421f3efe7c9d3ccf13ebab8e3acf548e",
   "binary_watermarks": {
     "iq4_xs_lut_centroids_i8": [
       -127,
@@ -5019,8 +5019,8 @@
     },
     {
       "path": "crates/daehan-core/src/json_schema_gbnf.rs",
-      "sha256": "3e9158cb6a70bacb58cbd3ce01e6e7d80cdf3e703ee646f46004036ae1952bb6",
-      "loc": 737,
+      "sha256": "ec81e06087c351b6bf2c4750447436570232a2cea4c52cde4d3352729e771960",
+      "loc": 746,
       "structural_shingles": [
         "00049c21a7419b3a",
         "0020414395662521",
@@ -5049,6 +5049,7 @@
         "01f8cadeeda3043b",
         "0217a40f0737d90f",
         "0220192e462393b1",
+        "022ef75e7e1a7936",
         "023155ec9725efa9",
         "0239da987b5a259f",
         "02518e26a698f177",
@@ -5084,8 +5085,7 @@
         "04aab694f1a29939",
         "04af3c39fb7990f2",
         "04afc0aea1ac131f",
-        "04b7b8cffff8615f",
-        "050bff3a08004b99"
+        "04b7b8cffff8615f"
       ]
     },
     {
@@ -12304,24 +12304,28 @@
     },
     {
       "path": "crates/daehan-slab/src/gguf_import.rs",
-      "sha256": "2dfadb340731b708f7efd891f3d0491dda6fcb43340e952e928221fbb13444b8",
-      "loc": 3440,
+      "sha256": "c26f8377d46f00dac3e21741242be78c1d338d7a985679c67a3ba45b9cff3494",
+      "loc": 3709,
       "structural_shingles": [
         "00078ed4d4e6ab9f",
+        "001d164d79a9694f",
         "0028bcda90444811",
         "002a223a76791691",
         "002e59f0b05b64e2",
+        "002ebe78c2b05a95",
         "002fc51942661842",
         "00333830ceec5d5d",
         "00380c1a2c6dc1d8",
         "003bcd837604497c",
         "00414e832c2de4f9",
         "0042b1f53aa74d06",
+        "0048275e65b7c56c",
         "004ad16bbc2fa764",
         "004d249f7121a7b1",
         "004f422b0b1852a2",
         "0056417d39eeee48",
         "005e97e10e7453bd",
+        "00617e6a4c4253cf",
         "00635deaaa8129b5",
         "006588672690c6bb",
         "006ffab4e0ccb969",
@@ -12337,6 +12341,7 @@
         "00dba4f1e1cec603",
         "00edf14573c0580c",
         "00f0d8e67dd5c173",
+        "00f69dfb53f648b9",
         "00f8575e915036f2",
         "00f9b346562a67b7",
         "00fde1c2504c7256",
@@ -12344,6 +12349,7 @@
         "0121db6998d9c1c8",
         "0126ecfb91a54610",
         "0129ab35c851ab9d",
+        "0136b1b31467dce2",
         "0138d1d626b529fe",
         "013cba2e631ec062",
         "0144fb30e94b69d0",
@@ -12363,14 +12369,8 @@
         "01bc62c8ed6c2f73",
         "01be7c4819162ace",
         "01d096bb8e01a15d",
-        "01e9c8e4efb6b2d6",
-        "01ec8fe7ddaedc76",
-        "01f7cc5dda69f919",
-        "01fb6128ef33724b",
-        "01feb5c0057f584d",
-        "0204dff60e8cfe5a",
-        "020673c36e3eb3c6",
-        "020ba0a0c08f7519"
+        "01d3de5cbf3100e8",
+        "01d4941acf0335a8"
       ]
     },
     {
