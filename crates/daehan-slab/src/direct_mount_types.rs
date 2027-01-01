@@ -182,7 +182,8 @@ pub fn safetensors_dtype_to_layout_tag(
 }
 
 /// Map a `.gguf` [`GgmlType`] into an explicit [`TensorLayoutTag`], covering `F32`/`F16`/`BF16`/
-/// `I8`, unified `IQ4_XS`/`Q4_K`, and `GSQ-RCO` `IQ2_S`/`IQ3_XXS`/`IQ3_S`.
+/// `I8`, `Q8_0`, `Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`, `Q5_K`/`Q6_K`, unified `IQ4_XS`/`Q4_K`, and
+/// `GSQ-RCO` `IQ2_S`/`IQ3_XXS`/`IQ3_S`.
 pub fn ggml_type_to_layout_tag(
     tensor_name: &str,
     ggml_type: GgmlType,
@@ -192,6 +193,13 @@ pub fn ggml_type_to_layout_tag(
         GgmlType::F16 => Ok(TensorLayoutTag::F16RowMajor),
         GgmlType::Bf16 => Ok(TensorLayoutTag::Bf16RowMajor),
         GgmlType::I8 => Ok(TensorLayoutTag::I8RowScale),
+        GgmlType::Q8_0 => Ok(TensorLayoutTag::Q8_0),
+        GgmlType::Q4_0 => Ok(TensorLayoutTag::Q4_0),
+        GgmlType::Q4_1 => Ok(TensorLayoutTag::Q4_1),
+        GgmlType::Q5_0 => Ok(TensorLayoutTag::Q5_0),
+        GgmlType::Q5_1 => Ok(TensorLayoutTag::Q5_1),
+        GgmlType::Q5K => Ok(TensorLayoutTag::Q5K),
+        GgmlType::Q6K => Ok(TensorLayoutTag::Q6K),
         GgmlType::Iq4Xs => Ok(TensorLayoutTag::Iq4Xs),
         GgmlType::Q4K => Ok(TensorLayoutTag::Q4K),
         GgmlType::Iq2S => Ok(TensorLayoutTag::GsqRcoIq2S),

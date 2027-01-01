@@ -37,6 +37,57 @@ use crate::slab_store::{
     LoadedSuperSlabGeneration,
 };
 use crate::universal_import::{ModelArchSidecar, MODEL_ARCH_SIDECAR_FILENAME};
+use crate::virtual_moe::{slice_and_pack_virtual_moe_layer_q4, VirtualMoeConfig};
+
+/// RAII temporary artifact guard: writes into a hidden `.tmp` sibling and promotes via atomic
+/// `std::fs::rename` only on explicit `commit()`; deletes the `.tmp` file on Drop if uncommitted.
+struct AtomicTempFile {
+    tmp_path: PathBuf,
+    final_path: PathBuf,
+    committed: bool,
+}
+
+impl AtomicTempFile {
+    fn new(final_path: PathBuf) -> Self {
+        let name = final_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("artifact");
+        let tmp_path = final_path.with_file_name(format!(".{name}.tmp.{}", std::process::id()));
+        Self {
+            tmp_path,
+            final_path,
+            committed: false,
+        }
+    }
+
+    fn tmp_path(&self) -> &Path {
+        &self.tmp_path
+    }
+
+    fn commit(mut self) -> Result<(), GgufImportError> {
+        if self.final_path.exists() {
+            let _ = fs::remove_file(&self.final_path);
+        }
+        fs::rename(&self.tmp_path, &self.final_path).map_err(|e| {
+            GgufImportError::Io(format!(
+                "atomic rename '{}' -> '{}': {e}",
+                self.tmp_path.display(),
+                self.final_path.display()
+            ))
+        })?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for AtomicTempFile {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.tmp_path);
+        }
+    }
+}
 
 /// Hard bounded streaming working-set RAM ceiling (`256 MiB`) for `--mode native` transcode.
 pub const MAX_GGUF_STREAM_RAM_BYTES: usize = 256 * 1024 * 1024;
@@ -992,6 +1043,10 @@ pub struct GgufImportOptions {
     pub max_stream_ram_bytes: usize,
     /// Optional explicit registry `model_id` (defaults to file stem or `general.name`).
     pub model_id: Option<String>,
+    /// Optional Virtual-MoE expert count `K` for Dense `--mode native` slicing (`0` = standard Dense).
+    pub virtual_moe_experts: u16,
+    /// Optional Virtual-MoE active `top_k` (`0` defaults to `K`, lossless).
+    pub virtual_moe_topk: u16,
 }
 
 impl Default for GgufImportOptions {
@@ -1001,6 +1056,8 @@ impl Default for GgufImportOptions {
             target_quant: WeightQuantKind::Iq4Xs,
             max_stream_ram_bytes: 32 * 1024 * 1024,
             model_id: None,
+            virtual_moe_experts: 0,
+            virtual_moe_topk: 0,
         }
     }
 }
@@ -1087,6 +1144,107 @@ fn dequantize_gguf_row_to_f32(
                     let byte = blk[2 + j];
                     dst_f32[b * 32 + j] = d * (((byte & 0x0F) as i32 - 8) as f32);
                     dst_f32[b * 32 + 16 + j] = d * (((byte >> 4) as i32 - 8) as f32);
+                }
+            }
+        }
+        GgmlType::Q4_1 => {
+            // Standard ggml block_q4_1 (20 B / 32 w): d[2] | m[2] | qs[16].
+            if cols % 32 != 0 || row_bytes.len() < (cols / 32) * 20 {
+                return Err(GgufImportError::Transcode("Q4_1 row shape/len invalid".to_owned()));
+            }
+            for b in 0..(cols / 32) {
+                let blk = &row_bytes[b * 20..(b + 1) * 20];
+                let d = f16_le_to_f32([blk[0], blk[1]]);
+                let m = f16_le_to_f32([blk[2], blk[3]]);
+                for j in 0..16 {
+                    let byte = blk[4 + j];
+                    dst_f32[b * 32 + j] = d * f32::from(byte & 0x0F) + m;
+                    dst_f32[b * 32 + 16 + j] = d * f32::from(byte >> 4) + m;
+                }
+            }
+        }
+        GgmlType::Q5_0 => {
+            // Standard ggml block_q5_0 (22 B / 32 w): d[2] | qh[4] | qs[16].
+            if cols % 32 != 0 || row_bytes.len() < (cols / 32) * 22 {
+                return Err(GgufImportError::Transcode("Q5_0 row shape/len invalid".to_owned()));
+            }
+            for b in 0..(cols / 32) {
+                let blk = &row_bytes[b * 22..(b + 1) * 22];
+                let d = f16_le_to_f32([blk[0], blk[1]]);
+                let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
+                for j in 0..16 {
+                    let byte = blk[6 + j];
+                    let xh0 = (((qh >> j) & 1) << 4) as u8;
+                    let xh1 = (((qh >> (j + 16)) & 1) << 4) as u8;
+                    let q0 = i32::from((byte & 0x0F) | xh0) - 16;
+                    let q1 = i32::from((byte >> 4) | xh1) - 16;
+                    dst_f32[b * 32 + j] = d * (q0 as f32);
+                    dst_f32[b * 32 + 16 + j] = d * (q1 as f32);
+                }
+            }
+        }
+        GgmlType::Q5_1 => {
+            // Standard ggml block_q5_1 (24 B / 32 w): d[2] | m[2] | qh[4] | qs[16].
+            if cols % 32 != 0 || row_bytes.len() < (cols / 32) * 24 {
+                return Err(GgufImportError::Transcode("Q5_1 row shape/len invalid".to_owned()));
+            }
+            for b in 0..(cols / 32) {
+                let blk = &row_bytes[b * 24..(b + 1) * 24];
+                let d = f16_le_to_f32([blk[0], blk[1]]);
+                let m = f16_le_to_f32([blk[2], blk[3]]);
+                let qh = u32::from_le_bytes([blk[4], blk[5], blk[6], blk[7]]);
+                for j in 0..16 {
+                    let byte = blk[8 + j];
+                    let xh0 = (((qh >> j) & 1) << 4) as u8;
+                    let xh1 = (((qh >> (j + 16)) & 1) << 4) as u8;
+                    let q0 = (byte & 0x0F) | xh0;
+                    let q1 = (byte >> 4) | xh1;
+                    dst_f32[b * 32 + j] = d * f32::from(q0) + m;
+                    dst_f32[b * 32 + 16 + j] = d * f32::from(q1) + m;
+                }
+            }
+        }
+        GgmlType::Q5K => {
+            // Standard ggml block_q5_K (176 B / 256 w): d[2] | dmin[2] | scales[12] | qh[32] | qs[128].
+            if cols % 256 != 0 || row_bytes.len() < (cols / 256) * 176 {
+                return Err(GgufImportError::Transcode("Q5_K row shape/len invalid".to_owned()));
+            }
+            for b in 0..(cols / 256) {
+                let blk = &row_bytes[b * 176..(b + 1) * 176];
+                let d = f16_le_to_f32([blk[0], blk[1]]);
+                let dmin = f16_le_to_f32([blk[2], blk[3]]);
+                let s = &blk[4..16];
+                let qh = &blk[16..48];
+                let ql = &blk[48..176];
+
+                let mut sc = [0u8; 8];
+                let mut m = [0u8; 8];
+                for j in 0..4 {
+                    sc[j] = s[j] & 63;
+                    m[j] = s[j + 4] & 63;
+                }
+                for j in 4..8 {
+                    sc[j] = (s[j + 4] & 0x0F) | ((s[j - 4] >> 6) << 4);
+                    m[j] = (s[j + 4] >> 4) | ((s[j] >> 6) << 4);
+                }
+
+                let base = b * 256;
+                for chunk in 0..4 {
+                    let is = chunk * 2;
+                    let u1 = 1u8 << (2 * chunk);
+                    let u2 = 1u8 << (2 * chunk + 1);
+                    let d1 = d * f32::from(sc[is]);
+                    let m1 = dmin * f32::from(m[is]);
+                    let d2 = d * f32::from(sc[is + 1]);
+                    let m2 = dmin * f32::from(m[is + 1]);
+                    let ql_c = &ql[chunk * 32..(chunk + 1) * 32];
+                    let w_off = base + chunk * 64;
+                    for l in 0..32 {
+                        let q_lo = (ql_c[l] & 0x0F) + if (qh[l] & u1) != 0 { 16 } else { 0 };
+                        let q_hi = (ql_c[l] >> 4) + if (qh[l] & u2) != 0 { 16 } else { 0 };
+                        dst_f32[w_off + l] = d1 * f32::from(q_lo) - m1;
+                        dst_f32[w_off + 32 + l] = d2 * f32::from(q_hi) - m2;
+                    }
                 }
             }
         }
@@ -1478,6 +1636,65 @@ impl NativeHotV3W4Writer {
         Ok(())
     }
 
+    fn write_i8_rowscale_from_f32(
+        &mut self,
+        layer_idx: u16,
+        role: u16,
+        expert_id: u32,
+        rows: u32,
+        cols: u32,
+        values: &[f32],
+    ) -> Result<(), GgufImportError> {
+        let r_usize = rows as usize;
+        let c_usize = cols as usize;
+        let expected = r_usize
+            .checked_mul(c_usize)
+            .ok_or_else(|| GgufImportError::Transcode("I8RowScale shape overflow".to_owned()))?;
+        if values.len() != expected {
+            return Err(GgufImportError::Transcode(format!(
+                "I8RowScale len {} != {}x{}",
+                values.len(),
+                rows,
+                cols
+            )));
+        }
+        let data_offset = self.pad_to_align()?;
+        let mut q_bytes = vec![0u8; expected];
+        let mut scale_bytes = Vec::with_capacity(r_usize * 4);
+        let mut i8_row = vec![0i8; c_usize];
+        for r in 0..r_usize {
+            let s = quantize_row_symmetric_i8(&values[r * c_usize..(r + 1) * c_usize], &mut i8_row);
+            for c in 0..c_usize {
+                q_bytes[r * c_usize + c] = i8_row[c] as u8;
+            }
+            scale_bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        let crc = compute_hot_tensor_payload_crc32c(&q_bytes, &scale_bytes);
+        self.file
+            .write_all(&q_bytes)
+            .map_err(|e| GgufImportError::Io(format!("write I8 weights: {e}")))?;
+        self.cursor += q_bytes.len() as u64;
+        let scale_offset = self.pad_to_align()?;
+        self.file
+            .write_all(&scale_bytes)
+            .map_err(|e| GgufImportError::Io(format!("write I8 scales: {e}")))?;
+        self.cursor += scale_bytes.len() as u64;
+        self.descriptors.push(HotTensorDescriptor::new_v3_w4(
+            layer_idx,
+            role,
+            HotTensorDtypeV3::I8RowScale,
+            expert_id,
+            rows,
+            cols,
+            data_offset,
+            q_bytes.len() as u64,
+            scale_offset,
+            scale_bytes.len() as u64,
+            crc,
+        ));
+        Ok(())
+    }
+
     fn finish(mut self, mut header: HotWeightsHeader) -> Result<(u64, u64, u32, usize), GgufImportError> {
         let actual_count = u32::try_from(self.descriptors.len())
             .map_err(|_| GgufImportError::Transcode("descriptor count overflow".to_owned()))?;
@@ -1596,11 +1813,44 @@ pub fn import_gguf_model(
         GgufImportMode::Native => {
             let model = GgufMmapModel::open_any(gguf_path)?;
             let parsed = model.parsed();
-            let spec = &parsed.summary.arch_spec;
-            let num_layers = spec.num_layers;
-            let hidden_dim = spec.hidden_dim;
+            let orig_spec = &parsed.summary.arch_spec;
+            let num_layers = orig_spec.num_layers;
+            let hidden_dim = orig_spec.hidden_dim;
+            let orig_intermediate_dim = orig_spec.intermediate_dim;
+            let vocab_size = orig_spec.vocab_size;
+
+            let is_native_moe =
+                orig_spec.ffn_kind == FfnKind::SparseMoe && orig_spec.experts_per_layer > 0;
+            let vmoe_plan = if !is_native_moe {
+                VirtualMoeConfig {
+                    num_experts: opts.virtual_moe_experts,
+                    active_top_k: opts.virtual_moe_topk,
+                }
+                .resolve_and_validate(hidden_dim, orig_intermediate_dim, true)
+                .map_err(GgufImportError::Transcode)?
+            } else {
+                if opts.virtual_moe_experts > 0 || opts.virtual_moe_topk > 0 {
+                    return Err(GgufImportError::Transcode(
+                        "--virtual-moe-experts/--virtual-moe-topk applies only to Dense models"
+                            .to_owned(),
+                    ));
+                }
+                None
+            };
+
+            let mut effective_spec = orig_spec.clone();
+            if let Some((vk, vtopk, slice_inter)) = vmoe_plan {
+                effective_spec.ffn_kind = FfnKind::SparseMoe;
+                effective_spec.experts_per_layer = vk;
+                effective_spec.active_top_k = vtopk;
+                effective_spec.intermediate_dim = slice_inter;
+                effective_spec
+                    .validate()
+                    .map_err(|e| GgufImportError::Transcode(format!("Virtual-MoE arch_spec invalid: {e}")))?;
+            }
+            let spec = &effective_spec;
             let intermediate_dim = spec.intermediate_dim;
-            let vocab_size = spec.vocab_size;
+            let is_moe = is_native_moe || vmoe_plan.is_some();
 
             let num_heads = parsed
                 .get_arch_u64("attention.head_count")
@@ -1621,79 +1871,249 @@ pub fn import_gguf_model(
                 .unwrap_or(1e-6);
             let rms_eps_micro = (rms_eps * 1_000_000.0).round().clamp(1.0, u32::MAX as f64) as u32;
 
+            // Declare atomic temp guards BEFORE open file handles so handles drop & close before
+            // Drop removes `.tmp` on any error (zero orphan partial files on Windows & Linux).
+            let hot_guard = AtomicTempFile::new(output_dir.join("model.daehan-hot"));
+            let slab_guard = if is_moe {
+                Some(AtomicTempFile::new(output_dir.join("model.daehan-slab")))
+            } else {
+                None
+            };
+            let sidecar_guard = AtomicTempFile::new(output_dir.join(MODEL_ARCH_SIDECAR_FILENAME));
+            let tok_guard = if parsed.metadata.contains_key("tokenizer.ggml.tokens") {
+                Some(AtomicTempFile::new(output_dir.join("tokenizer.json")))
+            } else {
+                None
+            };
+
             let max_descs = (num_layers as usize) * 18 + 8;
-            let hot_path = output_dir.join("model.daehan-hot");
-            let mut writer = NativeHotV3W4Writer::create(&hot_path, max_descs)?;
-
-            // Global FinalNorm + LmHead
-            if let Some((t, raw)) = model.tensor_bytes("output_norm.weight") {
-                writer.write_f32_from_gguf(
-                    HOT_LAYER_GLOBAL,
-                    HotTensorRoleV3::Base(HotTensorRole::FinalNorm).as_u16(),
-                    0,
-                    t,
-                    raw,
-                )?;
-            }
-            if let Some((t, raw)) = model
-                .tensor_bytes("output.weight")
-                .or_else(|| model.tensor_bytes("token_embd.weight"))
-            {
-                writer.stream_matrix_from_gguf(
-                    HOT_LAYER_GLOBAL,
-                    HotTensorRoleV3::Base(HotTensorRole::LmHead).as_u16(),
-                    0,
-                    t,
-                    raw,
-                    opts.target_quant,
-                    false,
-                    stream_budget,
-                )?;
-            }
-
             let mut moe_layer_payloads: Vec<Vec<(u32, Vec<u8>, u32)>> = Vec::new();
-            let is_moe = spec.ffn_kind == FfnKind::SparseMoe && spec.experts_per_layer > 0;
             let mut peak_buf = 0usize;
 
-            for l in 0..num_layers {
-                let p = format!("blk.{l}");
-                if let Some((t, raw)) = model.tensor_bytes(&format!("{p}.attn_norm.weight")) {
+            let (hot_file_bytes, hot_gpu_upload_bytes, header_crc32c) = {
+                let mut writer = NativeHotV3W4Writer::create(hot_guard.tmp_path(), max_descs)?;
+
+                // Global FinalNorm + LmHead
+                if let Some((t, raw)) = model.tensor_bytes("output_norm.weight") {
                     writer.write_f32_from_gguf(
-                        l,
-                        HotTensorRoleV3::Base(HotTensorRole::LayerAttnNorm).as_u16(),
+                        HOT_LAYER_GLOBAL,
+                        HotTensorRoleV3::Base(HotTensorRole::FinalNorm).as_u16(),
                         0,
                         t,
                         raw,
                     )?;
                 }
-                if let Some((t, raw)) = model.tensor_bytes(&format!("{p}.ffn_norm.weight")) {
-                    writer.write_f32_from_gguf(
-                        l,
-                        HotTensorRoleV3::Base(HotTensorRole::LayerPostAttnNorm).as_u16(),
+                if let Some((t, raw)) = model
+                    .tensor_bytes("output.weight")
+                    .or_else(|| model.tensor_bytes("token_embd.weight"))
+                {
+                    writer.stream_matrix_from_gguf(
+                        HOT_LAYER_GLOBAL,
+                        HotTensorRoleV3::Base(HotTensorRole::LmHead).as_u16(),
                         0,
                         t,
                         raw,
+                        opts.target_quant,
+                        false,
+                        stream_budget,
                     )?;
                 }
 
-                // Attention projections: MLA roles (DeepSeek2) or standard GQA roles.
-                if spec.layer_attention[l as usize] == AttentionKind::Mla {
-                    let mla_pairs: [(&str, u16); 6] = [
-                        ("attn_q_a.weight", HotTensorRole::ROLE_MLA_Q_A_PROJ),
-                        ("attn_q_a_norm.weight", HotTensorRole::ROLE_MLA_Q_A_NORM),
-                        ("attn_q_b.weight", HotTensorRole::ROLE_MLA_Q_B_PROJ),
-                        ("attn_kv_a_mqa.weight", HotTensorRole::ROLE_MLA_KV_A_PROJ),
-                        ("attn_kv_a_norm.weight", HotTensorRole::ROLE_MLA_KV_A_NORM),
-                        ("attn_kv_b.weight", HotTensorRole::ROLE_MLA_KV_B_PROJ),
-                    ];
-                    for (suffix, role) in mla_pairs {
-                        if let Some((t, raw)) = model.tensor_bytes(&format!("{p}.{suffix}")) {
-                            if t.dimensions.len() == 1 {
-                                writer.write_f32_from_gguf(l, role, 0, t, raw)?;
-                            } else {
+                for l in 0..num_layers {
+                    let p = format!("blk.{l}");
+                    if let Some((t, raw)) = model.tensor_bytes(&format!("{p}.attn_norm.weight")) {
+                        writer.write_f32_from_gguf(
+                            l,
+                            HotTensorRoleV3::Base(HotTensorRole::LayerAttnNorm).as_u16(),
+                            0,
+                            t,
+                            raw,
+                        )?;
+                    }
+                    if let Some((t, raw)) = model.tensor_bytes(&format!("{p}.ffn_norm.weight")) {
+                        writer.write_f32_from_gguf(
+                            l,
+                            HotTensorRoleV3::Base(HotTensorRole::LayerPostAttnNorm).as_u16(),
+                            0,
+                            t,
+                            raw,
+                        )?;
+                    }
+
+                    // Attention projections: MLA roles (DeepSeek2) or standard GQA roles.
+                    if spec.layer_attention[l as usize] == AttentionKind::Mla {
+                        let mla_pairs: [(&str, u16); 6] = [
+                            ("attn_q_a.weight", HotTensorRole::ROLE_MLA_Q_A_PROJ),
+                            ("attn_q_a_norm.weight", HotTensorRole::ROLE_MLA_Q_A_NORM),
+                            ("attn_q_b.weight", HotTensorRole::ROLE_MLA_Q_B_PROJ),
+                            ("attn_kv_a_mqa.weight", HotTensorRole::ROLE_MLA_KV_A_PROJ),
+                            ("attn_kv_a_norm.weight", HotTensorRole::ROLE_MLA_KV_A_NORM),
+                            ("attn_kv_b.weight", HotTensorRole::ROLE_MLA_KV_B_PROJ),
+                        ];
+                        for (suffix, role) in mla_pairs {
+                            if let Some((t, raw)) = model.tensor_bytes(&format!("{p}.{suffix}")) {
+                                if t.dimensions.len() == 1 {
+                                    writer.write_f32_from_gguf(l, role, 0, t, raw)?;
+                                } else {
+                                    writer.stream_matrix_from_gguf(
+                                        l,
+                                        role,
+                                        0,
+                                        t,
+                                        raw,
+                                        opts.target_quant,
+                                        false,
+                                        stream_budget,
+                                    )?;
+                                }
+                            }
+                        }
+                        if let Some((t, raw)) =
+                            model.tensor_bytes(&format!("{p}.attn_output.weight"))
+                        {
+                            writer.stream_matrix_from_gguf(
+                                l,
+                                HotTensorRoleV3::Base(HotTensorRole::GqaOProj).as_u16(),
+                                0,
+                                t,
+                                raw,
+                                opts.target_quant,
+                                false,
+                                stream_budget,
+                            )?;
+                        }
+                    } else {
+                        let gqa_pairs: [(&str, HotTensorRole); 4] = [
+                            ("attn_q.weight", HotTensorRole::GqaQProj),
+                            ("attn_k.weight", HotTensorRole::GqaKProj),
+                            ("attn_v.weight", HotTensorRole::GqaVProj),
+                            ("attn_output.weight", HotTensorRole::GqaOProj),
+                        ];
+                        for (suffix, role) in gqa_pairs {
+                            if let Some((t, raw)) = model.tensor_bytes(&format!("{p}.{suffix}")) {
                                 writer.stream_matrix_from_gguf(
                                     l,
-                                    role,
+                                    HotTensorRoleV3::Base(role).as_u16(),
+                                    0,
+                                    t,
+                                    raw,
+                                    opts.target_quant,
+                                    false,
+                                    stream_budget,
+                                )?;
+                            }
+                        }
+                        if let Some((t, raw)) =
+                            model.tensor_bytes(&format!("{p}.attn_q_norm.weight"))
+                        {
+                            writer.write_f32_from_gguf(
+                                l,
+                                HotTensorRoleV3::Base(HotTensorRole::GqaQNorm).as_u16(),
+                                0,
+                                t,
+                                raw,
+                            )?;
+                        }
+                        if let Some((t, raw)) =
+                            model.tensor_bytes(&format!("{p}.attn_k_norm.weight"))
+                        {
+                            writer.write_f32_from_gguf(
+                                l,
+                                HotTensorRoleV3::Base(HotTensorRole::GqaKNorm).as_u16(),
+                                0,
+                                t,
+                                raw,
+                            )?;
+                        }
+                    }
+
+                    // FFN: Native Sparse MoE vs Dense Virtual-MoE vs Standard Dense (`DHHOT002` v3 `W4`).
+                    if is_native_moe {
+                        if let Some((t, raw)) =
+                            model.tensor_bytes(&format!("{p}.ffn_gate_inp.weight"))
+                        {
+                            writer.stream_matrix_from_gguf(
+                                l,
+                                HotTensorRoleV3::Base(HotTensorRole::MoeRouterGate).as_u16(),
+                                0,
+                                t,
+                                raw,
+                                opts.target_quant,
+                                true, // router gate stays high-precision I8RowScale
+                                stream_budget,
+                            )?;
+                        }
+                        let (layer_exps, exp_peak) = transcode_gguf_moe_layer_experts_q4(
+                            &model,
+                            l,
+                            spec.experts_per_layer,
+                            hidden_dim,
+                            intermediate_dim,
+                            opts.target_quant,
+                        )?;
+                        peak_buf = peak_buf.max(exp_peak);
+                        moe_layer_payloads.push(layer_exps);
+                    } else if let Some((vk, _vtopk, _slice_inter)) = vmoe_plan {
+                        let (tg, rg) = model
+                            .tensor_bytes(&format!("{p}.ffn_gate.weight"))
+                            .ok_or_else(|| {
+                                GgufImportError::Transcode(format!(
+                                    "missing Dense tensor '{p}.ffn_gate.weight' for Virtual-MoE"
+                                ))
+                            })?;
+                        let (tu, ru) = model
+                            .tensor_bytes(&format!("{p}.ffn_up.weight"))
+                            .ok_or_else(|| {
+                                GgufImportError::Transcode(format!(
+                                    "missing Dense tensor '{p}.ffn_up.weight' for Virtual-MoE"
+                                ))
+                            })?;
+                        let (td, rd) = model
+                            .tensor_bytes(&format!("{p}.ffn_down.weight"))
+                            .ok_or_else(|| {
+                                GgufImportError::Transcode(format!(
+                                    "missing Dense tensor '{p}.ffn_down.weight' for Virtual-MoE"
+                                ))
+                            })?;
+                        let h_usize = hidden_dim as usize;
+                        let i_usize = orig_intermediate_dim as usize;
+                        let mut g_f32 = vec![0.0f32; i_usize * h_usize];
+                        let mut u_f32 = vec![0.0f32; i_usize * h_usize];
+                        let mut d_f32 = vec![0.0f32; h_usize * i_usize];
+                        peak_buf = peak_buf.max((g_f32.len() + u_f32.len() + d_f32.len()) * 4);
+                        dequantize_gguf_matrix_to_f32(tg.ggml_type, rg, i_usize, h_usize, &mut g_f32)?;
+                        dequantize_gguf_matrix_to_f32(tu.ggml_type, ru, i_usize, h_usize, &mut u_f32)?;
+                        dequantize_gguf_matrix_to_f32(td.ggml_type, rd, h_usize, i_usize, &mut d_f32)?;
+                        let packed = slice_and_pack_virtual_moe_layer_q4(
+                            &g_f32,
+                            &u_f32,
+                            &d_f32,
+                            hidden_dim,
+                            orig_intermediate_dim,
+                            vk,
+                            opts.target_quant,
+                        )
+                        .map_err(GgufImportError::Transcode)?;
+                        writer.write_i8_rowscale_from_f32(
+                            l,
+                            HotTensorRoleV3::Base(HotTensorRole::MoeRouterGate).as_u16(),
+                            0,
+                            u32::from(vk),
+                            hidden_dim,
+                            &packed.centroids,
+                        )?;
+                        moe_layer_payloads.push(packed.packed_experts);
+                    } else {
+                        let ffn_pairs: [(&str, HotTensorRole); 3] = [
+                            ("ffn_gate.weight", HotTensorRole::SharedExpertGate),
+                            ("ffn_up.weight", HotTensorRole::SharedExpertUp),
+                            ("ffn_down.weight", HotTensorRole::SharedExpertDown),
+                        ];
+                        for (suffix, role) in ffn_pairs {
+                            if let Some((t, raw)) = model.tensor_bytes(&format!("{p}.{suffix}")) {
+                                writer.stream_matrix_from_gguf(
+                                    l,
+                                    HotTensorRoleV3::Base(role).as_u16(),
                                     0,
                                     t,
                                     raw,
@@ -1704,139 +2124,41 @@ pub fn import_gguf_model(
                             }
                         }
                     }
-                    if let Some((t, raw)) = model.tensor_bytes(&format!("{p}.attn_output.weight")) {
-                        writer.stream_matrix_from_gguf(
-                            l,
-                            HotTensorRoleV3::Base(HotTensorRole::GqaOProj).as_u16(),
-                            0,
-                            t,
-                            raw,
-                            opts.target_quant,
-                            false,
-                            stream_budget,
-                        )?;
-                    }
-                } else {
-                    let gqa_pairs: [(&str, HotTensorRole); 4] = [
-                        ("attn_q.weight", HotTensorRole::GqaQProj),
-                        ("attn_k.weight", HotTensorRole::GqaKProj),
-                        ("attn_v.weight", HotTensorRole::GqaVProj),
-                        ("attn_output.weight", HotTensorRole::GqaOProj),
-                    ];
-                    for (suffix, role) in gqa_pairs {
-                        if let Some((t, raw)) = model.tensor_bytes(&format!("{p}.{suffix}")) {
-                            writer.stream_matrix_from_gguf(
-                                l,
-                                HotTensorRoleV3::Base(role).as_u16(),
-                                0,
-                                t,
-                                raw,
-                                opts.target_quant,
-                                false,
-                                stream_budget,
-                            )?;
-                        }
-                    }
-                    if let Some((t, raw)) = model.tensor_bytes(&format!("{p}.attn_q_norm.weight")) {
-                        writer.write_f32_from_gguf(
-                            l,
-                            HotTensorRoleV3::Base(HotTensorRole::GqaQNorm).as_u16(),
-                            0,
-                            t,
-                            raw,
-                        )?;
-                    }
-                    if let Some((t, raw)) = model.tensor_bytes(&format!("{p}.attn_k_norm.weight")) {
-                        writer.write_f32_from_gguf(
-                            l,
-                            HotTensorRoleV3::Base(HotTensorRole::GqaKNorm).as_u16(),
-                            0,
-                            t,
-                            raw,
-                        )?;
-                    }
                 }
 
-                // FFN: Dense (`DHHOT002` v3 `W4`) vs Sparse MoE (`MoeRouterGate` in hot + `Q4FF` in `DHSLAB02`).
-                if is_moe {
-                    if let Some((t, raw)) = model.tensor_bytes(&format!("{p}.ffn_gate_inp.weight"))
-                    {
-                        writer.stream_matrix_from_gguf(
-                            l,
-                            HotTensorRoleV3::Base(HotTensorRole::MoeRouterGate).as_u16(),
-                            0,
-                            t,
-                            raw,
-                            opts.target_quant,
-                            true, // router gate stays high-precision I8RowScale
-                            stream_budget,
-                        )?;
-                    }
-                    let (layer_exps, exp_peak) = transcode_gguf_moe_layer_experts_q4(
-                        &model,
-                        l,
-                        spec.experts_per_layer,
-                        hidden_dim,
-                        intermediate_dim,
-                        opts.target_quant,
-                    )?;
-                    peak_buf = peak_buf.max(exp_peak);
-                    moe_layer_payloads.push(layer_exps);
-                } else {
-                    let ffn_pairs: [(&str, HotTensorRole); 3] = [
-                        ("ffn_gate.weight", HotTensorRole::SharedExpertGate),
-                        ("ffn_up.weight", HotTensorRole::SharedExpertUp),
-                        ("ffn_down.weight", HotTensorRole::SharedExpertDown),
-                    ];
-                    for (suffix, role) in ffn_pairs {
-                        if let Some((t, raw)) = model.tensor_bytes(&format!("{p}.{suffix}")) {
-                            writer.stream_matrix_from_gguf(
-                                l,
-                                HotTensorRoleV3::Base(role).as_u16(),
-                                0,
-                                t,
-                                raw,
-                                opts.target_quant,
-                                false,
-                                stream_budget,
-                            )?;
-                        }
-                    }
+                // Host-tail TokenEmbed at the very end so GPU upload excludes vocab embedding table.
+                if let Some((t, raw)) = model.tensor_bytes("token_embd.weight") {
+                    writer.stream_host_tail_bf16_embed(t, raw, stream_budget)?;
                 }
-            }
 
-            // Host-tail TokenEmbed at the very end so GPU upload excludes vocab embedding table.
-            if let Some((t, raw)) = model.tensor_bytes("token_embd.weight") {
-                writer.stream_host_tail_bf16_embed(t, raw, stream_budget)?;
-            }
+                let hot_header = HotWeightsHeader::new(
+                    vocab_size,
+                    num_layers,
+                    1,
+                    hidden_dim,
+                    intermediate_dim,
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                    rotary_dim,
+                    0,
+                    0,
+                    0,
+                    0,
+                    spec.experts_per_layer,
+                    spec.active_top_k,
+                    rope_theta,
+                    rms_eps_micro,
+                    0,
+                )
+                .with_abi_version_v3();
+                let (h_bytes, h_gpu, h_crc, hot_peak) = writer.finish(hot_header)?;
+                peak_buf = peak_buf.max(hot_peak);
+                (h_bytes, h_gpu, h_crc)
+            };
 
-            let hot_header = HotWeightsHeader::new(
-                vocab_size,
-                num_layers,
-                1,
-                hidden_dim,
-                intermediate_dim,
-                num_heads,
-                num_kv_heads,
-                head_dim,
-                rotary_dim,
-                0,
-                0,
-                0,
-                0,
-                spec.experts_per_layer,
-                spec.active_top_k,
-                rope_theta,
-                rms_eps_micro,
-                0,
-            )
-            .with_abi_version_v3();
-            let (hot_file_bytes, hot_gpu_upload_bytes, header_crc32c, hot_peak) =
-                writer.finish(hot_header)?;
-            peak_buf = peak_buf.max(hot_peak);
-
-            // Emit DHSLAB02 Q4FF cold experts if MoE (`0` VQ165, `0` Q6_K).
-            let slab_file_bytes = if is_moe {
+            // Emit DHSLAB02 Q4FF cold experts to `.tmp` first and verify before atomic rename.
+            let slab_file_bytes = if let Some(ref sguard) = slab_guard {
                 let mut layer_entries = Vec::with_capacity(moe_layer_payloads.len());
                 let mut ce_storage: Vec<Vec<ColdExpertBuildEntry<'_>>> =
                     Vec::with_capacity(moe_layer_payloads.len());
@@ -1858,7 +2180,11 @@ pub fn import_gguf_model(
                                 *crc,
                                 payload.as_slice(),
                             ),
-                            _ => return Err(GgufImportError::UnsupportedTargetQuant(opts.target_quant)),
+                            _ => {
+                                return Err(GgufImportError::UnsupportedTargetQuant(
+                                    opts.target_quant,
+                                ))
+                            }
                         };
                         v.push(entry);
                     }
@@ -1871,7 +2197,11 @@ pub fn import_gguf_model(
                 let topo = ModelTopologySpec::new(
                     hidden_dim,
                     intermediate_dim,
-                    if spec.layer_attention.iter().any(|&a| a == AttentionKind::GatedDeltaNet) {
+                    if spec
+                        .layer_attention
+                        .iter()
+                        .any(|&a| a == AttentionKind::GatedDeltaNet)
+                    {
                         4
                     } else {
                         1
@@ -1888,10 +2218,9 @@ pub fn import_gguf_model(
                 )
                 .map_err(|e| GgufImportError::Transcode(format!("serialize DHSLAB02: {e}")))?;
                 let slab_len = slab_arena.len() as u64;
-                let slab_path = output_dir.join("model.daehan-slab");
-                fs::write(&slab_path, slab_arena.as_slice())
-                    .map_err(|e| GgufImportError::Io(format!("write model.daehan-slab: {e}")))?;
-                // Self-validate loaded DHSLAB02 image fail-closed.
+                fs::write(sguard.tmp_path(), slab_arena.as_slice())
+                    .map_err(|e| GgufImportError::Io(format!("write model.daehan-slab.tmp: {e}")))?;
+                // Self-validate loaded DHSLAB02 image fail-closed before commit.
                 let _ = LoadedSuperSlabGeneration::from_aligned_arena(slab_arena)
                     .map_err(|e| GgufImportError::Transcode(format!("verify DHSLAB02: {e}")))?;
                 Some(slab_len)
@@ -1899,24 +2228,26 @@ pub fn import_gguf_model(
                 None
             };
 
-            let sidecar = build_sidecar_from_gguf(parsed);
-            fs::write(
-                output_dir.join(MODEL_ARCH_SIDECAR_FILENAME),
-                sidecar.to_json(),
-            )
-            .map_err(|e| GgufImportError::Io(format!("write model_arch.json: {e}")))?;
+            let mut sidecar = build_sidecar_from_gguf(parsed);
+            sidecar.spec = spec.clone();
+            if let Some((vk, vtopk, _)) = vmoe_plan {
+                sidecar.virtual_moe_enabled = true;
+                sidecar.virtual_moe_experts = vk;
+                sidecar.virtual_moe_topk = vtopk;
+            }
+            fs::write(sidecar_guard.tmp_path(), sidecar.to_json())
+                .map_err(|e| GgufImportError::Io(format!("write model_arch.json.tmp: {e}")))?;
 
-            let synthesized_tokenizer_json =
-                if parsed.metadata.contains_key("tokenizer.ggml.tokens") {
-                    let tok_json = synthesize_tokenizer_json_from_gguf(parsed)?;
-                    let _ = TokenizerCodec::from_tokenizer_json(&tok_json)
-                        .map_err(|e| GgufImportError::TokenizerSynthesis(e.to_string()))?;
-                    fs::write(output_dir.join("tokenizer.json"), tok_json)
-                        .map_err(|e| GgufImportError::Io(format!("write tokenizer.json: {e}")))?;
-                    true
-                } else {
-                    false
-                };
+            let synthesized_tokenizer_json = if let Some(ref tguard) = tok_guard {
+                let tok_json = synthesize_tokenizer_json_from_gguf(parsed)?;
+                let _ = TokenizerCodec::from_tokenizer_json(&tok_json)
+                    .map_err(|e| GgufImportError::TokenizerSynthesis(e.to_string()))?;
+                fs::write(tguard.tmp_path(), tok_json)
+                    .map_err(|e| GgufImportError::Io(format!("write tokenizer.json.tmp: {e}")))?;
+                true
+            } else {
+                false
+            };
 
             let total_written = hot_file_bytes + slab_file_bytes.unwrap_or(0);
             let model_id = opts.model_id.unwrap_or_else(|| {
@@ -1944,11 +2275,24 @@ pub fn import_gguf_model(
             };
             registry_entry.validate()?;
 
+            // All artifacts validated cleanly -> commit atomically via std::fs::rename!
+            hot_guard.commit()?;
+            if let Some(sguard) = slab_guard {
+                sguard.commit()?;
+            }
+            sidecar_guard.commit()?;
+            if let Some(tguard) = tok_guard {
+                tguard.commit()?;
+            }
+
+            let mut out_summary = parsed.summary.clone();
+            out_summary.arch_spec = spec.clone();
+
             Ok(GgufImportReport {
                 mode: GgufImportMode::Native,
                 source_format: ModelSourceFormat::DhHotV3W4,
                 target_quant: opts.target_quant,
-                summary: parsed.summary.clone(),
+                summary: out_summary,
                 registry_entry,
                 hot_file_bytes: Some(hot_file_bytes),
                 hot_gpu_upload_bytes: Some(hot_gpu_upload_bytes),
@@ -2119,6 +2463,9 @@ fn build_sidecar_from_gguf(parsed: &GgufParsedHeader) -> ModelArchSidecar {
         eos_token_id: eos,
         qsa_indexer_heads: 4,
         qsa_indexer_head_dim: 16,
+        virtual_moe_enabled: false,
+        virtual_moe_experts: 0,
+        virtual_moe_topk: 0,
     }
 }
 
@@ -2220,6 +2567,244 @@ fn synth_matrix_bytes(rows: usize, cols: usize, ggml_type: GgmlType, seed: u64) 
             for v in f32_vals {
                 let bits = daehan_core::f64_to_f16_clamped_bits(f64::from(v));
                 out.extend_from_slice(&bits.to_le_bytes());
+            }
+            out
+        }
+        GgmlType::Q8_0 => {
+            let blocks = (rows * cols) / 32;
+            let mut out = vec![0u8; blocks * 34];
+            for b in 0..blocks {
+                let src = &f32_vals[b * 32..(b + 1) * 32];
+                let amax = src.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                let d = amax / 127.0;
+                let d_bits = daehan_core::f64_to_f16_clamped_bits(f64::from(d));
+                let d_eff = f16_le_to_f32(d_bits.to_le_bytes());
+                let blk = &mut out[b * 34..(b + 1) * 34];
+                blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
+                for k in 0..32 {
+                    let q = if d_eff > 0.0 {
+                        (src[k] / d_eff).round().clamp(-127.0, 127.0) as i8
+                    } else {
+                        0
+                    };
+                    blk[2 + k] = q as u8;
+                }
+            }
+            out
+        }
+        GgmlType::Q4_0 => {
+            let blocks = (rows * cols) / 32;
+            let mut out = vec![0u8; blocks * 18];
+            for b in 0..blocks {
+                let src = &f32_vals[b * 32..(b + 1) * 32];
+                let amax = src.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                let d = amax / 7.0;
+                let d_bits = daehan_core::f64_to_f16_clamped_bits(f64::from(d));
+                let d_eff = f16_le_to_f32(d_bits.to_le_bytes());
+                let blk = &mut out[b * 18..(b + 1) * 18];
+                blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
+                for j in 0..16 {
+                    let q0 = if d_eff > 0.0 {
+                        ((src[j] / d_eff).round() + 8.0).clamp(0.0, 15.0) as u8
+                    } else {
+                        8
+                    };
+                    let q1 = if d_eff > 0.0 {
+                        ((src[16 + j] / d_eff).round() + 8.0).clamp(0.0, 15.0) as u8
+                    } else {
+                        8
+                    };
+                    blk[2 + j] = (q0 & 0x0F) | ((q1 & 0x0F) << 4);
+                }
+            }
+            out
+        }
+        GgmlType::Q4_1 => {
+            let blocks = (rows * cols) / 32;
+            let mut out = vec![0u8; blocks * 20];
+            for b in 0..blocks {
+                let src = &f32_vals[b * 32..(b + 1) * 32];
+                let vmin = src.iter().copied().fold(f32::INFINITY, f32::min);
+                let vmax = src.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let d = (vmax - vmin) / 15.0;
+                let d_bits = daehan_core::f64_to_f16_clamped_bits(f64::from(d));
+                let m_bits = daehan_core::f64_to_f16_clamped_bits(f64::from(vmin));
+                let d_eff = f16_le_to_f32(d_bits.to_le_bytes());
+                let m_eff = f16_le_to_f32(m_bits.to_le_bytes());
+                let blk = &mut out[b * 20..(b + 1) * 20];
+                blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
+                blk[2..4].copy_from_slice(&m_bits.to_le_bytes());
+                for j in 0..16 {
+                    let q0 = if d_eff > 0.0 {
+                        ((src[j] - m_eff) / d_eff).round().clamp(0.0, 15.0) as u8
+                    } else {
+                        0
+                    };
+                    let q1 = if d_eff > 0.0 {
+                        ((src[16 + j] - m_eff) / d_eff).round().clamp(0.0, 15.0) as u8
+                    } else {
+                        0
+                    };
+                    blk[4 + j] = (q0 & 0x0F) | ((q1 & 0x0F) << 4);
+                }
+            }
+            out
+        }
+        GgmlType::Q5_0 => {
+            let blocks = (rows * cols) / 32;
+            let mut out = vec![0u8; blocks * 22];
+            for b in 0..blocks {
+                let src = &f32_vals[b * 32..(b + 1) * 32];
+                let amax = src.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                let d = amax / 15.0;
+                let d_bits = daehan_core::f64_to_f16_clamped_bits(f64::from(d));
+                let d_eff = f16_le_to_f32(d_bits.to_le_bytes());
+                let blk = &mut out[b * 22..(b + 1) * 22];
+                blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
+                let mut qh = 0u32;
+                for j in 0..16 {
+                    let q0 = if d_eff > 0.0 {
+                        ((src[j] / d_eff).round() + 16.0).clamp(0.0, 31.0) as u8
+                    } else {
+                        16
+                    };
+                    let q1 = if d_eff > 0.0 {
+                        ((src[16 + j] / d_eff).round() + 16.0).clamp(0.0, 31.0) as u8
+                    } else {
+                        16
+                    };
+                    if (q0 & 0x10) != 0 {
+                        qh |= 1u32 << j;
+                    }
+                    if (q1 & 0x10) != 0 {
+                        qh |= 1u32 << (j + 16);
+                    }
+                    blk[6 + j] = (q0 & 0x0F) | ((q1 & 0x0F) << 4);
+                }
+                blk[2..6].copy_from_slice(&qh.to_le_bytes());
+            }
+            out
+        }
+        GgmlType::Q5_1 => {
+            let blocks = (rows * cols) / 32;
+            let mut out = vec![0u8; blocks * 24];
+            for b in 0..blocks {
+                let src = &f32_vals[b * 32..(b + 1) * 32];
+                let vmin = src.iter().copied().fold(f32::INFINITY, f32::min);
+                let vmax = src.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let d = (vmax - vmin) / 31.0;
+                let d_bits = daehan_core::f64_to_f16_clamped_bits(f64::from(d));
+                let m_bits = daehan_core::f64_to_f16_clamped_bits(f64::from(vmin));
+                let d_eff = f16_le_to_f32(d_bits.to_le_bytes());
+                let m_eff = f16_le_to_f32(m_bits.to_le_bytes());
+                let blk = &mut out[b * 24..(b + 1) * 24];
+                blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
+                blk[2..4].copy_from_slice(&m_bits.to_le_bytes());
+                let mut qh = 0u32;
+                for j in 0..16 {
+                    let q0 = if d_eff > 0.0 {
+                        ((src[j] - m_eff) / d_eff).round().clamp(0.0, 31.0) as u8
+                    } else {
+                        0
+                    };
+                    let q1 = if d_eff > 0.0 {
+                        ((src[16 + j] - m_eff) / d_eff).round().clamp(0.0, 31.0) as u8
+                    } else {
+                        0
+                    };
+                    if (q0 & 0x10) != 0 {
+                        qh |= 1u32 << j;
+                    }
+                    if (q1 & 0x10) != 0 {
+                        qh |= 1u32 << (j + 16);
+                    }
+                    blk[8 + j] = (q0 & 0x0F) | ((q1 & 0x0F) << 4);
+                }
+                blk[4..8].copy_from_slice(&qh.to_le_bytes());
+            }
+            out
+        }
+        GgmlType::Q5K => {
+            // Deterministic valid Q5_K block payload (176 B / 256 w) matching ggml block_q5_K.
+            let blocks = (rows * cols) / 256;
+            let mut out = vec![0u8; blocks * 176];
+            for b in 0..blocks {
+                let src = &f32_vals[b * 256..(b + 1) * 256];
+                let blk = &mut out[b * 176..(b + 1) * 176];
+                let mut sub_scales = [0.0f32; 8];
+                let mut sub_mins = [0.0f32; 8];
+                let mut max_s = 0.0f32;
+                let mut max_m = 0.0f32;
+                for ib in 0..8 {
+                    let seg = &src[ib * 32..(ib + 1) * 32];
+                    let w_min = seg.iter().copied().fold(0.0f32, f32::min);
+                    let w_max = seg.iter().copied().fold(0.0f32, f32::max);
+                    sub_scales[ib] = (w_max - w_min) / 31.0;
+                    sub_mins[ib] = -w_min;
+                    max_s = max_s.max(sub_scales[ib]);
+                    max_m = max_m.max(sub_mins[ib]);
+                }
+                let d_bits = if max_s > 0.0 {
+                    daehan_core::f64_to_f16_clamped_bits(f64::from(max_s) / 63.0)
+                } else {
+                    0
+                };
+                let dm_bits = if max_m > 0.0 {
+                    daehan_core::f64_to_f16_clamped_bits(f64::from(max_m) / 63.0)
+                } else {
+                    0
+                };
+                let d_eff = f16_le_to_f32(d_bits.to_le_bytes());
+                let dm_eff = f16_le_to_f32(dm_bits.to_le_bytes());
+                blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
+                blk[2..4].copy_from_slice(&dm_bits.to_le_bytes());
+                let mut sc = [0u8; 8];
+                let mut m = [0u8; 8];
+                for ib in 0..8 {
+                    sc[ib] = if d_eff > 0.0 {
+                        (sub_scales[ib] / d_eff).round().clamp(0.0, 63.0) as u8
+                    } else {
+                        0
+                    };
+                    m[ib] = if dm_eff > 0.0 {
+                        (sub_mins[ib] / dm_eff).round().clamp(0.0, 63.0) as u8
+                    } else {
+                        0
+                    };
+                }
+                for j in 0..4 {
+                    blk[4 + j] = (sc[j] & 63) | ((sc[j + 4] >> 4) << 6);
+                    blk[4 + j + 4] = (m[j] & 63) | ((m[j + 4] >> 4) << 6);
+                    blk[4 + j + 8] = (sc[j + 4] & 0x0F) | ((m[j + 4] & 0x0F) << 4);
+                }
+                for chunk in 0..4 {
+                    let is = chunk * 2;
+                    let u1 = 1u8 << (2 * chunk);
+                    let u2 = 1u8 << (2 * chunk + 1);
+                    let d1 = d_eff * f32::from(sc[is]);
+                    let m1 = dm_eff * f32::from(m[is]);
+                    let d2 = d_eff * f32::from(sc[is + 1]);
+                    let m2 = dm_eff * f32::from(m[is + 1]);
+                    for l in 0..32 {
+                        let q0 = if d1 > 0.0 {
+                            ((src[chunk * 64 + l] + m1) / d1).round().clamp(0.0, 31.0) as u8
+                        } else {
+                            0
+                        };
+                        let q1 = if d2 > 0.0 {
+                            ((src[chunk * 64 + 32 + l] + m2) / d2).round().clamp(0.0, 31.0) as u8
+                        } else {
+                            0
+                        };
+                        if (q0 & 0x10) != 0 {
+                            blk[16 + l] |= u1;
+                        }
+                        if (q1 & 0x10) != 0 {
+                            blk[16 + l] |= u2;
+                        }
+                        blk[48 + chunk * 32 + l] = (q0 & 0x0F) | ((q1 & 0x0F) << 4);
+                    }
+                }
             }
             out
         }
@@ -2769,6 +3354,7 @@ mod tests {
                 target_quant: WeightQuantKind::Iq4Xs,
                 max_stream_ram_bytes: 16 * 1024 * 1024,
                 model_id: Some("qwen3moe-native-w4".to_owned()),
+                ..Default::default()
             },
         )
         .expect("Q6_K -> native IQ4_XS transcode ok");

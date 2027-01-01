@@ -36,6 +36,7 @@ pub mod simd_q4_types;
 pub mod slab_store;
 pub mod sleep_bank;
 pub mod universal_import;
+pub mod virtual_moe;
 pub mod vision_stream;
 
 pub use aligned_arena::{
@@ -173,6 +174,12 @@ pub use universal_import::{
     UniversalImportOptions, UniversalImportReport, UniversalSourceReport,
     DEFAULT_MTP_HOT_FILENAME, DEFAULT_MTP_SLAB_FILENAME, DEFAULT_PLE_FILENAME,
     MODEL_ARCH_SIDECAR_FILENAME,
+};
+pub use virtual_moe::{
+    apply_permutation_to_dense_ffn, compute_cosine_cluster_permutation, eval_dense_ffn_f32_exact,
+    eval_dense_ffn_f32_permuted_order, eval_virtual_moe_f32_exact, eval_virtual_moe_f32_raw_sum,
+    route_virtual_moe_cosine_topk, slice_and_pack_virtual_moe_layer_q4, VirtualMoeConfig,
+    VirtualMoePackedLayer, VirtualMoePermutation, VirtualMoeSlicedExpert,
 };
 pub use vision_stream::{
     build_vision_image_from_oracle_weights, convert_safetensors_vision_to_daehan,

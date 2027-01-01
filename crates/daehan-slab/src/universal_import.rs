@@ -45,9 +45,58 @@ use crate::reuse_artifacts::{
 use crate::simd_q4::{pack_cold_expert_q4_ffn, q4_packed_row_bytes, q4_quantize_rows_into};
 use crate::slab_store::{
     serialize_dhslab02_with_topology, ColdExpertBuildEntry, LayerSuperSlabBuildEntry,
-    DEFAULT_SUPERSLAB_PLE_BYTES,
+    LoadedSuperSlabGeneration, DEFAULT_SUPERSLAB_PLE_BYTES,
 };
+use crate::virtual_moe::{slice_and_pack_virtual_moe_layer_q4, VirtualMoeConfig};
 use crate::vision_stream::convert_safetensors_vision_to_daehan;
+
+struct AtomicImportFile {
+    tmp_path: PathBuf,
+    final_path: PathBuf,
+    committed: bool,
+}
+
+impl AtomicImportFile {
+    fn new(final_path: PathBuf) -> Self {
+        let name = final_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("artifact");
+        let tmp_path = final_path.with_file_name(format!(".{name}.tmp.{}", std::process::id()));
+        Self {
+            tmp_path,
+            final_path,
+            committed: false,
+        }
+    }
+
+    fn tmp_path(&self) -> &Path {
+        &self.tmp_path
+    }
+
+    fn commit(mut self) -> Result<(), String> {
+        if self.final_path.exists() {
+            let _ = fs::remove_file(&self.final_path);
+        }
+        fs::rename(&self.tmp_path, &self.final_path).map_err(|e| {
+            format!(
+                "atomic rename '{}' -> '{}' failed: {e}",
+                self.tmp_path.display(),
+                self.final_path.display()
+            )
+        })?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for AtomicImportFile {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.tmp_path);
+        }
+    }
+}
 
 /// Filename of the universal `ModelArchSpec` sidecar emitted alongside `DHHOT002` v3 models.
 pub const MODEL_ARCH_SIDECAR_FILENAME: &str = "model_arch.json";
@@ -100,6 +149,9 @@ pub struct ModelArchSidecar {
     pub eos_token_id: u32,
     pub qsa_indexer_heads: u16,
     pub qsa_indexer_head_dim: u16,
+    pub virtual_moe_enabled: bool,
+    pub virtual_moe_experts: u16,
+    pub virtual_moe_topk: u16,
 }
 
 impl ModelArchSidecar {
@@ -169,7 +221,10 @@ impl ModelArchSidecar {
                 "  \"has_q_gate_proj\": {},\n",
                 "  \"has_qk_norm\": {},\n",
                 "  \"tie_word_embeddings\": {},\n",
-                "  \"eos_token_id\": {}\n",
+                "  \"eos_token_id\": {},\n",
+                "  \"virtual_moe_enabled\": {},\n",
+                "  \"virtual_moe_experts\": {},\n",
+                "  \"virtual_moe_topk\": {}\n",
                 "}}\n"
             ),
             json_escape_str(&self.model_type),
@@ -199,6 +254,9 @@ impl ModelArchSidecar {
             self.has_qk_norm,
             self.tie_word_embeddings,
             self.eos_token_id,
+            self.virtual_moe_enabled,
+            self.virtual_moe_experts,
+            self.virtual_moe_topk,
         )
     }
 
@@ -328,6 +386,15 @@ impl ModelArchSidecar {
                 .get("qsa_indexer_head_dim")
                 .and_then(JsonValue::as_u64)
                 .unwrap_or(16) as u16,
+            virtual_moe_enabled: get_bool("virtual_moe_enabled", false),
+            virtual_moe_experts: root
+                .get("virtual_moe_experts")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0) as u16,
+            virtual_moe_topk: root
+                .get("virtual_moe_topk")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0) as u16,
         })
     }
 }
@@ -349,6 +416,10 @@ pub struct UniversalImportOptions {
     /// `model.daehan-mtp-slab`), `DHPLE001` (`model.daehan-ple`), and optional `DHVIS001`
     /// (`model.daehan-vis`) artifacts to hard-link instead of re-streaming on `Qwen4Moe` import.
     pub reuse_slab_ple_from: Option<PathBuf>,
+    /// Optional Virtual-MoE expert count `K` for Dense FFN slicing (`0` = standard Dense FFN).
+    pub virtual_moe_experts: u16,
+    /// Optional Virtual-MoE active top-k `M` (`0` defaults to `K`, mathematically lossless).
+    pub virtual_moe_topk: u16,
 }
 
 impl UniversalImportOptions {
@@ -372,6 +443,8 @@ impl Default for UniversalImportOptions {
             weight_quant: None,
             trunk_quant: None,
             reuse_slab_ple_from: None,
+            virtual_moe_experts: 0,
+            virtual_moe_topk: 0,
         }
     }
 }
@@ -1843,6 +1916,16 @@ pub fn import_huggingface_model(
                 _ => ChatTemplateKind::ChatMl,
             };
 
+            let vmoe_plan = VirtualMoeConfig {
+                num_experts: opts.virtual_moe_experts,
+                active_top_k: opts.virtual_moe_topk,
+            }
+            .resolve_and_validate(hidden_dim, intermediate_dim, true)?;
+            let vmoe_slab_quant = match opts.weight_quant {
+                Some(q) if q.is_unified_4bit() => q,
+                _ => WeightQuantKind::Iq4Xs,
+            };
+
             let mut spec = if is_gemma {
                 ModelArchSpec::dense_gemma_like(
                     format!("{model_type}-{num_layers}L"),
@@ -1863,199 +1946,321 @@ pub fn import_huggingface_model(
             spec.ffn_kind = ffn_kind;
             spec.chat_template = chat_template;
             spec.gemma_rms_norm_offset = is_gemma;
+            if let Some((vk, vtopk, slice_inter)) = vmoe_plan {
+                spec.ffn_kind = FfnKind::SparseMoe;
+                spec.experts_per_layer = vk;
+                spec.active_top_k = vtopk;
+                spec.intermediate_dim = slice_inter;
+            }
             spec.validate()
                 .map_err(|e| format!("dense ModelArchSpec invalid: {e}"))?;
 
             let max_descs = (num_layers as usize) * 14 + 8;
-            let hot_path = output_dir.join("model.daehan-hot");
-            let mut writer = HotV3FileWriter::create(&hot_path, max_descs, num_layers)?;
-
-            // Global FinalNorm + LmHead (TokenEmbed goes at very end!)
-            let norm_name = norm_name_opt
-                .as_deref()
-                .ok_or_else(|| "checkpoint missing final norm.weight".to_owned())?;
-            let mut final_norm = vec![0.0f32; hidden_dim as usize];
-            streamer.read_tensor_f32(norm_name, &mut final_norm)?;
-            writer.write_f32_tensor(
-                HOT_LAYER_GLOBAL,
-                HotTensorRoleV3::Base(HotTensorRole::FinalNorm),
-                0,
-                hidden_dim,
-                1,
-                &final_norm,
-            )?;
-            writer.stream_matrix_from_safetensors(
-                &streamer,
-                &lm_head_name,
-                HOT_LAYER_GLOBAL,
-                HotTensorRoleV3::Base(HotTensorRole::LmHead),
-                0,
-                vocab_size,
-                hidden_dim,
-                effective_trunk_quant,
-            )?;
-
+            let hot_guard = AtomicImportFile::new(output_dir.join("model.daehan-hot"));
+            let slab_guard = vmoe_plan
+                .map(|_| AtomicImportFile::new(output_dir.join("model.daehan-slab")));
+            let mut vmoe_slab_payloads: Vec<Vec<(u32, Vec<u8>, u32)>> = Vec::new();
             let mut has_qk_norm = false;
-            let gqa_q_dim = u32::from(num_heads) * u32::from(head_dim);
-            let gqa_kv_dim = u32::from(num_kv_heads) * u32::from(head_dim);
 
-            for l in 0..num_layers {
-                let lp = format!("{prefix}.layers.{l}");
-                let mut buf = vec![0.0f32; hidden_dim as usize];
-                streamer.read_tensor_f32(&format!("{lp}.input_layernorm.weight"), &mut buf)?;
+            let (hot_bytes, gpu_upload_bytes, tensor_count) = {
+                let mut writer = HotV3FileWriter::create(hot_guard.tmp_path(), max_descs, num_layers)?;
+
+                // Global FinalNorm + LmHead (TokenEmbed goes at very end!)
+                let norm_name = norm_name_opt
+                    .as_deref()
+                    .ok_or_else(|| "checkpoint missing final norm.weight".to_owned())?;
+                let mut final_norm = vec![0.0f32; hidden_dim as usize];
+                streamer.read_tensor_f32(norm_name, &mut final_norm)?;
                 writer.write_f32_tensor(
-                    l,
-                    HotTensorRoleV3::Base(HotTensorRole::LayerAttnNorm),
+                    HOT_LAYER_GLOBAL,
+                    HotTensorRoleV3::Base(HotTensorRole::FinalNorm),
                     0,
                     hidden_dim,
                     1,
-                    &buf,
-                )?;
-                streamer.read_tensor_f32(
-                    &format!("{lp}.post_attention_layernorm.weight"),
-                    &mut buf,
-                )?;
-                writer.write_f32_tensor(
-                    l,
-                    HotTensorRoleV3::Base(HotTensorRole::LayerPostAttnNorm),
-                    0,
-                    hidden_dim,
-                    1,
-                    &buf,
-                )?;
-
-                writer.stream_matrix_from_safetensors(
-                    &streamer,
-                    &format!("{lp}.self_attn.q_proj.weight"),
-                    l,
-                    HotTensorRoleV3::Base(HotTensorRole::GqaQProj),
-                    0,
-                    gqa_q_dim,
-                    hidden_dim,
-                    effective_trunk_quant,
+                    &final_norm,
                 )?;
                 writer.stream_matrix_from_safetensors(
                     &streamer,
-                    &format!("{lp}.self_attn.k_proj.weight"),
-                    l,
-                    HotTensorRoleV3::Base(HotTensorRole::GqaKProj),
+                    &lm_head_name,
+                    HOT_LAYER_GLOBAL,
+                    HotTensorRoleV3::Base(HotTensorRole::LmHead),
                     0,
-                    gqa_kv_dim,
+                    vocab_size,
                     hidden_dim,
-                    effective_trunk_quant,
-                )?;
-                writer.stream_matrix_from_safetensors(
-                    &streamer,
-                    &format!("{lp}.self_attn.v_proj.weight"),
-                    l,
-                    HotTensorRoleV3::Base(HotTensorRole::GqaVProj),
-                    0,
-                    gqa_kv_dim,
-                    hidden_dim,
-                    effective_trunk_quant,
-                )?;
-                writer.stream_matrix_from_safetensors(
-                    &streamer,
-                    &format!("{lp}.self_attn.o_proj.weight"),
-                    l,
-                    HotTensorRoleV3::Base(HotTensorRole::GqaOProj),
-                    0,
-                    hidden_dim,
-                    gqa_q_dim,
                     effective_trunk_quant,
                 )?;
 
-                let qn_name = format!("{lp}.self_attn.q_norm.weight");
-                let kn_name = format!("{lp}.self_attn.k_norm.weight");
-                if streamer.tensor_meta(&qn_name).is_some()
-                    && streamer.tensor_meta(&kn_name).is_some()
-                {
-                    has_qk_norm = true;
-                    let mut nbuf = vec![0.0f32; head_dim as usize];
-                    streamer.read_tensor_f32(&qn_name, &mut nbuf)?;
+                let gqa_q_dim = u32::from(num_heads) * u32::from(head_dim);
+                let gqa_kv_dim = u32::from(num_kv_heads) * u32::from(head_dim);
+                let ffn_elems = (intermediate_dim as usize)
+                    .checked_mul(hidden_dim as usize)
+                    .ok_or_else(|| "Dense FFN buffer overflow".to_owned())?;
+                let mut gate_f32 = if vmoe_plan.is_some() {
+                    vec![0.0f32; ffn_elems]
+                } else {
+                    Vec::new()
+                };
+                let mut up_f32 = if vmoe_plan.is_some() {
+                    vec![0.0f32; ffn_elems]
+                } else {
+                    Vec::new()
+                };
+                let mut down_f32 = if vmoe_plan.is_some() {
+                    vec![0.0f32; ffn_elems]
+                } else {
+                    Vec::new()
+                };
+
+                for l in 0..num_layers {
+                    let lp = format!("{prefix}.layers.{l}");
+                    let mut buf = vec![0.0f32; hidden_dim as usize];
+                    streamer.read_tensor_f32(&format!("{lp}.input_layernorm.weight"), &mut buf)?;
                     writer.write_f32_tensor(
                         l,
-                        HotTensorRoleV3::Base(HotTensorRole::GqaQNorm),
+                        HotTensorRoleV3::Base(HotTensorRole::LayerAttnNorm),
                         0,
-                        u32::from(head_dim),
+                        hidden_dim,
                         1,
-                        &nbuf,
+                        &buf,
                     )?;
-                    streamer.read_tensor_f32(&kn_name, &mut nbuf)?;
+                    streamer.read_tensor_f32(
+                        &format!("{lp}.post_attention_layernorm.weight"),
+                        &mut buf,
+                    )?;
                     writer.write_f32_tensor(
                         l,
-                        HotTensorRoleV3::Base(HotTensorRole::GqaKNorm),
+                        HotTensorRoleV3::Base(HotTensorRole::LayerPostAttnNorm),
                         0,
-                        u32::from(head_dim),
+                        hidden_dim,
                         1,
-                        &nbuf,
+                        &buf,
                     )?;
+
+                    writer.stream_matrix_from_safetensors(
+                        &streamer,
+                        &format!("{lp}.self_attn.q_proj.weight"),
+                        l,
+                        HotTensorRoleV3::Base(HotTensorRole::GqaQProj),
+                        0,
+                        gqa_q_dim,
+                        hidden_dim,
+                        effective_trunk_quant,
+                    )?;
+                    writer.stream_matrix_from_safetensors(
+                        &streamer,
+                        &format!("{lp}.self_attn.k_proj.weight"),
+                        l,
+                        HotTensorRoleV3::Base(HotTensorRole::GqaKProj),
+                        0,
+                        gqa_kv_dim,
+                        hidden_dim,
+                        effective_trunk_quant,
+                    )?;
+                    writer.stream_matrix_from_safetensors(
+                        &streamer,
+                        &format!("{lp}.self_attn.v_proj.weight"),
+                        l,
+                        HotTensorRoleV3::Base(HotTensorRole::GqaVProj),
+                        0,
+                        gqa_kv_dim,
+                        hidden_dim,
+                        effective_trunk_quant,
+                    )?;
+                    writer.stream_matrix_from_safetensors(
+                        &streamer,
+                        &format!("{lp}.self_attn.o_proj.weight"),
+                        l,
+                        HotTensorRoleV3::Base(HotTensorRole::GqaOProj),
+                        0,
+                        hidden_dim,
+                        gqa_q_dim,
+                        effective_trunk_quant,
+                    )?;
+
+                    let qn_name = format!("{lp}.self_attn.q_norm.weight");
+                    let kn_name = format!("{lp}.self_attn.k_norm.weight");
+                    if streamer.tensor_meta(&qn_name).is_some()
+                        && streamer.tensor_meta(&kn_name).is_some()
+                    {
+                        has_qk_norm = true;
+                        let mut nbuf = vec![0.0f32; head_dim as usize];
+                        streamer.read_tensor_f32(&qn_name, &mut nbuf)?;
+                        writer.write_f32_tensor(
+                            l,
+                            HotTensorRoleV3::Base(HotTensorRole::GqaQNorm),
+                            0,
+                            u32::from(head_dim),
+                            1,
+                            &nbuf,
+                        )?;
+                        streamer.read_tensor_f32(&kn_name, &mut nbuf)?;
+                        writer.write_f32_tensor(
+                            l,
+                            HotTensorRoleV3::Base(HotTensorRole::GqaKNorm),
+                            0,
+                            u32::from(head_dim),
+                            1,
+                            &nbuf,
+                        )?;
+                    }
+
+                    if let Some((vk, _vtopk, _slice_inter)) = vmoe_plan {
+                        // Virtual-MoE: cosine-clustered balanced permutation `P` into `K` Q4FF
+                        // cold experts + L2-normalized `[K, H]` centroids in `MoeRouterGate`.
+                        streamer
+                            .read_tensor_f32(&format!("{lp}.mlp.gate_proj.weight"), &mut gate_f32)?;
+                        streamer
+                            .read_tensor_f32(&format!("{lp}.mlp.up_proj.weight"), &mut up_f32)?;
+                        streamer
+                            .read_tensor_f32(&format!("{lp}.mlp.down_proj.weight"), &mut down_f32)?;
+                        let packed = slice_and_pack_virtual_moe_layer_q4(
+                            &gate_f32,
+                            &up_f32,
+                            &down_f32,
+                            hidden_dim,
+                            intermediate_dim,
+                            vk,
+                            vmoe_slab_quant,
+                        )?;
+                        writer.write_i8_rowscale_from_f32(
+                            l,
+                            HotTensorRoleV3::Base(HotTensorRole::MoeRouterGate),
+                            0,
+                            u32::from(vk),
+                            hidden_dim,
+                            &packed.centroids,
+                        )?;
+                        vmoe_slab_payloads.push(packed.packed_experts);
+                    } else {
+                        // Standard Dense FFN (`DenseGateProj`, `DenseUpProj`, `DenseDownProj`)
+                        writer.stream_matrix_from_safetensors(
+                            &streamer,
+                            &format!("{lp}.mlp.gate_proj.weight"),
+                            l,
+                            HotTensorRoleV3::Ext(HotTensorRoleExt::DenseGateProj),
+                            0,
+                            intermediate_dim,
+                            hidden_dim,
+                            effective_trunk_quant,
+                        )?;
+                        writer.stream_matrix_from_safetensors(
+                            &streamer,
+                            &format!("{lp}.mlp.up_proj.weight"),
+                            l,
+                            HotTensorRoleV3::Ext(HotTensorRoleExt::DenseUpProj),
+                            0,
+                            intermediate_dim,
+                            hidden_dim,
+                            effective_trunk_quant,
+                        )?;
+                        writer.stream_matrix_from_safetensors(
+                            &streamer,
+                            &format!("{lp}.mlp.down_proj.weight"),
+                            l,
+                            HotTensorRoleV3::Ext(HotTensorRoleExt::DenseDownProj),
+                            0,
+                            hidden_dim,
+                            intermediate_dim,
+                            effective_trunk_quant,
+                        )?;
+                    }
                 }
 
-                // Dense FFN (`DenseGateProj`, `DenseUpProj`, `DenseDownProj`)
-                writer.stream_matrix_from_safetensors(
+                // Host-tail TokenEmbed (`BF16`)
+                writer.stream_host_tail_bf16_from_safetensors(
                     &streamer,
-                    &format!("{lp}.mlp.gate_proj.weight"),
-                    l,
-                    HotTensorRoleV3::Ext(HotTensorRoleExt::DenseGateProj),
-                    0,
-                    intermediate_dim,
+                    &embed_name,
+                    vocab_size,
                     hidden_dim,
-                    effective_trunk_quant,
                 )?;
-                writer.stream_matrix_from_safetensors(
-                    &streamer,
-                    &format!("{lp}.mlp.up_proj.weight"),
-                    l,
-                    HotTensorRoleV3::Ext(HotTensorRoleExt::DenseUpProj),
-                    0,
-                    intermediate_dim,
+
+                let header = HotWeightsHeader::new(
+                    vocab_size,
+                    num_layers,
+                    1, // deltanet_stride = 1 -> all GQA layers
                     hidden_dim,
-                    effective_trunk_quant,
-                )?;
-                writer.stream_matrix_from_safetensors(
-                    &streamer,
-                    &format!("{lp}.mlp.down_proj.weight"),
-                    l,
-                    HotTensorRoleV3::Ext(HotTensorRoleExt::DenseDownProj),
+                    spec.intermediate_dim,
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                    rotary_dim,
                     0,
-                    hidden_dim,
-                    intermediate_dim,
-                    effective_trunk_quant,
-                )?;
+                    0,
+                    0,
+                    0,
+                    spec.experts_per_layer,
+                    spec.active_top_k,
+                    rope_theta,
+                    rms_eps_micro,
+                    0,
+                )
+                .with_abi_version_v3();
+
+                writer.finish(header)?
+            };
+
+            let slab_file_bytes = if let (Some((vk, vtopk, slice_inter)), Some(ref sguard)) =
+                (vmoe_plan, &slab_guard)
+            {
+                let mut ce_storage: Vec<Vec<ColdExpertBuildEntry<'_>>> =
+                    Vec::with_capacity(vmoe_slab_payloads.len());
+                for exps in &vmoe_slab_payloads {
+                    let mut v = Vec::with_capacity(exps.len());
+                    for (eid, payload, crc) in exps {
+                        let entry = match vmoe_slab_quant {
+                            WeightQuantKind::Iq4Xs => ColdExpertBuildEntry::iq4_xs(
+                                *eid,
+                                slice_inter,
+                                hidden_dim,
+                                *crc,
+                                payload.as_slice(),
+                            ),
+                            WeightQuantKind::Q4K => ColdExpertBuildEntry::q4_k(
+                                *eid,
+                                slice_inter,
+                                hidden_dim,
+                                *crc,
+                                payload.as_slice(),
+                            ),
+                            other => {
+                                return Err(format!(
+                                    "Virtual-MoE DHSLAB02 requires Iq4Xs or Q4K, got {other:?}"
+                                ))
+                            }
+                        };
+                        v.push(entry);
+                    }
+                    ce_storage.push(v);
+                }
+                let slab_layers: Vec<LayerSuperSlabBuildEntry<'_>> = ce_storage
+                    .iter()
+                    .map(|entries| LayerSuperSlabBuildEntry::new(false, entries.as_slice()))
+                    .collect();
+                let topo = ModelTopologySpec::new(hidden_dim, slice_inter, 1, vtopk);
+                let slab_arena = serialize_dhslab02_with_topology(
+                    &slab_layers,
+                    u32::from(vk),
+                    0,
+                    0.97,
+                    0,
+                    topo,
+                )
+                .map_err(|e| format!("Virtual-MoE serialize_dhslab02_with_topology failed: {e}"))?;
+                let slab_len = slab_arena.len() as u64;
+                fs::write(sguard.tmp_path(), slab_arena.as_slice())
+                    .map_err(|e| format!("write Virtual-MoE model.daehan-slab.tmp: {e}"))?;
+                let _ = LoadedSuperSlabGeneration::from_aligned_arena(slab_arena)
+                    .map_err(|e| format!("verify Virtual-MoE DHSLAB02 failed: {e}"))?;
+                Some(slab_len)
+            } else {
+                None
+            };
+
+            hot_guard.commit()?;
+            if let Some(sguard) = slab_guard {
+                sguard.commit()?;
             }
 
-            // Host-tail TokenEmbed (`BF16`)
-            writer.stream_host_tail_bf16_from_safetensors(
-                &streamer,
-                &embed_name,
-                vocab_size,
-                hidden_dim,
-            )?;
-
-            let header = HotWeightsHeader::new(
-                vocab_size,
-                num_layers,
-                1, // deltanet_stride = 1 -> all GQA layers
-                hidden_dim,
-                intermediate_dim,
-                num_heads,
-                num_kv_heads,
-                head_dim,
-                rotary_dim,
-                0,
-                0,
-                0,
-                0,
-                0, // dense FFN: experts_per_layer = 0
-                0, // dense FFN: active_top_k = 0
-                rope_theta,
-                rms_eps_micro,
-                0,
-            )
-            .with_abi_version_v3();
-
-            let (hot_bytes, gpu_upload_bytes, tensor_count) = writer.finish(header)?;
             let sidecar = ModelArchSidecar {
                 model_type: model_type.clone(),
                 spec: spec.clone(),
@@ -2065,6 +2270,9 @@ pub fn import_huggingface_model(
                 eos_token_id,
                 qsa_indexer_heads: 0,
                 qsa_indexer_head_dim: 0,
+                virtual_moe_enabled: vmoe_plan.is_some(),
+                virtual_moe_experts: vmoe_plan.map_or(0, |(k, _, _)| k),
+                virtual_moe_topk: vmoe_plan.map_or(0, |(_, m, _)| m),
             };
             fs::write(output_dir.join(MODEL_ARCH_SIDECAR_FILENAME), sidecar.to_json())
                 .map_err(|e| format!("failed to write model_arch.json: {e}"))?;
@@ -2078,7 +2286,7 @@ pub fn import_huggingface_model(
                 arch_spec: spec,
                 hot_file_bytes: hot_bytes,
                 hot_gpu_upload_bytes: gpu_upload_bytes,
-                slab_file_bytes: None,
+                slab_file_bytes,
                 ple_file_bytes: None,
                 ple_total_rows: 0,
                 ple_shards: 0,
@@ -2375,6 +2583,9 @@ pub fn import_huggingface_model(
                 eos_token_id,
                 qsa_indexer_heads: 0,
                 qsa_indexer_head_dim: 0,
+                virtual_moe_enabled: false,
+                virtual_moe_experts: 0,
+                virtual_moe_topk: 0,
             };
             fs::write(output_dir.join(MODEL_ARCH_SIDECAR_FILENAME), sidecar.to_json())
                 .map_err(|e| format!("failed to write model_arch.json: {e}"))?;
@@ -3715,6 +3926,9 @@ pub fn import_huggingface_model(
                 eos_token_id,
                 qsa_indexer_heads: qsa_heads,
                 qsa_indexer_head_dim: qsa_head_dim,
+                virtual_moe_enabled: false,
+                virtual_moe_experts: 0,
+                virtual_moe_topk: 0,
             };
             fs::write(output_dir.join(MODEL_ARCH_SIDECAR_FILENAME), sidecar.to_json())
                 .map_err(|e| format!("failed to write model_arch.json: {e}"))?;

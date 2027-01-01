@@ -26,6 +26,13 @@ pub enum TensorLayoutTag {
     Rht64HeadQ6 = 13,
     CompactExpertV2 = 14,
     Nf4G32 = 15,
+    Q8_0 = 16,
+    Q4_0 = 17,
+    Q4_1 = 18,
+    Q5_0 = 19,
+    Q5_1 = 20,
+    Q5K = 21,
+    Q6K = 22,
 }
 
 impl TensorLayoutTag {
@@ -48,6 +55,13 @@ impl TensorLayoutTag {
             13 => Some(Self::Rht64HeadQ6),
             14 => Some(Self::CompactExpertV2),
             15 => Some(Self::Nf4G32),
+            16 => Some(Self::Q8_0),
+            17 => Some(Self::Q4_0),
+            18 => Some(Self::Q4_1),
+            19 => Some(Self::Q5_0),
+            20 => Some(Self::Q5_1),
+            21 => Some(Self::Q5K),
+            22 => Some(Self::Q6K),
             _ => None,
         }
     }
@@ -75,6 +89,13 @@ impl TensorLayoutTag {
             Self::Rht64HeadQ6 => "Rht64HeadQ6",
             Self::CompactExpertV2 => "CompactExpertV2",
             Self::Nf4G32 => "Nf4G32",
+            Self::Q8_0 => "Q8_0",
+            Self::Q4_0 => "Q4_0",
+            Self::Q4_1 => "Q4_1",
+            Self::Q5_0 => "Q5_0",
+            Self::Q5_1 => "Q5_1",
+            Self::Q5K => "Q5K",
+            Self::Q6K => "Q6K",
         }
     }
 
@@ -101,6 +122,14 @@ impl TensorLayoutTag {
             Self::CompactExpertV2 => None,
             // 32 int4 NF4 weights (16 B) + 1 B per-group scale share -> 128 elems = 68 B
             Self::Nf4G32 => Some((32, 17)),
+            // Standard GGML quantized block geometries (`Q8_0`, `Q4_0`/`Q4_1`, `Q5_0`/`Q5_1`, `Q5_K`/`Q6_K`)
+            Self::Q8_0 => Some((32, 34)),
+            Self::Q4_0 => Some((32, 18)),
+            Self::Q4_1 => Some((32, 20)),
+            Self::Q5_0 => Some((32, 22)),
+            Self::Q5_1 => Some((32, 24)),
+            Self::Q5K => Some((256, 176)),
+            Self::Q6K => Some((256, 210)),
         }
     }
 }
@@ -418,6 +447,13 @@ mod tests {
             TensorLayoutTag::Rht64HeadQ6,
             TensorLayoutTag::CompactExpertV2,
             TensorLayoutTag::Nf4G32,
+            TensorLayoutTag::Q8_0,
+            TensorLayoutTag::Q4_0,
+            TensorLayoutTag::Q4_1,
+            TensorLayoutTag::Q5_0,
+            TensorLayoutTag::Q5_1,
+            TensorLayoutTag::Q5K,
+            TensorLayoutTag::Q6K,
         ];
         for tag in all {
             assert_eq!(TensorLayoutTag::from_u8(tag.as_u8()), Some(tag));
@@ -438,6 +474,14 @@ mod tests {
         assert_eq!(bytes_for_elements(TensorLayoutTag::GsqRcoIq3S, 256), Ok(110));
         assert_eq!(bytes_for_elements(TensorLayoutTag::Rht64HeadQ6, 64), Ok(50));
         assert_eq!(bytes_for_elements(TensorLayoutTag::Nf4G32, 128), Ok(68));
+        assert_eq!(TensorLayoutTag::Q8_0.as_u8(), 16);
+        assert_eq!(bytes_for_elements(TensorLayoutTag::Q8_0, 64), Ok(68));
+        assert_eq!(bytes_for_elements(TensorLayoutTag::Q4_0, 32), Ok(18));
+        assert_eq!(bytes_for_elements(TensorLayoutTag::Q4_1, 32), Ok(20));
+        assert_eq!(bytes_for_elements(TensorLayoutTag::Q5_0, 32), Ok(22));
+        assert_eq!(bytes_for_elements(TensorLayoutTag::Q5_1, 32), Ok(24));
+        assert_eq!(bytes_for_elements(TensorLayoutTag::Q5K, 256), Ok(176));
+        assert_eq!(bytes_for_elements(TensorLayoutTag::Q6K, 256), Ok(210));
 
         // Zero elements, misaligned elements, and variable-length fail closed
         assert!(matches!(
