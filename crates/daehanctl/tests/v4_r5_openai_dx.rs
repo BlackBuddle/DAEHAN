@@ -1327,4 +1327,50 @@ fn r5_r3_regression_markdown_args_and_inline_backtick_streaming() {
     let (_, c_ind) =
         parse_structured_tool_calls_with_policy(two_indented, &tools, &ToolChoicePolicy::Auto);
     assert_eq!(c_ind.len(), 2, "consecutive 4-space indented calls after non-blank line must both parse");
+
+    // 12. R5 R1: Line-start triple-backtick inline quote must NOT promote to tool call
+    let triple_inline = "```<tool_call>{\"name\":\"execute_command\",\"arguments\":{\"command\":\"ls\"}}</tool_call>```";
+    let (_, c_tri) =
+        parse_structured_tool_calls_with_policy(triple_inline, &tools, &ToolChoicePolicy::Auto);
+    assert!(c_tri.is_empty(), "R1: line-start ```<tool_call>...</tool_call>``` must not promote");
+
+    // 13. R5 R2: `<function=name>` or `<tool_call> tags` mention before real call must not leak in SSE or drop in non-stream
+    let fn_mention = "Use `<function=name>` syntax.\n<tool_call>{\"name\":\"execute_command\",\"arguments\":{\"command\":\"ls\"}}</tool_call>";
+    let (vis_fm, calls_fm) =
+        parse_structured_tool_calls_with_policy(fn_mention, &tools, &ToolChoicePolicy::Auto);
+    assert_eq!(vis_fm, "Use `<function=name>` syntax.");
+    assert_eq!(calls_fm.len(), 1);
+    let mut sp_fm = SseReasoningAndToolSplitter::with_tool_policy(&tools, &ToolChoicePolicy::Auto);
+    let mut out_fm = String::new();
+    for ch in fn_mention.chars() {
+        let mut buf = [0u8; 4];
+        let (_, vis) = sp_fm.push(ch.encode_utf8(&mut buf));
+        out_fm.push_str(&vis);
+    }
+    let (_, tail_fm) = sp_fm.finish();
+    out_fm.push_str(&tail_fm);
+    assert_eq!(out_fm, "Use `<function=name>` syntax.\n", "R2: real call after `<function=name>` mention must not leak");
+
+    let tag_words_mention = "Use `<tool_call> tags` here.\n<tool_call>{\"name\":\"execute_command\",\"arguments\":{\"command\":\"ls\"}}</tool_call>";
+    let (_, calls_tw) =
+        parse_structured_tool_calls_with_policy(tag_words_mention, &tools, &ToolChoicePolicy::Auto);
+    assert_eq!(calls_tw.len(), 1, "R2/N1: `<tool_call> tags` mention must not swallow later real call");
+
+    // 14. R5 R3 / Sonnet: Inline backtick span with text between </tool_call> and closing ` stays in-place in SSE
+    for inline_case in [
+        "Use `<tool_call>{\"name\":\"execute_command\",\"arguments\":{\"command\":\"ls\"}}</tool_call> example` ok.",
+        "Use `x <tool_call>{\"name\":\"execute_command\",\"arguments\":{\"command\":\"ls\"}}</tool_call> y` ok.",
+    ] {
+        let mut sp_in =
+            SseReasoningAndToolSplitter::with_tool_policy(&tools, &ToolChoicePolicy::Auto);
+        let mut out_in = String::new();
+        for ch in inline_case.chars() {
+            let mut buf = [0u8; 4];
+            let (_, vis) = sp_in.push(ch.encode_utf8(&mut buf));
+            out_in.push_str(&vis);
+        }
+        let (_, tail_in) = sp_in.finish();
+        out_in.push_str(&tail_in);
+        assert_eq!(out_in, inline_case, "R3: inline backtick with text around call must stay in-place");
+    }
 }

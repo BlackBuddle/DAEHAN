@@ -250,20 +250,14 @@ impl ProseMarkdownTracker {
     }
 
     /// Effective unclosed inline backtick count (including any trailing `pending_ticks` run).
+    /// Note: when a tool tag appears immediately after ` ``` ` on the same line (before `\n`),
+    /// it is an inline 3-backtick code span rather than a fenced code block (R1).
     #[must_use]
     pub fn effective_inline_backticks(&self) -> Option<usize> {
         if self.pending_ticks == 0 {
             return self.inline_backticks;
         }
         if self.active_fence.is_some() || self.is_current_line_code_or_quote() {
-            return self.inline_backticks;
-        }
-        let prefix_len = self.line_buf.len().saturating_sub(self.pending_ticks);
-        let is_fence_prefix = self.pending_ticks >= 3
-            && self.line_buf[..prefix_len]
-                .iter()
-                .all(|&x| x == b' ' || x == b'>');
-        if is_fence_prefix {
             return self.inline_backticks;
         }
         match self.inline_backticks {
@@ -330,20 +324,73 @@ fn has_closing_backticks_in_paragraph(text: &str, ticks: usize) -> bool {
     false
 }
 
-#[inline]
-fn find_next_tool_call_open(text: &str) -> Option<(usize, usize, bool)> {
-    let a = text
-        .find(TOOL_CALL_OPEN)
-        .map(|i| (i, TOOL_CALL_OPEN.len(), false));
-    let b = text
-        .find(TOOL_CALL_OPEN_XML)
-        .map(|i| (i, TOOL_CALL_OPEN_XML.len(), true));
-    match (a, b) {
-        (Some(x), Some(y)) => Some(if x.0 <= y.0 { x } else { y }),
-        (Some(x), None) => Some(x),
-        (None, Some(y)) => Some(y),
-        (None, None) => None,
+/// Returns `true` if a matching `ticks`-backtick run closes an inline code span inside `text`
+/// *outside* `<parameter=...>...</parameter>` values and JSON string literals (and before a
+/// paragraph break `\n\n`). Used to recognize prose mentions like `` `<tool_call> tags` `` or
+/// `` `<function=name>` `` without false-triggering on backticks inside tool arguments.
+#[must_use]
+pub fn has_closing_backticks_outside_values(text: &str, ticks: usize) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut in_param = false;
+    let mut in_json_str = false;
+    let mut json_escape = false;
+    while i < bytes.len() {
+        if in_param {
+            if bytes[i..].starts_with(b"</parameter>") {
+                in_param = false;
+                i += b"</parameter>".len();
+            } else {
+                i += 1;
+            }
+        } else if in_json_str {
+            if json_escape {
+                json_escape = false;
+            } else if bytes[i] == b'\\' {
+                json_escape = true;
+            } else if bytes[i] == b'"' {
+                in_json_str = false;
+            }
+            i += 1;
+        } else {
+            if bytes[i] == b'\n' {
+                let mut j = i + 1;
+                while j < bytes.len()
+                    && (bytes[j] == b' ' || bytes[j] == b'\t' || bytes[j] == b'\r')
+                {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'\n' {
+                    return false;
+                }
+            }
+            if bytes[i..].starts_with(b"<parameter=") {
+                if let Some(gt) = bytes[i..].iter().position(|&b| b == b'>') {
+                    in_param = true;
+                    i += gt + 1;
+                    continue;
+                }
+            }
+            if bytes[i] == b'"' {
+                in_json_str = true;
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'`' {
+                let mut run = 0usize;
+                while i + run < bytes.len() && bytes[i + run] == b'`' {
+                    run += 1;
+                }
+                if run == ticks {
+                    return true;
+                }
+                i += run;
+                continue;
+            }
+            i += 1;
+        }
     }
+    false
 }
 
 fn parse_json_tool_call(inner: &str, default_id: &str) -> Option<BackendToolCall> {
@@ -468,14 +515,38 @@ fn parse_structured_tool_calls_inner(
     let mut visible = String::with_capacity(assistant_text.len());
     let mut calls = Vec::new();
     let mut cursor = 0usize;
+    // R4: Cache next occurrence of each open tag so absent tags are scanned only once (O(N)).
+    let mut next_pipe = assistant_text.find(TOOL_CALL_OPEN);
+    let mut next_xml = assistant_text.find(TOOL_CALL_OPEN_XML);
 
     while cursor < assistant_text.len() {
-        let rest = &assistant_text[cursor..];
-        let Some((rel_open, open_len, is_xml_tag)) = find_next_tool_call_open(rest) else {
-            visible.push_str(rest);
+        if let Some(p) = next_pipe {
+            if p < cursor {
+                next_pipe = assistant_text[cursor..]
+                    .find(TOOL_CALL_OPEN)
+                    .map(|r| cursor + r);
+            }
+        }
+        if let Some(x) = next_xml {
+            if x < cursor {
+                next_xml = assistant_text[cursor..]
+                    .find(TOOL_CALL_OPEN_XML)
+                    .map(|r| cursor + r);
+            }
+        }
+        let Some((abs_open, open_len, is_xml_tag)) = (match (next_pipe, next_xml) {
+            (Some(p), Some(x)) => Some(if p <= x {
+                (p, TOOL_CALL_OPEN.len(), false)
+            } else {
+                (x, TOOL_CALL_OPEN_XML.len(), true)
+            }),
+            (Some(p), None) => Some((p, TOOL_CALL_OPEN.len(), false)),
+            (None, Some(x)) => Some((x, TOOL_CALL_OPEN_XML.len(), true)),
+            (None, None) => None,
+        }) else {
+            visible.push_str(&assistant_text[cursor..]);
             break;
         };
-        let abs_open = cursor + rel_open;
         let prose_before = &assistant_text[cursor..abs_open];
         md_tracker.feed_prose(prose_before);
         visible.push_str(prose_before);
@@ -490,16 +561,6 @@ fn parse_structured_tool_calls_inner(
         }
 
         let after_open = &assistant_text[abs_open + open_len..];
-        // N1: If an inline backtick span is open and `<tool_call>` is immediately closed by
-        // backticks (e.g., "I will use the `<tool_call>` format.") rather than starting a JSON/XML
-        // tool payload, treat the tag mention as prose so it never swallows a later real call.
-        if md_tracker.has_open_inline_backtick() && after_open.starts_with('`') {
-            let open_slice = &assistant_text[abs_open..abs_open + open_len];
-            md_tracker.feed_prose(open_slice);
-            visible.push_str(open_slice);
-            cursor = abs_open + open_len;
-            continue;
-        }
         let close_tags: &[&str] = if is_xml_tag {
             &[TOOL_CALL_CLOSE, TOOL_CALL_CLOSE_ALT]
         } else {
@@ -511,7 +572,13 @@ fn parse_structured_tool_calls_inner(
             break;
         };
         let block_end = abs_open + open_len + rel_close + close_len;
-        if md_tracker.is_quoted_tool_open(&assistant_text[block_end..]) {
+        // N1/R2: If an inline backtick span is open and closes *before* `</tool_call>` outside
+        // parameter/JSON values (e.g. `` `<tool_call> tags` `` or `` `<tool_call><function=name>` ``),
+        // or closes after `</tool_call>` in the same paragraph, treat this open tag as prose.
+        let closed_inside_inline = md_tracker
+            .effective_inline_backticks()
+            .is_some_and(|ticks| has_closing_backticks_outside_values(&after_open[..rel_close], ticks));
+        if closed_inside_inline || md_tracker.is_quoted_tool_open(&assistant_text[block_end..]) {
             let open_slice = &assistant_text[abs_open..abs_open + open_len];
             md_tracker.feed_prose(open_slice);
             visible.push_str(open_slice);

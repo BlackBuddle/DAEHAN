@@ -11,7 +11,9 @@ use std::path::Path;
 use daehan_contract::OpenAiErrorCode;
 use daehan_core::{
     json_escape_str, parse_json, parse_qwen_xml_tool_call, parse_structured_tool_calls_with_policy,
-    tool_call_codec::{find_close_tag_outside_values, ProseMarkdownTracker},
+    tool_call_codec::{
+        find_close_tag_outside_values, has_closing_backticks_outside_values, ProseMarkdownTracker,
+    },
     BackendToolCall, BackendToolDef, JsonValue, RgbImage, ThinkingStreamSplitter, ToolChoicePolicy,
     TOOL_CALL_CLOSE, TOOL_CALL_CLOSE_ALT, TOOL_CALL_OPEN, TOOL_CALL_OPEN_XML,
 };
@@ -828,6 +830,53 @@ impl SseReasoningAndToolSplitter {
         }
     }
 
+    fn scan_pending_backtick_tail(tail: &str, open_ticks: usize, at_eof: bool) -> Option<bool> {
+        // Returns Some(true) if a matching closing backtick run appears in this paragraph before
+        // any next tool open tag, Some(false) if paragraph ends / another tool tag starts without
+        // closing, or None if we need more streamed bytes to decide.
+        let bytes = tail.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\n' {
+                let mut j = i + 1;
+                while j < bytes.len()
+                    && (bytes[j] == b' ' || bytes[j] == b'\t' || bytes[j] == b'\r')
+                {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'\n' {
+                    return Some(false);
+                }
+            }
+            if bytes[i..].starts_with(TOOL_CALL_OPEN_XML.as_bytes())
+                || bytes[i..].starts_with(TOOL_CALL_OPEN.as_bytes())
+                || bytes[i..].starts_with(FUNCTION_OPEN_XML.as_bytes())
+            {
+                return Some(false);
+            }
+            if bytes[i] == b'`' {
+                let mut run = 0usize;
+                while i + run < bytes.len() && bytes[i + run] == b'`' {
+                    run += 1;
+                }
+                if i + run == bytes.len() && !at_eof && run <= open_ticks {
+                    return None;
+                }
+                if run == open_ticks {
+                    return Some(true);
+                }
+                i += run;
+                continue;
+            }
+            i += 1;
+        }
+        if at_eof {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
     fn filter_tool_calls(&mut self, text: &str, out_content: &mut String) {
         if text.is_empty() {
             return;
@@ -839,39 +888,48 @@ impl SseReasoningAndToolSplitter {
         self.tool_pending.push_str(text);
         loop {
             if let Some((open_ticks, active_tag, raw_block)) = self.pending_backtick_block.take() {
-                let pb = self.tool_pending.as_bytes();
-                if pb.is_empty() {
-                    self.pending_backtick_block = Some((open_ticks, active_tag, raw_block));
-                    break;
-                }
-                let lead_ticks = pb.iter().take_while(|&&b| b == b'`').count();
-                if lead_ticks == pb.len() && lead_ticks <= open_ticks {
-                    // Could still be completing a closing backtick run (e.g. 1-byte chunks).
-                    self.pending_backtick_block = Some((open_ticks, active_tag, raw_block));
-                    break;
-                }
-                if lead_ticks == open_ticks {
-                    // Closing backticks matched: this block was inline-code quoted -> flush IN-PLACE.
-                    self.flush_pending_bare_in_place(out_content);
-                    self.emit_visible(&raw_block, out_content);
-                } else {
-                    // Unmatched lone backtick in prose: this block is a real tool call -> suppress.
-                    self.commit_suppressed_block(active_tag, raw_block);
+                match Self::scan_pending_backtick_tail(&self.tool_pending, open_ticks, false) {
+                    None => {
+                        self.pending_backtick_block = Some((open_ticks, active_tag, raw_block));
+                        break;
+                    }
+                    Some(true) => {
+                        // Closing backticks matched in same paragraph: inline-quoted -> flush IN-PLACE.
+                        self.flush_pending_bare_in_place(out_content);
+                        self.emit_visible(&raw_block, out_content);
+                    }
+                    Some(false) => {
+                        // Unmatched lone backtick in prose: real tool call -> suppress.
+                        self.commit_suppressed_block(active_tag, raw_block);
+                    }
                 }
                 continue;
             }
 
             if let Some((active_tag, open_len, mut scanner)) = self.inside_tool_tag {
                 let search_bytes = &self.tool_pending.as_bytes()[open_len..];
-                if self.md_tracker.has_open_inline_backtick()
-                    && search_bytes.first() == Some(&b'`')
-                {
-                    let open_txt = self.tool_pending[..open_len].to_owned();
-                    self.tool_pending.drain(..open_len);
-                    self.inside_tool_tag = None;
-                    self.flush_pending_bare_in_place(out_content);
-                    self.emit_visible(&open_txt, out_content);
-                    continue;
+                if let Some(open_ticks) = self.md_tracker.effective_inline_backticks() {
+                    // Exclude any trailing backticks at the end of the current chunk so we don't
+                    // split a multi-backtick run across 1-byte chunks.
+                    let trailing_ticks = search_bytes
+                        .iter()
+                        .rev()
+                        .take_while(|&&b| b == b'`')
+                        .count();
+                    let stable_end = self.tool_pending.len() - trailing_ticks;
+                    if stable_end > open_len
+                        && has_closing_backticks_outside_values(
+                            &self.tool_pending[open_len..stable_end],
+                            open_ticks,
+                        )
+                    {
+                        let open_txt = self.tool_pending[..open_len].to_owned();
+                        self.tool_pending.drain(..open_len);
+                        self.inside_tool_tag = None;
+                        self.flush_pending_bare_in_place(out_content);
+                        self.emit_visible(&open_txt, out_content);
+                        continue;
+                    }
                 }
                 if let Some((rel_pos, close_len)) =
                     scanner.scan(search_bytes, active_tag.close_tags_bytes())
@@ -975,13 +1033,8 @@ impl SseReasoningAndToolSplitter {
         let mut content = String::new();
         self.filter_tool_calls(&tail.content, &mut content);
         if let Some((open_ticks, active_tag, raw_block)) = self.pending_backtick_block.take() {
-            let lead_ticks = self
-                .tool_pending
-                .as_bytes()
-                .iter()
-                .take_while(|&&b| b == b'`')
-                .count();
-            if lead_ticks == open_ticks {
+            if Self::scan_pending_backtick_tail(&self.tool_pending, open_ticks, true) == Some(true)
+            {
                 self.flush_pending_bare_in_place(&mut content);
                 self.emit_visible(&raw_block, &mut content);
             } else {
