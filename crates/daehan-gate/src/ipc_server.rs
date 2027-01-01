@@ -16,7 +16,9 @@ mod transport;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use daehan_contract::{SpawnConfinedReadOnlyCliPayload, SpawnConfinedReadOnlyCliResult};
+use daehan_contract::{
+    GuardMode, GuardProfile, SpawnConfinedReadOnlyCliPayload, SpawnConfinedReadOnlyCliResult,
+};
 
 use crate::cfg::ActionPacket;
 use crate::channel::{ApprovalToken, PendingApproval};
@@ -146,6 +148,16 @@ pub enum GateRpcRequest {
         session_id: String,
         payload: SpawnConfinedReadOnlyCliPayload,
     },
+    /// Query active [`GuardHarness`] mode, profile, and audit count.
+    OsGuardGet,
+    /// Update active [`GuardMode`] (permitted ONLY on `approve.sock`).
+    OsGuardSet {
+        mode: GuardMode,
+    },
+    /// Query active parallel workspaces as a structured JSON payload.
+    OsWorkspaceList,
+    /// Scan host/managed OS ports as a structured JSON payload.
+    OsPortScan,
 }
 
 /// RPC response envelope returned by `daehan-gated --serve`.
@@ -160,6 +172,12 @@ pub enum GateRpcResponse {
     Stopping,
     Error(String),
     ConfinedCliOutcome(Result<SpawnConfinedReadOnlyCliResult, String>),
+    OsGuardStatus {
+        mode: GuardMode,
+        profile: GuardProfile,
+        audit_count: u64,
+    },
+    OsJsonPayload(String),
 }
 
 /// Runtime configuration for [`run_gate_server`].

@@ -5,8 +5,8 @@ use std::process::Child;
 use std::time::Instant;
 
 use daehan_contract::{
-    BoundedGuiOp, FailureEpisodeRecord, MotorSurfaceMode, SpawnConfinedReadOnlyCliPayload,
-    SpawnConfinedReadOnlyCliResult,
+    BoundedGuiOp, FailureEpisodeRecord, GuardAuditEvent, GuardMode, GuardProfile, GuardVerdict,
+    MotorSurfaceMode, SpawnConfinedReadOnlyCliPayload, SpawnConfinedReadOnlyCliResult,
 };
 use daehan_core::evaluate_metacognitive_rollback;
 
@@ -19,6 +19,7 @@ use crate::channel::{
 use crate::confinement::ConfinedCliExecOptions;
 use crate::crypto::{sha256, to_hex};
 use crate::error::GateError;
+use crate::guard_harness::GuardHarness;
 use crate::journal::{CommitReceipt, RecoveryReport, TxJournal};
 use crate::motor::{
     ActionOutcomeTelemetry, ActuatorHelperBridge, EvdevInputEvent, MetacognitiveRollbackReport,
@@ -68,6 +69,7 @@ pub struct DaehanGate {
     virtual_procs: VirtualProcessRegistry,
     escalate_tainted_virt_wayland: bool,
     cli_exec_options: ConfinedCliExecOptions,
+    guard_harness: GuardHarness,
 }
 
 impl DaehanGate {
@@ -87,12 +89,35 @@ impl DaehanGate {
     }
 
     /// Constructs `DaehanGate` bound to an explicit validated `AgentChannel` socket path.
+    /// Defaults to `GuardMode::Enforce` for 100% backward compatibility with redteam/taint gates.
     pub fn with_agent_channel(
         sandbox_root: impl AsRef<Path>,
         state_root: impl AsRef<Path>,
         daemon_hmac_key: [u8; 32],
         policy: QuotaPolicy,
         agent_channel: AgentChannel,
+    ) -> Result<Self, GateError> {
+        Self::with_guard_mode(
+            sandbox_root,
+            state_root,
+            daemon_hmac_key,
+            policy,
+            agent_channel,
+            GuardProfile::Desktop,
+            GuardMode::Enforce,
+        )
+    }
+
+    /// Constructs `DaehanGate` with an explicit detachable [`GuardHarness`] profile and mode.
+    /// `seat0` physical `evdev` brake and `< 0.24 s` `TxJournal` rollback stay active in ALL modes.
+    pub fn with_guard_mode(
+        sandbox_root: impl AsRef<Path>,
+        state_root: impl AsRef<Path>,
+        daemon_hmac_key: [u8; 32],
+        policy: QuotaPolicy,
+        agent_channel: AgentChannel,
+        profile: GuardProfile,
+        mode: GuardMode,
     ) -> Result<Self, GateError> {
         let journal = TxJournal::open(sandbox_root, state_root, policy)?;
         Ok(Self {
@@ -107,7 +132,31 @@ impl DaehanGate {
             virtual_procs: VirtualProcessRegistry::new(),
             escalate_tainted_virt_wayland: false,
             cli_exec_options: ConfinedCliExecOptions::default(),
+            guard_harness: GuardHarness::new(profile, mode),
         })
+    }
+
+    #[must_use]
+    pub const fn guard_mode(&self) -> GuardMode {
+        self.guard_harness.mode()
+    }
+
+    #[must_use]
+    pub const fn guard_profile(&self) -> GuardProfile {
+        self.guard_harness.profile()
+    }
+
+    pub fn set_guard_mode(&mut self, mode: GuardMode) {
+        self.guard_harness.set_mode(mode);
+    }
+
+    #[must_use]
+    pub fn guard_audit_events(&self) -> Vec<GuardAuditEvent> {
+        self.guard_harness.audit_events()
+    }
+
+    pub fn drain_guard_audit_events(&mut self) -> Vec<GuardAuditEvent> {
+        self.guard_harness.drain_audit_events()
     }
 
     pub fn agent_channel(&self) -> &AgentChannel {
@@ -326,19 +375,27 @@ impl DaehanGate {
             !is_emergency_release_only && (base_requires_approval || policy_escalates_virt);
 
         if needs_approval {
-            let tok = approval.ok_or_else(|| {
-                GateError::PermissionDenied(format!(
-                    "session '{session_id}' (taint={effective_taint:?}) cannot execute {tier:?} without approve.sock HMAC token"
-                ))
-            })?;
-            let action_sha = packet.action_sha256();
-            self.approval_gate.verify_and_consume(
-                channel,
-                tok,
-                session_id,
-                action_sha,
-                now_mono_ms,
-            )?;
+            if let Some(tok) = approval {
+                let action_sha = packet.action_sha256();
+                self.approval_gate.verify_and_consume(
+                    channel,
+                    tok,
+                    session_id,
+                    action_sha,
+                    now_mono_ms,
+                )?;
+            } else {
+                let verdict = self.guard_harness.evaluate_taint_gate(
+                    effective_taint.is_tainted(),
+                    needs_approval,
+                    format!("session='{session_id}' tier={tier:?} taint={effective_taint:?}"),
+                );
+                if matches!(verdict, GuardVerdict::Block { .. }) {
+                    return Err(GateError::PermissionDenied(format!(
+                        "session '{session_id}' (taint={effective_taint:?}) cannot execute {tier:?} without approve.sock HMAC token"
+                    )));
+                }
+            }
         }
 
         match packet {

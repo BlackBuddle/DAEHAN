@@ -9,8 +9,12 @@
 //! confinement, and `RollbackStorage` drivers.
 
 pub use daehan_contract::{
-    BoundedGuiOp, FailureEpisodeRecord, MotorSurfaceMode, DAEHAN_VIRTUAL_INPUT_PID,
-    DAEHAN_VIRTUAL_INPUT_VID, LINUX_BUS_VIRTUAL,
+    BoundedGuiOp, FailureEpisodeRecord, GuardAuditEvent, GuardCheckKind, GuardMode, GuardProfile,
+    GuardVerdict, MotorSurfaceMode, OsAppSurface, OsPortAllocRequest, OsPortAllocResult,
+    OsPortEntry, OsPortProxyRequest, ParallelInputBatch, ParallelInputOp, ParallelInputResult,
+    ParallelWorkspaceId, ParallelWorkspaceSpec, ParallelWorkspaceStatus, WorkspaceBackendKind,
+    DAEHAN_PARALLEL_DISPLAY_PREFIX, DAEHAN_PARALLEL_SEAT_ID, DAEHAN_VIRTUAL_INPUT_PID,
+    DAEHAN_VIRTUAL_INPUT_VID, LINUX_BUS_VIRTUAL, MAX_PARALLEL_WORKSPACES,
 };
 pub use daehan_core::WORKSPACE_VERSION;
 
@@ -20,9 +24,12 @@ pub mod confinement;
 pub mod crypto;
 pub mod error;
 pub mod gate;
+pub mod guard_harness;
 pub mod ipc_server;
 pub mod journal;
 pub mod motor;
+pub mod parallel_workspace;
+pub mod port_ctl;
 pub mod redteam;
 pub mod storage;
 pub mod taint;
@@ -48,6 +55,9 @@ pub use crypto::{
 };
 pub use error::GateError;
 pub use gate::{DaehanGate, GateOutcome};
+pub use guard_harness::{GuardHarness, GUARD_AUDIT_RING_CAP};
+pub use parallel_workspace::ParallelWorkspacePool;
+pub use port_ctl::{parse_proc_net_table, OsPortController};
 pub use ipc_server::{
     decode_rpc_request, decode_rpc_response, encode_rpc_request, encode_rpc_response,
     read_ipc_frame, run_gate_server, run_gate_server_with_shutdown, sd_notify_state,

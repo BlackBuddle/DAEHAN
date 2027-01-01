@@ -5,7 +5,10 @@
 //! - `IpcGateOp::SpawnConfinedReadOnlyCli` (`9`) request/response support
 //! - Low-level `BinWriter` / `BinReader` primitives shared with `codec_types`
 
-use daehan_contract::{IpcGateOp, SpawnConfinedReadOnlyCliPayload, SpawnConfinedReadOnlyCliResult};
+use daehan_contract::{
+    GuardMode, GuardProfile, IpcGateOp, SpawnConfinedReadOnlyCliPayload,
+    SpawnConfinedReadOnlyCliResult,
+};
 
 use crate::motor::ActionOutcomeTelemetry;
 
@@ -336,6 +339,13 @@ pub fn encode_rpc_request(req: &GateRpcRequest) -> Result<Vec<u8>, String> {
                 .map_err(|e| format!("SpawnConfinedReadOnlyCli encode failed: {e}"))?;
             w.bytes(&encoded)?;
         }
+        GateRpcRequest::OsGuardGet => w.u8(10),
+        GateRpcRequest::OsGuardSet { mode } => {
+            w.u8(11);
+            w.u8(mode.as_u8());
+        }
+        GateRpcRequest::OsWorkspaceList => w.u8(12),
+        GateRpcRequest::OsPortScan => w.u8(13),
     }
     Ok(w.finish())
 }
@@ -400,6 +410,15 @@ pub fn decode_rpc_request(bytes: &[u8]) -> Result<GateRpcRequest, String> {
                 payload,
             }
         }
+        10 => GateRpcRequest::OsGuardGet,
+        11 => {
+            let raw = r.u8()?;
+            let mode =
+                GuardMode::from_u8(raw).ok_or_else(|| format!("unknown GuardMode tag {raw}"))?;
+            GateRpcRequest::OsGuardSet { mode }
+        }
+        12 => GateRpcRequest::OsWorkspaceList,
+        13 => GateRpcRequest::OsPortScan,
         tag => return Err(format!("unknown GateRpcRequest tag {tag}")),
     };
     r.ensure_eof()?;
@@ -489,6 +508,20 @@ pub fn encode_rpc_response(resp: &GateRpcResponse) -> Result<Vec<u8>, String> {
                 }
             }
         }
+        GateRpcResponse::OsGuardStatus {
+            mode,
+            profile,
+            audit_count,
+        } => {
+            w.u8(10);
+            w.u8(mode.as_u8());
+            w.u8(profile.as_u8());
+            w.u64(*audit_count);
+        }
+        GateRpcResponse::OsJsonPayload(json) => {
+            w.u8(11);
+            w.str(json)?;
+        }
     }
     Ok(w.finish())
 }
@@ -545,6 +578,21 @@ pub fn decode_rpc_response(bytes: &[u8]) -> Result<GateRpcResponse, String> {
                 GateRpcResponse::ConfinedCliOutcome(Err(r.string()?))
             }
         }
+        10 => {
+            let raw_mode = r.u8()?;
+            let mode = GuardMode::from_u8(raw_mode)
+                .ok_or_else(|| format!("unknown GuardMode tag {raw_mode}"))?;
+            let raw_profile = r.u8()?;
+            let profile = GuardProfile::from_u8(raw_profile)
+                .ok_or_else(|| format!("unknown GuardProfile tag {raw_profile}"))?;
+            let audit_count = r.u64()?;
+            GateRpcResponse::OsGuardStatus {
+                mode,
+                profile,
+                audit_count,
+            }
+        }
+        11 => GateRpcResponse::OsJsonPayload(r.string()?),
         tag => return Err(format!("unknown GateRpcResponse tag {tag}")),
     };
     r.ensure_eof()?;

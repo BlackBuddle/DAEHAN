@@ -21,6 +21,7 @@ pub mod model_registry;
 pub mod openai_server;
 pub mod openai_wire;
 pub mod openai_wire_tools;
+pub mod os_bus_http;
 pub mod providers;
 pub mod systemone_http;
 
