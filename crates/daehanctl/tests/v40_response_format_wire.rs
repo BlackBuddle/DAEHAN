@@ -48,9 +48,9 @@ fn test_openai_wire_response_format_roundtrip_and_gbnf_spine() {
         .expect("compile")
         .expect("some grammar");
     let mut gbnf_src = GbnfDraftSource::new(grammar, GbnfArmMode::Immediate);
-    gbnf_src.observe_committed_bytes(b"{\"");
-    assert_eq!(gbnf_src.controller().forced_byte_span(16), b"code\"");
-    gbnf_src.observe_committed_bytes(b"code\" : 200 , \"");
+    gbnf_src.observe_committed_bytes(b"{\"c");
+    assert_eq!(gbnf_src.controller().forced_byte_span(16), b"ode\"");
+    gbnf_src.observe_committed_bytes(b"ode\" : 200 , \"");
     assert_eq!(gbnf_src.controller().forced_byte_span(16), b"ok\"");
     gbnf_src.observe_committed_bytes(b"ok\" : t");
     assert_eq!(gbnf_src.controller().forced_byte_span(16), b"rue");

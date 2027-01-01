@@ -573,5 +573,6 @@ pub fn build_solace_infer_request(
         enable_thinking: false,
         top_logprobs: 0,
         allowed_token_ids: Vec::new(),
+        gbnf_grammar: None,
     }
 }

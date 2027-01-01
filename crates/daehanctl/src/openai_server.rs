@@ -19,14 +19,16 @@ use std::time::{Duration, Instant};
 use daehan_contract::{
     IpcControlOp, IpcControlPacket, IpcLargePromptPayload, KvQuantMode, OpenAiErrorCode,
     ProviderKind, ProviderOrigin, TaintLevel, TurnTimingsReport, IPC_FINISH_REASON_ERROR,
+    IPC_MAX_GBNF_GRAMMAR_BYTES,
 };
 use daehan_core::{
     allows_hippocampus_or_sleep_write, format_multiturn_chatml_messages, json_escape_str,
-    parse_json, parse_structured_tool_calls_with_policy, BackendCapabilities, BackendError,
+    json_schema_gbnf::compile_response_format_to_gbnf_source, parse_json,
+    parse_structured_tool_calls_with_policy, BackendCapabilities, BackendError,
     BackendFinishReason, BackendInferRequest, BackendInferResponse, BackendKind, BackendToolCall,
     BackendToolDef, CascadeRouteDecision, CascadeRouterPolicy, ExtendedSamplingParams,
-    InferenceBackendPort, JsonValue, ModelDescriptor, StreamTokenChunk, TokenLogprobEntry,
-    ToolChoicePolicy,
+    GbnfGrammar, InferenceBackendPort, JsonValue, ModelDescriptor, StreamTokenChunk,
+    TokenLogprobEntry, ToolChoicePolicy,
 };
 use crate::apps::saebyeok::{
     compute_healthz_hmac, evaluate_pre_body_shield, load_or_create_health_hmac_key, now_unix_secs,
@@ -404,6 +406,7 @@ impl IpcRingOpenAiBackend {
             tool_choice_utf8,
             top_logprobs: req.top_logprobs,
             allowed_token_ids: req.allowed_token_ids.clone(),
+            gbnf_grammar_utf8: req.gbnf_grammar.clone().unwrap_or_default(),
         }
     }
 }
@@ -2337,19 +2340,54 @@ pub fn handle_http_connection_v38(
                     return Ok(());
                 }
             };
-            let compiled_response_gbnf = match parsed.compile_response_format_gbnf() {
-                Ok(g) => g,
-                Err(wire_err) => {
-                    let _ = write_http_json(
-                        &mut stream,
-                        wire_err.http_status,
-                        http_status_text(wire_err.http_status),
-                        &wire_err.to_json(),
+            let compiled_response_gbnf_src = match parsed
+                .response_format
+                .as_ref()
+                .map(compile_response_format_to_gbnf_source)
+                .transpose()
+            {
+                Ok(src_opt) => src_opt.flatten(),
+                Err(e) => {
+                    let json = format!(
+                        "{{\"error\":{{\"code\":\"invalid_request\",\"message\":{}}}}}",
+                        json_escape_str(&format!(
+                            "failed to compile 'response_format' to GBNF: {e}"
+                        )),
                     );
+                    let _ = write_http_json(&mut stream, 400, "Bad Request", &json);
+                    return Ok(());
+                }
+            };
+            if let Some(ref src) = compiled_response_gbnf_src {
+                if src.len() > IPC_MAX_GBNF_GRAMMAR_BYTES {
+                    let json = format!(
+                        "{{\"error\":{{\"code\":\"invalid_request\",\"message\":{}}}}}",
+                        json_escape_str(&format!(
+                            "compiled response_format GBNF ({} B) exceeds IPC limit ({IPC_MAX_GBNF_GRAMMAR_BYTES} B)",
+                            src.len()
+                        )),
+                    );
+                    let _ = write_http_json(&mut stream, 400, "Bad Request", &json);
+                    return Ok(());
+                }
+            }
+            let compiled_response_gbnf = match compiled_response_gbnf_src
+                .as_deref()
+                .map(GbnfGrammar::parse)
+                .transpose()
+            {
+                Ok(g) => g,
+                Err(e) => {
+                    let json = format!(
+                        "{{\"error\":{{\"code\":\"invalid_request\",\"message\":{}}}}}",
+                        json_escape_str(&format!("failed to parse compiled GBNF grammar: {e}")),
+                    );
+                    let _ = write_http_json(&mut stream, 400, "Bad Request", &json);
                     return Ok(());
                 }
             };
             let mut infer_req = parsed.infer_req;
+            infer_req.gbnf_grammar = compiled_response_gbnf_src;
             let want_stream = parsed.stream;
             let include_usage = parsed.include_usage;
             let extended_sampling = parsed.extended_sampling;

@@ -785,6 +785,7 @@ mod tests {
             enable_thinking: false,
             top_logprobs: 0,
             allowed_token_ids: Vec::new(),
+            gbnf_grammar: None,
         }
     }
 

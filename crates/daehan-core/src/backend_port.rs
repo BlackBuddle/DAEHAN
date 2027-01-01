@@ -147,6 +147,8 @@ pub struct BackendInferRequest {
     pub enable_thinking: bool,
     pub top_logprobs: u8,
     pub allowed_token_ids: Vec<u32>,
+    /// Optional compiled GBNF grammar source enforced live during token sampling.
+    pub gbnf_grammar: Option<String>,
 }
 
 impl BackendInferRequest {
@@ -221,6 +223,15 @@ impl BackendInferRequest {
             return Err(BackendError::InvalidRequest(
                 "allowed_token_ids cannot exceed 64 entries".to_string(),
             ));
+        }
+        if let Some(ref gbnf) = self.gbnf_grammar {
+            if gbnf.len() > daehan_contract::IPC_MAX_GBNF_GRAMMAR_BYTES {
+                return Err(BackendError::InvalidRequest(format!(
+                    "gbnf_grammar ({} B) exceeds {} B limit",
+                    gbnf.len(),
+                    daehan_contract::IPC_MAX_GBNF_GRAMMAR_BYTES
+                )));
+            }
         }
         Ok(())
     }
@@ -441,6 +452,7 @@ mod tests {
             enable_thinking: false,
             top_logprobs: 0,
             allowed_token_ids: Vec::new(),
+            gbnf_grammar: None,
         };
         let resp = backend.infer(&valid_req).expect("valid infer");
         assert_eq!(resp.content, "echo:hello");

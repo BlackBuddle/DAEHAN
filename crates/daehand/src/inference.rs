@@ -38,7 +38,8 @@ use daehan_contract::{
     VISION_WEIGHTS_HEADER_SIZE,
 };
 use daehan_core::{
-    build_universal_shortlist_for_tokenizer, chunks_to_global_vq_slots_dynamic,
+    build_byte_to_unicode, build_unicode_to_byte, build_universal_shortlist_for_tokenizer,
+    chunks_to_global_vq_slots_dynamic,
     compute_free_vram_floor_mib_pct, endocrine_controller_step, eval_sleep_micro_expert_into_f32,
     extract_tool_calls, f32_to_q24_40, find_pre_answer_anchor, format_chatml_prompt_with_thinking,
     has_unclosed_tool_call, plan_elastic_chunks_dynamic, plan_elastic_chunks_v37,
@@ -49,7 +50,8 @@ use daehan_core::{
     },
     static_hot_experts_dynamic, wtinylfu_should_admit, BackgroundReclaimPolicy,
     CausalOnlineRidgeGate, CausalSuffixAutomatonDrafter, CheckpointIdentity, ElasticVramPlanInput,
-    ExtendedSamplingParams, GlobalWTinyLfuTracker, HybridConversationPark, HybridRadixManager,
+    ExtendedSamplingParams, GbnfGrammar, GbnfPdaState, GlobalWTinyLfuTracker,
+    HybridConversationPark, HybridRadixManager,
     HybridSamMtpGate, LyapunovDeficitQueues, OnlineCostRatioSpecGate, ParkConfig, ParkDecision,
     ParkError, ParkRequest, PleRamCachePolicy, PromptLookupRing, RadixCacheStats, RadixInsertOptions,
     RadixLookupQuery, RadixMatchTier, ReclaimDecision, ReclaimSignals, RgbImage, RoutePredictor,
@@ -155,6 +157,7 @@ pub struct PromptTurnOptions<'a> {
     pub enable_thinking: bool,
     pub top_logprobs: u8,
     pub allowed_token_ids: &'a [u32],
+    pub gbnf_grammar: Option<&'a str>,
 }
 
 impl Default for PromptTurnOptions<'_> {
@@ -166,7 +169,188 @@ impl Default for PromptTurnOptions<'_> {
             enable_thinking: false,
             top_logprobs: 0,
             allowed_token_ids: &[],
+            gbnf_grammar: None,
         }
+    }
+}
+
+/// Live token-level GBNF logit masker maintaining an incremental [`GbnfPdaState`] across decode
+/// steps (`0` heap alloc per token rejection via packed raw-byte table + `ByteSet` prefilter).
+pub struct TokenGbnfMasker {
+    pda: GbnfPdaState,
+    vocab_size: usize,
+    /// Packed `(start, len)` spans into `raw_bytes`; `len == 0` marks special/empty tokens.
+    token_spans: Vec<(u32, u32)>,
+    raw_bytes: Vec<u8>,
+    im_end_id: Option<u32>,
+    eot_id: Option<u32>,
+}
+
+impl TokenGbnfMasker {
+    /// Compile a GBNF grammar once at turn start and precompute exact raw bytes per vocab token.
+    pub fn compile(
+        grammar_src: &str,
+        tokenizer: &TokenizerCodec,
+        vocab_size: usize,
+    ) -> Result<Self, String> {
+        if grammar_src.len() > daehan_contract::IPC_MAX_GBNF_GRAMMAR_BYTES {
+            return Err(format!(
+                "GBNF grammar size {} B exceeds IPC limit {} B",
+                grammar_src.len(),
+                daehan_contract::IPC_MAX_GBNF_GRAMMAR_BYTES
+            ));
+        }
+        let grammar = GbnfGrammar::parse(grammar_src)
+            .map_err(|e| format!("failed to compile live GBNF grammar: {e}"))?;
+        let pda = grammar.start_pda();
+        if !pda.is_alive() {
+            return Err("compiled GBNF grammar PDA failed to start (not alive)".to_owned());
+        }
+        let b2u = build_byte_to_unicode();
+        let u2b = build_unicode_to_byte(&b2u);
+        let mut token_spans = Vec::with_capacity(vocab_size);
+        let mut raw_bytes = Vec::with_capacity(vocab_size.saturating_mul(4));
+        let mut utf8_buf = [0u8; 4];
+
+        for id in 0..vocab_size {
+            let tid = id as u32;
+            if tokenizer.is_special_id(tid) {
+                token_spans.push((0, 0));
+                continue;
+            }
+            let Some(tok_str) = tokenizer.id_to_token(tid) else {
+                token_spans.push((0, 0));
+                continue;
+            };
+            let start = u32::try_from(raw_bytes.len())
+                .map_err(|_| "GBNF token byte cache exceeded u32 offset".to_owned())?;
+            for ch in tok_str.chars() {
+                let code = ch as usize;
+                if code < u2b.len() {
+                    if let Some(b) = u2b[code] {
+                        raw_bytes.push(b);
+                        continue;
+                    }
+                }
+                raw_bytes.extend_from_slice(ch.encode_utf8(&mut utf8_buf).as_bytes());
+            }
+            let len = raw_bytes.len() - (start as usize);
+            token_spans.push((start, len as u32));
+        }
+
+        Ok(Self {
+            pda,
+            vocab_size,
+            token_spans,
+            raw_bytes,
+            im_end_id: tokenizer.im_end_id(),
+            eot_id: tokenizer.endoftext_id(),
+        })
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn can_terminate(&self) -> bool {
+        self.pda.can_terminate()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_stop(&self, tok: u32) -> bool {
+        Some(tok) == self.im_end_id || Some(tok) == self.eot_id
+    }
+
+    #[inline]
+    fn token_bytes(&self, id: usize) -> &[u8] {
+        let Some(&(start, len)) = self.token_spans.get(id) else {
+            return &[];
+        };
+        if len == 0 {
+            return &[];
+        }
+        let s = start as usize;
+        &self.raw_bytes[s..s + (len as usize)]
+    }
+
+    /// Mask all disallowed token logits in-place to `f32::NEG_INFINITY`.
+    /// Fails closed if `0` valid candidate tokens remain.
+    pub fn mask_logits(
+        &self,
+        logits: &mut [f32],
+        valid_vocab_mask: &[bool],
+    ) -> Result<usize, String> {
+        if !self.pda.is_alive() {
+            return Err("live GBNF PDA is no longer alive; failing closed".to_owned());
+        }
+        let can_term = self.pda.can_terminate();
+        let first_mask = self.pda.allowed_bytes();
+        let limit = logits.len().min(self.vocab_size).min(valid_vocab_mask.len());
+        let mut valid_count = 0usize;
+
+        for id in 0..limit {
+            if !valid_vocab_mask[id] || logits[id] == f32::NEG_INFINITY {
+                logits[id] = f32::NEG_INFINITY;
+                continue;
+            }
+            if self.is_stop(id as u32) {
+                if can_term {
+                    valid_count += 1;
+                } else {
+                    logits[id] = f32::NEG_INFINITY;
+                }
+                continue;
+            }
+            let bytes = self.token_bytes(id);
+            if bytes.is_empty() || !first_mask.contains(bytes[0]) {
+                logits[id] = f32::NEG_INFINITY;
+                continue;
+            }
+            if bytes.len() > 1 {
+                let mut sim = self.pda.clone();
+                if !sim.feed_bytes(bytes) {
+                    logits[id] = f32::NEG_INFINITY;
+                    continue;
+                }
+            }
+            valid_count += 1;
+        }
+
+        if valid_count == 0 {
+            return Err(
+                "live GBNF masking eliminated all valid candidate tokens; failing closed"
+                    .to_owned(),
+            );
+        }
+        Ok(valid_count)
+    }
+
+    /// Advance the incremental PDA state by the committed token ID.
+    pub fn advance_token(&mut self, tok: u32) -> Result<(), String> {
+        if self.is_stop(tok) {
+            return if self.pda.can_terminate() {
+                Ok(())
+            } else {
+                Err("GBNF masking error: stop token sampled while grammar incomplete".to_owned())
+            };
+        }
+        let (start, len) = self
+            .token_spans
+            .get(tok as usize)
+            .copied()
+            .unwrap_or((0, 0));
+        if len == 0 {
+            return Err(format!(
+                "GBNF masking error: empty/special token {tok} cannot advance PDA"
+            ));
+        }
+        let s = start as usize;
+        let bytes = &self.raw_bytes[s..s + (len as usize)];
+        if !self.pda.feed_bytes(bytes) {
+            return Err(format!(
+                "GBNF masking error: committed token {tok} violated active PDA"
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -6252,6 +6436,12 @@ impl HeterogeneousInferenceEngine {
         let mut cancelled = false;
         let mut stop_truncated_text: Option<String> = None;
 
+        let mut gbnf_masker: Option<TokenGbnfMasker> = match opts.gbnf_grammar {
+            Some(src) if !src.is_empty() => {
+                Some(TokenGbnfMasker::compile(src, &self.tokenizer, vocab_size)?)
+            }
+            _ => None,
+        };
         let t_decode = Instant::now();
         let mut ttft_ms = prefill_ms;
         if hooks.poll_cancelled_and_progress() {
@@ -6265,6 +6455,12 @@ impl HeterogeneousInferenceEngine {
                     f32::NEG_INFINITY
                 };
             }
+            if let Some(ref masker) = gbnf_masker {
+                masker.mask_logits(
+                    &mut self.masked_logits[..vocab_size],
+                    &self.valid_vocab_mask[..vocab_size],
+                )?;
+            }
             let (mut cur_top1_prob, cur_norm_ent) =
                 logit_uncertainty_metrics(&self.masked_logits[..vocab_size]);
             let mut cur_tok = if max_new_tokens == 1 && !opts.allowed_token_ids.is_empty() {
@@ -6276,7 +6472,9 @@ impl HeterogeneousInferenceEngine {
             } else if greedy_gpu && !has_ext_penalties {
                 sample_token_f32(&self.masked_logits[..vocab_size], 0.0)
             } else {
-                let gpu_tok = if self.lm_head_lora.is_none() || self.gpu.has_gpu_lm_head_lora() {
+                let gpu_tok = if gbnf_masker.is_none()
+                    && (self.lm_head_lora.is_none() || self.gpu.has_gpu_lm_head_lora())
+                {
                     let _ = self.gpu.mask_invalid_device_logits(&mut *self.cortex);
                     let (l_buf, l_off) = self.gpu.device_logits_buffer();
                     let gparams = if let Some(p) = ext_sampling {
@@ -6330,6 +6528,9 @@ impl HeterogeneousInferenceEngine {
             let mut next_step_top_k: Option<usize> = None;
             if high_uncertainty0 && self.sensory_ring.try_begin_reflection_turn() {
                 next_step_top_k = Some((base_top_k + 1).min(max_experts));
+            }
+            if let Some(ref mut masker) = gbnf_masker {
+                masker.advance_token(cur_tok)?;
             }
 
             if is_stop(cur_tok) {
@@ -6389,6 +6590,7 @@ impl HeterogeneousInferenceEngine {
                             // B0 + Cycle 2 + v3.7: Query 0-ms SAM/PromptLookup first with adaptive
                             // match-length & h_gpu_ema width cap (`M=4/8/12`), keeping 1L MTP capped at M<=4.
                             let allow_spec_here = self.speculative_enabled
+                                && gbnf_masker.is_none()
                                 && next_step_top_k.is_none()
                                 && !self.vram_pressure
                                 && max_batch_here >= 2;
@@ -6491,11 +6693,16 @@ impl HeterogeneousInferenceEngine {
                                 pos_thws[m] = [pm, pm, pm];
                             }
 
+                            let head_mode = if gbnf_masker.is_some() {
+                                FinalHeadMode::FullLogits
+                            } else {
+                                FinalHeadMode::GreedyStats
+                            };
                             let out = self.forward_current_batch_with_head_mode(
                                 m_width,
                                 &pos_thws[..m_width],
                                 next_step_top_k,
-                                FinalHeadMode::GreedyStats,
+                                head_mode,
                             )?;
 
                             let mut accepted_tau: usize = 1;
@@ -6503,9 +6710,25 @@ impl HeterogeneousInferenceEngine {
                             let mut final_next_top_k: Option<usize> = None;
 
                             for j in 0..m_width {
-                                let mut y_j = out.argmax_ids[j];
-                                let top1_j = out.top1_probs[j];
-                                let ent_j = out.entropies[j];
+                                let (mut y_j, top1_j, ent_j) = if let Some(ref masker) = gbnf_masker {
+                                    for idx in 0..vocab_size {
+                                        self.masked_logits[idx] = if self.valid_vocab_mask[idx] {
+                                            self.logits[idx]
+                                        } else {
+                                            f32::NEG_INFINITY
+                                        };
+                                    }
+                                    masker.mask_logits(
+                                        &mut self.masked_logits[..vocab_size],
+                                        &self.valid_vocab_mask[..vocab_size],
+                                    )?;
+                                    let (t1, ent) =
+                                        logit_uncertainty_metrics(&self.masked_logits[..vocab_size]);
+                                    let tok = sample_token_f32(&self.masked_logits[..vocab_size], 0.0);
+                                    (tok, t1, ent)
+                                } else {
+                                    (out.argmax_ids[j], out.top1_probs[j], out.entropies[j])
+                                };
                                 let disp_j = out.mean_dispersions[j];
 
                                 let step_ms = round_t0.elapsed().as_secs_f64() * 1000.0;
@@ -6530,10 +6753,12 @@ impl HeterogeneousInferenceEngine {
                                     _ => {}
                                 }
                                 let mut injected_think_close = false;
-                                if matches!(
-                                    self.thinking_budget.observe_token(ent_j),
-                                    ThinkingBudgetAction::InjectThinkClose { .. }
-                                ) {
+                                if gbnf_masker.is_none()
+                                    && matches!(
+                                        self.thinking_budget.observe_token(ent_j),
+                                        ThinkingBudgetAction::InjectThinkClose { .. }
+                                    )
+                                {
                                     self.thinking_budget.exit_think();
                                     if let Some(close_id) = think_close_token_id {
                                         if y_j != close_id && !is_stop(y_j) {
@@ -6545,6 +6770,9 @@ impl HeterogeneousInferenceEngine {
 
                                 cur_top1_prob = top1_j;
                                 self.last_routing_dispersion = disp_j;
+                                if let Some(ref mut masker) = gbnf_masker {
+                                    masker.advance_token(y_j)?;
+                                }
 
                                 if is_stop(y_j) {
                                     hit_stop = true;
@@ -6736,6 +6964,7 @@ impl HeterogeneousInferenceEngine {
                                 .min(self.runtime_max_spec_width());
 
                             let allow_spec_here = self.speculative_enabled
+                                && gbnf_masker.is_none()
                                 && next_step_top_k.is_none()
                                 && !self.vram_pressure
                                 && max_batch_here >= 2;
@@ -6838,10 +7067,11 @@ impl HeterogeneousInferenceEngine {
                                 let p = self.mrope_next_pos;
                                 let cpu_only_lora =
                                     self.lm_head_lora.is_some() && !self.gpu.has_gpu_lm_head_lora();
-                                let use_compact_stats = can_use_compact_gpu_sampler_path(
-                                    self.compact_sampler_provider.is_some(),
-                                    cpu_only_lora,
-                                );
+                                let use_compact_stats = gbnf_masker.is_none()
+                                    && can_use_compact_gpu_sampler_path(
+                                        self.compact_sampler_provider.is_some(),
+                                        cpu_only_lora,
+                                    );
                                 let gparams = if let Some(ep) = ext_sampling {
                                     GpuSamplerParams {
                                         temperature: ep.temperature,
@@ -6962,9 +7192,15 @@ impl HeterogeneousInferenceEngine {
                                             f32::NEG_INFINITY
                                         };
                                     }
+                                    if let Some(ref masker) = gbnf_masker {
+                                        masker.mask_logits(
+                                            &mut self.masked_logits[..vocab_size],
+                                            &self.valid_vocab_mask[..vocab_size],
+                                        )?;
+                                    }
                                     let (t1, ent) =
                                         logit_uncertainty_metrics(&self.masked_logits[..vocab_size]);
-                                    let gpu_tok = if !cpu_only_lora {
+                                    let gpu_tok = if gbnf_masker.is_none() && !cpu_only_lora {
                                         let _ = self
                                             .gpu
                                             .mask_invalid_device_logits(&mut *self.cortex);
@@ -7032,16 +7268,21 @@ impl HeterogeneousInferenceEngine {
                                     Some(THINK_CLOSE) => self.thinking_budget.exit_think(),
                                     _ => {}
                                 }
-                                if matches!(
-                                    self.thinking_budget.observe_token(norm_ent),
-                                    ThinkingBudgetAction::InjectThinkClose { .. }
-                                ) {
+                                if gbnf_masker.is_none()
+                                    && matches!(
+                                        self.thinking_budget.observe_token(norm_ent),
+                                        ThinkingBudgetAction::InjectThinkClose { .. }
+                                    )
+                                {
                                     self.thinking_budget.exit_think();
                                     if let Some(close_id) = think_close_token_id {
                                         if next_tok != close_id && !is_stop(next_tok) {
                                             next_tok = close_id;
                                         }
                                     }
+                                }
+                                if let Some(ref mut masker) = gbnf_masker {
+                                    masker.advance_token(next_tok)?;
                                 }
 
                                 self.online_spec_gate.observe(

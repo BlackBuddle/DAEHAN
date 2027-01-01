@@ -412,6 +412,7 @@ pub fn parse_chat_request_v36(
             model_id, messages, max_tokens, temperature, top_p,
             stop_sequences, tools, tool_choice, seed, enable_thinking,
             top_logprobs, allowed_token_ids,
+            gbnf_grammar: None,
         },
         stream,
         include_usage,

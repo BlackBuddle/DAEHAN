@@ -509,6 +509,7 @@ impl NativeDaehanBackend {
             enable_thinking: req.enable_thinking,
             top_logprobs: req.top_logprobs,
             allowed_token_ids: &req.allowed_token_ids,
+            gbnf_grammar: req.gbnf_grammar.as_deref(),
         };
         let has_stream_cb = on_chunk.is_some();
         let mut stream_adapter =
