@@ -13,7 +13,7 @@
 //!    acceptance EMA (`spec_accept_ema >= 0.45`) all hold — staying on the `M = 1` `16 B` compact
 //!    GPU sampler (`0` `FullLogits` DtoH copies, 100% exact target probability distribution).
 
-use daehan_core::{CausalSuffixAutomatonDrafter, PromptLookupRing};
+use daehan_core::{CausalSuffixAutomatonDrafter, PromptLookupRing, SpeculativeMissGate};
 use daehan_cortex_gpu::MAX_BATCH_M;
 
 /// Initial acceptance EMA seed on turn reset (just above [`T_GT_0_MTP_MIN_ACCEPT_EMA`] so peaked
@@ -155,6 +155,14 @@ pub fn resolve_spec_gate_cap(
     } else {
         1
     }
+}
+
+/// M26: Clamp a speculative draft width through the rolling VRAM [`SpeculativeMissGate`]
+/// (`hit < 0.78 -> M <= 2`, `hit < 0.60 -> M = 1`, Poison-Pill Ban #6).
+#[inline]
+#[must_use]
+pub fn apply_slab_miss_gate_to_width(requested_m: usize, gate: &SpeculativeMissGate) -> usize {
+    gate.max_verify_width(requested_m)
 }
 
 #[cfg(test)]

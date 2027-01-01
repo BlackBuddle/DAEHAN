@@ -6691,9 +6691,6 @@ L_done:\n\
     ret;\n\
 }\n\0";
 
-/// Re-exported module ID for batched FP32 `M<=4` GEMM kernel (`daehan_gemm_f32_m4`).
-pub(crate) const BUILTIN_HOT_GEMM_F32_M4_MODULE_ID: &str = BUILTIN_GEMM_F32_M4_MODULE_ID;
-
 /// Table of all 62 built-in hot-runtime PTX modules (`(module_id, ptx_bytes, entry_symbol)`).
 pub const BUILTIN_HOT_PTX_MODULES: &[(&str, &[u8], &str)] = &[
     (

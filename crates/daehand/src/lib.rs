@@ -138,8 +138,9 @@ pub use spec_t_gt_0::{
     CompactGpuSamplerStats16, MtpDraftDist, COMPACT_GPU_SAMPLER_STATS_BYTES,
 };
 pub use spec_width_policy::{
-    allow_t_gt_0_mtp_spec, cap_lookup_spec_width, query_lookup_drafts_with_match_len,
-    resolve_spec_gate_cap, update_spec_accept_ema, DEFAULT_INITIAL_SPEC_ACCEPT_EMA,
+    allow_t_gt_0_mtp_spec, apply_slab_miss_gate_to_width, cap_lookup_spec_width,
+    query_lookup_drafts_with_match_len, resolve_spec_gate_cap, update_spec_accept_ema,
+    DEFAULT_INITIAL_SPEC_ACCEPT_EMA,
 };
 pub use daehan_contract::SLOT_OFF_CANCEL_EPOCH;
 pub use systemd_contract::{validate_dual_daemon_oom_priority, SystemdServiceContract};

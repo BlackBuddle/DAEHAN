@@ -2217,6 +2217,18 @@ pub fn handle_http_connection_v38(
                     return Ok(());
                 }
             };
+            let _compiled_response_gbnf = match parsed.compile_response_format_gbnf() {
+                Ok(g) => g,
+                Err(wire_err) => {
+                    let _ = write_http_json(
+                        &mut stream,
+                        wire_err.http_status,
+                        http_status_text(wire_err.http_status),
+                        &wire_err.to_json(),
+                    );
+                    return Ok(());
+                }
+            };
             let mut infer_req = parsed.infer_req;
             let want_stream = parsed.stream;
             let include_usage = parsed.include_usage;

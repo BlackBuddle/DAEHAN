@@ -34,10 +34,11 @@ use crate::simd_avx512::{
 };
 use crate::simd_q4::{
     decode_cold_expert_q4_header, eval_cold_expert_q4_ffn_slice,
-    eval_cold_expert_q4_ffn_slice_multi_token, eval_cold_expert_q4_ffn_slice_q8_sb_multi_token,
-    eval_cold_q4_rows_range, eval_cold_q4_rows_range_multi_token,
-    eval_cold_q4_rows_range_q8_sb_multi_token, is_cold_expert_q4_ffn_slice,
-    quantize_f32_slice_to_q8_sb_into, Q4SimdDispatcher, Q8SuperBlock256,
+    eval_cold_expert_q4_ffn_slice_fused_q8_sb_multi_token,
+    eval_cold_expert_q4_ffn_slice_multi_token, eval_cold_q4_rows_range,
+    eval_cold_q4_rows_range_multi_token, eval_cold_q4_rows_range_q8_sb_multi_token,
+    is_cold_expert_q4_ffn_slice, quantize_f32_slice_to_q8_sb_into, FusedTokenBatch,
+    Q4SimdDispatcher, Q8SuperBlock256,
 };
 use crate::slab_store::EpochSlabStore;
 
@@ -1058,16 +1059,30 @@ fn eval_one_union_expert_in_slot(
     if let Some((_sub, cold_slice)) = slab_gen.layer_expert_slice(layer_idx, spec.expert_id) {
         if is_cold_expert_q4_ffn_slice(cold_slice) {
             if let Some(q8_slices) = act_q8_per_token {
-                return eval_cold_expert_q4_ffn_slice_q8_sb_multi_token(
+                let [m0, m1, m2, m3] = &mut slot.scratch_mid_q8;
+                let mut mid_refs: [&mut [Q8SuperBlock256]; MAX_SPEC_BATCH_TOKENS] = [
+                    m0.as_mut_slice(),
+                    m1.as_mut_slice(),
+                    m2.as_mut_slice(),
+                    m3.as_mut_slice(),
+                ];
+                let [o0, o1, o2, o3] = &mut slot.out_f32;
+                let mut out_refs: [&mut [f32]; MAX_SPEC_BATCH_TOKENS] = [
+                    o0.as_mut_slice(),
+                    o1.as_mut_slice(),
+                    o2.as_mut_slice(),
+                    o3.as_mut_slice(),
+                ];
+                return eval_cold_expert_q4_ffn_slice_fused_q8_sb_multi_token(
                     cold_slice,
                     q4_dispatcher,
-                    m_width,
-                    spec.token_mask,
-                    q8_slices,
-                    &mut slot.scratch_gate,
-                    &mut slot.scratch_up,
-                    &mut slot.scratch_mid_q8,
-                    &mut slot.out_f32,
+                    FusedTokenBatch {
+                        m_width,
+                        token_mask: spec.token_mask,
+                        x_blocks_per_token: q8_slices,
+                    },
+                    &mut mid_refs[..m_width],
+                    &mut out_refs[..m_width],
                 );
             }
             return eval_cold_expert_q4_ffn_slice_multi_token(
