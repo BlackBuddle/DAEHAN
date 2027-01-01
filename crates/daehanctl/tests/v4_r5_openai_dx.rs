@@ -1373,4 +1373,21 @@ fn r5_r3_regression_markdown_args_and_inline_backtick_streaming() {
         out_in.push_str(&tail_in);
         assert_eq!(out_in, inline_case, "R3: inline backtick with text around call must stay in-place");
     }
+
+    // 15. R6 B1 + R1 variant: `<tool_call>` mention before `<parameter=key>` and inline ``` quote before real call
+    let b1_case1 = "Use `<tool_call>` and `<parameter=key>` tags.\n<tool_call>{\"name\":\"execute_command\",\"arguments\":{\"command\":\"ls\"}}</tool_call>";
+    let (_, c_b1_1) =
+        parse_structured_tool_calls_with_policy(b1_case1, &tools, &ToolChoicePolicy::Auto);
+    assert_eq!(c_b1_1.len(), 1, "B1 case 1: real call after `<tool_call>` and `<parameter=key>` must parse");
+
+    let b1_case2 = "Use `<tool_call>` tags.\n<tool_call>{\"name\":\"execute_command\",\"arguments\":{\"command\":\"echo <parameter=x>\"}}</tool_call>";
+    let (_, c_b1_2) =
+        parse_structured_tool_calls_with_policy(b1_case2, &tools, &ToolChoicePolicy::Auto);
+    assert_eq!(c_b1_2.len(), 1, "B1 case 2: real JSON call containing <parameter=x> after `<tool_call>` must parse");
+
+    let r1_after = "```<tool_call>{\"name\":\"execute_command\",\"arguments\":{\"command\":\"bad\"}}</tool_call>```\n<tool_call>{\"name\":\"execute_command\",\"arguments\":{\"command\":\"good\"}}</tool_call>";
+    let (_, c_r1_after) =
+        parse_structured_tool_calls_with_policy(r1_after, &tools, &ToolChoicePolicy::Auto);
+    assert_eq!(c_r1_after.len(), 1, "R1-after: inline ``` quote on line 1 must not open fence for line 2 call");
+    assert!(c_r1_after[0].arguments_json.contains("good"));
 }

@@ -216,7 +216,9 @@ impl ProseMarkdownTracker {
                                 self.active_fence = None;
                                 toggled_fence = true;
                             }
-                        } else {
+                        } else if ch != b'`' || !fence_probe[run_len..].contains(&b'`') {
+                            // CommonMark: backtick fence info strings cannot contain backticks
+                            // (so ` ``` inline ``` ` on one line is an inline code span, not a fence).
                             self.active_fence = Some((ch, run_len));
                             self.inline_backticks = None;
                             toggled_fence = true;
@@ -561,6 +563,15 @@ fn parse_structured_tool_calls_inner(
         }
 
         let after_open = &assistant_text[abs_open + open_len..];
+        // N1 / B1 / B2: Fast O(1) early exit when an inline backtick span closes immediately
+        // after `<tool_call>` (e.g. `` `<tool_call>` ``), before scanning for closing tags.
+        if md_tracker.has_open_inline_backtick() && after_open.starts_with('`') {
+            let open_slice = &assistant_text[abs_open..abs_open + open_len];
+            md_tracker.feed_prose(open_slice);
+            visible.push_str(open_slice);
+            cursor = abs_open + open_len;
+            continue;
+        }
         let close_tags: &[&str] = if is_xml_tag {
             &[TOOL_CALL_CLOSE, TOOL_CALL_CLOSE_ALT]
         } else {

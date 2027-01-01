@@ -6,9 +6,9 @@
   "license_adapters": "Apache-2.0",
   "lineage_id": "HPE-BrainOS/DAEHAN-v3.8-7Crate-DAG",
   "contract_fingerprint_sha256": "11a796e5d52abe66e47b00e9cb0850bb7b8043ab519541b0044b00b0783c601e",
-  "git_head_parent": "e70d919bd8f7d9600ff7985c052eeb4511388ca9",
+  "git_head_parent": "2062194060448b49655d818bec2f49fb7b5c8597",
   "file_count": 383,
-  "merkle_root_sha256": "adcd4d4ff3ffd6877cf22142945261677049463daba154c1187324aca00fd314",
+  "merkle_root_sha256": "61fb9bfabf2038edef9f7b5b3697699b2d23c8e51c684b784a29f242eabcdbfd",
   "binary_watermarks": {
     "iq4_xs_lut_centroids_i8": [
       -127,
@@ -6640,8 +6640,8 @@
     },
     {
       "path": "crates/daehan-core/src/tool_call_codec.rs",
-      "sha256": "769b8066635a14d26fb73325410dd832975dee73d77a043c5ddcb2a8442684c1",
-      "loc": 879,
+      "sha256": "8f052ba5f169dad96c44aa9c2e67382d208ca1e9ce7223152404d0224ba0e45b",
+      "loc": 890,
       "structural_shingles": [
         "002afc0c2b91815f",
         "0056417d39eeee48",
@@ -6674,6 +6674,7 @@
         "0220e047deb5f84f",
         "0226dcd3617d492b",
         "0228ee2701e31570",
+        "022ef75e7e1a7936",
         "02481597c94e34f1",
         "0255dcaf76357df9",
         "02690d12dac9342b",
@@ -6693,6 +6694,7 @@
         "038a8961ba22b6a5",
         "039d365d9513a20f",
         "03c5c0c997c9102e",
+        "0413a8270dd45067",
         "0424e546d695206d",
         "0455eb69fa17075f",
         "048885af8479f50b",
@@ -6704,9 +6706,7 @@
         "04ec4b87081eabe7",
         "0504e8a36680f73c",
         "051a746481c6259d",
-        "052d36e38ae72253",
-        "054ba0ebd040cb2d",
-        "0588b21676511c30"
+        "052d36e38ae72253"
       ]
     },
     {
@@ -19098,8 +19098,8 @@
     },
     {
       "path": "crates/daehanctl/tests/v4_r5_openai_dx.rs",
-      "sha256": "fa4c68fa90078ad81c010f1cfe2c29b1205dcbedcedc3ecab93e154d95696a54",
-      "loc": 1376,
+      "sha256": "86598a25d99c8049e9e15f6a688f1acdad30b88fdd26a96a8c97bc15581763f4",
+      "loc": 1393,
       "structural_shingles": [
         "0028bcda90444811",
         "0096c5bca893fb80",
@@ -19129,6 +19129,7 @@
         "0375d382132dac2f",
         "03b8ef48400a87d5",
         "03d6edc9026c8b58",
+        "03ef9a3d8948fd0d",
         "03f1ec72c9ca3d8d",
         "0424e546d695206d",
         "044e1bc0655dd60d",
@@ -19163,8 +19164,7 @@
         "07a228e3896f8a8b",
         "07b3831a6d5cb87e",
         "07cc199dd63d0ab2",
-        "07e869d892a58545",
-        "08243d6e02630824"
+        "07e869d892a58545"
       ]
     },
     {
