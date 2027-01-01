@@ -210,7 +210,47 @@ impl PromptLookupRing {
         true
     }
 
-    /// Propose up to `max_draft.min(3)` continuation tokens from the longest matching N-gram
+    #[inline]
+    fn find_best_match_for_order(&self, cur_end_pos: u64, n: usize) -> (Option<u64>, Option<u64>) {
+        let order_idx = n - PROMPT_LOOKUP_MIN_NGRAM;
+        let h = hash_ring_suffix(&self.ring, cur_end_pos, n);
+        let bucket = &self.tables[order_idx][(h as usize) & BUCKET_MASK];
+
+        let mut best_cand_pos: Option<u64> = None;
+        let mut second_cand_pos: Option<u64> = None;
+        for way in &bucket.ways {
+            if way.hash != h {
+                continue;
+            }
+            for seq in [way.latest_seq, way.prev_seq] {
+                if seq == 0 {
+                    continue;
+                }
+                let cand_pos = seq - 1;
+                if cand_pos + 1 >= self.total_len {
+                    continue;
+                }
+                if self.exact_ngram_match(cand_pos, cur_end_pos, n) {
+                    match best_cand_pos {
+                        None => best_cand_pos = Some(cand_pos),
+                        Some(prev) if cand_pos > prev => {
+                            second_cand_pos = Some(prev);
+                            best_cand_pos = Some(cand_pos);
+                        }
+                        Some(prev) if cand_pos < prev => {
+                            if second_cand_pos.is_none_or(|s| cand_pos > s) {
+                                second_cand_pos = Some(cand_pos);
+                            }
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+        (best_cand_pos, second_cand_pos)
+    }
+
+    /// Propose up to `max_draft.min(11)` continuation tokens from the longest matching N-gram
     /// suffix (`6 -> min_ngram`), returning `(draft_count, matched_ngram_len)`.
     #[must_use]
     pub fn propose_continuation_with_match_len(
@@ -230,32 +270,7 @@ impl PromptLookupRing {
         let max_n = (active as usize).min(PROMPT_LOOKUP_MAX_NGRAM);
 
         for n in (min_n..=max_n).rev() {
-            let order_idx = n - PROMPT_LOOKUP_MIN_NGRAM;
-            let h = hash_ring_suffix(&self.ring, cur_end_pos, n);
-            let bucket = &self.tables[order_idx][(h as usize) & BUCKET_MASK];
-
-            let mut best_cand_pos: Option<u64> = None;
-            for way in &bucket.ways {
-                if way.hash != h {
-                    continue;
-                }
-                for seq in [way.latest_seq, way.prev_seq] {
-                    if seq == 0 {
-                        continue;
-                    }
-                    let cand_pos = seq - 1;
-                    if cand_pos + 1 >= self.total_len {
-                        continue;
-                    }
-                    if self.exact_ngram_match(cand_pos, cur_end_pos, n) {
-                        best_cand_pos = Some(match best_cand_pos {
-                            Some(prev) if prev >= cand_pos => prev,
-                            _ => cand_pos,
-                        });
-                    }
-                }
-            }
-
+            let (best_cand_pos, _) = self.find_best_match_for_order(cur_end_pos, n);
             if let Some(cand_pos) = best_cand_pos {
                 let avail = (cur_end_pos - cand_pos) as usize;
                 let count = avail.min(limit);
@@ -269,12 +284,94 @@ impl PromptLookupRing {
         (0, 0)
     }
 
-    /// Propose up to `max_draft.min(3)` continuation tokens using longest-match priority `6 -> 2`.
+    /// Propose up to `max_draft.min(11)` continuation tokens with calibrated predicted-acceptance
+    /// priors `probs[j]` for [`ConfidenceSpecGate`] width scheduling (`0 B` heap allocation).
+    ///
+    /// Note: `probs` drives verification width scheduling ONLY; `T > 0` speculative verification
+    /// MUST still use exact `MtpDraftDist::PointMass` (`q = 1.0`) to preserve 0 TVD.
+    #[must_use]
+    pub fn propose_with_confidence(
+        &self,
+        min_ngram: usize,
+        max_draft: usize,
+    ) -> PromptLookupProposal {
+        let limit = max_draft.min(PROMPT_LOOKUP_MAX_DRAFT);
+        let min_n = min_ngram.clamp(PROMPT_LOOKUP_MIN_NGRAM, PROMPT_LOOKUP_MAX_NGRAM);
+        let active = self.total_len.saturating_sub(self.epoch_start);
+        if limit == 0 || active < (min_n as u64) + 1 {
+            return PromptLookupProposal::default();
+        }
+
+        let cur_end_pos = self.total_len - 1;
+        let max_n = (active as usize).min(PROMPT_LOOKUP_MAX_NGRAM);
+
+        for n in (min_n..=max_n).rev() {
+            let (best_cand_pos, second_cand_pos) = self.find_best_match_for_order(cur_end_pos, n);
+            if let Some(cand_pos) = best_cand_pos {
+                let avail = (cur_end_pos - cand_pos) as usize;
+                let count = avail.min(limit);
+                let mut tokens = [0u32; PROMPT_LOOKUP_MAX_DRAFT];
+                let mut probs = [0.0f64; PROMPT_LOOKUP_MAX_DRAFT];
+                let c0 = (0.50 + 0.08 * (n as f64)).clamp(0.55, 0.96);
+                let mut decay = 1.0f64;
+                for j in 0..count {
+                    let src_pos = cand_pos + 1 + (j as u64);
+                    let tok = self.ring[(src_pos as usize) & RING_MASK];
+                    tokens[j] = tok;
+                    let mut p = (c0 * decay).clamp(0.05, 0.96);
+                    if let Some(prev_pos) = second_cand_pos {
+                        let prev_src = prev_pos + 1 + (j as u64);
+                        if prev_src <= cur_end_pos
+                            && self.ring[(prev_src as usize) & RING_MASK] == tok
+                        {
+                            p = (p + 0.12 * (1.0 - p)).clamp(0.05, 0.98);
+                        }
+                    }
+                    probs[j] = p;
+                    decay *= 0.85;
+                }
+                return PromptLookupProposal {
+                    tokens,
+                    probs,
+                    len: count,
+                    matched_ngram_len: n,
+                };
+            }
+        }
+        PromptLookupProposal::default()
+    }
+
+    /// Propose up to `max_draft.min(11)` continuation tokens using longest-match priority `6 -> 2`.
     #[inline]
     #[must_use]
     pub fn propose_continuation(&self, max_draft: usize, out: &mut [u32]) -> usize {
         self.propose_continuation_with_match_len(PROMPT_LOOKUP_MIN_NGRAM, max_draft, out)
             .0
+    }
+}
+
+/// Zero-allocation N-gram draft proposal with calibrated predicted-acceptance priors for width scheduling.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PromptLookupProposal {
+    pub tokens: [u32; PROMPT_LOOKUP_MAX_DRAFT],
+    pub probs: [f64; PROMPT_LOOKUP_MAX_DRAFT],
+    pub len: usize,
+    pub matched_ngram_len: usize,
+}
+
+impl PromptLookupProposal {
+    /// Active proposed draft tokens (`len in 0..=PROMPT_LOOKUP_MAX_DRAFT`).
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[u32] {
+        &self.tokens[..self.len]
+    }
+
+    /// Calibrated predicted-acceptance priors corresponding to [`Self::as_slice`].
+    #[inline]
+    #[must_use]
+    pub fn probs_slice(&self) -> &[f64] {
+        &self.probs[..self.len]
     }
 }
 

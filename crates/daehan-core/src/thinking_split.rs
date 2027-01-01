@@ -9,6 +9,11 @@ use crate::tokenizer::{
     TOOL_CALL_OPEN_XML,
 };
 
+const FUNCTION_OPEN_XML: &str = "<function=";
+const FUNCTION_CLOSE_XML: &str = "</function>";
+const PARAM_OPEN_XML: &str = "<parameter=";
+const PARAM_CLOSE_XML: &str = "</parameter>";
+
 /// Incremental reasoning/content output delta produced by [`ThinkingStreamSplitter`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ThinkingSplitDelta {
@@ -32,6 +37,7 @@ enum SplitState {
     InsideThink,
     InsideToolCallXml,
     InsideToolCallPipe,
+    InsideBareFunctionXml,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +45,7 @@ enum ContentTagKind {
     ThinkOpen,
     ToolCallXmlOpen,
     ToolCallPipeOpen,
+    BareFunctionXmlOpen,
 }
 
 #[inline]
@@ -75,6 +82,10 @@ fn earliest_content_tag(haystack: &str) -> Option<(usize, ContentTagKind)> {
             haystack.find(TOOL_CALL_OPEN),
             ContentTagKind::ToolCallPipeOpen,
         ),
+        (
+            haystack.find(FUNCTION_OPEN_XML),
+            ContentTagKind::BareFunctionXmlOpen,
+        ),
     ];
     let mut best: Option<(usize, ContentTagKind)> = None;
     for (pos_opt, kind) in candidates {
@@ -89,11 +100,12 @@ fn earliest_content_tag(haystack: &str) -> Option<(usize, ContentTagKind)> {
 }
 
 /// Streaming `<think>...</think>` parser tolerant of arbitrary UTF-8 chunk boundaries that
-/// preserves `<tool_call>...</tool_call>` and `<|tool_call|>...</|tool_call|>` blocks verbatim
-/// inside `content`.
+/// preserves `<tool_call>...</tool_call>`, `<|tool_call|>...</|tool_call|>`, and bare
+/// `<function=...>...</function>` blocks verbatim inside `content`.
 #[derive(Debug, Clone, Default)]
 pub struct ThinkingStreamSplitter {
     state: SplitState,
+    in_param: bool,
     pending: String,
 }
 
@@ -103,6 +115,7 @@ impl ThinkingStreamSplitter {
     pub const fn new() -> Self {
         Self {
             state: SplitState::Content,
+            in_param: false,
             pending: String::new(),
         }
     }
@@ -113,6 +126,7 @@ impl ThinkingStreamSplitter {
     pub const fn new_in_thinking() -> Self {
         Self {
             state: SplitState::InsideThink,
+            in_param: false,
             pending: String::new(),
         }
     }
@@ -121,6 +135,7 @@ impl ThinkingStreamSplitter {
     #[inline]
     pub fn reset(&mut self) {
         self.state = SplitState::Content;
+        self.in_param = false;
         self.pending.clear();
     }
 
@@ -131,13 +146,16 @@ impl ThinkingStreamSplitter {
         matches!(self.state, SplitState::InsideThink)
     }
 
-    /// True iff the parser is currently inside `<tool_call>...</tool_call>` or `<|tool_call|>...`.
+    /// True iff the parser is currently inside `<tool_call>...</tool_call>`, `<|tool_call|>...`,
+    /// or bare `<function=...>...</function>`.
     #[inline]
     #[must_use]
     pub const fn is_inside_tool_call(&self) -> bool {
         matches!(
             self.state,
-            SplitState::InsideToolCallXml | SplitState::InsideToolCallPipe
+            SplitState::InsideToolCallXml
+                | SplitState::InsideToolCallPipe
+                | SplitState::InsideBareFunctionXml
         )
     }
 
@@ -165,18 +183,31 @@ impl ThinkingStreamSplitter {
                                 out.content.push_str(TOOL_CALL_OPEN_XML);
                                 self.pending.drain(..idx + TOOL_CALL_OPEN_XML.len());
                                 self.state = SplitState::InsideToolCallXml;
+                                self.in_param = false;
                             }
                             ContentTagKind::ToolCallPipeOpen => {
                                 out.content.push_str(TOOL_CALL_OPEN);
                                 self.pending.drain(..idx + TOOL_CALL_OPEN.len());
                                 self.state = SplitState::InsideToolCallPipe;
+                                self.in_param = false;
+                            }
+                            ContentTagKind::BareFunctionXmlOpen => {
+                                out.content.push_str(FUNCTION_OPEN_XML);
+                                self.pending.drain(..idx + FUNCTION_OPEN_XML.len());
+                                self.state = SplitState::InsideBareFunctionXml;
+                                self.in_param = false;
                             }
                         }
                         continue;
                     }
                     let hold = longest_suffix_matching_prefix(
                         &self.pending,
-                        &[THINK_OPEN, TOOL_CALL_OPEN_XML, TOOL_CALL_OPEN],
+                        &[
+                            THINK_OPEN,
+                            TOOL_CALL_OPEN_XML,
+                            TOOL_CALL_OPEN,
+                            FUNCTION_OPEN_XML,
+                        ],
                     );
                     let emit_len = self.pending.len() - hold;
                     if emit_len > 0 {
@@ -203,20 +234,60 @@ impl ThinkingStreamSplitter {
                     break;
                 }
                 SplitState::InsideToolCallXml => {
-                    if let Some(idx) = self.pending.find(TOOL_CALL_CLOSE) {
-                        let end = idx + TOOL_CALL_CLOSE.len();
-                        out.content.push_str(&self.pending[..end]);
-                        self.pending.drain(..end);
-                        self.state = SplitState::Content;
-                        continue;
+                    if self.in_param {
+                        if let Some(idx) = self.pending.find(PARAM_CLOSE_XML) {
+                            let end = idx + PARAM_CLOSE_XML.len();
+                            out.content.push_str(&self.pending[..end]);
+                            self.pending.drain(..end);
+                            self.in_param = false;
+                            continue;
+                        }
+                        let hold =
+                            longest_suffix_matching_prefix(&self.pending, &[PARAM_CLOSE_XML]);
+                        let emit_len = self.pending.len() - hold;
+                        if emit_len > 0 {
+                            out.content.push_str(&self.pending[..emit_len]);
+                            self.pending.drain(..emit_len);
+                        }
+                        break;
                     }
-                    let hold = longest_suffix_matching_prefix(&self.pending, &[TOOL_CALL_CLOSE]);
-                    let emit_len = self.pending.len() - hold;
-                    if emit_len > 0 {
-                        out.content.push_str(&self.pending[..emit_len]);
-                        self.pending.drain(..emit_len);
+                    let p_open = self.pending.find(PARAM_OPEN_XML);
+                    let tc_close = self.pending.find(TOOL_CALL_CLOSE);
+                    match (p_open, tc_close) {
+                        (Some(p), Some(c)) if p < c => {
+                            let end = p + PARAM_OPEN_XML.len();
+                            out.content.push_str(&self.pending[..end]);
+                            self.pending.drain(..end);
+                            self.in_param = true;
+                            continue;
+                        }
+                        (Some(p), None) => {
+                            let end = p + PARAM_OPEN_XML.len();
+                            out.content.push_str(&self.pending[..end]);
+                            self.pending.drain(..end);
+                            self.in_param = true;
+                            continue;
+                        }
+                        (_, Some(c)) => {
+                            let end = c + TOOL_CALL_CLOSE.len();
+                            out.content.push_str(&self.pending[..end]);
+                            self.pending.drain(..end);
+                            self.state = SplitState::Content;
+                            continue;
+                        }
+                        (None, None) => {
+                            let hold = longest_suffix_matching_prefix(
+                                &self.pending,
+                                &[PARAM_OPEN_XML, TOOL_CALL_CLOSE],
+                            );
+                            let emit_len = self.pending.len() - hold;
+                            if emit_len > 0 {
+                                out.content.push_str(&self.pending[..emit_len]);
+                                self.pending.drain(..emit_len);
+                            }
+                            break;
+                        }
                     }
-                    break;
                 }
                 SplitState::InsideToolCallPipe => {
                     if let Some(idx) = self.pending.find(TOOL_CALL_CLOSE_ALT) {
@@ -235,6 +306,62 @@ impl ThinkingStreamSplitter {
                     }
                     break;
                 }
+                SplitState::InsideBareFunctionXml => {
+                    if self.in_param {
+                        if let Some(idx) = self.pending.find(PARAM_CLOSE_XML) {
+                            let end = idx + PARAM_CLOSE_XML.len();
+                            out.content.push_str(&self.pending[..end]);
+                            self.pending.drain(..end);
+                            self.in_param = false;
+                            continue;
+                        }
+                        let hold =
+                            longest_suffix_matching_prefix(&self.pending, &[PARAM_CLOSE_XML]);
+                        let emit_len = self.pending.len() - hold;
+                        if emit_len > 0 {
+                            out.content.push_str(&self.pending[..emit_len]);
+                            self.pending.drain(..emit_len);
+                        }
+                        break;
+                    }
+                    let p_open = self.pending.find(PARAM_OPEN_XML);
+                    let fn_close = self.pending.find(FUNCTION_CLOSE_XML);
+                    match (p_open, fn_close) {
+                        (Some(p), Some(c)) if p < c => {
+                            let end = p + PARAM_OPEN_XML.len();
+                            out.content.push_str(&self.pending[..end]);
+                            self.pending.drain(..end);
+                            self.in_param = true;
+                            continue;
+                        }
+                        (Some(p), None) => {
+                            let end = p + PARAM_OPEN_XML.len();
+                            out.content.push_str(&self.pending[..end]);
+                            self.pending.drain(..end);
+                            self.in_param = true;
+                            continue;
+                        }
+                        (_, Some(c)) => {
+                            let end = c + FUNCTION_CLOSE_XML.len();
+                            out.content.push_str(&self.pending[..end]);
+                            self.pending.drain(..end);
+                            self.state = SplitState::Content;
+                            continue;
+                        }
+                        (None, None) => {
+                            let hold = longest_suffix_matching_prefix(
+                                &self.pending,
+                                &[PARAM_OPEN_XML, FUNCTION_CLOSE_XML],
+                            );
+                            let emit_len = self.pending.len() - hold;
+                            if emit_len > 0 {
+                                out.content.push_str(&self.pending[..emit_len]);
+                                self.pending.drain(..emit_len);
+                            }
+                            break;
+                        }
+                    }
+                }
             }
         }
         out
@@ -250,7 +377,8 @@ impl ThinkingStreamSplitter {
             SplitState::InsideThink => out.reasoning.push_str(&self.pending),
             SplitState::Content
             | SplitState::InsideToolCallXml
-            | SplitState::InsideToolCallPipe => out.content.push_str(&self.pending),
+            | SplitState::InsideToolCallPipe
+            | SplitState::InsideBareFunctionXml => out.content.push_str(&self.pending),
         }
         self.pending.clear();
         out

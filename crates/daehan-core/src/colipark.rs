@@ -9,7 +9,11 @@
 //! ROS 2 emergency diagnostics) execute without evicting the main session. Restores transactionally
 //! only when fingerprint, layout, taint, prefix overwrite bounds, and MTP companion CRC32C all hold.
 
-use daehan_contract::crc32c;
+use daehan_contract::handoff_format::HandoffHeader;
+use daehan_contract::{crc32c, KvQuantMode, ProviderOrigin, TaintLevel};
+
+use crate::hybrid_radix::compute_prefix_hash64;
+use crate::routing::allows_hippocampus_or_sleep_write;
 
 /// Default minimum main-conversation token length eligible for `COLI_PARK` (`Colibri park.h`).
 pub const DEFAULT_PARK_MIN_TOKENS: usize = 1024;
@@ -400,6 +404,139 @@ impl<S> HybridConversationPark<S> {
     pub fn clear(&mut self) {
         self.parked = None;
     }
+}
+
+/// Portable `DHHAND01` handoff envelope metadata used for pre-restore taint, model fingerprint,
+/// and prefix identity checks before loading KV + `30L` DeltaNet state (`0` OS I/O).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandoffEnvelopeMeta {
+    pub model_fingerprint_crc32c: u32,
+    pub kv_quant_mode: KvQuantMode,
+    pub seq_len: usize,
+    pub tainted: bool,
+    pub source_session_hash: u64,
+    pub created_unix_secs: u64,
+    pub token_prefix_hash: u64,
+    pub gqa_layer_count: u32,
+    pub deltanet_layer_count: u32,
+}
+
+impl HandoffEnvelopeMeta {
+    /// Extract portable envelope metadata from a verified [`HandoffHeader`].
+    #[must_use]
+    pub fn from_header(hdr: &HandoffHeader, token_prefix_hash: u64) -> Option<Self> {
+        let kv_quant_mode = hdr.kv_quant_mode_enum()?;
+        let seq_len = usize::try_from(hdr.seq_len).ok()?;
+        Some(Self {
+            model_fingerprint_crc32c: hdr.model_fingerprint_crc32c,
+            kv_quant_mode,
+            seq_len,
+            tainted: hdr.is_tainted(),
+            source_session_hash: hdr.source_session_hash,
+            created_unix_secs: hdr.created_unix_secs,
+            token_prefix_hash,
+            gqa_layer_count: hdr.gqa_layer_count,
+            deltanet_layer_count: hdr.deltanet_layer_count,
+        })
+    }
+}
+
+/// Fail-closed validation errors for portable handoff envelope/taint checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandoffVerificationError {
+    EmptySequence,
+    FingerprintMismatch { expected: u32, actual: u32 },
+    KvQuantModeMismatch { expected: KvQuantMode, actual: KvQuantMode },
+    TaintedStateRejected,
+    TokenPrefixHashMismatch { expected: u64, actual: u64 },
+}
+
+impl core::fmt::Display for HandoffVerificationError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::EmptySequence => write!(f, "handoff seq_len must be >= 1"),
+            Self::FingerprintMismatch { expected, actual } => {
+                write!(f, "handoff model fingerprint mismatch (expected 0x{expected:08x}, got 0x{actual:08x})")
+            }
+            Self::KvQuantModeMismatch { expected, actual } => {
+                write!(f, "handoff kv_quant_mode mismatch (expected {expected:?}, got {actual:?})")
+            }
+            Self::TaintedStateRejected => {
+                write!(f, "tainted handoff state rejected by clean-session policy")
+            }
+            Self::TokenPrefixHashMismatch { expected, actual } => {
+                write!(f, "handoff token prefix hash mismatch (expected 0x{expected:016x}, got 0x{actual:016x})")
+            }
+        }
+    }
+}
+
+/// Validate portable handoff envelope metadata fail-closed prior to restoring GPU/DeltaNet state.
+pub fn verify_handoff_envelope_meta(
+    meta: &HandoffEnvelopeMeta,
+    expected_fingerprint_crc32c: u32,
+    pinned_kv_quant_mode: Option<KvQuantMode>,
+    reject_tainted: bool,
+) -> Result<(), HandoffVerificationError> {
+    if meta.seq_len == 0 {
+        return Err(HandoffVerificationError::EmptySequence);
+    }
+    if meta.model_fingerprint_crc32c != expected_fingerprint_crc32c {
+        return Err(HandoffVerificationError::FingerprintMismatch {
+            expected: expected_fingerprint_crc32c,
+            actual: meta.model_fingerprint_crc32c,
+        });
+    }
+    if let Some(pinned) = pinned_kv_quant_mode {
+        if meta.kv_quant_mode != pinned {
+            return Err(HandoffVerificationError::KvQuantModeMismatch {
+                expected: pinned,
+                actual: meta.kv_quant_mode,
+            });
+        }
+    }
+    if reject_tainted && meta.tainted {
+        return Err(HandoffVerificationError::TaintedStateRejected);
+    }
+    Ok(())
+}
+
+/// Monotonic Clause 20 taint propagation across handoff export/import boundaries.
+#[must_use]
+pub const fn propagate_handoff_taint(session_tainted: bool, packet_tainted: bool) -> bool {
+    session_tainted || packet_tainted
+}
+
+/// Join a session's [`TaintLevel`] with an imported packet's taint flag monotonically.
+#[must_use]
+pub const fn effective_handoff_taint_level(
+    session_taint: TaintLevel,
+    packet_tainted: bool,
+) -> TaintLevel {
+    if packet_tainted {
+        session_taint.join(TaintLevel::UntrustedRead)
+    } else {
+        session_taint
+    }
+}
+
+/// Return `true` iff a handoff state may be persisted as clean long-term hippocampus/sleep memory.
+#[must_use]
+pub const fn handoff_allows_clean_persistence(
+    origin: ProviderOrigin,
+    session_taint: TaintLevel,
+    packet_tainted: bool,
+) -> bool {
+    allows_hippocampus_or_sleep_write(
+        origin,
+        effective_handoff_taint_level(session_taint, packet_tainted),
+    )
+}
+
+/// Deterministic prefix hash for `DHHAND01` handoff token-ID binding.
+#[must_use]
+pub fn compute_handoff_token_prefix_hash(tokens: &[u32]) -> u64 {
+    compute_prefix_hash64(tokens)
 }
 
 #[cfg(test)]

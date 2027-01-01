@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // Required Notice: Copyright (c) 2026 BlackBuddle (https://github.com/BlackBuddle/DAEHAN)
 //! Safe, idempotent 5-agent configuration connector (`daehanctl connect`) for Antigravity,
-//! OpenCode, Codex CLI, Herdr, Orca, and opt-in Claude Code (`0` external crates,
+//! OpenCode, Codex CLI, Herdr, Orca, opt-in Claude Code, and opt-in Cline (`0` external crates,
 //! `#![forbid(unsafe_code)]`, `0` shell).
 //!
 //! - Defaults strictly to `--dry-run` (`0` disk mutations).
 //! - `--apply` follows symlinks, preserves file permissions, creates a single `.bak` backup
 //!   without clobbering existing `.bak` files, and atomically replaces via `rename` + `sync_dir`.
 //! - `connect all` configures `[antigravity, opencode, codex, herdr]` (plus `orca` when
-//!   `--workspace` is passed) and strictly excludes `claude-code` unless invoked explicitly.
+//!   `--workspace` is passed) and strictly excludes `claude-code` & `cline` unless invoked explicitly.
 
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -20,8 +20,8 @@ use daehan_gate::sync_dir;
 
 pub use crate::connect_targets::{ConnectOptions, ConnectTarget};
 use crate::connect_targets::{
-    merge_codex_toml, merge_mcp_json_config, merge_opencode_json_config,
-    render_herdr_manifest_toml, DEFAULT_MODEL_NAME,
+    merge_cline_clinerules, merge_cline_mcp_json_config, merge_codex_toml, merge_mcp_json_config,
+    merge_opencode_json_config, render_herdr_manifest_toml, DEFAULT_MODEL_NAME,
 };
 use crate::mcp_server::{LocalBridgeClient, DEFAULT_BRIDGE_URL};
 
@@ -269,6 +269,79 @@ fn apply_claude_code(opts: &ConnectOptions) -> Result<(), String> {
     Ok(())
 }
 
+fn cline_mcp_settings_path(home_dir: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    let base = home_dir
+        .join("Library")
+        .join("Application Support")
+        .join("Code");
+    #[cfg(target_os = "windows")]
+    let base = env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir.join("AppData").join("Roaming"))
+        .join("Code");
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let base = home_dir.join(".config").join("Code");
+
+    base.join("User")
+        .join("globalStorage")
+        .join("saoudrizwan.claude-dev")
+        .join("settings")
+        .join("cline_mcp_settings.json")
+}
+
+fn apply_cline(opts: &ConnectOptions) -> Result<(), String> {
+    let mcp_path = cline_mcp_settings_path(&opts.home_dir);
+    let snap = read_existing_config_once(&mcp_path)?;
+    let merged = merge_cline_mcp_json_config(snap.content.as_deref(), opts)?;
+
+    // Validate & merge `.clinerules` BEFORE mutating MCP settings so partial failure leaves 0 writes.
+    let rules_plan = if let Some(ref ws) = opts.workspace_dir {
+        let canon_ws = fs::canonicalize(ws)
+            .map_err(|e| format!("failed to resolve workspace '{}': {e}", ws.display()))?;
+        let rules_path = ws.join(".clinerules");
+        if fs::symlink_metadata(&rules_path).is_ok() {
+            let resolved_rules = fs::canonicalize(&rules_path).map_err(|e| {
+                format!(
+                    "failed to resolve '{}': {e}",
+                    rules_path.display()
+                )
+            })?;
+            if !resolved_rules.starts_with(&canon_ws) {
+                return Err(format!(
+                    "refusing to follow '.clinerules' symlink '{}' outside workspace '{}'",
+                    rules_path.display(),
+                    canon_ws.display()
+                ));
+            }
+            let meta = fs::metadata(&resolved_rules)
+                .map_err(|e| format!("failed to stat '{}': {e}", resolved_rules.display()))?;
+            if meta.is_dir() {
+                return Err(format!(
+                    "'.clinerules' at '{}' is a directory, not a file",
+                    resolved_rules.display()
+                ));
+            }
+        }
+        let rules_snap = read_existing_config_once(&rules_path)?;
+        let rules_merged = merge_cline_clinerules(rules_snap.content.as_deref(), opts)?;
+        Some((rules_snap, rules_merged))
+    } else {
+        None
+    };
+
+    process_target_file("cline-mcp", &snap, &merged, opts.apply)?;
+    if let Some((rules_snap, rules_merged)) = rules_plan {
+        process_target_file("cline-workspace", &rules_snap, &rules_merged, opts.apply)?;
+    }
+    let base_url = format!("{}/v1", opts.endpoint.trim_end_matches('/'));
+    println!(
+        "  [cline setup] API Provider=OpenAI Compatible | OPENAI_BASE_URL={base_url} | apiKey=daehan-local | apiModelId={}",
+        opts.model
+    );
+    Ok(())
+}
+
 pub fn run_connect(opts: &ConnectOptions) -> Result<(), String> {
     let _ = LocalBridgeClient::from_url(&opts.endpoint)?;
     if let Some(ref host) = opts.ssh_host {
@@ -290,6 +363,7 @@ pub fn run_connect(opts: &ConnectOptions) -> Result<(), String> {
         ConnectTarget::Herdr => vec![ConnectTarget::Herdr],
         ConnectTarget::Orca => vec![ConnectTarget::Orca],
         ConnectTarget::ClaudeCode => vec![ConnectTarget::ClaudeCode],
+        ConnectTarget::Cline => vec![ConnectTarget::Cline],
         ConnectTarget::All => vec![
             ConnectTarget::Antigravity,
             ConnectTarget::OpenCode,
@@ -309,17 +383,18 @@ pub fn run_connect(opts: &ConnectOptions) -> Result<(), String> {
             ConnectTarget::Herdr => apply_herdr(opts)?,
             ConnectTarget::Orca => apply_orca(opts)?,
             ConnectTarget::ClaudeCode => apply_claude_code(opts)?,
+            ConnectTarget::Cline => apply_cline(opts)?,
             ConnectTarget::All => {}
         }
     }
     Ok(())
 }
 
-/// Entrypoint for `daehanctl connect <antigravity|opencode|codex|herdr|orca|claude-code|all> ...`.
+/// Entrypoint for `daehanctl connect <antigravity|opencode|codex|herdr|orca|claude-code|cline|all> ...`.
 pub fn cmd_connect(args: &[String]) -> Result<(), String> {
     if args.is_empty() || matches!(args[0].as_str(), "--help" | "-h") {
         println!(
-            "Usage: daehanctl connect <antigravity|opencode|codex|herdr|orca|claude-code|all> \
+            "Usage: daehanctl connect <antigravity|opencode|codex|herdr|orca|claude-code|cline|all> \
              [--dry-run | --apply] [--workspace <DIR>] [--endpoint {DEFAULT_BRIDGE_URL}] \
              [--model {DEFAULT_MODEL_NAME}] [--daehanctl-bin <PATH>] [--ssh-host <HOST>] [--home-dir <DIR>]"
         );
@@ -333,10 +408,11 @@ pub fn cmd_connect(args: &[String]) -> Result<(), String> {
         "herdr" => ConnectTarget::Herdr,
         "orca" => ConnectTarget::Orca,
         "claude-code" => ConnectTarget::ClaudeCode,
+        "cline" => ConnectTarget::Cline,
         "all" => ConnectTarget::All,
         other => {
             return Err(format!(
-                "unknown connect target '{other}' (expected antigravity|opencode|codex|herdr|orca|claude-code|all)"
+                "unknown connect target '{other}' (expected antigravity|opencode|codex|herdr|orca|claude-code|cline|all)"
             ));
         }
     };

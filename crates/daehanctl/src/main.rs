@@ -2,7 +2,8 @@
 //! Operator CLI and H3/H4/H5 empirical harness runner (`daehanctl`).
 
 use daehanctl::{
-    agent_connect, eval, init_oobe, mcp_server, model_registry, openai_server, self_verify,
+    agent_connect, eval, handoff_cmd, init_oobe, mcp_server, model_registry, openai_server,
+    self_verify,
 };
 
 use std::env;
@@ -83,6 +84,7 @@ fn main() -> ExitCode {
         "serve-openai" | "openai-serve" => cmd_serve_openai(&args[1..]),
         "mcp-serve" => mcp_server::cmd_mcp_serve(&args[1..]),
         "acp" => daehanctl::apps::saebyeok::cmd_acp(&args[1..]),
+        "handoff" => handoff_cmd::cmd_handoff(&args[1..]),
         "connect" => agent_connect::cmd_connect(&args[1..]),
         "infer" => cmd_infer(&args[1..]),
         "chat" => cmd_chat(&args[1..]),
@@ -121,16 +123,17 @@ fn print_usage() {
            daehanctl model-unload --ipc-ring <PATH>\n  \
            daehanctl reclaim-memory --ipc-ring <PATH>\n  \
            daehanctl tx-demo\n  \
-           daehanctl eval [--ppl-compare <BASE_DIR> <CAND_DIR> | --eval-ppl <MODEL_DIR>] [--max-eval-tokens <N>] [--max-seq-len <N>] [--kv-quant rht_int8|f32] [--sim] [--json-out <FILE>]\n  \
-           daehanctl eval-suite --seeds <N> --out-dir <DIR> [--kv-quant rht_int8|f32] [--queue-timeout <SECS>]\n  \
-           daehanctl self-verify [--sim] [--verify-raw-roundtrip] [--kv-quant rht_int8|f32] [--queue-timeout <SECS>] [--json-out <FILE>]\n  \
+           daehanctl eval [--ppl-compare <BASE_DIR> <CAND_DIR> | --eval-ppl <MODEL_DIR>] [--max-eval-tokens <N>] [--max-seq-len <N>] [--kv-quant rht_int8|f32|biphasic_q2|biphasic_q3|biphasic_q4] [--sim] [--json-out <FILE>]\n  \
+           daehanctl eval-suite --seeds <N> --out-dir <DIR> [--kv-quant rht_int8|f32|biphasic_q2|biphasic_q3|biphasic_q4] [--queue-timeout <SECS>]\n  \
+           daehanctl self-verify [--sim] [--verify-raw-roundtrip] [--kv-quant rht_int8|f32|biphasic_q2|biphasic_q3|biphasic_q4] [--queue-timeout <SECS>] [--json-out <FILE>]\n  \
            daehanctl convert-checkpoint [--safetensors-dir <DIR> | --emit-fixture-4l <DIR>] --out-dir <DIR> [--hot-ratio <FLOAT>] [--weight-quant iq4_xs|q4_k|i8] [--trunk-quant iq4_xs|q4_k|i8|mixed_q4k]\n  \
            daehanctl convert-vision [--safetensors-dir <DIR> | --emit-fixture-vis <DIR>] --out-dir <DIR>\n  \
            daehanctl import --input <HF_DIR|GGUF_FILE> --output <OUT_DIR> [--mode mmap|native] [--hot-ratio <FLOAT>] [--ple-quant nf4|i8] [--weight-quant iq4_xs|q4_k|i8] [--trunk-quant iq4_xs|q4_k|i8|mixed_q4k] [--virtual-moe-experts <K>] [--virtual-moe-topk <M>] [--reuse-slab-ple-from <DIR>] [--emit-fixture-dense-llama <DIR> | --emit-fixture-dense-gemma <DIR> | --emit-fixture-qwen4 <DIR>]\n  \
-           daehanctl serve-openai [--bind 127.0.0.1:8088] [--profile desktop|saebyeok] [--token-store <PATH>] [--models-pin <PATH>] [--ros2-state-file <PATH>] [--allow-host <HOST>] [--health-hmac-key-file <PATH>] [--model-dir <DIR> | --ipc-ring <PATH> | --backend openai --openai-endpoint <URL> --openai-model <NAME>] [--gate-sock <PATH>] [--hmac-key-file <PATH>] [--sim] [--max-seq-len <N>] [--max-requests <N>] [--kv-quant rht_int8|f32] [--queue-timeout <SECS>]\n  \
+           daehanctl serve-openai [--bind 127.0.0.1:8080] [--profile desktop|coding|saebyeok] [--token-store <PATH>] [--handoff-token-file <PATH>] [--models-pin <PATH>] [--ros2-state-file <PATH>] [--allow-host <HOST>] [--health-hmac-key-file <PATH>] [--model-dir <DIR> | --ipc-ring <PATH> | --backend openai --openai-endpoint <URL> --openai-model <NAME>] [--gate-sock <PATH>] [--hmac-key-file <PATH>] [--sim] [--max-seq-len <N>] [--max-requests <N>] [--kv-quant rht_int8|f32|biphasic_q2|biphasic_q3|biphasic_q4] [--queue-timeout <SECS>]\n  \
+           daehanctl handoff <export|import|verify> --path <FILE> [--ipc-ring <PATH> | --endpoint <URL>] [--sim] [--max-seq-len <N>] [--tainted] [--expected-fp <U32|0xHEX>] [--kv-quant rht_int8|f32|biphasic_q2|biphasic_q3|biphasic_q4]\n  \
            daehanctl mcp-serve [--bridge-url http://127.0.0.1:8080] [--profile desktop|saebyeok] [--token-file <0600 PATH>]\n  \
            daehanctl acp [--endpoint http://127.0.0.1:8080] [--token-file <0600 PATH>] [--model daehan-saebyeok]\n  \
-           daehanctl connect <antigravity|claude-code|codex|all> [--dry-run | --apply] [--endpoint http://127.0.0.1:8080] [--model qwen4-35b-a3b] [--daehanctl-bin <PATH>] [--ssh-host <HOST>] [--home-dir <DIR>]\n  \
+           daehanctl connect <antigravity|claude-code|codex|cline|all> [--dry-run | --apply] [--endpoint http://127.0.0.1:8080] [--model qwen4-35b-a3b] [--daehanctl-bin <PATH>] [--ssh-host <HOST>] [--home-dir <DIR>]\n  \
            daehanctl infer [--model-dir <DIR> | --ipc-ring <PATH>] --prompt \"<TEXT>\" [--image <PATH>] [--use-sensory-ring] [--max-tokens <N>] [--temp <FLOAT>] [--sim] [--tainted] [--json-out <FILE>]\n  \
            daehanctl chat [--model-dir <DIR> | --ipc-ring <PATH>] --prompt \"<TEXT>\" [--image <PATH>] [--use-sensory-ring] [--max-tokens <N>] [--sim] [--tainted]\n  \
            daehanctl gate-status [--gate-sock <PATH>] [--ipc-ring <PATH>] [--sim] [--json-out <FILE>]\n  \
@@ -706,7 +709,7 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
                 i += 1;
                 let v = args
                     .get(i)
-                    .ok_or("--kv-quant requires 'rht_int8' or 'f32'")?;
+                    .ok_or("--kv-quant requires 'rht_int8', 'f32', 'biphasic_q2', 'biphasic_q3', or 'biphasic_q4'")?;
                 kv_quant_mode = KvQuantMode::parse_str(v)?;
             }
             "--sim" => prefer_sim = true,
@@ -815,7 +818,7 @@ fn cmd_eval_suite(args: &[String]) -> Result<(), String> {
                 i += 1;
                 let v = args
                     .get(i)
-                    .ok_or("--kv-quant requires 'rht_int8' or 'f32'")?;
+                    .ok_or("--kv-quant requires 'rht_int8', 'f32', 'biphasic_q2', 'biphasic_q3', or 'biphasic_q4'")?;
                 kv_quant_mode = daehan_contract::KvQuantMode::parse_str(v)?;
             }
             "--queue-timeout" => {
@@ -3003,15 +3006,23 @@ fn cmd_serve_openai(args: &[String]) -> Result<(), String> {
             }
             "--workspace-root" => {
                 i += 1;
-                cfg.workspace_root = Some(PathBuf::from(
-                    args.get(i).ok_or("--workspace-root requires a directory path")?,
-                ));
+                let raw = args
+                    .get(i)
+                    .ok_or("--workspace-root requires a directory path")?;
+                let ws_path = PathBuf::from(raw);
+                if !ws_path.is_dir() {
+                    return Err(format!(
+                        "--workspace-root '{}' does not exist or is not a directory",
+                        ws_path.display()
+                    ));
+                }
+                cfg.workspace_root = Some(ws_path);
             }
             "--kv-quant" => {
                 i += 1;
                 let v = args
                     .get(i)
-                    .ok_or("--kv-quant requires 'rht_int8' or 'f32'")?;
+                    .ok_or("--kv-quant requires 'rht_int8', 'f32', 'biphasic_q2', 'biphasic_q3', or 'biphasic_q4'")?;
                 cfg.kv_quant_mode = daehan_contract::KvQuantMode::parse_str(v)?;
             }
             "--queue-timeout" => {
@@ -3027,13 +3038,26 @@ fn cmd_serve_openai(args: &[String]) -> Result<(), String> {
                 i += 1;
                 let v = args
                     .get(i)
-                    .ok_or("--profile requires 'desktop' or 'saebyeok'")?;
-                cfg.profile = daehanctl::apps::saebyeok::GatewayProfile::parse_str(v)?;
+                    .ok_or("--profile requires 'desktop', 'coding', or 'saebyeok'")?;
+                if v.trim().eq_ignore_ascii_case("coding") {
+                    cfg.profile = daehanctl::apps::saebyeok::GatewayProfile::Desktop;
+                    cfg.coding_dx = true;
+                } else {
+                    cfg.profile = daehanctl::apps::saebyeok::GatewayProfile::parse_str(v)?;
+                    cfg.coding_dx = false;
+                }
             }
             "--token-store" => {
                 i += 1;
                 cfg.token_store_path = Some(PathBuf::from(
                     args.get(i).ok_or("--token-store requires a file path")?,
+                ));
+            }
+            "--handoff-token-file" => {
+                i += 1;
+                cfg.handoff_token_file = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or("--handoff-token-file requires a 0600 token file path")?,
                 ));
             }
             "--models-pin" => {

@@ -34,6 +34,11 @@ use crate::composable_kernels::{
     PLE_DILATED_CONV_ADD_F32_ENTRY_SYMBOL, PLE_GATE_VFLAT_F32_ENTRY_SYMBOL,
     QSA_INDEXER_TOPK_F32_ENTRY_SYMBOL, ZERO_F32_ENTRY_SYMBOL, GEMM_F32_M4_ENTRY_SYMBOL,
 };
+use crate::hot_kernels::biphasic_kv::{
+    attend_split_kv_lowbit_lse_reference_f32, lowbit_row_code_bytes, lowbit_row_param_f32_count,
+    merge_split_kv_lse_f32, GQA_ATTN_SPLIT_KV_LOWBIT_LSE_F32_ENTRY_SYMBOL,
+    SPLIT_KV_LSE_MERGE_F32_ENTRY_SYMBOL,
+};
 use crate::hot_kernels::fused_epilogue::{
     fused_hc4_pre_mix_q8_1_reference_f32, fused_residual_rmsnorm_q8_1_reference_f32,
     fused_swiglu_q8_1_reference_f32, FUSED_HC4_PRE_MIX_Q8_1_F32_ENTRY_SYMBOL,
@@ -4538,6 +4543,92 @@ impl SimHotCortex {
         Self::write_f32_arg_parts(&self.config, &mut self.pinned_dtoh, &mut self.device_buffers, args[9], &self.scratch.scores[..num_heads * seq_len])
     }
 
+    fn execute_sim_gqa_attn_split_kv_lowbit_lse_f32(&mut self, args: &[KernelArg]) -> Result<(), CortexError> {
+        let num_tokens = match args[8] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
+        let num_heads = match args[9] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
+        let num_kv_heads = match args[10] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
+        let head_dim = match args[11] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
+        let kv_bits = match args[12] { KernelArg::U32(v) => v as u8, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
+        let q_len = num_heads * head_dim;
+
+        Self::read_f32_arg_into_parts(&self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[0], q_len, &mut self.scratch.buf_a)?;
+        let (k_codes, v_codes, k_params_len, v_params_len) = if num_tokens > 0 {
+            let row_code_bytes = if kv_bits == 8 { head_dim } else { lowbit_row_code_bytes(head_dim, kv_bits) };
+            let row_param_elems = if kv_bits == 8 { 1 } else { lowbit_row_param_f32_count(head_dim) };
+            let codes_len = num_tokens * num_kv_heads * row_code_bytes;
+            let params_len = num_tokens * num_kv_heads * row_param_elems;
+            let kc = Self::resolve_read_slice_parts(
+                &self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[1], codes_len,
+            )?.to_vec();
+            Self::read_f32_arg_into_parts(&self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[2], params_len, &mut self.scratch.buf_b)?;
+            let vc = Self::resolve_read_slice_parts(
+                &self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[3], codes_len,
+            )?.to_vec();
+            Self::read_f32_arg_into_parts(&self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[4], params_len, &mut self.scratch.buf_c)?;
+            (kc, vc, params_len, params_len)
+        } else {
+            (Vec::new(), Vec::new(), 0, 0)
+        };
+
+        self.scratch.buf_out.resize(q_len, 0.0);
+        self.scratch.buf_d.resize(num_heads, 0.0);
+        self.scratch.buf_e.resize(num_heads, 0.0);
+        attend_split_kv_lowbit_lse_reference_f32(
+            &self.scratch.buf_a[..q_len],
+            &k_codes,
+            &self.scratch.buf_b[..k_params_len],
+            &v_codes,
+            &self.scratch.buf_c[..v_params_len],
+            &mut self.scratch.buf_out[..q_len],
+            &mut self.scratch.buf_d[..num_heads],
+            &mut self.scratch.buf_e[..num_heads],
+            num_tokens,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            kv_bits,
+        )?;
+        Self::write_f32_arg_parts(&self.config, &mut self.pinned_dtoh, &mut self.device_buffers, args[5], &self.scratch.buf_out[..q_len])?;
+        Self::write_f32_arg_parts(&self.config, &mut self.pinned_dtoh, &mut self.device_buffers, args[6], &self.scratch.buf_d[..num_heads])?;
+        Self::write_f32_arg_parts(&self.config, &mut self.pinned_dtoh, &mut self.device_buffers, args[7], &self.scratch.buf_e[..num_heads])
+    }
+
+    fn execute_sim_split_kv_lse_merge_f32(&mut self, args: &[KernelArg]) -> Result<(), CortexError> {
+        let num_heads = match args[8] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
+        let dim_and_flags = match args[9] { KernelArg::U32(v) => v, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
+        let head_dim = (dim_and_flags & 0xFFFF) as usize;
+        let use_q_gate = ((dim_and_flags >> 16) & 1) != 0;
+        let vec_len = num_heads * head_dim;
+
+        Self::read_f32_arg_into_parts(&self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[0], vec_len, &mut self.scratch.buf_a)?;
+        Self::read_f32_arg_into_parts(&self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[1], num_heads, &mut self.scratch.buf_b)?;
+        Self::read_f32_arg_into_parts(&self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[2], num_heads, &mut self.scratch.buf_c)?;
+        Self::read_f32_arg_into_parts(&self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[3], vec_len, &mut self.scratch.buf_d)?;
+        Self::read_f32_arg_into_parts(&self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[4], num_heads, &mut self.scratch.buf_e)?;
+        Self::read_f32_arg_into_parts(&self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[5], num_heads, &mut self.scratch.buf_f)?;
+        let q_gate = if use_q_gate {
+            let mut qg = Vec::new();
+            Self::read_f32_arg_into_parts(&self.config, &self.pinned_htod, &self.pinned_dtoh, &self.device_buffers, args[6], vec_len, &mut qg)?;
+            Some(qg)
+        } else {
+            None
+        };
+        self.scratch.buf_out.resize(vec_len, 0.0);
+        merge_split_kv_lse_f32(
+            &self.scratch.buf_a[..vec_len],
+            &self.scratch.buf_b[..num_heads],
+            &self.scratch.buf_c[..num_heads],
+            &self.scratch.buf_d[..vec_len],
+            &self.scratch.buf_e[..num_heads],
+            &self.scratch.buf_f[..num_heads],
+            q_gate.as_deref(),
+            &mut self.scratch.buf_out[..vec_len],
+            num_heads,
+            head_dim,
+        )?;
+        Self::write_f32_arg_parts(&self.config, &mut self.pinned_dtoh, &mut self.device_buffers, args[7], &self.scratch.buf_out[..vec_len])
+    }
+
     fn execute_sim_fused_residual_rmsnorm_q8_1_f32(&mut self, args: &[KernelArg]) -> Result<(), CortexError> {
         let h_dim = match args[5] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
         let m_width = match args[6] { KernelArg::U32(v) => v as usize, _ => return Err(CortexError::InvalidKernelLaunchConfig) };
@@ -5867,6 +5958,8 @@ impl HotCortexPort for SimHotCortex {
             RhtTransformF32,
             RhtKvWritePlanarI8F32,
             GqaAttnStepRhtI8KvF32,
+            GqaAttnStepSplitKvLowbitLseF32,
+            SplitKvLseMergeF32,
             FusedResidualRmsNormQ81F32,
             FusedSwigluQ81F32,
             FusedHc4PreMixQ81F32,
@@ -5965,6 +6058,10 @@ impl HotCortexPort for SimHotCortex {
                 RHT_TRANSFORM_F32_ENTRY_SYMBOL => SimBuiltinOp::RhtTransformF32,
                 RHT_KV_WRITE_PLANAR_I8_F32_ENTRY_SYMBOL => SimBuiltinOp::RhtKvWritePlanarI8F32,
                 GQA_ATTN_STEP_RHT_I8_KV_F32_ENTRY_SYMBOL => SimBuiltinOp::GqaAttnStepRhtI8KvF32,
+                GQA_ATTN_SPLIT_KV_LOWBIT_LSE_F32_ENTRY_SYMBOL => {
+                    SimBuiltinOp::GqaAttnStepSplitKvLowbitLseF32
+                }
+                SPLIT_KV_LSE_MERGE_F32_ENTRY_SYMBOL => SimBuiltinOp::SplitKvLseMergeF32,
                 FUSED_RESIDUAL_RMSNORM_Q8_1_F32_ENTRY_SYMBOL => {
                     SimBuiltinOp::FusedResidualRmsNormQ81F32
                 }
@@ -6124,6 +6221,12 @@ impl HotCortexPort for SimHotCortex {
             }
             SimBuiltinOp::GqaAttnStepRhtI8KvF32 => {
                 self.execute_sim_gqa_attn_step_rht_i8_kv_f32(args)?
+            }
+            SimBuiltinOp::GqaAttnStepSplitKvLowbitLseF32 => {
+                self.execute_sim_gqa_attn_split_kv_lowbit_lse_f32(args)?
+            }
+            SimBuiltinOp::SplitKvLseMergeF32 => {
+                self.execute_sim_split_kv_lse_merge_f32(args)?
             }
             SimBuiltinOp::FusedResidualRmsNormQ81F32 => {
                 self.execute_sim_fused_residual_rmsnorm_q8_1_f32(args)?

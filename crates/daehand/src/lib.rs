@@ -35,7 +35,8 @@ pub mod universal_runtime_loader;
 pub mod watchdog_progress;
 
 pub use backend::{
-    build_tools_system_prompt, format_messages_for_template, DaemonBackendMode, NativeDaehanBackend,
+    build_tools_system_prompt, format_messages_for_template, DaemonBackendMode,
+    HandoffImportSummary, NativeDaehanBackend,
 };
 pub use composable_engine::{
     ComposableTurnResult, ComposableV3Engine, ComposableV3Telemetry, UnifiedComposableEngine,
@@ -109,9 +110,11 @@ pub use psi::{
     CPU_PSI_SPIN_YIELD_THRESHOLD_PCT,
 };
 pub use radix_store::{
-    decode_mtp_companion, decode_prefix_snapshot, encode_mtp_companion, encode_prefix_snapshot,
-    load_pinned_root, save_pinned_root, session_peek, NvmeRadixSpilloverStore, RadixStoreError,
-    SessionPeekHeader, SessionPeekMeta, SpillWriteOutcome, SpillWriteParams,
+    decode_handoff_packet, decode_mtp_companion, decode_prefix_snapshot, encode_handoff_packet,
+    encode_mtp_companion, encode_prefix_snapshot, load_pinned_root, read_handoff_packet_verified,
+    save_pinned_root, session_peek, validate_confined_handoff_path, write_handoff_packet_atomic,
+    DecodedHandoffPacket, HandoffExportOptions, HandoffFileSummary, NvmeRadixSpilloverStore,
+    RadixStoreError, SessionPeekHeader, SessionPeekMeta, SpillWriteOutcome, SpillWriteParams,
     DEFAULT_ROOT_CACHE_FILENAME, MAX_RADIX_SNAPSHOT_PAYLOAD_BYTES, SESSION_PEEK_HEADER_BYTES,
     SESSION_PEEK_MAGIC, SESSION_PEEK_VERSION,
 };
@@ -139,8 +142,8 @@ pub use spec_t_gt_0::{
 };
 pub use spec_width_policy::{
     allow_t_gt_0_mtp_spec, apply_slab_miss_gate_to_width, cap_lookup_spec_width,
-    query_lookup_drafts_with_match_len, resolve_spec_gate_cap, update_spec_accept_ema,
-    DEFAULT_INITIAL_SPEC_ACCEPT_EMA,
+    query_lookup_drafts_decoupled_with_gates, query_lookup_drafts_with_match_len,
+    resolve_spec_gate_cap, update_spec_accept_ema, DEFAULT_INITIAL_SPEC_ACCEPT_EMA,
 };
 pub use daehan_contract::SLOT_OFF_CANCEL_EPOCH;
 pub use systemd_contract::{validate_dual_daemon_oom_priority, SystemdServiceContract};

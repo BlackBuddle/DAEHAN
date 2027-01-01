@@ -50,7 +50,7 @@ pub const RHT_EXTREME_POSTSCALE_F32: f32 = 512.0;
 /// Hard register ceiling per hot PTX kernel enforced by Clause 21 `cuFuncGetAttribute` gate.
 pub const MAX_HOT_PTX_KERNEL_REGS: u32 = 128;
 
-/// Active KV-cache storage format (`RhtInt8` planar rotated `int8 + f32 scale` or `F32` fallback).
+/// Active KV-cache storage format (`RhtInt8`, `F32`, or biphasic `2~4bit` cold + active hot window).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum KvQuantMode {
@@ -59,16 +59,28 @@ pub enum KvQuantMode {
     RhtInt8 = 1,
     /// Unquantized `f32[Slots][D]` reference / atomic fail-closed fallback mode.
     F32 = 2,
+    /// Active `512..=1024`-token hot window (`RhtInt8`, `8 + 32/D` bpe) + cold `256`-token pages
+    /// demoted to `2-bit` codes (`4.0` effective bpe including `group_size=32` `f32` `(scale, zero_min)`).
+    BiphasicQ2 = 3,
+    /// Active `512..=1024`-token hot window (`RhtInt8`, `8 + 32/D` bpe) + cold `256`-token pages
+    /// demoted to `3-bit` codes (`5.0` effective bpe including `group_size=32` `f32` `(scale, zero_min)`).
+    BiphasicQ3 = 4,
+    /// Active `512..=1024`-token hot window (`RhtInt8`, `8 + 32/D` bpe) + cold `256`-token pages
+    /// demoted to `4-bit` codes (`6.0` effective bpe including `group_size=32` `f32` `(scale, zero_min)`).
+    BiphasicQ4 = 5,
 }
 
 impl KvQuantMode {
-    /// Parse canonical CLI/wire string (`"rht_int8"` or `"f32"`).
+    /// Parse canonical CLI/wire string (`"rht_int8"`, `"f32"`, `"biphasic_q2"`, `"biphasic_q3"`, `"biphasic_q4"`).
     pub fn parse_str(raw: &str) -> Result<Self, String> {
         match raw.trim() {
             "rht_int8" => Ok(Self::RhtInt8),
             "f32" => Ok(Self::F32),
+            "biphasic_q2" => Ok(Self::BiphasicQ2),
+            "biphasic_q3" => Ok(Self::BiphasicQ3),
+            "biphasic_q4" => Ok(Self::BiphasicQ4),
             other => Err(format!(
-                "invalid kv_quant mode '{other}': expected 'rht_int8' or 'f32'"
+                "invalid kv_quant mode '{other}': expected 'rht_int8', 'f32', 'biphasic_q2', 'biphasic_q3', or 'biphasic_q4'"
             )),
         }
     }
@@ -79,6 +91,140 @@ impl KvQuantMode {
         match self {
             Self::RhtInt8 => "rht_int8",
             Self::F32 => "f32",
+            Self::BiphasicQ2 => "biphasic_q2",
+            Self::BiphasicQ3 => "biphasic_q3",
+            Self::BiphasicQ4 => "biphasic_q4",
+        }
+    }
+
+    /// Returns `true` iff this mode keeps an active hot window at high precision and demotes
+    /// older `256`-token KV pages to `2..=4` bits.
+    #[must_use]
+    pub const fn is_biphasic(self) -> bool {
+        matches!(self, Self::BiphasicQ2 | Self::BiphasicQ3 | Self::BiphasicQ4)
+    }
+
+    /// Cold-tier bit-width (`2`, `3`, or `4`) for biphasic modes, or `None` for single-tier modes.
+    #[must_use]
+    pub const fn cold_bits(self) -> Option<u8> {
+        match self {
+            Self::BiphasicQ2 => Some(2),
+            Self::BiphasicQ3 => Some(3),
+            Self::BiphasicQ4 => Some(4),
+            Self::RhtInt8 | Self::F32 => None,
+        }
+    }
+}
+
+/// Configuration for biphasic KV compression (`sink` + `512..=1024` hot window + `2..=4`-bit cold pages).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BiphasicKvConfig {
+    pub sink_tokens: usize,
+    pub hot_window_tokens: usize,
+    pub cold_bits: u8,
+    pub group_size: usize,
+}
+
+impl BiphasicKvConfig {
+    pub const DEFAULT_SINK_TOKENS: usize = 4;
+    /// Maximum supported sink tokens (Page 0 holds 256 tokens; `sink_tokens > 256` would allow
+    /// `cold_start_page = 1` to demote sink tokens).
+    pub const MAX_SINK_TOKENS: usize = 256;
+    pub const MIN_HOT_WINDOW_TOKENS: usize = 512;
+    pub const MAX_HOT_WINDOW_TOKENS: usize = 1024;
+    pub const DEFAULT_HOT_WINDOW_TOKENS: usize = 1024;
+    pub const DEFAULT_COLD_BITS: u8 = 3;
+    pub const DEFAULT_GROUP_SIZE: usize = 32;
+
+    /// Construct a normalized [`BiphasicKvConfig`], clamping `sink_tokens` to `0..=256`,
+    /// `hot_window_tokens` to `512..=1024`, `cold_bits` to `2..=4`, and enforcing `group_size == 32`.
+    #[must_use]
+    pub const fn new(
+        sink_tokens: usize,
+        hot_window_tokens: usize,
+        cold_bits: u8,
+        _group_size: usize,
+    ) -> Self {
+        let clamped_sink = if sink_tokens > Self::MAX_SINK_TOKENS {
+            Self::MAX_SINK_TOKENS
+        } else {
+            sink_tokens
+        };
+        let clamped_win = if hot_window_tokens < Self::MIN_HOT_WINDOW_TOKENS {
+            Self::MIN_HOT_WINDOW_TOKENS
+        } else if hot_window_tokens > Self::MAX_HOT_WINDOW_TOKENS {
+            Self::MAX_HOT_WINDOW_TOKENS
+        } else {
+            hot_window_tokens
+        };
+        let clamped_bits = if cold_bits < 2 {
+            2
+        } else if cold_bits > 4 {
+            4
+        } else {
+            cold_bits
+        };
+        Self {
+            sink_tokens: clamped_sink,
+            hot_window_tokens: clamped_win,
+            cold_bits: clamped_bits,
+            group_size: Self::DEFAULT_GROUP_SIZE,
+        }
+    }
+
+    /// Strictly validate and construct a [`BiphasicKvConfig`], rejecting unsupported
+    /// `group_size != 32`, `sink_tokens > 256`, `hot_window_tokens` outside `512..=1024`,
+    /// or `cold_bits` outside `2..=4`.
+    pub const fn try_new(
+        sink_tokens: usize,
+        hot_window_tokens: usize,
+        cold_bits: u8,
+        group_size: usize,
+    ) -> Result<Self, &'static str> {
+        if sink_tokens > Self::MAX_SINK_TOKENS {
+            return Err("BiphasicKvConfig sink_tokens must be <= 256");
+        }
+        if hot_window_tokens < Self::MIN_HOT_WINDOW_TOKENS
+            || hot_window_tokens > Self::MAX_HOT_WINDOW_TOKENS
+        {
+            return Err("BiphasicKvConfig hot_window_tokens must be in 512..=1024");
+        }
+        if cold_bits < 2 || cold_bits > 4 {
+            return Err("BiphasicKvConfig cold_bits must be in 2..=4");
+        }
+        if group_size != Self::DEFAULT_GROUP_SIZE {
+            return Err("BiphasicKvConfig only supports group_size == 32");
+        }
+        Ok(Self {
+            sink_tokens,
+            hot_window_tokens,
+            cold_bits,
+            group_size,
+        })
+    }
+
+    /// Derive default [`BiphasicKvConfig`] for a given [`KvQuantMode`], or `None` if not biphasic.
+    #[must_use]
+    pub const fn from_kv_quant_mode(mode: KvQuantMode) -> Option<Self> {
+        match mode.cold_bits() {
+            Some(bits) => Some(Self::new(
+                Self::DEFAULT_SINK_TOKENS,
+                Self::DEFAULT_HOT_WINDOW_TOKENS,
+                bits,
+                Self::DEFAULT_GROUP_SIZE,
+            )),
+            None => None,
+        }
+    }
+}
+
+impl Default for BiphasicKvConfig {
+    fn default() -> Self {
+        Self {
+            sink_tokens: Self::DEFAULT_SINK_TOKENS,
+            hot_window_tokens: Self::DEFAULT_HOT_WINDOW_TOKENS,
+            cold_bits: Self::DEFAULT_COLD_BITS,
+            group_size: Self::DEFAULT_GROUP_SIZE,
         }
     }
 }

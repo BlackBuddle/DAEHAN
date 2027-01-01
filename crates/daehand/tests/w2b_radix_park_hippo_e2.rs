@@ -469,6 +469,7 @@ fn act3_nvme_ancestor_superseding_spillover_tbw_and_origin_guards() {
             gqa_kv_layers: vec![(0, vec![1u8; 256], vec![2u8; 256])],
             gqa_kv_scales: vec![],
             gqa_kv_fallback: vec![],
+            biphasic_kv_layers: vec![],
             deltanet_layers: vec![(1, vec![3u8; 128], vec![4u8; 128])],
             ple_conv_state: vec![],
             qsa_k_blocks: vec![],

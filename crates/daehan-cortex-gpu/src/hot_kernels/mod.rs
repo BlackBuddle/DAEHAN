@@ -6,6 +6,8 @@
 //! `DHHOT002` [`HotGpuModelRuntime`] with Host-Tail `BF16` `TokenEmbed` isolation and CRC32C-sealed
 //! [`PrefixStateSnapshot`] (`100%` safe Rust, `0` `unsafe`, `0 B` steady-state per-token allocation).
 
+mod biphasic_cache;
+pub mod biphasic_kv;
 pub mod borrow_vram;
 pub mod cuda_graph;
 pub mod deltanet_fused;
@@ -134,7 +136,8 @@ pub use gpu_sampler_ptx::{
 };
 pub use rht_kv::{
     f32_kv_token_bytes, gqa_attn_step_rht_i8_kv_reference_f32, is_supported_rht_head_dim,
-    kv_mode_byte_savings_fraction, launch_rht_kv_write_planar_i8_f32, launch_rht_transform_f32,
+    kv_mode_byte_savings_fraction, kv_mode_effective_bits_per_elem,
+    launch_rht_kv_write_planar_i8_f32, launch_rht_transform_f32,
     planar_rht_kv_token_bytes, rht_kv_write_head_planar_i8_f32, rht_transform_head_f32,
     BUILTIN_GQA_ATTN_STEP_RHT_I8_KV_F32_MODULE_ID, BUILTIN_RHT_KV_WRITE_PLANAR_I8_F32_MODULE_ID,
     BUILTIN_RHT_TRANSFORM_F32_MODULE_ID, GQA_ATTN_STEP_RHT_I8_KV_F32_ENTRY_SYMBOL,
@@ -184,11 +187,21 @@ pub use rht_fp8_trunk::{
     RHT128_FP8_TRUNK_ENTRY_SYMBOL, RHT_128_BLOCK_SIZE, RHT_128_BUTTERFLY_STAGES,
 };
 pub use runtime::load_w3b_sm89_ptx_modules;
+pub use biphasic_kv::{
+    attend_split_kv_lowbit_lse_reference_f32, launch_gqa_attn_split_kv_lowbit_lse_f32,
+    launch_split_kv_lse_merge_f32, lowbit_row_code_bytes, lowbit_row_param_bytes,
+    lowbit_row_param_f32_count, merge_split_kv_lse_f32, pack_lowbit_group32_f32,
+    unpack_lowbit_group32_f32, BIPHASIC_GROUP_SIZE,
+    BUILTIN_GQA_ATTN_SPLIT_KV_LOWBIT_LSE_F32_MODULE_ID,
+    BUILTIN_SPLIT_KV_LSE_MERGE_F32_MODULE_ID, GQA_ATTN_SPLIT_KV_LOWBIT_LSE_F32_ENTRY_SYMBOL,
+    GQA_ATTN_SPLIT_KV_LOWBIT_LSE_F32_PTX, SPLIT_KV_LSE_MERGE_F32_ENTRY_SYMBOL,
+    SPLIT_KV_LSE_MERGE_F32_PTX,
+};
 pub use paged_kv::{
     apply_attn_output_gate_sigmoid, apply_attn_output_gate_sigmoid_into, f32_to_fp8_e4m3_clamped,
-    fp8_e4m3_is_nan, fp8_e4m3_to_f32_clamped, DuoAttentionCompactionReport, KvPageId, KvPlacement,
-    PagedKvBackingStore, PagedKvDtype, PagedKvPool, FP8_E4M3_MAX_FINITE, FP8_E4M3_NEG_MAX_BITS,
-    FP8_E4M3_POS_MAX_BITS, KV_PAGE_TOKENS,
+    fp8_e4m3_is_nan, fp8_e4m3_to_f32_clamped, BiphasicDemotionReport, DuoAttentionCompactionReport,
+    KvPageId, KvPlacement, PagedKvBackingStore, PagedKvDtype, PagedKvPool, FP8_E4M3_MAX_FINITE,
+    FP8_E4M3_NEG_MAX_BITS, FP8_E4M3_POS_MAX_BITS, KV_PAGE_TOKENS,
 };
 pub use runtime::HotGpuModelRuntime;
 pub use vq_cache::{
@@ -416,6 +429,16 @@ impl GpuLayerBlockConfig {
     }
 }
 
+/// Per-layer heterogeneous [`PagedKvPool`] snapshot (`PackedQ2/Q3/Q4` cold + `RhtInt8` hot pages)
+/// attached to [`PrefixStateSnapshot::biphasic_kv_layers`] for lossless R2+R3 state handoff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BiphasicPagedLayerSnapshot {
+    pub layer_idx: u16,
+    pub page_dtypes: Vec<u8>,
+    pub page_valid_tokens: Vec<u16>,
+    pub page_payloads: Vec<Vec<u8>>,
+}
+
 /// Companion `1L MTP` prefix state attached to a trunk [`PrefixStateSnapshot`] via
 /// [`PrefixStateSnapshot::with_mtp_companion`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -438,7 +461,7 @@ pub struct PrefixStateSnapshot {
     pub token_ids: Vec<u32>,
     /// Committed causal token count (`seq_len == token_ids.len()`, `1..=max_seq_len`).
     pub seq_len: usize,
-    /// Active KV cache storage mode (`RhtInt8` planar `int8 + f32 scale` or `F32` unquantized).
+    /// Active KV cache storage mode (`RhtInt8`, `F32`, or `BiphasicQ2/Q3/Q4`).
     pub kv_quant_mode: KvQuantMode,
     /// Per-GQA/QSA-layer `(layer_idx, k_prefix_bytes, v_prefix_bytes)` covering `[0..seq_len]`
     /// (`F32` bytes when `kv_quant_mode == F32`, or planar `int8` codes when `RhtInt8`).
@@ -449,6 +472,8 @@ pub struct PrefixStateSnapshot {
     /// Per-GQA/QSA-layer `(layer_idx, k_fallback_bytes, v_fallback_bytes)` (`RhtInt8` atomic `F32`
     /// fallback slots; empty in `F32` mode).
     pub gqa_kv_fallback: Vec<(u16, Vec<u8>, Vec<u8>)>,
+    /// Per-GQA-layer heterogeneous [`PagedKvPool`] pages for `BiphasicQ2/Q3/Q4` (`Vec::new()` otherwise).
+    pub biphasic_kv_layers: Vec<BiphasicPagedLayerSnapshot>,
     /// Per-DeltaNet-layer `(layer_idx, conv1d_state_bytes, recurrent_state_bytes)` read from active slot.
     pub deltanet_layers: Vec<(u16, Vec<u8>, Vec<u8>)>,
     /// Optional `Qwen4` `PLE` dilated Conv1D state (`9 * hc_flat * 4` aligned bytes; empty when `has_ple == false`).
@@ -502,6 +527,21 @@ impl PrefixStateSnapshot {
             crc = crc32c_update(crc, kf_bytes);
             crc = crc32c_update(crc, &(vf_bytes.len() as u64).to_le_bytes());
             crc = crc32c_update(crc, vf_bytes);
+        }
+        crc = crc32c_update(crc, &(self.biphasic_kv_layers.len() as u64).to_le_bytes());
+        for b_layer in &self.biphasic_kv_layers {
+            crc = crc32c_update(crc, &b_layer.layer_idx.to_le_bytes());
+            crc = crc32c_update(crc, &(b_layer.page_dtypes.len() as u64).to_le_bytes());
+            crc = crc32c_update(crc, &b_layer.page_dtypes);
+            crc = crc32c_update(crc, &(b_layer.page_valid_tokens.len() as u64).to_le_bytes());
+            for &vt in &b_layer.page_valid_tokens {
+                crc = crc32c_update(crc, &vt.to_le_bytes());
+            }
+            crc = crc32c_update(crc, &(b_layer.page_payloads.len() as u64).to_le_bytes());
+            for payload in &b_layer.page_payloads {
+                crc = crc32c_update(crc, &(payload.len() as u64).to_le_bytes());
+                crc = crc32c_update(crc, payload);
+            }
         }
         crc = crc32c_update(crc, &(self.deltanet_layers.len() as u64).to_le_bytes());
         for (layer_idx, conv_bytes, state_bytes) in &self.deltanet_layers {

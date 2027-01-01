@@ -9,6 +9,7 @@
 //!   `1L MTP` + `SAM`.
 
 use crate::gbnf_pda::{GbnfArmMode, GbnfDraftController, GbnfGrammar};
+use crate::prompt_lookup::PromptLookupRing;
 
 /// Maximum supported batched verification width (`M in 1..=12`).
 pub const SPEC_GATE_MAX_WIDTH: usize = 12;
@@ -24,6 +25,13 @@ pub const SLAB_MISS_GATE_EMA_ALPHA: f64 = 0.20;
 pub const SPEC_CONFIDENCE_BINS: usize = 10;
 /// Periodic `T(1)` single-token baseline latency probe cadence (forwards).
 pub const SPEC_T1_PROBE_INTERVAL: u64 = 64;
+/// Consecutive `M = 1` forwards before a closed [`ConfidenceSpecGate`] probes `M = 2`,
+/// preventing a streak of rejections from permanently disabling speculation.
+pub const SPEC_CLOSED_PROBE_INTERVAL: u64 = 16;
+/// Initial Beta prior pseudo-count per calibration bin.
+const SPEC_BIN_PRIOR_COUNT: f64 = 4.0;
+/// Gentle per-`M=1`-step decay factor applied to bin counts above/below the prior.
+const SPEC_M1_EXCESS_DECAY: f64 = 0.997;
 
 /// Rolling VRAM slab-miss speculation cap enforcing Poison-Pill Ban #6:
 /// - `rolling_hit_ratio >= 0.78` -> uncapped (`requested_m`)
@@ -146,6 +154,7 @@ pub struct ConfidenceSpecGate {
     tm_ema_ms: [f64; SPEC_GATE_MAX_WIDTH + 1],
     tm_counts: [u64; SPEC_GATE_MAX_WIDTH + 1],
     forwards_since_t1_probe: u64,
+    consecutive_m1_forwards: u64,
     total_forwards: u64,
     t1_probe_interval: u64,
     marginal_cost_prior: f64,
@@ -166,8 +175,8 @@ impl ConfidenceSpecGate {
         for b in 0..SPEC_CONFIDENCE_BINS {
             let midpoint = ((b as f64) + 0.5) / (SPEC_CONFIDENCE_BINS as f64);
             // Prior pseudo-count = 4.0 keeps early estimates smooth while adapting rapidly.
-            bin_proposed[b] = 4.0;
-            bin_accepted[b] = 4.0 * midpoint;
+            bin_proposed[b] = SPEC_BIN_PRIOR_COUNT;
+            bin_accepted[b] = SPEC_BIN_PRIOR_COUNT * midpoint;
         }
         Self {
             bin_accepted,
@@ -176,10 +185,25 @@ impl ConfidenceSpecGate {
             tm_ema_ms: [0.0; SPEC_GATE_MAX_WIDTH + 1],
             tm_counts: [0; SPEC_GATE_MAX_WIDTH + 1],
             forwards_since_t1_probe: 0,
+            consecutive_m1_forwards: 0,
             total_forwards: 0,
             t1_probe_interval: SPEC_T1_PROBE_INTERVAL,
             marginal_cost_prior: 0.14,
         }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn consecutive_m1_forwards(&self) -> u64 {
+        self.consecutive_m1_forwards
+    }
+
+    #[inline]
+    #[must_use]
+    fn should_probe_closed(&self, first_draft_prob: f64) -> bool {
+        self.consecutive_m1_forwards >= SPEC_CLOSED_PROBE_INTERVAL
+            && first_draft_prob.is_finite()
+            && first_draft_prob > 0.0
     }
 
     #[inline]
@@ -295,6 +319,14 @@ impl ConfidenceSpecGate {
                 best_m = m;
             }
         }
+        if best_m == 1
+            && draft_probs
+                .first()
+                .copied()
+                .is_some_and(|p| self.should_probe_closed(p))
+        {
+            return 2;
+        }
         best_m
     }
 
@@ -324,7 +356,10 @@ impl ConfidenceSpecGate {
         let next_e = cur_e + survival * self.calibrated_accept_prob(next_draft_prob);
         let cur_rate = cur_e / self.estimated_forward_ms(cur_m);
         let next_rate = next_e / self.estimated_forward_ms(next_m);
-        next_rate.is_finite() && cur_rate.is_finite() && next_rate > cur_rate
+        if next_rate.is_finite() && cur_rate.is_finite() && next_rate > cur_rate {
+            return true;
+        }
+        cur_m == 1 && self.should_probe_closed(next_draft_prob)
     }
 
     /// Observe one completed verification forward (`width_m`, `forward_ms`) and update the 10-bin
@@ -365,6 +400,13 @@ impl ConfidenceSpecGate {
             self.forwards_since_t1_probe = self.forwards_since_t1_probe.saturating_add(1);
         }
 
+        if m == 1 {
+            self.consecutive_m1_forwards = self.consecutive_m1_forwards.saturating_add(1);
+            self.decay_bins_toward_prior();
+        } else {
+            self.consecutive_m1_forwards = 0;
+        }
+
         // Update 10-bin calibration up to first rejection (inclusive).
         let verified = draft_probs.len().min(m.saturating_sub(1));
         let acc = accepted_drafts.min(verified);
@@ -375,6 +417,20 @@ impl ConfidenceSpecGate {
             } else {
                 self.update_bin(bin, false);
                 break; // subsequent positions were conditioned on a rejected prefix
+            }
+        }
+    }
+
+    fn decay_bins_toward_prior(&mut self) {
+        for b in 0..SPEC_CONFIDENCE_BINS {
+            let excess_n = self.bin_proposed[b] - SPEC_BIN_PRIOR_COUNT;
+            if excess_n > 0.0 {
+                let midpoint = ((b as f64) + 0.5) / (SPEC_CONFIDENCE_BINS as f64);
+                let prior_acc = SPEC_BIN_PRIOR_COUNT * midpoint;
+                self.bin_proposed[b] = SPEC_BIN_PRIOR_COUNT + excess_n * SPEC_M1_EXCESS_DECAY;
+                let excess_acc = self.bin_accepted[b] - prior_acc;
+                self.bin_accepted[b] = (prior_acc + excess_acc * SPEC_M1_EXCESS_DECAY)
+                    .clamp(0.0, self.bin_proposed[b]);
             }
         }
     }
@@ -534,6 +590,117 @@ where
         tokens,
         len: count,
         effective_max_m: effective_m,
+    }
+}
+
+/// Zero-allocation auxiliary/fallback draft proposal combining [`SpeculativeMissGate`],
+/// [`ConfidenceSpecGate`], and [`PromptLookupRing`].
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct AuxPromptLookupProposal {
+    pub source: CompositeDraftKind,
+    pub tokens: [u32; SPEC_GATE_MAX_WIDTH - 1],
+    /// Calibrated predicted-acceptance priors for [`ConfidenceSpecGate`] width scheduling ONLY
+    /// (MUST NOT replace `PointMass` `q = 1.0` in `T > 0` rejection verification).
+    pub draft_probs: [f64; SPEC_GATE_MAX_WIDTH - 1],
+    pub len: usize,
+    pub matched_ngram_len: usize,
+    pub effective_max_m: usize,
+    pub scheduled_m: usize,
+}
+
+impl AuxPromptLookupProposal {
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[u32] {
+        &self.tokens[..self.len]
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn probs_slice(&self) -> &[f64] {
+        &self.draft_probs[..self.len]
+    }
+}
+
+/// Connect [`SpeculativeMissGate`], [`ConfidenceSpecGate`], and [`PromptLookupRing`] so
+/// `PromptLookupRing` acts as a zero-VRAM auxiliary/fallback drafter whenever primary drafters
+/// (`GBNF` / `1L MTP` / `SAM`) yield `0` tokens or are gated off.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn compose_spec_gate_with_prompt_lookup(
+    requested_m: usize,
+    miss_gate: &SpeculativeMissGate,
+    confidence_gate: &ConfidenceSpecGate,
+    prompt_lookup: &PromptLookupRing,
+    min_ngram: usize,
+    primary_source: CompositeDraftKind,
+    primary_tokens: &[u32],
+    primary_probs: &[f64],
+) -> AuxPromptLookupProposal {
+    let effective_max_m = miss_gate.max_verify_width(requested_m);
+    let max_draft = effective_max_m.saturating_sub(1);
+    if max_draft == 0 {
+        return AuxPromptLookupProposal {
+            effective_max_m: 1,
+            scheduled_m: 1,
+            ..AuxPromptLookupProposal::default()
+        };
+    }
+
+    let mut tokens = [0u32; SPEC_GATE_MAX_WIDTH - 1];
+    let mut draft_probs = [0.0f64; SPEC_GATE_MAX_WIDTH - 1];
+    let (source, raw_len, matched_ngram_len) =
+        if primary_source != CompositeDraftKind::DisabledM1 && !primary_tokens.is_empty() {
+            let count = primary_tokens.len().min(max_draft);
+            tokens[..count].copy_from_slice(&primary_tokens[..count]);
+            for j in 0..count {
+                let p = primary_probs.get(j).copied().filter(|v| v.is_finite());
+                draft_probs[j] = match p {
+                    Some(v) => v.clamp(0.0, 1.0),
+                    None if primary_source == CompositeDraftKind::GbnfForcedSpan => 0.98,
+                    None => (0.72 * 0.80_f64.powi(j as i32)).clamp(0.05, 0.96),
+                };
+            }
+            (primary_source, count, 0usize)
+        } else {
+            let pl = prompt_lookup.propose_with_confidence(min_ngram, max_draft);
+            if pl.len == 0 {
+                return AuxPromptLookupProposal {
+                    effective_max_m,
+                    scheduled_m: 1,
+                    ..AuxPromptLookupProposal::default()
+                };
+            }
+            let count = pl.len.min(max_draft);
+            tokens[..count].copy_from_slice(&pl.tokens[..count]);
+            draft_probs[..count].copy_from_slice(&pl.probs[..count]);
+            (
+                CompositeDraftKind::PromptLookupNgram,
+                count,
+                pl.matched_ngram_len,
+            )
+        };
+
+    let scheduled_m = confidence_gate
+        .spec_gate_pick_p(&draft_probs[..raw_len], effective_max_m)
+        .clamp(1, effective_max_m);
+    let final_len = raw_len.min(scheduled_m.saturating_sub(1));
+    if final_len == 0 {
+        return AuxPromptLookupProposal {
+            effective_max_m,
+            scheduled_m: 1,
+            ..AuxPromptLookupProposal::default()
+        };
+    }
+
+    AuxPromptLookupProposal {
+        source,
+        tokens,
+        draft_probs,
+        len: final_len,
+        matched_ngram_len,
+        effective_max_m,
+        scheduled_m: final_len + 1,
     }
 }
 

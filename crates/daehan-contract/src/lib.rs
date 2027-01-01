@@ -10,6 +10,7 @@ pub const WORKSPACE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod arch_spec;
 pub mod crypto;
 pub mod gguf;
+pub mod handoff_format;
 pub mod host_profile;
 pub mod hot_format;
 pub mod ipc;
@@ -45,6 +46,15 @@ pub use gguf::{
     GGUF_DEFAULT_ALIGNMENT, GGUF_HEADER_PREAMBLE_BYTES, GGUF_MAGIC, GGUF_MAX_METADATA_KV_COUNT,
     GGUF_MAX_STRING_BYTES, GGUF_MAX_TENSOR_COUNT, GGUF_MAX_TENSOR_DIMS, GGUF_VERSION_V2,
     GGUF_VERSION_V3,
+};
+pub use handoff_format::{
+    assemble_handoff_packet, build_deltanet_footer, compute_deltanet_layer_l2_q16,
+    compute_deltanet_layer_sha256, decode_handoff_kv_quant_mode, validate_handoff_packet_envelope,
+    verify_deltanet_footer, verify_deltanet_layers_against_footers, HandoffFormatError,
+    HandoffHeader, HandoffHeaderParams, HANDOFF_FLAG_BIPHASIC_KV, HANDOFF_FLAG_HAS_MTP,
+    HANDOFF_FLAG_HAS_PLE, HANDOFF_FLAG_HAS_QSA, HANDOFF_FLAG_TAINTED, HANDOFF_HEADER_BYTES,
+    HANDOFF_HEADER_SIZE, HANDOFF_MAGIC, HANDOFF_MAX_DELTANET_LAYERS, HANDOFF_MAX_PAYLOAD_BYTES,
+    HANDOFF_VALID_FLAGS_MASK, HANDOFF_VERSION,
 };
 pub use host_profile::{
     CpuIsaTier, DisplayServerKind, GpuDeviceSummary, GpuVendorKind, HippocampusTier, HostProfile,
@@ -148,10 +158,10 @@ pub use sleep_format::{
     SLEEP_PAYLOAD_ALIGN_BYTES, SLEEP_QUANT_I8_ROW_SCALE, SLEEP_SLOT_DESCRIPTOR_SIZE,
 };
 pub use v35_telemetry::{
-    compute_sol_pct, rht_sign_f32, GatewayHealthSnapshot, KvQuantMode, OpenAiErrorCode,
-    PtxKernelJitAttr, SolPctReport, SpecWidthBucket, TurnTimingsReport, MAX_HOT_PTX_KERNEL_REGS,
-    RHT_EXTREME_EXP_THRESHOLD_F32, RHT_EXTREME_POSTSCALE_F32, RHT_EXTREME_PRESCALE_F32,
-    RHT_SIGN_MASK_512, RHT_SUPPORTED_HEAD_DIMS,
+    compute_sol_pct, rht_sign_f32, BiphasicKvConfig, GatewayHealthSnapshot, KvQuantMode,
+    OpenAiErrorCode, PtxKernelJitAttr, SolPctReport, SpecWidthBucket, TurnTimingsReport,
+    MAX_HOT_PTX_KERNEL_REGS, RHT_EXTREME_EXP_THRESHOLD_F32, RHT_EXTREME_POSTSCALE_F32,
+    RHT_EXTREME_PRESCALE_F32, RHT_SIGN_MASK_512, RHT_SUPPORTED_HEAD_DIMS,
 };
 pub use vram_lifecycle::{
     evaluate_watchdog_guardrails, BorrowGuardToken, VramLifecycleState, WatchdogAction,

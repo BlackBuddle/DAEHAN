@@ -10,10 +10,11 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
-use daehan_contract::OpenAiErrorCode;
+use daehan_contract::{OpenAiErrorCode, TurnTimingsReport};
 use daehan_core::{
     json_escape_str, parse_json, BackendChatMessage, BackendChatRole, BackendInferRequest,
     BackendInferResponse, BackendToolDef, InferenceBackendPort, JsonValue, StreamTokenChunk,
+    ToolChoicePolicy,
 };
 
 use crate::agent_compat::{
@@ -24,11 +25,12 @@ use crate::apps::vlm::wire_images::{
 };
 use crate::http_gateway_util::{
     build_routed_turn_request, format_openai_error_json, map_backend_err_status, unix_epoch_secs,
-    validate_gateway_infer_request, write_http_json, ParsedHttpHead, ToolCallSseHoldback,
+    validate_gateway_infer_request, write_http_json, ParsedHttpHead,
 };
 use crate::openai_wire::{
-    http_status_text, parse_tool_choice_policy, sanitize_external_error_message,
-    validate_http_json_body_bounds, OpenAiWireError, MAX_OPENAI_BODY_BYTES,
+    estimate_reasoning_tokens, http_status_text, parse_tool_choice_policy,
+    sanitize_external_error_message, split_non_stream_reasoning, validate_http_json_body_bounds,
+    OpenAiWireError, SseReasoningAndToolSplitter, MAX_OPENAI_BODY_BYTES,
 };
 use crate::providers::{CascadeDispatchError, CascadeRouter};
 
@@ -71,6 +73,9 @@ pub fn parse_openai_responses_request_v36(
                     continue;
                 }
                 let item_type = item.get("type").and_then(JsonValue::as_str).unwrap_or("");
+                if item_type == "reasoning" {
+                    continue;
+                }
                 if item_type == "function_call_output" {
                     let call_id = item.get("call_id").and_then(JsonValue::as_str).map(str::to_owned);
                     let output_str = match item.get("output") {
@@ -187,6 +192,27 @@ pub fn parse_openai_responses_request_v36(
     let temperature = root.get("temperature").and_then(JsonValue::as_f64).unwrap_or(0.0) as f32;
     let top_p = root.get("top_p").and_then(JsonValue::as_f64).unwrap_or(1.0) as f32;
     let stream = matches!(root.get("stream"), Some(JsonValue::Bool(true)));
+    let reasoning_enabled = match root.get("reasoning") {
+        None | Some(JsonValue::Null) | Some(JsonValue::Bool(false)) => false,
+        Some(JsonValue::Bool(true)) => true,
+        Some(JsonValue::String(s)) => {
+            let low = s.trim().to_ascii_lowercase();
+            !matches!(low.as_str(), "" | "none" | "off" | "disabled" | "false")
+        }
+        Some(JsonValue::Object(map)) => {
+            if matches!(map.get("enabled"), Some(JsonValue::Bool(false))) {
+                false
+            } else if let Some(effort) = map.get("effort").and_then(JsonValue::as_str) {
+                let low = effort.trim().to_ascii_lowercase();
+                !matches!(low.as_str(), "" | "none" | "off" | "disabled")
+            } else {
+                !map.is_empty()
+            }
+        }
+        Some(_) => false,
+    };
+    let enable_thinking =
+        matches!(root.get("enable_thinking"), Some(JsonValue::Bool(true))) || reasoning_enabled;
 
     let mut tools = Vec::new();
     if let Some(arr) = root.get("tools").and_then(JsonValue::as_array) {
@@ -220,7 +246,7 @@ pub fn parse_openai_responses_request_v36(
             tools,
             tool_choice,
             seed: None,
-            enable_thinking: false,
+            enable_thinking,
             top_logprobs: 0,
             allowed_token_ids: Vec::new(),
             gbnf_grammar: None,
@@ -234,12 +260,25 @@ fn format_openai_response_json(
     msg_id: &str,
     created_at: u64,
     resp: &BackendInferResponse,
+    timings: &TurnTimingsReport,
 ) -> String {
-    let mut output_items = vec![format!(
-        "{{\"id\":{},\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":{},\"annotations\":[]}}]}}",
-        json_escape_str(msg_id),
-        json_escape_str(&resp.content),
-    )];
+    let (thinking, visible) = split_non_stream_reasoning(&resp.content);
+    let mut output_items = Vec::new();
+    if !thinking.is_empty() {
+        let rs_id = format!("rs_{resp_id}");
+        output_items.push(format!(
+            "{{\"id\":{},\"type\":\"reasoning\",\"status\":\"completed\",\"summary\":[{{\"type\":\"summary_text\",\"text\":{}}}]}}",
+            json_escape_str(&rs_id),
+            json_escape_str(&thinking),
+        ));
+    }
+    if !visible.is_empty() || (thinking.is_empty() && resp.tool_calls.is_empty()) {
+        output_items.push(format!(
+            "{{\"id\":{},\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":{},\"annotations\":[]}}]}}",
+            json_escape_str(msg_id),
+            json_escape_str(&visible),
+        ));
+    }
     for (idx, tc) in resp.tool_calls.iter().enumerate() {
         let fc_id = format!("fc_{resp_id}_{idx}");
         output_items.push(format!(
@@ -251,15 +290,133 @@ fn format_openai_response_json(
         ));
     }
     let total_tokens = resp.prompt_tokens.saturating_add(resp.completion_tokens);
+    let cached_tokens = timings.cached_prompt_tokens.min(resp.prompt_tokens);
+    let reasoning_tokens = estimate_reasoning_tokens(&thinking, timings.reasoning_tokens)
+        .min(resp.completion_tokens);
     format!(
-        "{{\"id\":{},\"object\":\"response\",\"created_at\":{created_at},\"status\":\"completed\",\"model\":{},\"output\":[{}],\"output_text\":{},\"usage\":{{\"input_tokens\":{},\"output_tokens\":{},\"total_tokens\":{total_tokens}}}}}",
+        "{{\"id\":{},\"object\":\"response\",\"created_at\":{created_at},\"status\":\"completed\",\"model\":{},\"output\":[{}],\"output_text\":{},\"usage\":{{\"input_tokens\":{},\"input_tokens_details\":{{\"cached_tokens\":{cached_tokens}}},\"output_tokens\":{},\"output_tokens_details\":{{\"reasoning_tokens\":{reasoning_tokens}}},\"total_tokens\":{total_tokens}}}}}",
         json_escape_str(resp_id),
         json_escape_str(&resp.model_id),
         output_items.join(","),
-        json_escape_str(&resp.content),
+        json_escape_str(&visible),
         resp.prompt_tokens,
         resp.completion_tokens,
     )
+}
+
+struct ResponsesStreamTracker {
+    next_output_idx: usize,
+    reasoning_idx: Option<usize>,
+    reasoning_closed: bool,
+    reasoning_id: String,
+    reasoning_text: String,
+    msg_idx: Option<usize>,
+    msg_id_js: String,
+}
+
+impl ResponsesStreamTracker {
+    fn new(resp_id: &str, msg_id: &str) -> Self {
+        Self {
+            next_output_idx: 0,
+            reasoning_idx: None,
+            reasoning_closed: false,
+            reasoning_id: format!("rs_{resp_id}"),
+            reasoning_text: String::new(),
+            msg_idx: None,
+            msg_id_js: json_escape_str(msg_id),
+        }
+    }
+
+    fn ensure_reasoning_open(&mut self, stream: &mut TcpStream) -> Result<usize, ()> {
+        if let Some(idx) = self.reasoning_idx {
+            return Ok(idx);
+        }
+        let idx = self.next_output_idx;
+        self.next_output_idx += 1;
+        let rs_id_js = json_escape_str(&self.reasoning_id);
+        let ev = format!(
+            "event: response.output_item.added\ndata: {{\"type\":\"response.output_item.added\",\"output_index\":{idx},\"item\":{{\"id\":{rs_id_js},\"type\":\"reasoning\",\"status\":\"in_progress\",\"summary\":[]}}}}\n\n"
+        );
+        if stream.write_all(ev.as_bytes()).is_err() {
+            return Err(());
+        }
+        self.reasoning_idx = Some(idx);
+        Ok(idx)
+    }
+
+    fn close_reasoning_if_open(&mut self, stream: &mut TcpStream) -> Result<(), ()> {
+        let Some(idx) = self.reasoning_idx else {
+            return Ok(());
+        };
+        if self.reasoning_closed {
+            return Ok(());
+        }
+        let rs_id_js = json_escape_str(&self.reasoning_id);
+        let rs_text_js = json_escape_str(&self.reasoning_text);
+        let summary_done = format!(
+            "event: response.reasoning_summary_text.done\ndata: {{\"type\":\"response.reasoning_summary_text.done\",\"item_id\":{rs_id_js},\"output_index\":{idx},\"summary_index\":0,\"text\":{rs_text_js}}}\n\n"
+        );
+        let item_done = format!(
+            "event: response.output_item.done\ndata: {{\"type\":\"response.output_item.done\",\"output_index\":{idx},\"item\":{{\"id\":{rs_id_js},\"type\":\"reasoning\",\"status\":\"completed\",\"summary\":[{{\"type\":\"summary_text\",\"text\":{rs_text_js}}}]}}}}\n\n"
+        );
+        if stream.write_all(summary_done.as_bytes()).is_err()
+            || stream.write_all(item_done.as_bytes()).is_err()
+        {
+            return Err(());
+        }
+        self.reasoning_closed = true;
+        Ok(())
+    }
+
+    fn ensure_message_open(&mut self, stream: &mut TcpStream) -> Result<usize, ()> {
+        self.close_reasoning_if_open(stream)?;
+        if let Some(idx) = self.msg_idx {
+            return Ok(idx);
+        }
+        let idx = self.next_output_idx;
+        self.next_output_idx += 1;
+        let ev = format!(
+            "event: response.output_item.added\ndata: {{\"type\":\"response.output_item.added\",\"output_index\":{idx},\"item\":{{\"id\":{},\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}}}\n\n",
+            self.msg_id_js,
+        );
+        if stream.write_all(ev.as_bytes()).is_err() {
+            return Err(());
+        }
+        self.msg_idx = Some(idx);
+        Ok(idx)
+    }
+
+    fn emit_deltas(
+        &mut self,
+        reasoning_delta: &str,
+        content_delta: &str,
+        stream: &mut TcpStream,
+    ) -> Result<(), ()> {
+        if !reasoning_delta.is_empty() {
+            let idx = self.ensure_reasoning_open(stream)?;
+            self.reasoning_text.push_str(reasoning_delta);
+            let rs_id_js = json_escape_str(&self.reasoning_id);
+            let ev = format!(
+                "event: response.reasoning_summary_text.delta\ndata: {{\"type\":\"response.reasoning_summary_text.delta\",\"item_id\":{rs_id_js},\"output_index\":{idx},\"summary_index\":0,\"delta\":{}}}\n\n",
+                json_escape_str(reasoning_delta),
+            );
+            if stream.write_all(ev.as_bytes()).is_err() || stream.flush().is_err() {
+                return Err(());
+            }
+        }
+        if !content_delta.is_empty() {
+            let idx = self.ensure_message_open(stream)?;
+            let ev = format!(
+                "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"item_id\":{},\"output_index\":{idx},\"content_index\":0,\"delta\":{}}}\n\n",
+                self.msg_id_js,
+                json_escape_str(content_delta),
+            );
+            if stream.write_all(ev.as_bytes()).is_err() || stream.flush().is_err() {
+                return Err(());
+            }
+        }
+        Ok(())
+    }
 }
 
 fn write_cascade_responses_err(stream: &mut TcpStream, err: CascadeDispatchError) {
@@ -299,6 +456,32 @@ pub(crate) fn handle_openai_responses_routed(
     router: &CascadeRouter,
     sensory_ring_path: Option<&Path>,
     infer_req_and_stream: Option<(BackendInferRequest, bool)>,
+) -> Result<(), String> {
+    handle_openai_responses_routed_with_timings(
+        stream,
+        head,
+        body_str,
+        backend,
+        default_model_id,
+        req_counter,
+        router,
+        sensory_ring_path,
+        infer_req_and_stream,
+        None,
+    )
+}
+
+pub(crate) fn handle_openai_responses_routed_with_timings(
+    stream: &mut TcpStream,
+    head: &ParsedHttpHead,
+    body_str: &str,
+    backend: &dyn InferenceBackendPort,
+    default_model_id: &RwLock<String>,
+    req_counter: &AtomicU64,
+    router: &CascadeRouter,
+    sensory_ring_path: Option<&Path>,
+    infer_req_and_stream: Option<(BackendInferRequest, bool)>,
+    get_timings: Option<&dyn Fn() -> TurnTimingsReport>,
 ) -> Result<(), String> {
     let cur_default = default_model_id
         .read()
@@ -352,8 +535,10 @@ pub(crate) fn handle_openai_responses_routed(
             json_escape_str(&infer_req.model_id),
         );
         let (mut sse_started, mut write_failed) = (false, false);
-        let mut tool_holdback = ToolCallSseHoldback::new();
-        let msg_id_js = json_escape_str(&msg_id);
+        let holdback_tools = !infer_req.tools.is_empty()
+            && !matches!(infer_req.tool_choice, ToolChoicePolicy::None);
+        let mut splitter = SseReasoningAndToolSplitter::with_tool_holdback(holdback_tools);
+        let mut tracker = ResponsesStreamTracker::new(&resp_id, &msg_id);
         let mut stream_cb = |chunk: &StreamTokenChunk| -> bool {
             if !sse_started {
                 if stream.write_all(header.as_bytes()).is_err()
@@ -365,16 +550,10 @@ pub(crate) fn handle_openai_responses_routed(
                 }
                 sse_started = true;
             }
-            let safe_delta = tool_holdback.push(&chunk.text_delta);
-            if !safe_delta.is_empty() {
-                let ev = format!(
-                    "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"item_id\":{msg_id_js},\"output_index\":0,\"content_index\":0,\"delta\":{}}}\n\n",
-                    json_escape_str(&safe_delta),
-                );
-                if stream.write_all(ev.as_bytes()).is_err() || stream.flush().is_err() {
-                    write_failed = true;
-                    return false;
-                }
+            let (r_delta, c_delta) = splitter.push(&chunk.text_delta);
+            if tracker.emit_deltas(&r_delta, &c_delta, stream).is_err() {
+                write_failed = true;
+                return false;
             }
             true
         };
@@ -390,22 +569,45 @@ pub(crate) fn handle_openai_responses_routed(
                             return Ok(());
                         }
                     }
-                    let tail = tool_holdback.finish();
-                    if !tail.is_empty() {
-                        let ev = format!(
-                            "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"item_id\":{msg_id_js},\"output_index\":0,\"content_index\":0,\"delta\":{}}}\n\n",
-                            json_escape_str(&tail),
-                        );
-                        let _ = stream.write_all(ev.as_bytes());
+                    let (r_tail, c_tail) = splitter.finish();
+                    if tracker.emit_deltas(&r_tail, &c_tail, stream).is_err() {
+                        return Ok(());
                     }
                     normalize_response_tools(&infer_req, &mut resp);
-                    let done_ev = format!(
-                        "event: response.output_text.done\ndata: {{\"type\":\"response.output_text.done\",\"item_id\":{msg_id_js},\"output_index\":0,\"content_index\":0,\"text\":{}}}\n\n",
-                        json_escape_str(&resp.content),
-                    );
-                    let _ = stream.write_all(done_ev.as_bytes());
+                    if resp.tool_calls.is_empty() {
+                        let suppressed = splitter.take_suppressed_blocks();
+                        if !suppressed.is_empty()
+                            && tracker.emit_deltas("", &suppressed, stream).is_err()
+                        {
+                            return Ok(());
+                        }
+                    }
+                    if tracker.close_reasoning_if_open(stream).is_err() {
+                        return Ok(());
+                    }
+                    let (_, visible_content) = split_non_stream_reasoning(&resp.content);
+                    if tracker.msg_idx.is_some()
+                        || !visible_content.is_empty()
+                        || (tracker.reasoning_idx.is_none() && resp.tool_calls.is_empty())
+                    {
+                        let Ok(m_idx) = tracker.ensure_message_open(stream) else {
+                            return Ok(());
+                        };
+                        let vis_js = json_escape_str(&visible_content);
+                        let done_ev = format!(
+                            "event: response.output_text.done\ndata: {{\"type\":\"response.output_text.done\",\"item_id\":{},\"output_index\":{m_idx},\"content_index\":0,\"text\":{vis_js}}}\n\n",
+                            tracker.msg_id_js,
+                        );
+                        let msg_done_ev = format!(
+                            "event: response.output_item.done\ndata: {{\"type\":\"response.output_item.done\",\"output_index\":{m_idx},\"item\":{{\"id\":{},\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":{vis_js},\"annotations\":[]}}]}}}}\n\n",
+                            tracker.msg_id_js,
+                        );
+                        let _ = stream.write_all(done_ev.as_bytes());
+                        let _ = stream.write_all(msg_done_ev.as_bytes());
+                    }
                     for (idx, tc) in resp.tool_calls.iter().enumerate() {
-                        let out_idx = idx + 1;
+                        let out_idx = tracker.next_output_idx;
+                        tracker.next_output_idx += 1;
                         let fc_id = format!("fc_{resp_id}_{idx}");
                         let added_ev = format!(
                             "event: response.output_item.added\ndata: {{\"type\":\"response.output_item.added\",\"output_index\":{out_idx},\"item\":{{\"id\":{},\"type\":\"function_call\",\"status\":\"in_progress\",\"call_id\":{},\"name\":{},\"arguments\":\"\"}}}}\n\n",
@@ -435,7 +637,14 @@ pub(crate) fn handle_openai_responses_routed(
                         let _ = stream.write_all(args_done_ev.as_bytes());
                         let _ = stream.write_all(item_done_ev.as_bytes());
                     }
-                    let final_resp = format_openai_response_json(&resp_id, &msg_id, created_at, &resp);
+                    let timings = get_timings.map_or_else(TurnTimingsReport::default, |f| f());
+                    let final_resp = format_openai_response_json(
+                        &resp_id,
+                        &msg_id,
+                        created_at,
+                        &resp,
+                        &timings,
+                    );
                     let completed_ev = format!(
                         "event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{final_resp}}}\n\n"
                     );
@@ -465,7 +674,14 @@ pub(crate) fn handle_openai_responses_routed(
             Ok(routed_resp) => {
                 let mut resp = routed_resp.response;
                 normalize_response_tools(&infer_req, &mut resp);
-                let json = format_openai_response_json(&resp_id, &msg_id, created_at, &resp);
+                let timings = get_timings.map_or_else(TurnTimingsReport::default, |f| f());
+                let json = format_openai_response_json(
+                    &resp_id,
+                    &msg_id,
+                    created_at,
+                    &resp,
+                    &timings,
+                );
                 let _ = write_http_json(stream, 200, "OK", &json);
             }
             Err(err) => write_cascade_responses_err(stream, err),

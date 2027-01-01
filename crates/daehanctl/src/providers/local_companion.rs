@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use daehan_contract::ProviderOrigin;
 use daehan_core::{
     encode_openai_chat_request, is_excluded_daehan_companion_endpoint, parse_endpoint_host_port,
-    parse_json, parse_structured_tool_calls, verify_non_daehan_companion_identity,
+    parse_json, parse_structured_tool_calls_with_policy, verify_non_daehan_companion_identity,
     BackendCapabilities, BackendError, BackendFinishReason, BackendInferRequest,
     BackendInferResponse, BackendKind, BackendToolCall, CompanionVerifyVerdict,
     InferenceBackendPort, JsonValue, ModelDescriptor, ProviderSseDecoder, ProviderSseEvent,
@@ -716,7 +716,8 @@ impl InferenceBackendPort for LocalCompanionClient {
         } else if resp.tool_calls.is_empty()
             && (resp.content.contains("<tool_call>") || resp.content.contains("<|tool_call|>"))
         {
-            let (cleaned, parsed_tcs) = parse_structured_tool_calls(&resp.content);
+            let (cleaned, parsed_tcs) =
+                parse_structured_tool_calls_with_policy(&resp.content, &req.tools, &req.tool_choice);
             if !parsed_tcs.is_empty() {
                 resp.content = cleaned;
                 resp.tool_calls = parsed_tcs;

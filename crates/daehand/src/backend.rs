@@ -11,13 +11,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
 
-use daehan_contract::{ChatTemplateKind, KvQuantMode, ModelArchSpec, TurnTimingsReport};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use daehan_contract::{to_hex_lower, ChatTemplateKind, KvQuantMode, ModelArchSpec, TurnTimingsReport};
 use daehan_core::{
     format_multiturn_chatml_messages, parse_structured_tool_calls_with_policy,
-    split_thinking_and_content, BackendCapabilities, BackendChatMessage, BackendChatRole,
-    BackendError, BackendFinishReason, BackendInferRequest, BackendInferResponse, BackendKind,
-    BackendToolDef, ExtendedSamplingParams, InferenceBackendPort, ModelDescriptor, RgbImage,
-    StreamTokenChunk, ToolChoicePolicy, DEFAULT_VRAM_HEADROOM_PCT,
+    propagate_handoff_taint, split_thinking_and_content, BackendCapabilities, BackendChatMessage,
+    BackendChatRole, BackendError, BackendFinishReason, BackendInferRequest, BackendInferResponse,
+    BackendKind, BackendToolDef, ExtendedSamplingParams, InferenceBackendPort, ModelDescriptor,
+    RgbImage, StreamTokenChunk, ToolChoicePolicy, DEFAULT_VRAM_HEADROOM_PCT,
 };
 
 fn sanitize_backend_internal_err(raw: String) -> String {
@@ -41,6 +43,25 @@ fn sanitize_backend_internal_err(raw: String) -> String {
 
 use crate::composable_engine::{ComposableV3Telemetry, UnifiedComposableEngine};
 use crate::inference::{HeterogeneousInferenceEngine, PromptTurnOptions};
+use crate::radix_store::{
+    read_handoff_packet_verified_confined, write_handoff_packet_atomic_confined,
+    HandoffExportOptions, HandoffFileSummary, RadixStoreError,
+};
+
+/// Summary returned after fail-closed `DHHAND01` import into [`NativeDaehanBackend`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandoffImportSummary {
+    pub path: PathBuf,
+    pub seq_len: usize,
+    pub model_fingerprint_crc32c: u32,
+    pub kv_quant_mode: KvQuantMode,
+    pub cold_kv_bits: u8,
+    pub gqa_layer_count: u32,
+    pub deltanet_layer_count: u32,
+    pub tainted: bool,
+    pub payload_sha256_hex: String,
+    pub deltanet_digest_sha256_hex: String,
+}
 
 /// Air-gapped local backend mode for `daehand` (`Clause 19`: `daehand` is strictly local compute
 /// + Unix/SHM IPC with zero TCP/HTTP networking; external/cloud/companion HTTP routing lives in `daehanctl`).
@@ -188,6 +209,7 @@ pub struct NativeDaehanBackend {
     kv_quant_mode: RwLock<KvQuantMode>,
     last_turn_timings: RwLock<TurnTimingsReport>,
     last_kv_free_pct: RwLock<f32>,
+    strict_model_pin: AtomicBool,
     inner: Mutex<Option<UnifiedComposableEngine>>,
 }
 
@@ -219,6 +241,7 @@ impl NativeDaehanBackend {
             kv_quant_mode: RwLock::new(KvQuantMode::RhtInt8),
             last_turn_timings: RwLock::new(TurnTimingsReport::default()),
             last_kv_free_pct: RwLock::new(100.0),
+            strict_model_pin: AtomicBool::new(false),
             inner: Mutex::new(Some(unified)),
         }
     }
@@ -274,6 +297,7 @@ impl NativeDaehanBackend {
             kv_quant_mode: RwLock::new(active_kv),
             last_turn_timings: RwLock::new(TurnTimingsReport::default()),
             last_kv_free_pct: RwLock::new(100.0),
+            strict_model_pin: AtomicBool::new(false),
             inner: Mutex::new(Some(unified)),
         })
     }
@@ -404,11 +428,163 @@ impl NativeDaehanBackend {
         }
     }
 
+    /// Enable or disable strict `saebyeok` model-pin allowlist mode (disables coding aliases).
+    pub fn set_strict_model_pin(&self, strict: bool) {
+        self.strict_model_pin.store(strict, Ordering::Release);
+    }
+
+    /// Export live KV + `30L` DeltaNet + PLE/QSA/MTP session state into a SHA-256 `DHHAND01` file
+    /// confined to `default_handoff_state_dir()`.
+    pub fn export_session_handoff(
+        &self,
+        path: &Path,
+        tainted_override: bool,
+        source_session_hash: u64,
+    ) -> Result<HandoffFileSummary, BackendError> {
+        self.export_session_handoff_in_root(path, None, tainted_override, source_session_hash)
+    }
+
+    /// Export live session state into a SHA-256 `DHHAND01` file confined to `allowed_root`
+    /// (or `default_handoff_state_dir()` when `None`).
+    pub fn export_session_handoff_in_root(
+        &self,
+        path: &Path,
+        allowed_root: Option<&Path>,
+        tainted_override: bool,
+        source_session_hash: u64,
+    ) -> Result<HandoffFileSummary, BackendError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| BackendError::BackendUnavailable("native engine lock poisoned".to_owned()))?;
+        let eng = guard.as_mut().ok_or_else(|| {
+            BackendError::BackendUnavailable("native model is currently unloaded".to_owned())
+        })?;
+        let het = eng.as_heterogeneous_mut().ok_or_else(|| {
+            BackendError::InvalidRequest(
+                "session handoff export requires heterogeneous GPU engine".to_owned(),
+            )
+        })?;
+        let snap = het
+            .export_live_prefix_snapshot_for_handoff()
+            .map_err(|e| BackendError::InvalidRequest(sanitize_backend_internal_err(e)))?;
+        let effective_tainted = propagate_handoff_taint(het.is_handoff_tainted(), tainted_override);
+        let created_unix_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        write_handoff_packet_atomic_confined(
+            path,
+            allowed_root,
+            &snap,
+            &HandoffExportOptions {
+                tainted: effective_tainted,
+                source_session_hash,
+                created_unix_secs,
+                boundary_deviations_q16: Vec::new(),
+            },
+        )
+        .map_err(|e| match e {
+            RadixStoreError::ConfinedPathRejected(msg) => BackendError::InvalidRequest(msg),
+            other => BackendError::InferenceFailed(sanitize_backend_internal_err(other.to_string())),
+        })
+    }
+
+    /// Import and fail-closed SHA-256 verify a `DHHAND01` handoff file for `0`-prefill restoration.
+    /// Unauthenticated external files default to tainted (`Clause 20`).
+    pub fn import_session_handoff(&self, path: &Path) -> Result<HandoffImportSummary, BackendError> {
+        self.import_session_handoff_in_root(path, None, false)
+    }
+
+    /// Import and fail-closed SHA-256 verify a `DHHAND01` handoff file with monotonic `tainted_override`.
+    /// Unauthenticated external files default to tainted (`Clause 20`).
+    pub fn import_session_handoff_with_taint(
+        &self,
+        path: &Path,
+        tainted_override: bool,
+    ) -> Result<HandoffImportSummary, BackendError> {
+        self.import_session_handoff_in_root(path, None, tainted_override)
+    }
+
+    /// Import and fail-closed SHA-256 verify a `DHHAND01` handoff file confined to `allowed_root`
+    /// (or `default_handoff_state_dir()` when `None`). Because unkeyed SHA-256 only detects
+    /// accidental corruption and cannot authenticate untrusted external files against tampering,
+    /// external file imports always propagate taint (`Clause 20`).
+    pub fn import_session_handoff_in_root(
+        &self,
+        path: &Path,
+        allowed_root: Option<&Path>,
+        tainted_override: bool,
+    ) -> Result<HandoffImportSummary, BackendError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| BackendError::BackendUnavailable("native engine lock poisoned".to_owned()))?;
+        let eng = guard.as_mut().ok_or_else(|| {
+            BackendError::BackendUnavailable("native model is currently unloaded".to_owned())
+        })?;
+        let het = eng.as_heterogeneous_mut().ok_or_else(|| {
+            BackendError::InvalidRequest(
+                "session handoff import requires heterogeneous GPU engine".to_owned(),
+            )
+        })?;
+        let expected_fp = het.model_fingerprint_crc32c();
+        let decoded = read_handoff_packet_verified_confined(
+            path,
+            allowed_root,
+            Some(expected_fp),
+            None,
+        )
+        .map_err(|e| match e {
+            RadixStoreError::ConfinedPathRejected(msg) => BackendError::InvalidRequest(msg),
+            other => BackendError::InvalidRequest(sanitize_backend_internal_err(
+                format!("DHHAND01 verification failed: {other}"),
+            )),
+        })?;
+        // Unkeyed SHA-256 cannot authenticate untrusted external files against local tampering;
+        // fail-closed to tainted unless verified under a trusted keyed HMAC.
+        let unauthenticated_external = true;
+        let packet_tainted = propagate_handoff_taint(
+            propagate_handoff_taint(decoded.header.is_tainted(), tainted_override),
+            unauthenticated_external,
+        );
+        let payload_sha256_hex = to_hex_lower(&decoded.header.payload_sha256);
+        let deltanet_digest_sha256_hex = to_hex_lower(&decoded.header.deltanet_digest_sha256);
+        let gqa_layer_count = decoded.header.gqa_layer_count;
+        let deltanet_layer_count = decoded.header.deltanet_layer_count;
+        let cold_kv_bits = decoded.header.cold_kv_bits;
+        let seq_len = decoded.snapshot.seq_len;
+        let fp = decoded.snapshot.model_fingerprint_crc32c;
+
+        let res = het.import_prefix_snapshot_for_handoff(decoded.snapshot, packet_tainted);
+        let new_kv = het.kv_quant_mode();
+        if let Ok(mut g) = self.kv_quant_mode.write() {
+            *g = new_kv;
+        }
+        res.map_err(|e| BackendError::InferenceFailed(sanitize_backend_internal_err(e)))?;
+
+        let effective_tainted = het.is_handoff_tainted();
+        Ok(HandoffImportSummary {
+            path: path.to_path_buf(),
+            seq_len,
+            model_fingerprint_crc32c: fp,
+            kv_quant_mode: new_kv,
+            cold_kv_bits,
+            gqa_layer_count,
+            deltanet_layer_count,
+            tainted: effective_tainted,
+            payload_sha256_hex,
+            deltanet_digest_sha256_hex,
+        })
+    }
+
     fn accepts_model_id(&self, req_id: &str) -> bool {
+        let trimmed = req_id.trim();
         let cur_id = self.model_id();
-        req_id == cur_id
-            || req_id == "default"
-            || req_id == "daehan"
+        if trimmed == cur_id
+            || trimmed == "default"
+            || trimmed == "daehan"
+            || trimmed == "daehan-resident"
             || self
                 .descriptor
                 .read()
@@ -417,10 +593,27 @@ impl NativeDaehanBackend {
                     g.as_ref().and_then(|d| {
                         d.arch_spec
                             .as_ref()
-                            .map(|s| s.arch_name.eq_ignore_ascii_case(req_id))
+                            .map(|s| s.arch_name.eq_ignore_ascii_case(trimmed))
                     })
                 })
                 .unwrap_or(false)
+        {
+            return true;
+        }
+        if self.strict_model_pin.load(Ordering::Acquire) {
+            return false;
+        }
+        let low = trimmed.to_ascii_lowercase();
+        matches!(
+            low.as_str(),
+            "local" | "auto" | "qwen4" | "qwen4-35b-a3b" | "daehan-coding"
+        ) || low.starts_with("claude-")
+            || low.starts_with("gpt-")
+            || low.starts_with("o1")
+            || low.starts_with("o3")
+            || low.starts_with("o4")
+            || low.starts_with("codex-")
+            || low.starts_with("qwen4")
     }
 
     fn infer_impl(

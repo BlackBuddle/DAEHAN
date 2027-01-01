@@ -10,13 +10,13 @@ use std::path::Path;
 
 use daehan_contract::{
     compute_hot_gpu_upload_end, crc32c, crc32c_update, evaluate_watchdog_guardrails,
-    residency_bitmap_bytes, validate_cold_expert_q4_ffn_slice, validate_cold_expert_vq_ffn_slice,
-    validate_hot_weights_image, validate_hot_weights_metadata, AttentionKind, BorrowGuardToken,
-    ColdExpertQ4FfnHeader, ColdExpertVqFfnHeader, FfnKind, HotTensorDescriptor, HotTensorDtypeV3,
-    HotTensorRole, HotTensorRoleExt, HotTensorRoleV3, HotWeightsHeader, KvQuantMode,
-    NeuralGraphSpec, ResidualKind, VramLifecycleState, WatchdogAction, WatchdogSample,
-    WeightQuantKind, DAEHAN_HOT_ABI_VERSION_V3, HOT_LAYER_GLOBAL, HOT_TENSOR_DESCRIPTOR_SIZE,
-    HOT_WEIGHTS_HEADER_SIZE,
+    residency_bitmap_bytes, v35_telemetry::BiphasicKvConfig, validate_cold_expert_q4_ffn_slice,
+    validate_cold_expert_vq_ffn_slice, validate_hot_weights_image, validate_hot_weights_metadata,
+    AttentionKind, BorrowGuardToken, ColdExpertQ4FfnHeader, ColdExpertVqFfnHeader, FfnKind,
+    HotTensorDescriptor, HotTensorDtypeV3, HotTensorRole, HotTensorRoleExt, HotTensorRoleV3,
+    HotWeightsHeader, KvQuantMode, NeuralGraphSpec, ResidualKind, VramLifecycleState,
+    WatchdogAction, WatchdogSample, WeightQuantKind, DAEHAN_HOT_ABI_VERSION_V3, HOT_LAYER_GLOBAL,
+    HOT_TENSOR_DESCRIPTOR_SIZE, HOT_WEIGHTS_HEADER_SIZE,
 };
 use daehan_core::forward_oracle::compute_mrope_cos_sin_f32;
 use daehan_core::safetensors::bf16_le_to_f32;
@@ -52,6 +52,7 @@ use super::ptx_src::{
     BUILTIN_ROPE_INPLACE_F32_MODULE_ID, BUILTIN_SWIGLU_F32_MODULE_ID,
     BUILTIN_VQ165_2D_DOWN_Q24_40_ADD_MODULE_ID, BUILTIN_VQ165_2D_GATE_UP_SWIGLU_F32_MODULE_ID,
 };
+use super::biphasic_cache::BiphasicGpuCache;
 use super::borrow_vram::{
     select_coldest_chunk_mask, sort_evicted_by_heat_desc, EvictedHotExpertRef,
     VramLifecycleStateStore, VramLifecycleTransitionReport,
@@ -64,7 +65,8 @@ use super::fused_epilogue::{
     launch_fused_swiglu_q8_1_f32,
 };
 use super::paged_kv::{
-    DuoAttentionCompactionReport, KvPlacement, PagedKvBackingStore, PagedKvDtype, PagedKvPool,
+    BiphasicDemotionReport, DuoAttentionCompactionReport, KvPlacement, PagedKvBackingStore,
+    PagedKvDtype, PagedKvPool, KV_PAGE_TOKENS,
 };
 use super::q4_grouped_dedup::{
     launch_q4_grouped_down_q24_40_add, launch_q4_grouped_gate_up_swiglu_f32, Q4GroupedDedupStats,
@@ -90,8 +92,8 @@ use super::vq_cache::{
     ALL_GPU_FASTPATH_FLAG_BYTES,
 };
 use super::{
-    GpuLayerBlockConfig, PrefixStateSnapshot, DEFAULT_VQ_CACHE_CHUNK_BYTES,
-    HOT_STREAM_CHUNK_BYTES, MAX_FUSED_EXPERT_PAIRS,
+    BiphasicPagedLayerSnapshot, GpuLayerBlockConfig, PrefixStateSnapshot,
+    DEFAULT_VQ_CACHE_CHUNK_BYTES, HOT_STREAM_CHUNK_BYTES, MAX_FUSED_EXPERT_PAIRS,
 };
 
 #[inline]
@@ -891,6 +893,9 @@ pub struct HotGpuModelRuntime {
     pub(super) kv_cache_buf: DeviceBufferId,
     pub(super) kv_cache_buf_bytes: usize,
     kv_quant_mode: KvQuantMode,
+    biphasic_config: BiphasicKvConfig,
+    biphasic_cache: Option<BiphasicGpuCache>,
+    last_batch_base_pos: usize,
     pub(super) num_gqa_layers: usize,
     /// Second compact `DeltaNet`-only (+ `PLE` conv) state buffer (`~63 MiB`, `0` duplication of GQA KV cache)
     /// enabling Dual-Slot zero-copy speculative rollback (`tau=1` no-op, `tau=M` `^= 1` swap).
@@ -1172,6 +1177,14 @@ fn layout_gqa_kv_cache_offsets(
                     cursor = cursor
                         .checked_add(scales_span)
                         .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+                }
+                KvQuantMode::BiphasicQ2 | KvQuantMode::BiphasicQ3 | KvQuantMode::BiphasicQ4 => {
+                    // Biphasic mode allocates GPU-resident hot/cold partition buffers on demand
+                    // inside `BiphasicGpuCache` instead of a full `max_seq_len` flat int8 buffer.
+                    *k_cache_offset = 0;
+                    *v_cache_offset = 0;
+                    *k_scales_offset = 0;
+                    *v_scales_offset = 0;
                 }
             }
         }
@@ -2032,6 +2045,9 @@ impl HotGpuModelRuntime {
             kv_cache_buf,
             kv_cache_buf_bytes: layout.kv_cache_buf_bytes,
             kv_quant_mode: layout.kv_quant_mode,
+            biphasic_config: BiphasicKvConfig::default(),
+            biphasic_cache: None,
+            last_batch_base_pos: 0,
             num_gqa_layers: layout.num_gqa_layers,
             deltanet_slot_b_buf,
             deltanet_slot_b_bytes: layout.deltanet_slot_b_bytes,
@@ -3246,38 +3262,171 @@ impl HotGpuModelRuntime {
         self.kv_quant_mode
     }
 
-    /// Total GPU VRAM bytes allocated for GQA/QSA KV caches (`~74.6%` smaller in `RhtInt8` vs `F32` at `D=256`).
+    /// Total GPU VRAM bytes allocated for GQA/QSA KV caches (`RhtInt8` flat buffer or
+    /// GPU-resident `BiphasicGpuCache` hot/cold partitions).
     #[must_use]
-    pub const fn kv_cache_allocated_bytes(&self) -> usize {
+    pub fn kv_cache_allocated_bytes(&self) -> usize {
         self.kv_cache_buf_bytes
+            .saturating_add(self.biphasic_cache.as_ref().map_or(0, BiphasicGpuCache::allocated_bytes))
     }
 
-    /// Switch GQA/QSA KV cache mode (`RhtInt8` <-> `F32`), reallocating `kv_cache_buf` cleanly and
-    /// resetting KV state (`0` VRAM leak; fails closed if `RhtInt8` requested for unsupported `head_dim`).
+    /// Number of cold `256`-token pages currently demoted for `gqa_layer_idx` in Biphasic mode.
+    #[must_use]
+    pub fn biphasic_cold_page_count(&self, gqa_layer_idx: usize) -> usize {
+        self.biphasic_cache
+            .as_ref()
+            .map_or(0, |c| c.cold_page_count(gqa_layer_idx))
+    }
+
+    /// Active logical `seq_len` stored in `BiphasicGpuCache` for `gqa_layer_idx`.
+    #[must_use]
+    pub fn biphasic_seq_len(&self, gqa_layer_idx: usize) -> usize {
+        self.biphasic_cache
+            .as_ref()
+            .map_or(0, |c| c.layer_seq_len(gqa_layer_idx))
+    }
+
+    /// `(cold_tokens, hot_tokens)` stored in `BiphasicGpuCache` for `gqa_layer_idx`.
+    #[must_use]
+    pub fn biphasic_partition_tokens(&self, gqa_layer_idx: usize) -> (usize, usize) {
+        self.biphasic_cache
+            .as_ref()
+            .map_or((0, 0), |c| c.layer_cold_hot_tokens(gqa_layer_idx))
+    }
+
+    /// Total cold-page demotion events performed by `BiphasicGpuCache`.
+    #[must_use]
+    pub fn biphasic_demotion_count(&self) -> u64 {
+        self.biphasic_cache
+            .as_ref()
+            .map_or(0, BiphasicGpuCache::demotion_count)
+    }
+
+    /// Per-token GPU<->Host full-KV roundtrip counter (always `0` in GPU-resident Biphasic mode).
+    #[must_use]
+    pub fn biphasic_host_roundtrip_count(&self) -> u64 {
+        self.biphasic_cache
+            .as_ref()
+            .map_or(0, BiphasicGpuCache::host_roundtrip_count)
+    }
+
+    /// Active biphasic KV configuration (`sink_tokens`, `hot_window_tokens`, `cold_bits`, `group_size`).
+    #[must_use]
+    pub const fn biphasic_kv_config(&self) -> BiphasicKvConfig {
+        self.biphasic_config
+    }
+
+    /// Update biphasic KV configuration (`sink_tokens <= 256`, `hot_window_tokens` `512..=1024`,
+    /// `group_size == 32`, and `cold_bits` synced to the active `KvQuantMode` when biphasic).
+    pub fn set_biphasic_kv_config(&mut self, cfg: BiphasicKvConfig) {
+        let cold_bits = self.kv_quant_mode.cold_bits().unwrap_or(cfg.cold_bits);
+        self.biphasic_config = BiphasicKvConfig::new(
+            cfg.sink_tokens,
+            cfg.hot_window_tokens,
+            cold_bits,
+            BiphasicKvConfig::DEFAULT_GROUP_SIZE,
+        );
+    }
+
+    /// Active cold-page [`PagedKvDtype`] when `kv_quant_mode().is_biphasic()`, or `None`.
+    #[must_use]
+    pub const fn biphasic_cold_dtype(&self) -> Option<PagedKvDtype> {
+        match self.kv_quant_mode {
+            KvQuantMode::BiphasicQ2 => Some(PagedKvDtype::PackedQ2),
+            KvQuantMode::BiphasicQ3 => Some(PagedKvDtype::PackedQ3),
+            KvQuantMode::BiphasicQ4 => Some(PagedKvDtype::PackedQ4),
+            KvQuantMode::RhtInt8 | KvQuantMode::F32 => None,
+        }
+    }
+
+    /// Trigger biphasic cold-page demotion on GPU-resident `biphasic_cache` if active.
+    pub fn demote_biphasic_cold_pages(
+        &mut self,
+        cortex: &mut dyn HotCortexPort,
+    ) -> Result<Option<BiphasicDemotionReport>, CortexError> {
+        self.ensure_live()?;
+        if !self.kv_quant_mode.is_biphasic() {
+            return Ok(None);
+        }
+        let Some(cache) = self.biphasic_cache.as_mut() else {
+            return Ok(None);
+        };
+        let rep = cache.demote_all_layers(cortex, self.biphasic_config)?;
+        Ok(Some(rep))
+    }
+
+    /// Switch GQA/QSA KV cache mode (`RhtInt8`, `F32`, or `BiphasicQ2/Q3/Q4`), reallocating
+    /// `kv_cache_buf` / `biphasic_cache` cleanly and resetting KV state (`0` VRAM leak).
     pub fn set_kv_quant_mode(
         &mut self,
         cortex: &mut dyn HotCortexPort,
         mode: KvQuantMode,
     ) -> Result<(), CortexError> {
         self.ensure_live()?;
-        if mode == KvQuantMode::RhtInt8
+        if (mode == KvQuantMode::RhtInt8 || mode.is_biphasic())
             && !is_supported_rht_head_dim(self.header.head_dim as usize)
         {
             return Err(CortexError::InvalidKernelLaunchConfig);
         }
         if mode == self.kv_quant_mode {
+            if let Some(cold_dtype) = self.biphasic_cold_dtype() {
+                if self.biphasic_cache.is_none() && self.num_gqa_layers > 0 {
+                    self.biphasic_cache = Some(BiphasicGpuCache::new(
+                        self.num_gqa_layers,
+                        self.header.num_kv_heads as usize,
+                        self.header.head_dim as usize,
+                        cold_dtype,
+                    )?);
+                }
+            }
             return Ok(());
         }
         let mut next_layers = self.layers.clone();
         let next_bytes =
             layout_gqa_kv_cache_offsets(&mut next_layers, &self.header, self.max_seq_len, mode)?;
         let new_buf = cortex.alloc_device_buffer(next_bytes.max(64))?;
+        let next_biphasic = if let Some(cold_bits) = mode.cold_bits() {
+            let cold_dtype = match cold_bits {
+                2 => PagedKvDtype::PackedQ2,
+                3 => PagedKvDtype::PackedQ3,
+                4 => PagedKvDtype::PackedQ4,
+                _ => {
+                    let _ = cortex.free_device_buffer(new_buf);
+                    return Err(CortexError::InvalidKernelLaunchConfig);
+                }
+            };
+            if self.num_gqa_layers > 0 {
+                match BiphasicGpuCache::new(
+                    self.num_gqa_layers,
+                    self.header.num_kv_heads as usize,
+                    self.header.head_dim as usize,
+                    cold_dtype,
+                ) {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        let _ = cortex.free_device_buffer(new_buf);
+                        return Err(e);
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let old_buf = self.kv_cache_buf;
         self.kv_cache_buf = new_buf;
         self.kv_cache_buf_bytes = next_bytes;
         self.kv_quant_mode = mode;
         self.layers = next_layers;
         let _ = cortex.free_device_buffer(old_buf);
+        if let Some(mut prev_cache) = self.biphasic_cache.take() {
+            let _ = prev_cache.release(cortex);
+        }
+        self.biphasic_cache = next_biphasic;
+        if let Some(cold_bits) = mode.cold_bits() {
+            self.biphasic_config.cold_bits = cold_bits;
+        }
         self.zero_kv_cache_buffer(cortex)
     }
 
@@ -3313,6 +3462,13 @@ impl HotGpuModelRuntime {
         }
         if let Some(mut pool) = self.paged_kv.take() {
             if let Err(e) = pool.release_all(cortex) {
+                if r0.is_ok() {
+                    r0 = Err(e);
+                }
+            }
+        }
+        if let Some(mut cache) = self.biphasic_cache.take() {
+            if let Err(e) = cache.release(cortex) {
                 if r0.is_ok() {
                     r0 = Err(e);
                 }
@@ -4521,6 +4677,10 @@ impl HotGpuModelRuntime {
         if let Some(pool) = self.paged_kv.as_mut() {
             let _ = pool.reset(cortex)?;
         }
+        if let Some(cache) = self.biphasic_cache.as_mut() {
+            cache.reset(cortex)?;
+        }
+        self.last_batch_base_pos = 0;
         let q24_bytes = (self.header.hidden_dim as usize) * 8 * MAX_BATCH_M;
         cortex.memset_device_buffer_zero(
             self.scratch_buf,
@@ -4622,6 +4782,25 @@ impl HotGpuModelRuntime {
                                 )?;
                             }
                         }
+                        KvQuantMode::BiphasicQ2
+                        | KvQuantMode::BiphasicQ3
+                        | KvQuantMode::BiphasicQ4 => {
+                            if fb_stride > 0 {
+                                let layer_fb = gqa_layer_idx
+                                    .checked_mul(fb_stride)
+                                    .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+                                cortex.memset_device_buffer_zero(
+                                    self.scratch_buf,
+                                    self.scratch.rht_k_fallback + layer_fb,
+                                    fb_stride,
+                                )?;
+                                cortex.memset_device_buffer_zero(
+                                    self.scratch_buf,
+                                    self.scratch.rht_v_fallback + layer_fb,
+                                    fb_stride,
+                                )?;
+                            }
+                        }
                     }
                 }
             }
@@ -4629,6 +4808,10 @@ impl HotGpuModelRuntime {
         if let Some(pool) = self.paged_kv.as_mut() {
             let _ = pool.reset(cortex)?;
         }
+        if let Some(cache) = self.biphasic_cache.as_mut() {
+            cache.reset(cortex)?;
+        }
+        self.last_batch_base_pos = 0;
         let q24_bytes = (self.header.hidden_dim as usize) * 8 * MAX_BATCH_M;
         cortex.memset_device_buffer_zero(
             self.scratch_buf,
@@ -4896,6 +5079,7 @@ impl HotGpuModelRuntime {
                 min: m_width,
             });
         }
+        self.last_batch_base_pos = base_pos;
         if out_topk_weights.len() < m_width {
             return Err(CortexError::OutputBufferTooSmall {
                 got: out_topk_weights.len(),
@@ -5599,7 +5783,10 @@ impl HotGpuModelRuntime {
                             cortex.launch_kernel_with_args(&gqa_spec, &gqa_args)?;
                         }
                     }
-                    KvQuantMode::RhtInt8 => {
+                    KvQuantMode::RhtInt8
+                | KvQuantMode::BiphasicQ2
+                | KvQuantMode::BiphasicQ3
+                | KvQuantMode::BiphasicQ4 => {
                         self.launch_linear_batch_m4_with_q8_1(
                             cortex,
                             k_proj,
@@ -5708,95 +5895,128 @@ impl HotGpuModelRuntime {
                                 false,
                                 target_layer,
                             )?;
-                            launch_rht_kv_write_planar_i8_f32(
-                                cortex,
-                                self.scratch_buf,
-                                k_tmp_off,
-                                self.kv_cache_buf,
-                                k_cache_offset,
-                                self.kv_cache_buf,
-                                k_scales_offset,
-                                self.scratch_buf,
-                                k_fb_off,
-                                base_pos + m,
-                                num_kv_heads,
-                                head_dim,
-                                RHT_RUNTIME_FALLBACK_SLOTS,
-                                target_layer,
-                            )?;
-                            launch_rht_kv_write_planar_i8_f32(
-                                cortex,
-                                self.scratch_buf,
-                                v_tmp_off,
-                                self.kv_cache_buf,
-                                v_cache_offset,
-                                self.kv_cache_buf,
-                                v_scales_offset,
-                                self.scratch_buf,
-                                v_fb_off,
-                                base_pos + m,
-                                num_kv_heads,
-                                head_dim,
-                                RHT_RUNTIME_FALLBACK_SLOTS,
-                                target_layer,
-                            )?;
-
-                            let seq_len_u32 = u32::try_from(base_pos + m + 1)
-                                .map_err(|_| CortexError::InvalidKernelLaunchConfig)?;
-                            let rht_spec = KernelLaunchSpec::single_layer_1d(
-                                BUILTIN_GQA_ATTN_STEP_RHT_I8_KV_F32_MODULE_ID,
-                                num_heads as u32,
-                                32,
-                                target_layer,
-                            );
-                            let rht_args = [
-                                KernelArg::DeviceBuffer {
-                                    buffer_id: self.scratch_buf,
-                                    byte_offset: q_off,
-                                },
-                                KernelArg::DeviceBuffer {
-                                    buffer_id: self.scratch_buf,
-                                    byte_offset: qg_off,
-                                },
-                                KernelArg::DeviceBuffer {
-                                    buffer_id: self.kv_cache_buf,
-                                    byte_offset: k_cache_offset,
-                                },
-                                KernelArg::DeviceBuffer {
-                                    buffer_id: self.kv_cache_buf,
-                                    byte_offset: k_scales_offset,
-                                },
-                                KernelArg::DeviceBuffer {
-                                    buffer_id: self.scratch_buf,
-                                    byte_offset: k_fb_off,
-                                },
-                                KernelArg::DeviceBuffer {
-                                    buffer_id: self.kv_cache_buf,
-                                    byte_offset: v_cache_offset,
-                                },
-                                KernelArg::DeviceBuffer {
-                                    buffer_id: self.kv_cache_buf,
-                                    byte_offset: v_scales_offset,
-                                },
-                                KernelArg::DeviceBuffer {
-                                    buffer_id: self.scratch_buf,
-                                    byte_offset: v_fb_off,
-                                },
-                                KernelArg::DeviceBuffer {
-                                    buffer_id: self.scratch_buf,
-                                    byte_offset: inner_off,
-                                },
-                                KernelArg::DeviceBuffer {
-                                    buffer_id: self.scratch_buf,
-                                    byte_offset: self.scratch.scores,
-                                },
-                                KernelArg::U32(seq_len_u32),
-                                KernelArg::U32(num_heads as u32),
-                                KernelArg::U32(num_kv_heads as u32),
-                                KernelArg::U32(head_dim as u32),
-                                KernelArg::U32(q_gate_flag | (RHT_RUNTIME_FALLBACK_SLOTS as u32)),
-                            ];
-                            cortex.launch_kernel_with_args(&rht_spec, &rht_args)?;
+                            if self.kv_quant_mode.is_biphasic() {
+                                let cache = self
+                                    .biphasic_cache
+                                    .as_mut()
+                                    .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+                                cache.write_token_on_device(
+                                    cortex,
+                                    gqa_layer_idx,
+                                    base_pos + m,
+                                    self.scratch_buf,
+                                    k_tmp_off,
+                                    v_tmp_off,
+                                    k_fb_off,
+                                    v_fb_off,
+                                    self.biphasic_config,
+                                    target_layer,
+                                )?;
+                                cache.attend_on_device(
+                                    cortex,
+                                    gqa_layer_idx,
+                                    self.scratch_buf,
+                                    q_off,
+                                    qg_off,
+                                    inner_off,
+                                    self.scratch.scores,
+                                    k_fb_off,
+                                    v_fb_off,
+                                    base_pos + m + 1,
+                                    num_heads,
+                                    q_gate_proj.is_some(),
+                                    target_layer,
+                                )?;
+                            } else {
+                                launch_rht_kv_write_planar_i8_f32(
+                                    cortex,
+                                    self.scratch_buf,
+                                    k_tmp_off,
+                                    self.kv_cache_buf,
+                                    k_cache_offset,
+                                    self.kv_cache_buf,
+                                    k_scales_offset,
+                                    self.scratch_buf,
+                                    k_fb_off,
+                                    base_pos + m,
+                                    num_kv_heads,
+                                    head_dim,
+                                    RHT_RUNTIME_FALLBACK_SLOTS,
+                                    target_layer,
+                                )?;
+                                launch_rht_kv_write_planar_i8_f32(
+                                    cortex,
+                                    self.scratch_buf,
+                                    v_tmp_off,
+                                    self.kv_cache_buf,
+                                    v_cache_offset,
+                                    self.kv_cache_buf,
+                                    v_scales_offset,
+                                    self.scratch_buf,
+                                    v_fb_off,
+                                    base_pos + m,
+                                    num_kv_heads,
+                                    head_dim,
+                                    RHT_RUNTIME_FALLBACK_SLOTS,
+                                    target_layer,
+                                )?;
+                                let seq_len_u32 = u32::try_from(base_pos + m + 1)
+                                    .map_err(|_| CortexError::InvalidKernelLaunchConfig)?;
+                                let rht_spec = KernelLaunchSpec::single_layer_1d(
+                                    BUILTIN_GQA_ATTN_STEP_RHT_I8_KV_F32_MODULE_ID,
+                                    num_heads as u32,
+                                    32,
+                                    target_layer,
+                                );
+                                let rht_args = [
+                                    KernelArg::DeviceBuffer {
+                                        buffer_id: self.scratch_buf,
+                                        byte_offset: q_off,
+                                    },
+                                    KernelArg::DeviceBuffer {
+                                        buffer_id: self.scratch_buf,
+                                        byte_offset: qg_off,
+                                    },
+                                    KernelArg::DeviceBuffer {
+                                        buffer_id: self.kv_cache_buf,
+                                        byte_offset: k_cache_offset,
+                                    },
+                                    KernelArg::DeviceBuffer {
+                                        buffer_id: self.kv_cache_buf,
+                                        byte_offset: k_scales_offset,
+                                    },
+                                    KernelArg::DeviceBuffer {
+                                        buffer_id: self.scratch_buf,
+                                        byte_offset: k_fb_off,
+                                    },
+                                    KernelArg::DeviceBuffer {
+                                        buffer_id: self.kv_cache_buf,
+                                        byte_offset: v_cache_offset,
+                                    },
+                                    KernelArg::DeviceBuffer {
+                                        buffer_id: self.kv_cache_buf,
+                                        byte_offset: v_scales_offset,
+                                    },
+                                    KernelArg::DeviceBuffer {
+                                        buffer_id: self.scratch_buf,
+                                        byte_offset: v_fb_off,
+                                    },
+                                    KernelArg::DeviceBuffer {
+                                        buffer_id: self.scratch_buf,
+                                        byte_offset: inner_off,
+                                    },
+                                    KernelArg::DeviceBuffer {
+                                        buffer_id: self.scratch_buf,
+                                        byte_offset: self.scratch.scores,
+                                    },
+                                    KernelArg::U32(seq_len_u32),
+                                    KernelArg::U32(num_heads as u32),
+                                    KernelArg::U32(num_kv_heads as u32),
+                                    KernelArg::U32(head_dim as u32),
+                                    KernelArg::U32(q_gate_flag | (RHT_RUNTIME_FALLBACK_SLOTS as u32)),
+                                ];
+                                cortex.launch_kernel_with_args(&rht_spec, &rht_args)?;
+                            }
                         }
                     }
                 }
@@ -7269,6 +7489,7 @@ impl HotGpuModelRuntime {
         let target_layer = self.clamped_target_layer(cortex, 0);
         let rms_eps = self.header.rms_eps_f32();
         self.post_norm_q8_1_ready = false;
+        self.last_batch_base_pos = base_pos;
 
         if let Some(hc) = self.layers[0].attn_hc {
             self.enqueue_hc4_pre_mix_batch(cortex, hc, m_width, self.scratch.norm, target_layer)?;
@@ -7396,7 +7617,10 @@ impl HotGpuModelRuntime {
                     )?;
                 }
             }
-            KvQuantMode::RhtInt8 => {
+            KvQuantMode::RhtInt8
+            | KvQuantMode::BiphasicQ2
+            | KvQuantMode::BiphasicQ3
+            | KvQuantMode::BiphasicQ4 => {
                 self.launch_linear_batch_m4_with_q8_1(
                     cortex,
                     k_proj,
@@ -7460,38 +7684,57 @@ impl HotGpuModelRuntime {
                         rotary_dim as u32,
                         target_layer,
                     )?;
-                    launch_rht_kv_write_planar_i8_f32(
-                        cortex,
-                        self.scratch_buf,
-                        k_tmp_off,
-                        self.kv_cache_buf,
-                        k_cache_offset,
-                        self.kv_cache_buf,
-                        k_scales_offset,
-                        self.scratch_buf,
-                        k_fb_off,
-                        base_pos + m,
-                        num_kv_heads,
-                        head_dim,
-                        RHT_RUNTIME_FALLBACK_SLOTS,
-                        target_layer,
-                    )?;
-                    launch_rht_kv_write_planar_i8_f32(
-                        cortex,
-                        self.scratch_buf,
-                        v_tmp_off,
-                        self.kv_cache_buf,
-                        v_cache_offset,
-                        self.kv_cache_buf,
-                        v_scales_offset,
-                        self.scratch_buf,
-                        v_fb_off,
-                        base_pos + m,
-                        num_kv_heads,
-                        head_dim,
-                        RHT_RUNTIME_FALLBACK_SLOTS,
-                        target_layer,
-                    )?;
+                    if self.kv_quant_mode.is_biphasic() {
+                        let cache = self
+                            .biphasic_cache
+                            .as_mut()
+                            .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+                        cache.write_token_on_device(
+                            cortex,
+                            gqa_layer_idx,
+                            base_pos + m,
+                            self.scratch_buf,
+                            k_tmp_off,
+                            v_tmp_off,
+                            k_fb_off,
+                            v_fb_off,
+                            self.biphasic_config,
+                            target_layer,
+                        )?;
+                    } else {
+                        launch_rht_kv_write_planar_i8_f32(
+                            cortex,
+                            self.scratch_buf,
+                            k_tmp_off,
+                            self.kv_cache_buf,
+                            k_cache_offset,
+                            self.kv_cache_buf,
+                            k_scales_offset,
+                            self.scratch_buf,
+                            k_fb_off,
+                            base_pos + m,
+                            num_kv_heads,
+                            head_dim,
+                            RHT_RUNTIME_FALLBACK_SLOTS,
+                            target_layer,
+                        )?;
+                        launch_rht_kv_write_planar_i8_f32(
+                            cortex,
+                            self.scratch_buf,
+                            v_tmp_off,
+                            self.kv_cache_buf,
+                            v_cache_offset,
+                            self.kv_cache_buf,
+                            v_scales_offset,
+                            self.scratch_buf,
+                            v_fb_off,
+                            base_pos + m,
+                            num_kv_heads,
+                            head_dim,
+                            RHT_RUNTIME_FALLBACK_SLOTS,
+                            target_layer,
+                        )?;
+                    }
                 }
             }
         }
@@ -8587,6 +8830,17 @@ impl HotGpuModelRuntime {
         }
         if m_width == 1 {
             return Ok(());
+        }
+        if accepted_tau < m_width {
+            let target_seq = self.last_batch_base_pos.saturating_add(accepted_tau);
+            if let Some(pool) = self.paged_kv.as_mut() {
+                if pool.seq_len() > target_seq {
+                    pool.truncate_seq_len(cortex, target_seq)?;
+                }
+            }
+            if let Some(cache) = self.biphasic_cache.as_mut() {
+                cache.truncate_all_layers(cortex, target_seq)?;
+            }
         }
         if self.deltanet_slot_b_mode == DeltaNetSlotBStorageMode::Fp16 {
             // In FP16 checkpoint mode:
@@ -10305,7 +10559,10 @@ impl HotGpuModelRuntime {
                         ];
                         cortex.launch_kernel_with_args(&gqa_spec, &gqa_args)?;
                     }
-                    KvQuantMode::RhtInt8 => {
+                    KvQuantMode::RhtInt8
+                | KvQuantMode::BiphasicQ2
+                | KvQuantMode::BiphasicQ3
+                | KvQuantMode::BiphasicQ4 => {
                         self.launch_linear_dscale_to_buf_with_q8_1(
                             cortex,
                             k_proj,
@@ -10383,96 +10640,130 @@ impl HotGpuModelRuntime {
                             + gqa_layer_idx * self.scratch.rht_fallback_layer_stride;
                         let v_fb_off = self.scratch.rht_v_fallback
                             + gqa_layer_idx * self.scratch.rht_fallback_layer_stride;
-                        launch_rht_kv_write_planar_i8_f32(
-                            cortex,
-                            self.scratch_buf,
-                            self.scratch.kv_tmp_k,
-                            self.kv_cache_buf,
-                            k_cache_offset,
-                            self.kv_cache_buf,
-                            k_scales_offset,
-                            self.scratch_buf,
-                            k_fb_off,
-                            pos,
-                            num_kv_heads,
-                            head_dim,
-                            RHT_RUNTIME_FALLBACK_SLOTS,
-                            target_layer,
-                        )?;
-                        launch_rht_kv_write_planar_i8_f32(
-                            cortex,
-                            self.scratch_buf,
-                            self.scratch.kv_tmp_v,
-                            self.kv_cache_buf,
-                            v_cache_offset,
-                            self.kv_cache_buf,
-                            v_scales_offset,
-                            self.scratch_buf,
-                            v_fb_off,
-                            pos,
-                            num_kv_heads,
-                            head_dim,
-                            RHT_RUNTIME_FALLBACK_SLOTS,
-                            target_layer,
-                        )?;
-                        let seq_len_u32 = pos
-                            .checked_add(1)
-                            .and_then(|n| u32::try_from(n).ok())
-                            .ok_or(CortexError::InvalidKernelLaunchConfig)?;
-                        let rht_spec = KernelLaunchSpec::single_layer_1d(
-                            BUILTIN_GQA_ATTN_STEP_RHT_I8_KV_F32_MODULE_ID,
-                            num_heads as u32,
-                            32,
-                            target_layer,
-                        );
-                        let rht_args = [
-                            KernelArg::DeviceBuffer {
-                                buffer_id: self.scratch_buf,
-                                byte_offset: self.scratch.q_or_qkv_raw,
-                            },
-                            KernelArg::DeviceBuffer {
-                                buffer_id: self.scratch_buf,
-                                byte_offset: qg_off,
-                            },
-                            KernelArg::DeviceBuffer {
-                                buffer_id: self.kv_cache_buf,
-                                byte_offset: k_cache_offset,
-                            },
-                            KernelArg::DeviceBuffer {
-                                buffer_id: self.kv_cache_buf,
-                                byte_offset: k_scales_offset,
-                            },
-                            KernelArg::DeviceBuffer {
-                                buffer_id: self.scratch_buf,
-                                byte_offset: k_fb_off,
-                            },
-                            KernelArg::DeviceBuffer {
-                                buffer_id: self.kv_cache_buf,
-                                byte_offset: v_cache_offset,
-                            },
-                            KernelArg::DeviceBuffer {
-                                buffer_id: self.kv_cache_buf,
-                                byte_offset: v_scales_offset,
-                            },
-                            KernelArg::DeviceBuffer {
-                                buffer_id: self.scratch_buf,
-                                byte_offset: v_fb_off,
-                            },
-                            KernelArg::DeviceBuffer {
-                                buffer_id: self.scratch_buf,
-                                byte_offset: self.scratch.attn_inner,
-                            },
-                            KernelArg::DeviceBuffer {
-                                buffer_id: self.scratch_buf,
-                                byte_offset: self.scratch.scores,
-                            },
-                            KernelArg::U32(seq_len_u32),
-                            KernelArg::U32(num_heads as u32),
-                            KernelArg::U32(num_kv_heads as u32),
-                            KernelArg::U32(head_dim as u32),
-                            KernelArg::U32(q_gate_flag | (RHT_RUNTIME_FALLBACK_SLOTS as u32)),
-                        ];
-                        cortex.launch_kernel_with_args(&rht_spec, &rht_args)?;
+                        if self.kv_quant_mode.is_biphasic() {
+                            let cache = self
+                                .biphasic_cache
+                                .as_mut()
+                                .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+                            cache.write_token_on_device(
+                                cortex,
+                                gqa_layer_idx,
+                                pos,
+                                self.scratch_buf,
+                                self.scratch.kv_tmp_k,
+                                self.scratch.kv_tmp_v,
+                                k_fb_off,
+                                v_fb_off,
+                                self.biphasic_config,
+                                target_layer,
+                            )?;
+                            cache.attend_on_device(
+                                cortex,
+                                gqa_layer_idx,
+                                self.scratch_buf,
+                                self.scratch.q_or_qkv_raw,
+                                qg_off,
+                                self.scratch.attn_inner,
+                                self.scratch.scores,
+                                k_fb_off,
+                                v_fb_off,
+                                pos + 1,
+                                num_heads,
+                                q_gate_proj.is_some(),
+                                target_layer,
+                            )?;
+                        } else {
+                            launch_rht_kv_write_planar_i8_f32(
+                                cortex,
+                                self.scratch_buf,
+                                self.scratch.kv_tmp_k,
+                                self.kv_cache_buf,
+                                k_cache_offset,
+                                self.kv_cache_buf,
+                                k_scales_offset,
+                                self.scratch_buf,
+                                k_fb_off,
+                                pos,
+                                num_kv_heads,
+                                head_dim,
+                                RHT_RUNTIME_FALLBACK_SLOTS,
+                                target_layer,
+                            )?;
+                            launch_rht_kv_write_planar_i8_f32(
+                                cortex,
+                                self.scratch_buf,
+                                self.scratch.kv_tmp_v,
+                                self.kv_cache_buf,
+                                v_cache_offset,
+                                self.kv_cache_buf,
+                                v_scales_offset,
+                                self.scratch_buf,
+                                v_fb_off,
+                                pos,
+                                num_kv_heads,
+                                head_dim,
+                                RHT_RUNTIME_FALLBACK_SLOTS,
+                                target_layer,
+                            )?;
+                            let seq_len_u32 = pos
+                                .checked_add(1)
+                                .and_then(|n| u32::try_from(n).ok())
+                                .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+                            let rht_spec = KernelLaunchSpec::single_layer_1d(
+                                BUILTIN_GQA_ATTN_STEP_RHT_I8_KV_F32_MODULE_ID,
+                                num_heads as u32,
+                                32,
+                                target_layer,
+                            );
+                            let rht_args = [
+                                KernelArg::DeviceBuffer {
+                                    buffer_id: self.scratch_buf,
+                                    byte_offset: self.scratch.q_or_qkv_raw,
+                                },
+                                KernelArg::DeviceBuffer {
+                                    buffer_id: self.scratch_buf,
+                                    byte_offset: qg_off,
+                                },
+                                KernelArg::DeviceBuffer {
+                                    buffer_id: self.kv_cache_buf,
+                                    byte_offset: k_cache_offset,
+                                },
+                                KernelArg::DeviceBuffer {
+                                    buffer_id: self.kv_cache_buf,
+                                    byte_offset: k_scales_offset,
+                                },
+                                KernelArg::DeviceBuffer {
+                                    buffer_id: self.scratch_buf,
+                                    byte_offset: k_fb_off,
+                                },
+                                KernelArg::DeviceBuffer {
+                                    buffer_id: self.kv_cache_buf,
+                                    byte_offset: v_cache_offset,
+                                },
+                                KernelArg::DeviceBuffer {
+                                    buffer_id: self.kv_cache_buf,
+                                    byte_offset: v_scales_offset,
+                                },
+                                KernelArg::DeviceBuffer {
+                                    buffer_id: self.scratch_buf,
+                                    byte_offset: v_fb_off,
+                                },
+                                KernelArg::DeviceBuffer {
+                                    buffer_id: self.scratch_buf,
+                                    byte_offset: self.scratch.attn_inner,
+                                },
+                                KernelArg::DeviceBuffer {
+                                    buffer_id: self.scratch_buf,
+                                    byte_offset: self.scratch.scores,
+                                },
+                                KernelArg::U32(seq_len_u32),
+                                KernelArg::U32(num_heads as u32),
+                                KernelArg::U32(num_kv_heads as u32),
+                                KernelArg::U32(head_dim as u32),
+                                KernelArg::U32(q_gate_flag | (RHT_RUNTIME_FALLBACK_SLOTS as u32)),
+                            ];
+                            cortex.launch_kernel_with_args(&rht_spec, &rht_args)?;
+                        }
                     }
                 }
 
@@ -11941,9 +12232,18 @@ impl HotGpuModelRuntime {
         &self,
         seq_len: usize,
     ) -> Result<(usize, usize, usize, usize, usize, usize), CortexError> {
+        self.prefix_state_byte_sizes_for_mode(seq_len, self.kv_quant_mode)
+    }
+
+    #[inline]
+    fn prefix_state_byte_sizes_for_mode(
+        &self,
+        seq_len: usize,
+        mode: KvQuantMode,
+    ) -> Result<(usize, usize, usize, usize, usize, usize), CortexError> {
         let gqa_kv_dim = self.header.gqa_kv_dim();
         let num_kv_heads = self.header.num_kv_heads as usize;
-        let (kv_prefix_bytes, kv_scales_bytes, kv_fallback_bytes) = match self.kv_quant_mode {
+        let (kv_prefix_bytes, kv_scales_bytes, kv_fallback_bytes) = match mode {
             KvQuantMode::F32 => (
                 seq_len
                     .checked_mul(gqa_kv_dim)
@@ -11952,7 +12252,10 @@ impl HotGpuModelRuntime {
                 0usize,
                 0usize,
             ),
-            KvQuantMode::RhtInt8 => (
+            KvQuantMode::RhtInt8
+            | KvQuantMode::BiphasicQ2
+            | KvQuantMode::BiphasicQ3
+            | KvQuantMode::BiphasicQ4 => (
                 seq_len
                     .checked_mul(gqa_kv_dim)
                     .ok_or(CortexError::InvalidKernelLaunchConfig)?,
@@ -12003,7 +12306,7 @@ impl HotGpuModelRuntime {
     /// Call `self.ensure_live()?`, reject `token_ids.is_empty() || token_ids.len() > self.max_seq_len`
     /// and any `last_hidden_f32.len()` outside `{0, hidden_dim, self.hc_count * hidden_dim}`
     /// (`Err(CortexError::InvalidKernelLaunchConfig)`), then download `[0..token_ids.len()]` `GQA` KV
-    /// slices (both `RhtInt8` planar codes/scales/fallback and `F32` modes), active-slot
+    /// slices (`RhtInt8`, `F32`, or `BiphasicQ2/Q3/Q4` paged layers), active-slot
     /// `30L DeltaNet` `Conv1D` + recurrent state, and `PLE` conv1d state into a CRC32C-sealed
     /// [`PrefixStateSnapshot`].
     pub fn snapshot_prefix_state(
@@ -12040,7 +12343,10 @@ impl HotGpuModelRuntime {
         let mut gqa_kv_layers = Vec::new();
         let mut gqa_kv_scales = Vec::new();
         let mut gqa_kv_fallback = Vec::new();
+        let mut biphasic_kv_layers = Vec::new();
         let mut deltanet_layers = Vec::new();
+        let is_biphasic = self.kv_quant_mode.is_biphasic();
+        let is_flat_rht = self.kv_quant_mode == KvQuantMode::RhtInt8;
 
         for (l_idx, layer) in self.layers.iter().enumerate() {
             let layer_u16 =
@@ -12054,56 +12360,75 @@ impl HotGpuModelRuntime {
                     gqa_layer_idx,
                     ..
                 } => {
-                    let mut k_bytes = vec![0u8; kv_prefix_bytes];
-                    let mut v_bytes = vec![0u8; kv_prefix_bytes];
-                    if kv_prefix_bytes > 0 {
-                        cortex.download_device_buffer(
-                            self.kv_cache_buf,
-                            k_cache_offset,
-                            &mut k_bytes,
-                        )?;
-                        cortex.download_device_buffer(
-                            self.kv_cache_buf,
-                            v_cache_offset,
-                            &mut v_bytes,
-                        )?;
-                    }
-                    gqa_kv_layers.push((layer_u16, k_bytes, v_bytes));
-                    if self.kv_quant_mode == KvQuantMode::RhtInt8 {
-                        let mut ks_bytes = vec![0u8; kv_scales_bytes];
-                        let mut vs_bytes = vec![0u8; kv_scales_bytes];
-                        if kv_scales_bytes > 0 {
+                    if is_biphasic {
+                        // L4: avoid duplicating full flat int8 KV alongside biphasic pages;
+                        // keep empty `(layer_u16, [], [])` header entry so wire `gqa_layer_count`
+                        // remains exact with 0 duplicate KV bytes.
+                        gqa_kv_layers.push((layer_u16, Vec::new(), Vec::new()));
+                        let cache = self
+                            .biphasic_cache
+                            .as_ref()
+                            .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+                        let (page_dtypes, page_valid_tokens, page_payloads) =
+                            cache.export_layer_pages_raw(cortex, gqa_layer_idx, seq_len)?;
+                        biphasic_kv_layers.push(BiphasicPagedLayerSnapshot {
+                            layer_idx: layer_u16,
+                            page_dtypes,
+                            page_valid_tokens,
+                            page_payloads,
+                        });
+                    } else {
+                        let mut k_bytes = vec![0u8; kv_prefix_bytes];
+                        let mut v_bytes = vec![0u8; kv_prefix_bytes];
+                        if kv_prefix_bytes > 0 && self.kv_cache_buf_bytes > 64 {
                             cortex.download_device_buffer(
                                 self.kv_cache_buf,
-                                k_scales_offset,
-                                &mut ks_bytes,
+                                k_cache_offset,
+                                &mut k_bytes,
                             )?;
                             cortex.download_device_buffer(
                                 self.kv_cache_buf,
-                                v_scales_offset,
-                                &mut vs_bytes,
+                                v_cache_offset,
+                                &mut v_bytes,
                             )?;
                         }
-                        gqa_kv_scales.push((layer_u16, ks_bytes, vs_bytes));
-                        let mut kf_bytes = vec![0u8; kv_fallback_bytes];
-                        let mut vf_bytes = vec![0u8; kv_fallback_bytes];
-                        if kv_fallback_bytes > 0 {
-                            let k_fb_off = self.scratch.rht_k_fallback
-                                + gqa_layer_idx * self.scratch.rht_fallback_layer_stride;
-                            let v_fb_off = self.scratch.rht_v_fallback
-                                + gqa_layer_idx * self.scratch.rht_fallback_layer_stride;
-                            cortex.download_device_buffer(
-                                self.scratch_buf,
-                                k_fb_off,
-                                &mut kf_bytes,
-                            )?;
-                            cortex.download_device_buffer(
-                                self.scratch_buf,
-                                v_fb_off,
-                                &mut vf_bytes,
-                            )?;
+                        gqa_kv_layers.push((layer_u16, k_bytes, v_bytes));
+                        if is_flat_rht {
+                            let mut ks_bytes = vec![0u8; kv_scales_bytes];
+                            let mut vs_bytes = vec![0u8; kv_scales_bytes];
+                            if kv_scales_bytes > 0 && self.kv_cache_buf_bytes > 64 {
+                                cortex.download_device_buffer(
+                                    self.kv_cache_buf,
+                                    k_scales_offset,
+                                    &mut ks_bytes,
+                                )?;
+                                cortex.download_device_buffer(
+                                    self.kv_cache_buf,
+                                    v_scales_offset,
+                                    &mut vs_bytes,
+                                )?;
+                            }
+                            gqa_kv_scales.push((layer_u16, ks_bytes, vs_bytes));
+                            let mut kf_bytes = vec![0u8; kv_fallback_bytes];
+                            let mut vf_bytes = vec![0u8; kv_fallback_bytes];
+                            if kv_fallback_bytes > 0 {
+                                let k_fb_off = self.scratch.rht_k_fallback
+                                    + gqa_layer_idx * self.scratch.rht_fallback_layer_stride;
+                                let v_fb_off = self.scratch.rht_v_fallback
+                                    + gqa_layer_idx * self.scratch.rht_fallback_layer_stride;
+                                cortex.download_device_buffer(
+                                    self.scratch_buf,
+                                    k_fb_off,
+                                    &mut kf_bytes,
+                                )?;
+                                cortex.download_device_buffer(
+                                    self.scratch_buf,
+                                    v_fb_off,
+                                    &mut vf_bytes,
+                                )?;
+                            }
+                            gqa_kv_fallback.push((layer_u16, kf_bytes, vf_bytes));
                         }
-                        gqa_kv_fallback.push((layer_u16, kf_bytes, vf_bytes));
                     }
                 }
                 LayerAttentionTensors::DeltaNet {
@@ -12161,6 +12486,7 @@ impl HotGpuModelRuntime {
             gqa_kv_layers,
             gqa_kv_scales,
             gqa_kv_fallback,
+            biphasic_kv_layers,
             deltanet_layers,
             ple_conv_state,
             qsa_k_blocks: qsa_k_blocks.to_vec(),
@@ -12173,17 +12499,14 @@ impl HotGpuModelRuntime {
         Ok(snap)
     }
 
-    /// Call `self.ensure_live()?`, validate `snapshot.verify_crc32c()`, `snapshot.kv_quant_mode`,
-    /// `!snapshot.token_ids.is_empty()`, `snapshot.seq_len == snapshot.token_ids.len()`,
-    /// `snapshot.seq_len <= self.max_seq_len`, `snapshot.model_fingerprint_crc32c`, and
-    /// `snapshot.last_hidden_bytes.len()` before mutating VRAM; then upload all `GQA` KV
-    /// (`RhtInt8` planar codes/scales/fallback or `F32`), `DeltaNet` `Conv1D` + recurrent state
-    /// into Slot `0` (`self.state_buf`), reset `self.active_deltanet_slot = 0`, restore `PLE`
-    /// conv1d state, restore `last_hidden_bytes`, and zero `q24_40_accum`.
-    pub fn restore_prefix_state(
-        &mut self,
-        cortex: &mut dyn HotCortexPort,
+    /// Side-effect-free structural & byte-size validation of a [`PrefixStateSnapshot`] against a
+    /// target [`KvQuantMode`] (without mutating `self.kv_quant_mode` or VRAM). Used both as the
+    /// pre-flight gate before mode-switching handoff imports (`H2`) and inside
+    /// [`Self::restore_prefix_state`].
+    pub fn validate_prefix_state_for_mode(
+        &self,
         snapshot: &PrefixStateSnapshot,
+        target_mode: KvQuantMode,
     ) -> Result<(), CortexError> {
         self.ensure_live()?;
         if !snapshot.verify_crc32c() {
@@ -12196,7 +12519,7 @@ impl HotGpuModelRuntime {
             return Err(CortexError::InvalidKernelLaunchConfig);
         }
         if snapshot.model_fingerprint_crc32c != self.model_fingerprint_crc32c()
-            || snapshot.kv_quant_mode != self.kv_quant_mode
+            || snapshot.kv_quant_mode != target_mode
         {
             return Err(CortexError::InvalidKernelLaunchConfig);
         }
@@ -12224,13 +12547,24 @@ impl HotGpuModelRuntime {
             conv_state_bytes,
             deltanet_state_bytes,
             ple_state_bytes,
-        ) = self.prefix_state_byte_sizes(snapshot.seq_len)?;
+        ) = self.prefix_state_byte_sizes_for_mode(snapshot.seq_len, target_mode)?;
 
         if snapshot.ple_conv_state.len() != ple_state_bytes {
             return Err(CortexError::InvalidKernelLaunchConfig);
         }
 
-        // Pre-validate every GQA and DeltaNet layer entry BEFORE mutating VRAM (fail-closed).
+        let is_biphasic = target_mode.is_biphasic();
+        let is_flat_rht = target_mode == KvQuantMode::RhtInt8;
+        let expected_cold_dtype = match target_mode {
+            KvQuantMode::BiphasicQ2 => Some(PagedKvDtype::PackedQ2),
+            KvQuantMode::BiphasicQ3 => Some(PagedKvDtype::PackedQ3),
+            KvQuantMode::BiphasicQ4 => Some(PagedKvDtype::PackedQ4),
+            _ => None,
+        };
+        let num_kv_heads = self.header.num_kv_heads as usize;
+        let head_dim = self.header.head_dim as usize;
+
+        // Pre-validate every GQA, biphasic paged, and DeltaNet layer entry BEFORE mutating VRAM.
         let mut gqa_idx = 0usize;
         let mut dn_idx = 0usize;
         for (l_idx, layer) in self.layers.iter().enumerate() {
@@ -12238,33 +12572,95 @@ impl HotGpuModelRuntime {
                 u16::try_from(l_idx).map_err(|_| CortexError::InvalidKernelLaunchConfig)?;
             match layer.attn {
                 LayerAttentionTensors::Gqa { .. } => {
-                    let Some((snap_l, k_bytes, v_bytes)) = snapshot.gqa_kv_layers.get(gqa_idx)
-                    else {
-                        return Err(CortexError::InvalidKernelLaunchConfig);
-                    };
-                    if *snap_l != expected_layer
-                        || k_bytes.len() != kv_prefix_bytes
-                        || v_bytes.len() != kv_prefix_bytes
-                    {
-                        return Err(CortexError::InvalidKernelLaunchConfig);
-                    }
-                    if self.kv_quant_mode == KvQuantMode::RhtInt8 {
-                        let Some((s_l, ks_bytes, vs_bytes)) = snapshot.gqa_kv_scales.get(gqa_idx)
-                        else {
+                    if is_biphasic {
+                        if !snapshot.gqa_kv_layers.is_empty() {
+                            let Some((snap_l, k_bytes, v_bytes)) =
+                                snapshot.gqa_kv_layers.get(gqa_idx)
+                            else {
+                                return Err(CortexError::InvalidKernelLaunchConfig);
+                            };
+                            if *snap_l != expected_layer
+                                || (!k_bytes.is_empty() && k_bytes.len() != kv_prefix_bytes)
+                                || (!v_bytes.is_empty() && v_bytes.len() != kv_prefix_bytes)
+                            {
+                                return Err(CortexError::InvalidKernelLaunchConfig);
+                            }
+                        }
+                        // H3: in biphasic mode, every GQA layer MUST be present in
+                        // `biphasic_kv_layers` and its pages MUST cover `snapshot.seq_len` exactly.
+                        let Some(bl) = snapshot.biphasic_kv_layers.get(gqa_idx) else {
                             return Err(CortexError::InvalidKernelLaunchConfig);
                         };
-                        let Some((f_l, kf_bytes, vf_bytes)) = snapshot.gqa_kv_fallback.get(gqa_idx)
-                        else {
-                            return Err(CortexError::InvalidKernelLaunchConfig);
-                        };
-                        if *s_l != expected_layer
-                            || *f_l != expected_layer
-                            || ks_bytes.len() != kv_scales_bytes
-                            || vs_bytes.len() != kv_scales_bytes
-                            || kf_bytes.len() != kv_fallback_bytes
-                            || vf_bytes.len() != kv_fallback_bytes
+                        if bl.layer_idx != expected_layer
+                            || bl.page_dtypes.is_empty()
+                            || bl.page_dtypes.len() != bl.page_valid_tokens.len()
+                            || bl.page_dtypes.len() != bl.page_payloads.len()
                         {
                             return Err(CortexError::InvalidKernelLaunchConfig);
+                        }
+                        let mut covered_tokens = 0usize;
+                        let last_page_idx = bl.page_dtypes.len() - 1;
+                        for (p_idx, ((&dt_raw, &vt), payload)) in bl
+                            .page_dtypes
+                            .iter()
+                            .zip(bl.page_valid_tokens.iter())
+                            .zip(bl.page_payloads.iter())
+                            .enumerate()
+                        {
+                            let dt = PagedKvDtype::from_u8(dt_raw)
+                                .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+                            let valid_dt = dt == PagedKvDtype::RhtInt8
+                                || expected_cold_dtype.is_some_and(|cd| cd == dt);
+                            let n_tok = usize::from(vt);
+                            let valid_count = if p_idx < last_page_idx {
+                                n_tok == KV_PAGE_TOKENS
+                            } else {
+                                n_tok > 0 && n_tok <= KV_PAGE_TOKENS
+                            };
+                            if !valid_dt
+                                || !valid_count
+                                || payload.len() != dt.page_bytes_per_layer(num_kv_heads, head_dim)
+                            {
+                                return Err(CortexError::InvalidKernelLaunchConfig);
+                            }
+                            covered_tokens = covered_tokens
+                                .checked_add(n_tok)
+                                .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+                        }
+                        if covered_tokens != snapshot.seq_len {
+                            return Err(CortexError::InvalidKernelLaunchConfig);
+                        }
+                    } else {
+                        let Some((snap_l, k_bytes, v_bytes)) = snapshot.gqa_kv_layers.get(gqa_idx)
+                        else {
+                            return Err(CortexError::InvalidKernelLaunchConfig);
+                        };
+                        if *snap_l != expected_layer
+                            || k_bytes.len() != kv_prefix_bytes
+                            || v_bytes.len() != kv_prefix_bytes
+                        {
+                            return Err(CortexError::InvalidKernelLaunchConfig);
+                        }
+                        if is_flat_rht {
+                            let Some((s_l, ks_bytes, vs_bytes)) =
+                                snapshot.gqa_kv_scales.get(gqa_idx)
+                            else {
+                                return Err(CortexError::InvalidKernelLaunchConfig);
+                            };
+                            let Some((f_l, kf_bytes, vf_bytes)) =
+                                snapshot.gqa_kv_fallback.get(gqa_idx)
+                            else {
+                                return Err(CortexError::InvalidKernelLaunchConfig);
+                            };
+                            if *s_l != expected_layer
+                                || *f_l != expected_layer
+                                || ks_bytes.len() != kv_scales_bytes
+                                || vs_bytes.len() != kv_scales_bytes
+                                || kf_bytes.len() != kv_fallback_bytes
+                                || vf_bytes.len() != kv_fallback_bytes
+                            {
+                                return Err(CortexError::InvalidKernelLaunchConfig);
+                            }
                         }
                     }
                     gqa_idx += 1;
@@ -12285,18 +12681,58 @@ impl HotGpuModelRuntime {
                 }
             }
         }
-        let expected_rht_aux = if self.kv_quant_mode == KvQuantMode::RhtInt8 {
-            gqa_idx
-        } else {
-            0
-        };
-        if gqa_idx != snapshot.gqa_kv_layers.len()
-            || dn_idx != snapshot.deltanet_layers.len()
-            || snapshot.gqa_kv_scales.len() != expected_rht_aux
-            || snapshot.gqa_kv_fallback.len() != expected_rht_aux
-        {
+        if dn_idx != snapshot.deltanet_layers.len() {
             return Err(CortexError::InvalidKernelLaunchConfig);
         }
+        if is_biphasic {
+            if snapshot.biphasic_kv_layers.len() != gqa_idx
+                || (!snapshot.gqa_kv_layers.is_empty() && snapshot.gqa_kv_layers.len() != gqa_idx)
+            {
+                return Err(CortexError::InvalidKernelLaunchConfig);
+            }
+        } else {
+            let expected_rht_aux = if is_flat_rht { gqa_idx } else { 0 };
+            if gqa_idx != snapshot.gqa_kv_layers.len()
+                || snapshot.gqa_kv_scales.len() != expected_rht_aux
+                || snapshot.gqa_kv_fallback.len() != expected_rht_aux
+                || !snapshot.biphasic_kv_layers.is_empty()
+            {
+                return Err(CortexError::InvalidKernelLaunchConfig);
+            }
+        }
+        Ok(())
+    }
+
+    /// Call `self.validate_prefix_state_for_mode(snapshot, self.kv_quant_mode)?` before mutating
+    /// VRAM; then upload all `GQA` KV (`RhtInt8`, `F32`, or `BiphasicQ2/Q3/Q4` paged layers),
+    /// `DeltaNet` `Conv1D` + recurrent state into Slot `0` (`self.state_buf`), reset
+    /// `self.active_deltanet_slot = 0`, restore `PLE` conv1d state, restore `last_hidden_bytes`,
+    /// and zero `q24_40_accum`.
+    pub fn restore_prefix_state(
+        &mut self,
+        cortex: &mut dyn HotCortexPort,
+        snapshot: &PrefixStateSnapshot,
+    ) -> Result<(), CortexError> {
+        self.validate_prefix_state_for_mode(snapshot, self.kv_quant_mode)?;
+        let is_biphasic = self.kv_quant_mode.is_biphasic();
+        let is_flat_rht = self.kv_quant_mode == KvQuantMode::RhtInt8;
+        let (
+            kv_prefix_bytes,
+            kv_scales_bytes,
+            kv_fallback_bytes,
+            conv_state_bytes,
+            deltanet_state_bytes,
+            ple_state_bytes,
+        ) = self.prefix_state_byte_sizes(snapshot.seq_len)?;
+        let h_dim = self.header.hidden_dim as usize;
+        let h_bytes = h_dim
+            .checked_mul(4)
+            .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+        let hc_flat_bytes = self
+            .hc_count
+            .checked_mul(h_bytes)
+            .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+        let lh_len = snapshot.last_hidden_bytes.len();
 
         // Commit state into VRAM and reset `active_deltanet_slot = 0`.
         let mut gqa_pos = 0usize;
@@ -12311,33 +12747,64 @@ impl HotGpuModelRuntime {
                     gqa_layer_idx,
                     ..
                 } => {
-                    let (_, k_bytes, v_bytes) = &snapshot.gqa_kv_layers[gqa_pos];
-                    if kv_prefix_bytes > 0 {
-                        cortex.upload_device_buffer(self.kv_cache_buf, k_cache_offset, k_bytes)?;
-                        cortex.upload_device_buffer(self.kv_cache_buf, v_cache_offset, v_bytes)?;
-                    }
-                    if self.kv_quant_mode == KvQuantMode::RhtInt8 {
-                        let (_, ks_bytes, vs_bytes) = &snapshot.gqa_kv_scales[gqa_pos];
-                        if kv_scales_bytes > 0 {
+                    if is_biphasic {
+                        let cache = self
+                            .biphasic_cache
+                            .as_mut()
+                            .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+                        let bl = &snapshot.biphasic_kv_layers[gqa_pos];
+                        cache.restore_layer_pages_raw(
+                            cortex,
+                            gqa_layer_idx,
+                            &bl.page_dtypes,
+                            &bl.page_valid_tokens,
+                            &bl.page_payloads,
+                        )?;
+                    } else {
+                        let (_, k_bytes, v_bytes) = &snapshot.gqa_kv_layers[gqa_pos];
+                        if kv_prefix_bytes > 0 && self.kv_cache_buf_bytes > 64 {
                             cortex.upload_device_buffer(
                                 self.kv_cache_buf,
-                                k_scales_offset,
-                                ks_bytes,
+                                k_cache_offset,
+                                k_bytes,
                             )?;
                             cortex.upload_device_buffer(
                                 self.kv_cache_buf,
-                                v_scales_offset,
-                                vs_bytes,
+                                v_cache_offset,
+                                v_bytes,
                             )?;
                         }
-                        let (_, kf_bytes, vf_bytes) = &snapshot.gqa_kv_fallback[gqa_pos];
-                        if kv_fallback_bytes > 0 {
-                            let k_fb_off = self.scratch.rht_k_fallback
-                                + gqa_layer_idx * self.scratch.rht_fallback_layer_stride;
-                            let v_fb_off = self.scratch.rht_v_fallback
-                                + gqa_layer_idx * self.scratch.rht_fallback_layer_stride;
-                            cortex.upload_device_buffer(self.scratch_buf, k_fb_off, kf_bytes)?;
-                            cortex.upload_device_buffer(self.scratch_buf, v_fb_off, vf_bytes)?;
+                        if is_flat_rht {
+                            let (_, ks_bytes, vs_bytes) = &snapshot.gqa_kv_scales[gqa_pos];
+                            if kv_scales_bytes > 0 && self.kv_cache_buf_bytes > 64 {
+                                cortex.upload_device_buffer(
+                                    self.kv_cache_buf,
+                                    k_scales_offset,
+                                    ks_bytes,
+                                )?;
+                                cortex.upload_device_buffer(
+                                    self.kv_cache_buf,
+                                    v_scales_offset,
+                                    vs_bytes,
+                                )?;
+                            }
+                            let (_, kf_bytes, vf_bytes) = &snapshot.gqa_kv_fallback[gqa_pos];
+                            if kv_fallback_bytes > 0 {
+                                let k_fb_off = self.scratch.rht_k_fallback
+                                    + gqa_layer_idx * self.scratch.rht_fallback_layer_stride;
+                                let v_fb_off = self.scratch.rht_v_fallback
+                                    + gqa_layer_idx * self.scratch.rht_fallback_layer_stride;
+                                cortex.upload_device_buffer(
+                                    self.scratch_buf,
+                                    k_fb_off,
+                                    kf_bytes,
+                                )?;
+                                cortex.upload_device_buffer(
+                                    self.scratch_buf,
+                                    v_fb_off,
+                                    vf_bytes,
+                                )?;
+                            }
                         }
                     }
                     gqa_pos += 1;
@@ -12370,6 +12837,7 @@ impl HotGpuModelRuntime {
             )?;
         }
         self.active_deltanet_slot = 0;
+        self.last_batch_base_pos = snapshot.seq_len;
 
         if self.is_hc4 && lh_len == hc_flat_bytes && lh_len > 0 {
             cortex.upload_device_buffer(
@@ -12428,11 +12896,16 @@ impl HotGpuModelRuntime {
         }
         let gqa_kv_dim = self.header.gqa_kv_dim();
         let num_kv_heads = self.header.num_kv_heads as usize;
+        let is_rht_family =
+            self.kv_quant_mode == KvQuantMode::RhtInt8 || self.kv_quant_mode.is_biphasic();
         let row_bytes = match self.kv_quant_mode {
             KvQuantMode::F32 => gqa_kv_dim
                 .checked_mul(4)
                 .ok_or(CortexError::InvalidKernelLaunchConfig)?,
-            KvQuantMode::RhtInt8 => gqa_kv_dim,
+            KvQuantMode::RhtInt8
+            | KvQuantMode::BiphasicQ2
+            | KvQuantMode::BiphasicQ3
+            | KvQuantMode::BiphasicQ4 => gqa_kv_dim,
         };
         let start_bytes = new_pos
             .checked_mul(row_bytes)
@@ -12458,51 +12931,61 @@ impl HotGpuModelRuntime {
                 ..
             } = layer.attn
             {
-                let k_start = k_cache_offset
-                    .checked_add(start_bytes)
-                    .ok_or(CortexError::InvalidKernelLaunchConfig)?;
-                let v_start = v_cache_offset
-                    .checked_add(start_bytes)
-                    .ok_or(CortexError::InvalidKernelLaunchConfig)?;
-                let mut off = 0usize;
-                while off < tail_bytes {
-                    let n = (tail_bytes - off).min(chunk_len);
-                    cortex.upload_device_buffer(
-                        self.kv_cache_buf,
-                        k_start + off,
-                        &self.zero_chunk[..n],
-                    )?;
-                    cortex.upload_device_buffer(
-                        self.kv_cache_buf,
-                        v_start + off,
-                        &self.zero_chunk[..n],
-                    )?;
-                    off += n;
-                }
-                if self.kv_quant_mode == KvQuantMode::RhtInt8 {
-                    let ks_start = k_scales_offset
-                        .checked_add(scale_start)
+                if self.kv_cache_buf_bytes > 64 {
+                    let k_start = k_cache_offset
+                        .checked_add(start_bytes)
                         .ok_or(CortexError::InvalidKernelLaunchConfig)?;
-                    let vs_start = v_scales_offset
-                        .checked_add(scale_start)
+                    let v_start = v_cache_offset
+                        .checked_add(start_bytes)
                         .ok_or(CortexError::InvalidKernelLaunchConfig)?;
-                    let mut soff = 0usize;
-                    while soff < scale_tail {
-                        let n = (scale_tail - soff).min(chunk_len);
+                    let mut off = 0usize;
+                    while off < tail_bytes {
+                        let n = (tail_bytes - off).min(chunk_len);
                         cortex.upload_device_buffer(
                             self.kv_cache_buf,
-                            ks_start + soff,
+                            k_start + off,
                             &self.zero_chunk[..n],
                         )?;
                         cortex.upload_device_buffer(
                             self.kv_cache_buf,
-                            vs_start + soff,
+                            v_start + off,
                             &self.zero_chunk[..n],
                         )?;
-                        soff += n;
+                        off += n;
+                    }
+                    if is_rht_family {
+                        let ks_start = k_scales_offset
+                            .checked_add(scale_start)
+                            .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+                        let vs_start = v_scales_offset
+                            .checked_add(scale_start)
+                            .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+                        let mut soff = 0usize;
+                        while soff < scale_tail {
+                            let n = (scale_tail - soff).min(chunk_len);
+                            cortex.upload_device_buffer(
+                                self.kv_cache_buf,
+                                ks_start + soff,
+                                &self.zero_chunk[..n],
+                            )?;
+                            cortex.upload_device_buffer(
+                                self.kv_cache_buf,
+                                vs_start + soff,
+                                &self.zero_chunk[..n],
+                            )?;
+                            soff += n;
+                        }
                     }
                 }
             }
+        }
+        if let Some(pool) = self.paged_kv.as_mut() {
+            if pool.seq_len() > new_pos {
+                pool.truncate_seq_len(cortex, new_pos)?;
+            }
+        }
+        if let Some(cache) = self.biphasic_cache.as_mut() {
+            cache.truncate_all_layers(cortex, new_pos)?;
         }
         Ok(())
     }

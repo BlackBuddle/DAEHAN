@@ -927,6 +927,18 @@ fn test_all_builtin_ptx70_kernels_syntax_signatures_and_registers() {
             CHECK_RESIDENCY_BITMAP_FASTPATH_U32_ENTRY_SYMBOL,
             &[8, 8, 8, 4, 4, 4, 4, 4, 4],
         ),
+        (
+            biphasic_kv::BUILTIN_GQA_ATTN_SPLIT_KV_LOWBIT_LSE_F32_MODULE_ID,
+            biphasic_kv::GQA_ATTN_SPLIT_KV_LOWBIT_LSE_F32_PTX,
+            biphasic_kv::GQA_ATTN_SPLIT_KV_LOWBIT_LSE_F32_ENTRY_SYMBOL,
+            &[8, 8, 8, 8, 8, 8, 8, 8, 4, 4, 4, 4, 4],
+        ),
+        (
+            biphasic_kv::BUILTIN_SPLIT_KV_LSE_MERGE_F32_MODULE_ID,
+            biphasic_kv::SPLIT_KV_LSE_MERGE_F32_PTX,
+            biphasic_kv::SPLIT_KV_LSE_MERGE_F32_ENTRY_SYMBOL,
+            &[8, 8, 8, 8, 8, 8, 8, 8, 4, 4],
+        ),
     ];
 
     assert_eq!(expected_sigs.len(), BUILTIN_HOT_PTX_MODULES.len());
@@ -2164,6 +2176,33 @@ fn test_builtin_hot_kernels_oob_forged_ptr_and_ptx_guards() {
         KernelArg::U32(256),
         KernelArg::U32(4),
     ];
+    let split_kv_lowbit_lse_valid_args = [
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::U32(1),
+        KernelArg::U32(4),
+        KernelArg::U32(2),
+        KernelArg::U32(64),
+        KernelArg::U32(2),
+    ];
+    let split_kv_lse_merge_valid_args = [
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::DeviceBuffer { buffer_id: buf, byte_offset: 0 },
+        KernelArg::U32(4),
+        KernelArg::U32(64),
+    ];
 
     let cases_1d: &[(&str, &[KernelArg])] = &[
         (BUILTIN_RMSNORM_F32_MODULE_ID, &rms_valid_args),
@@ -2296,6 +2335,14 @@ fn test_builtin_hot_kernels_oob_forged_ptr_and_ptx_guards() {
         (
             BUILTIN_CHECK_RESIDENCY_BITMAP_FASTPATH_U32_MODULE_ID,
             &residency_bitmap_fastpath_valid_args,
+        ),
+        (
+            biphasic_kv::BUILTIN_GQA_ATTN_SPLIT_KV_LOWBIT_LSE_F32_MODULE_ID,
+            &split_kv_lowbit_lse_valid_args,
+        ),
+        (
+            biphasic_kv::BUILTIN_SPLIT_KV_LSE_MERGE_F32_MODULE_ID,
+            &split_kv_lse_merge_valid_args,
         ),
     ];
     let cases_2d: &[(&str, &[KernelArg])] = &[
@@ -6159,14 +6206,17 @@ fn test_truncate_to_pos_pure_gqa_zero_drift_and_bounds_guards() {
         .unwrap();
     let row_bytes = match rt.kv_quant_mode() {
         daehan_contract::KvQuantMode::F32 => cfg.gqa_kv_dim() * 4,
-        daehan_contract::KvQuantMode::RhtInt8 => cfg.gqa_kv_dim(),
+        daehan_contract::KvQuantMode::RhtInt8
+        | daehan_contract::KvQuantMode::BiphasicQ2
+        | daehan_contract::KvQuantMode::BiphasicQ3
+        | daehan_contract::KvQuantMode::BiphasicQ4 => cfg.gqa_kv_dim(),
     };
     let tail_start = prefix_a.len() * row_bytes;
     for (_, k_bytes, v_bytes) in &snap_after_trunc.gqa_kv_layers {
         assert!(k_bytes[tail_start..].iter().all(|&b| b == 0));
         assert!(v_bytes[tail_start..].iter().all(|&b| b == 0));
     }
-    if rt.kv_quant_mode() == daehan_contract::KvQuantMode::RhtInt8 {
+    if rt.kv_quant_mode() != daehan_contract::KvQuantMode::F32 {
         let scale_tail_start = prefix_a.len() * cfg.num_kv_heads * 4;
         for (_, ks_bytes, vs_bytes) in &snap_after_trunc.gqa_kv_scales {
             assert!(ks_bytes[scale_tail_start..].iter().all(|&b| b == 0));

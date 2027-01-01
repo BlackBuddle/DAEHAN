@@ -14,16 +14,17 @@ use std::time::{Duration, Instant};
 use daehan_contract::{GatewayHealthSnapshot, KvQuantMode, OpenAiErrorCode, TurnTimingsReport};
 use daehan_core::{
     compile_response_format_to_gbnf, json_escape_str, parse_json, parse_response_format_value,
-    BackendChatMessage, BackendChatRole, BackendError, BackendInferRequest, BackendToolDef,
-    ExtendedSamplingParams, GbnfGrammar, JsonValue, ResponseFormatSpec, TokenLogprobEntry,
+    BackendChatMessage, BackendChatRole, BackendError, BackendInferRequest, BackendToolCall,
+    BackendToolDef, ExtendedSamplingParams, GbnfGrammar, JsonValue, ResponseFormatSpec,
+    TokenLogprobEntry,
 };
 
 use crate::apps::vlm::wire_images::{body_hints_multimodal_image, MAX_MULTIMODAL_BODY_BYTES};
 use crate::openai_wire_tools::parse_chat_message_content_bounded;
 pub use crate::openai_wire_tools::{
-    error_type_for_code, format_wire_error_json, parse_chat_message_content,
-    parse_tool_choice_policy, restore_assistant_tool_calls_content, OpenAiWireError,
-    SseReasoningAndToolSplitter,
+    error_type_for_code, format_wire_error_json, parse_bare_xml_tool_calls_with_declared_tools,
+    parse_chat_message_content, parse_structured_tool_calls_safe, parse_tool_choice_policy,
+    restore_assistant_tool_calls_content, OpenAiWireError, SseReasoningAndToolSplitter,
 };
 
 /// Hard Fail-Closed OpenAI HTTP request body limit for text-only payloads (`4 MiB`).
@@ -178,6 +179,7 @@ pub struct ParsedChatRequest {
     pub infer_req: BackendInferRequest,
     pub stream: bool,
     pub include_usage: bool,
+    pub include_usage_explicit: Option<bool>,
     pub extended_sampling: ExtendedSamplingParams,
     pub response_format: Option<ResponseFormatSpec>,
 }
@@ -315,10 +317,12 @@ pub fn parse_chat_request_v36(
     let seed = root.get("seed").and_then(JsonValue::as_u64);
     let stream = matches!(root.get("stream"), Some(JsonValue::Bool(true)));
     let enable_thinking = matches!(root.get("enable_thinking"), Some(JsonValue::Bool(true)));
-    let include_usage = root
-        .get("stream_options")
-        .and_then(|so| so.get("include_usage"))
-        .is_some_and(|v| matches!(v, JsonValue::Bool(true)));
+    let include_usage_explicit =
+        match root.get("stream_options").and_then(|so| so.get("include_usage")) {
+            Some(JsonValue::Bool(b)) => Some(*b),
+            _ => None,
+        };
+    let include_usage = include_usage_explicit.unwrap_or(false);
 
     let logprobs_flag = matches!(root.get("logprobs"), Some(JsonValue::Bool(true)));
     let top_logprobs = match root.get("top_logprobs") {
@@ -416,12 +420,127 @@ pub fn parse_chat_request_v36(
         },
         stream,
         include_usage,
+        include_usage_explicit,
         extended_sampling: ExtendedSamplingParams {
             temperature, top_p, min_p, presence_penalty, frequency_penalty,
             repetition_penalty, seed: seed.unwrap_or(0x9E37_79B9_7F4A_7C15),
         },
         response_format,
     })
+}
+
+/// Supported coding-agent model aliases advertised when `--models-pin` allowlist is inactive.
+pub const CODING_MODEL_ALIASES: &[&str] = &[
+    "default",
+    "daehan",
+    "local",
+    "auto",
+    "qwen4",
+    "qwen4-35b-a3b",
+    "daehan-coding",
+    "claude-*",
+    "gpt-4*",
+    "gpt-5*",
+    "o1",
+    "o3",
+    "o4",
+    "codex-*",
+];
+
+/// Map standard coding-agent model aliases (`claude-*`, `gpt-3.5*`, `gpt-4*`, `gpt-5*`,
+/// `o1`/`o3`/`o4` with `-` or end boundary, `codex-*`, `qwen4`, `qwen4-35b-a3b`,
+/// `daehan-coding`, `auto`, `local`, `daehan`, `default`, or empty) to `active_resident`
+/// without hijacking unrelated real model names such as `gpt-oss:20b` or `o1xyz`.
+/// Caller must apply this only on native/IPC backends and bypass when `--models-pin` / `saebyeok` is active.
+#[must_use]
+pub fn resolve_coding_model_alias<'a>(requested: &'a str, active_resident: &'a str) -> &'a str {
+    let trimmed = requested.trim();
+    if active_resident.trim().is_empty() {
+        return trimmed;
+    }
+    if trimmed.is_empty() {
+        return active_resident;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    let is_gpt_alias = low == "gpt-4"
+        || low.starts_with("gpt-4-")
+        || low == "gpt-4o"
+        || low.starts_with("gpt-4o-")
+        || low.starts_with("gpt-4.")
+        || low == "gpt-5"
+        || low.starts_with("gpt-5-")
+        || low.starts_with("gpt-5.")
+        || low == "gpt-3.5"
+        || low.starts_with("gpt-3.5-");
+    let is_o_series_alias = matches!(low.as_str(), "o1" | "o3" | "o4")
+        || low.starts_with("o1-")
+        || low.starts_with("o3-")
+        || low.starts_with("o4-");
+    let is_alias = matches!(
+        low.as_str(),
+        "default" | "daehan" | "local" | "auto" | "qwen4" | "qwen4-35b-a3b" | "daehan-coding"
+    ) || low.starts_with("claude-")
+        || is_gpt_alias
+        || is_o_series_alias
+        || low.starts_with("codex-");
+    if is_alias {
+        active_resident
+    } else {
+        trimmed
+    }
+}
+
+const SSE_TOOL_ARGS_DELTA_CHUNK_BYTES: usize = 64;
+
+fn split_utf8_chunks(s: &str, max_bytes: usize) -> Vec<&str> {
+    if s.is_empty() {
+        return Vec::new();
+    }
+    let step = max_bytes.max(4);
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    while start < s.len() {
+        let mut end = (start + step).min(s.len());
+        while end > start && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == start {
+            end = (start + 1).min(s.len());
+            while end < s.len() && !s.is_char_boundary(end) {
+                end += 1;
+            }
+        }
+        chunks.push(&s[start..end]);
+        start = end;
+    }
+    chunks
+}
+
+/// Format incremental OpenAI `/v1/chat/completions` SSE `tool_calls` delta events:
+/// 1) initial chunk with `id`, `type: "function"`, `function.name`, and `arguments: ""`,
+/// 2) one or more UTF-8-safe `function.arguments` delta chunks.
+#[must_use]
+pub fn format_tool_call_sse_delta_chunks(
+    id_js: &str,
+    created: u64,
+    model_js: &str,
+    tool_calls: &[BackendToolCall],
+) -> Vec<String> {
+    let mut events = Vec::new();
+    for (idx, tc) in tool_calls.iter().enumerate() {
+        events.push(format!(
+            "data: {{\"id\":{id_js},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model_js},\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{idx},\"id\":{},\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":\"\"}}}}]}},\"finish_reason\":null}}]}}\n\n",
+            json_escape_str(&tc.id),
+            json_escape_str(&tc.name),
+        ));
+        for piece in split_utf8_chunks(&tc.arguments_json, SSE_TOOL_ARGS_DELTA_CHUNK_BYTES) {
+            events.push(format!(
+                "data: {{\"id\":{id_js},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model_js},\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{idx},\"function\":{{\"arguments\":{}}}}}]}},\"finish_reason\":null}}]}}\n\n",
+                json_escape_str(piece),
+            ));
+        }
+    }
+    events
 }
 
 /// Separate `<think>...</think>` blocks from visible content without altering `<tool_call>` blocks.
