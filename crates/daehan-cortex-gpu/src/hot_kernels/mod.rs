@@ -6,9 +6,11 @@
 //! `DHHOT002` [`HotGpuModelRuntime`] with Host-Tail `BF16` `TokenEmbed` isolation and CRC32C-sealed
 //! [`PrefixStateSnapshot`] (`100%` safe Rust, `0` `unsafe`, `0 B` steady-state per-token allocation).
 
+pub mod borrow_vram;
 pub mod fused_epilogue;
 pub mod gpu_sampler;
 pub mod gpu_sampler_ptx;
+pub mod paged_kv;
 mod ptx_src;
 pub mod q4_grouped_dedup;
 pub mod q4_superblock_dp4a;
@@ -134,6 +136,16 @@ pub use rht_kv::{
     GQA_ATTN_STEP_RHT_I8_KV_F32_PTX, RHT_FALLBACK_SCALE_SENTINEL,
     RHT_KV_WRITE_PLANAR_I8_F32_ENTRY_SYMBOL, RHT_KV_WRITE_PLANAR_I8_F32_PTX,
     RHT_RUNTIME_FALLBACK_SLOTS, RHT_TRANSFORM_F32_ENTRY_SYMBOL, RHT_TRANSFORM_F32_PTX,
+};
+pub use borrow_vram::{
+    select_coldest_chunk_mask, sort_evicted_by_heat_desc, EvictedHotExpertRef,
+    VramLifecycleStateStore, VramLifecycleTransitionReport,
+};
+pub use paged_kv::{
+    apply_attn_output_gate_sigmoid, apply_attn_output_gate_sigmoid_into, f32_to_fp8_e4m3_clamped,
+    fp8_e4m3_is_nan, fp8_e4m3_to_f32_clamped, DuoAttentionCompactionReport, KvPageId, KvPlacement,
+    PagedKvBackingStore, PagedKvDtype, PagedKvPool, FP8_E4M3_MAX_FINITE, FP8_E4M3_NEG_MAX_BITS,
+    FP8_E4M3_POS_MAX_BITS, KV_PAGE_TOKENS,
 };
 pub use runtime::HotGpuModelRuntime;
 pub use vq_cache::{

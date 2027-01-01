@@ -24,6 +24,7 @@ pub mod sleep_format;
 pub mod types;
 pub mod v35_telemetry;
 pub mod vision_format;
+pub mod vram_lifecycle;
 
 pub use arch_spec::{
     validate_cold_expert_q4_ffn_slice, ColdExpertQ4FfnHeader, NormKind, Q1TrunkPrecisionPolicy,
@@ -150,4 +151,8 @@ pub use v35_telemetry::{
     PtxKernelJitAttr, SolPctReport, SpecWidthBucket, TurnTimingsReport, MAX_HOT_PTX_KERNEL_REGS,
     RHT_EXTREME_EXP_THRESHOLD_F32, RHT_EXTREME_POSTSCALE_F32, RHT_EXTREME_PRESCALE_F32,
     RHT_SIGN_MASK_512, RHT_SUPPORTED_HEAD_DIMS,
+};
+pub use vram_lifecycle::{
+    evaluate_watchdog_guardrails, BorrowGuardToken, VramLifecycleState, WatchdogAction,
+    WatchdogSample, WATCHDOG_CHUNK_MIB, WATCHDOG_CRITICAL_FLOOR_RATIO, WATCHDOG_INTERVAL_MS,
 };

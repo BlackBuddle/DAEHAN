@@ -59,12 +59,18 @@ pub use composable_kernels::{
 };
 pub use cuda_driver_ffi::CudaDriverCortex;
 pub use hot_kernels::{
-    apply_token_penalties_f32, build_gated_deltanet_step_sigmoid_ptx,
-    eval_q4_grouped_dedup_q24_40_reference, f32_kv_token_bytes, f32_to_q24_40_clamped,
-    fused_epilogue, fused_hc4_pre_mix_q8_1_reference_f32, fused_residual_rmsnorm_q8_1_reference_f32,
+    apply_attn_output_gate_sigmoid, apply_attn_output_gate_sigmoid_into,
+    apply_token_penalties_f32, borrow_vram, build_gated_deltanet_step_sigmoid_ptx,
+    eval_q4_grouped_dedup_q24_40_reference, f32_kv_token_bytes, f32_to_fp8_e4m3_clamped,
+    f32_to_q24_40_clamped, fp8_e4m3_is_nan, fp8_e4m3_to_f32_clamped, fused_epilogue,
+    fused_hc4_pre_mix_q8_1_reference_f32, fused_residual_rmsnorm_q8_1_reference_f32,
     fused_swiglu_q8_1_reference_f32, gqa_attn_step_rht_i8_kv_reference_f32,
     gpu_sample_token_reference_f32, gpu_sample_token_with_stats_reference_f32, gpu_sampler,
-    gpu_sampler_ptx, sampler_cta_count,
+    gpu_sampler_ptx, paged_kv, sampler_cta_count, select_coldest_chunk_mask,
+    sort_evicted_by_heat_desc, DuoAttentionCompactionReport, EvictedHotExpertRef, KvPageId,
+    KvPlacement, PagedKvBackingStore, PagedKvDtype, PagedKvPool, VramLifecycleStateStore,
+    VramLifecycleTransitionReport, FP8_E4M3_MAX_FINITE, FP8_E4M3_NEG_MAX_BITS,
+    FP8_E4M3_POS_MAX_BITS, KV_PAGE_TOKENS,
     BUILTIN_GPU_SAMPLE_P1_MAX_F32_MODULE_ID, BUILTIN_GPU_SAMPLE_P2_EXP_HIST_F32_MODULE_ID,
     BUILTIN_GPU_SAMPLE_P3_FINE_HIST_F32_MODULE_ID, BUILTIN_GPU_SAMPLE_P4_KEPT_F32_MODULE_ID,
     BUILTIN_GPU_SAMPLE_P5_PICK_F32_MODULE_ID,

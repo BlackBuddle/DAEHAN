@@ -9,13 +9,14 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use daehan_contract::{
-    compute_hot_gpu_upload_end, crc32c, crc32c_update, residency_bitmap_bytes,
-    validate_cold_expert_q4_ffn_slice, validate_cold_expert_vq_ffn_slice,
-    validate_hot_weights_image, validate_hot_weights_metadata, AttentionKind,
+    compute_hot_gpu_upload_end, crc32c, crc32c_update, evaluate_watchdog_guardrails,
+    residency_bitmap_bytes, validate_cold_expert_q4_ffn_slice, validate_cold_expert_vq_ffn_slice,
+    validate_hot_weights_image, validate_hot_weights_metadata, AttentionKind, BorrowGuardToken,
     ColdExpertQ4FfnHeader, ColdExpertVqFfnHeader, FfnKind, HotTensorDescriptor, HotTensorDtypeV3,
     HotTensorRole, HotTensorRoleExt, HotTensorRoleV3, HotWeightsHeader, KvQuantMode,
-    NeuralGraphSpec, ResidualKind, WeightQuantKind, DAEHAN_HOT_ABI_VERSION_V3, HOT_LAYER_GLOBAL,
-    HOT_TENSOR_DESCRIPTOR_SIZE, HOT_WEIGHTS_HEADER_SIZE,
+    NeuralGraphSpec, ResidualKind, VramLifecycleState, WatchdogAction, WatchdogSample,
+    WeightQuantKind, DAEHAN_HOT_ABI_VERSION_V3, HOT_LAYER_GLOBAL, HOT_TENSOR_DESCRIPTOR_SIZE,
+    HOT_WEIGHTS_HEADER_SIZE,
 };
 use daehan_core::forward_oracle::compute_mrope_cos_sin_f32;
 use daehan_core::safetensors::bf16_le_to_f32;
@@ -51,9 +52,16 @@ use super::ptx_src::{
     BUILTIN_ROPE_INPLACE_F32_MODULE_ID, BUILTIN_SWIGLU_F32_MODULE_ID,
     BUILTIN_VQ165_2D_DOWN_Q24_40_ADD_MODULE_ID, BUILTIN_VQ165_2D_GATE_UP_SWIGLU_F32_MODULE_ID,
 };
+use super::borrow_vram::{
+    select_coldest_chunk_mask, sort_evicted_by_heat_desc, EvictedHotExpertRef,
+    VramLifecycleStateStore, VramLifecycleTransitionReport,
+};
 use super::fused_epilogue::{
     launch_fused_hc4_pre_mix_q8_1_f32, launch_fused_residual_rmsnorm_q8_1_f32,
     launch_fused_swiglu_q8_1_f32,
+};
+use super::paged_kv::{
+    DuoAttentionCompactionReport, KvPlacement, PagedKvBackingStore, PagedKvDtype, PagedKvPool,
 };
 use super::q4_grouped_dedup::{
     launch_q4_grouped_down_q24_40_add, launch_q4_grouped_gate_up_swiglu_f32, Q4GroupedDedupStats,
@@ -79,7 +87,8 @@ use super::vq_cache::{
     ALL_GPU_FASTPATH_FLAG_BYTES,
 };
 use super::{
-    GpuLayerBlockConfig, PrefixStateSnapshot, HOT_STREAM_CHUNK_BYTES, MAX_FUSED_EXPERT_PAIRS,
+    GpuLayerBlockConfig, PrefixStateSnapshot, DEFAULT_VQ_CACHE_CHUNK_BYTES,
+    HOT_STREAM_CHUNK_BYTES, MAX_FUSED_EXPERT_PAIRS,
 };
 
 #[inline]
@@ -856,20 +865,20 @@ struct GpuLmHeadLoraState {
 /// `SimHotCortex` (`0` unsafe, Host-Tail `TokenEmbed` excluded from GPU VRAM).
 #[derive(Debug)]
 pub struct HotGpuModelRuntime {
-    header: HotWeightsHeader,
+    pub(super) header: HotWeightsHeader,
     max_seq_len: usize,
     rope_theta: f32,
     gpu_upload_bytes: usize,
     host_tail_embed_bytes: u64,
     weights_buf: DeviceBufferId,
-    state_buf: DeviceBufferId,
-    state_buf_bytes: usize,
+    pub(super) state_buf: DeviceBufferId,
+    pub(super) state_buf_bytes: usize,
     /// Dedicated GQA/QSA KV cache VRAM buffer (`RhtInt8` planar `int8 + f32 scale` by default,
     /// cutting allocated KV VRAM by `~74.6%` at `D=256`, or opt-out `F32`).
-    kv_cache_buf: DeviceBufferId,
-    kv_cache_buf_bytes: usize,
+    pub(super) kv_cache_buf: DeviceBufferId,
+    pub(super) kv_cache_buf_bytes: usize,
     kv_quant_mode: KvQuantMode,
-    num_gqa_layers: usize,
+    pub(super) num_gqa_layers: usize,
     /// Second compact `DeltaNet`-only (+ `PLE` conv) state buffer (`~63 MiB`, `0` duplication of GQA KV cache)
     /// enabling Dual-Slot zero-copy speculative rollback (`tau=1` no-op, `tau=M` `^= 1` swap).
     deltanet_slot_b_buf: DeviceBufferId,
@@ -879,11 +888,13 @@ pub struct HotGpuModelRuntime {
     num_deltanet_layers: usize,
     scratch_buf: DeviceBufferId,
     pub(super) scratch: ScratchOffsets,
-    vq_cache: Option<GpuVqExpertCache>,
+    pub(super) vq_cache: Option<GpuVqExpertCache>,
+    pub(super) paged_kv: Option<PagedKvPool>,
+    pub(super) vram_lifecycle: VramLifecycleStateStore,
     residency_bitmap: ResidencyBitmap,
     q4_dedup_stats: Q4GroupedDedupStats,
     gpu_lm_head_lora: Option<GpuLmHeadLoraState>,
-    released: bool,
+    pub(super) released: bool,
     token_embed: Option<HostTokenEmbed>,
     final_norm: Option<TensorRef>,
     lm_head: Option<TensorRef>,
@@ -2010,6 +2021,8 @@ impl HotGpuModelRuntime {
             scratch_buf,
             scratch,
             vq_cache: None,
+            paged_kv: None,
+            vram_lifecycle: VramLifecycleStateStore::new(),
             residency_bitmap,
             q4_dedup_stats: Q4GroupedDedupStats::default(),
             gpu_lm_head_lora: None,
@@ -3266,6 +3279,13 @@ impl HotGpuModelRuntime {
                 }
             }
         }
+        if let Some(mut pool) = self.paged_kv.take() {
+            if let Err(e) = pool.release_all(cortex) {
+                if r0.is_ok() {
+                    r0 = Err(e);
+                }
+            }
+        }
         if let Some(cache) = self.vq_cache.take() {
             for chunk_buf in cache.chunks {
                 if let Err(e) = cortex.free_device_buffer(chunk_buf) {
@@ -4473,6 +4493,9 @@ impl HotGpuModelRuntime {
             off_b += n;
         }
         self.zero_kv_cache_buffer(cortex)?;
+        if let Some(pool) = self.paged_kv.as_mut() {
+            let _ = pool.reset(cortex)?;
+        }
         let q24_bytes = (self.header.hidden_dim as usize) * 8 * MAX_BATCH_M;
         let mut off_q = 0usize;
         while off_q < q24_bytes {
@@ -10297,7 +10320,7 @@ impl HotGpuModelRuntime {
     }
 
     #[inline]
-    fn ensure_live(&self) -> Result<(), CortexError> {
+    pub(super) fn ensure_live(&self) -> Result<(), CortexError> {
         if self.released {
             Err(CortexError::InvalidDeviceBuffer(self.weights_buf))
         } else {
@@ -12780,5 +12803,432 @@ impl HotGpuModelRuntime {
                 KernelArg::U32(u32::from(use_sigmoid_gate)),
             ],
         )
+    }
+
+    /// Active 3-state elastic VRAM lifecycle state (`HotBurst` / `WarmStandby` / `ColdReclaimed`).
+    #[inline]
+    #[must_use]
+    pub const fn vram_lifecycle_state(&self) -> VramLifecycleState {
+        self.vram_lifecycle.state()
+    }
+
+    /// Returns `true` iff dense trunk weights (`weights_buf`) remain resident in VRAM.
+    #[inline]
+    #[must_use]
+    pub const fn is_trunk_resident(&self) -> bool {
+        self.vram_lifecycle.trunk_resident() && !self.released
+    }
+
+    /// Returns `true` iff pinned root / active session state buffers remain preserved in VRAM.
+    #[inline]
+    #[must_use]
+    pub const fn is_pinned_root_preserved(&self) -> bool {
+        self.vram_lifecycle.pinned_root_preserved() && !self.released
+    }
+
+    /// Top-heat evicted experts queued for fast refill after `borrow_vram_end` or `WarmStandby` wake.
+    #[must_use]
+    pub fn refill_eligible_experts(&self) -> &[EvictedHotExpertRef] {
+        self.vram_lifecycle.refill_queue()
+    }
+
+    /// Transition across the 3-State Elastic VRAM Lifecycle (`HotBurst`/`WarmStandby`/`ColdReclaimed`).
+    pub fn transition_vram_lifecycle(
+        &mut self,
+        cortex: &mut dyn HotCortexPort,
+        target: VramLifecycleState,
+    ) -> Result<VramLifecycleTransitionReport, String> {
+        let prev = self.vram_lifecycle.state();
+        match (prev, target) {
+            (VramLifecycleState::HotBurst, VramLifecycleState::HotBurst)
+            | (VramLifecycleState::WarmStandby, VramLifecycleState::WarmStandby)
+            | (VramLifecycleState::ColdReclaimed, VramLifecycleState::ColdReclaimed) => {
+                Ok(VramLifecycleTransitionReport {
+                    prev_state: prev,
+                    new_state: target,
+                    freed_chunks: 0,
+                    freed_bytes: 0,
+                    restored_chunks: 0,
+                    trunk_preserved: self.is_trunk_resident(),
+                    pinned_root_preserved: self.is_pinned_root_preserved(),
+                    weight_reload_ms: 0.0,
+                })
+            }
+            (VramLifecycleState::ColdReclaimed, _) => Err(format!(
+                "cannot transition from ColdReclaimed to {}: full model reload is required",
+                target.as_str()
+            )),
+            (VramLifecycleState::HotBurst, VramLifecycleState::WarmStandby) => {
+                self.ensure_live()
+                    .map_err(|e| format!("runtime not live for WarmStandby transition: {e}"))?;
+                let active_chunks = self.vq_cache_active_chunks();
+                let (freed_chunks, freed_bytes, evicted) =
+                    evict_coldest_chunks_from_vq_cache(&mut self.vq_cache, cortex, active_chunks)
+                        .map_err(|e| format!("failed to shed elastic chunks for WarmStandby: {e}"))?;
+                if freed_chunks > 0 {
+                    self.rebuild_and_upload_residency_bitmap(cortex)
+                        .map_err(|e| format!("failed to sync residency bitmap on WarmStandby: {e}"))?;
+                }
+                self.vram_lifecycle
+                    .record_enter_warm_standby(active_chunks, evicted);
+                Ok(VramLifecycleTransitionReport {
+                    prev_state: prev,
+                    new_state: VramLifecycleState::WarmStandby,
+                    freed_chunks,
+                    freed_bytes,
+                    restored_chunks: 0,
+                    trunk_preserved: true,
+                    pinned_root_preserved: true,
+                    weight_reload_ms: 0.0,
+                })
+            }
+            (VramLifecycleState::WarmStandby, VramLifecycleState::HotBurst) => {
+                self.ensure_live()
+                    .map_err(|e| format!("runtime not live for HotBurst wake: {e}"))?;
+                let before_chunks = self.vq_cache_active_chunks();
+                let desired = self.vram_lifecycle.pre_standby_chunk_target();
+                if desired > before_chunks && self.vq_cache.is_some() {
+                    self.resize_vq_expert_cache_chunks(cortex, desired)
+                        .map_err(|e| format!("failed to restore elastic headroom on wake: {e}"))?;
+                }
+                let after_chunks = self.vq_cache_active_chunks();
+                self.vram_lifecycle.record_wake_hot_burst();
+                Ok(VramLifecycleTransitionReport {
+                    prev_state: prev,
+                    new_state: VramLifecycleState::HotBurst,
+                    freed_chunks: 0,
+                    freed_bytes: 0,
+                    restored_chunks: after_chunks.saturating_sub(before_chunks),
+                    trunk_preserved: true,
+                    pinned_root_preserved: true,
+                    weight_reload_ms: 0.0,
+                })
+            }
+            (
+                VramLifecycleState::HotBurst | VramLifecycleState::WarmStandby,
+                VramLifecycleState::ColdReclaimed,
+            ) => {
+                let freed_chunks = self.vq_cache_active_chunks();
+                let before_bytes = cortex.allocated_device_bytes();
+                self.release(cortex)
+                    .map_err(|e| format!("failed to release trunk VRAM for ColdReclaimed: {e}"))?;
+                let after_bytes = cortex.allocated_device_bytes();
+                self.vram_lifecycle.record_enter_cold_reclaimed();
+                Ok(VramLifecycleTransitionReport {
+                    prev_state: prev,
+                    new_state: VramLifecycleState::ColdReclaimed,
+                    freed_chunks,
+                    freed_bytes: before_bytes.saturating_sub(after_bytes),
+                    restored_chunks: 0,
+                    trunk_preserved: false,
+                    pinned_root_preserved: false,
+                    weight_reload_ms: 0.0,
+                })
+            }
+        }
+    }
+
+    /// Evict `ceil(needed_bytes / chunk_bytes)` coldest elastic expert chunks immediately,
+    /// allowing CPU `daehan-slab` fallback with `0-ULP` `Q24.40` parity during the borrow.
+    pub fn borrow_vram_begin(
+        &mut self,
+        cortex: &mut dyn HotCortexPort,
+        needed_bytes: u64,
+    ) -> Result<BorrowGuardToken, String> {
+        if needed_bytes == 0 {
+            return Err("borrow_vram_begin requires needed_bytes > 0".to_string());
+        }
+        if self.released || self.vram_lifecycle.state() == VramLifecycleState::ColdReclaimed {
+            return Err("cannot borrow VRAM: runtime is ColdReclaimed or released".to_string());
+        }
+        let chunk_bytes = match self.vq_cache.as_ref() {
+            Some(c) if !c.chunks.is_empty() => {
+                if c.chunk_bytes > 0 {
+                    c.chunk_bytes as u64
+                } else {
+                    DEFAULT_VQ_CACHE_CHUNK_BYTES as u64
+                }
+            }
+            Some(_) => return Err("cannot borrow VRAM: 0 active elastic expert chunks".to_string()),
+            None => return Err("cannot borrow VRAM: elastic expert cache not initialized".to_string()),
+        };
+        let chunks_needed = usize::try_from(needed_bytes.div_ceil(chunk_bytes))
+            .map_err(|_| "borrow_vram_begin chunk count overflow".to_string())?
+            .max(1);
+        let (chunks_lent, bytes_lent, evicted_top_heat) =
+            evict_coldest_chunks_from_vq_cache(&mut self.vq_cache, cortex, chunks_needed)
+                .map_err(|e| format!("borrow_vram_begin eviction failed: {e}"))?;
+        if chunks_lent == 0 {
+            return Err("borrow_vram_begin evicted 0 chunks (legacy fixed cache?)".to_string());
+        }
+        self.rebuild_and_upload_residency_bitmap(cortex)
+            .map_err(|e| format!("borrow_vram_begin failed to sync residency bitmap: {e}"))?;
+        self.vram_lifecycle
+            .issue_borrow_token(chunks_lent, bytes_lent, evicted_top_heat)
+    }
+
+    /// Idempotently return a [`BorrowGuardToken`], restoring chunk headroom and marking top-heat
+    /// evicted experts eligible for refill (rejects duplicate/unknown tokens cleanly).
+    pub fn borrow_vram_end(
+        &mut self,
+        cortex: &mut dyn HotCortexPort,
+        token: BorrowGuardToken,
+    ) -> Result<usize, String> {
+        let lent = self.vram_lifecycle.redeem_borrow_token(token)?;
+        if self.released
+            || self.vram_lifecycle.state() == VramLifecycleState::ColdReclaimed
+            || self.vram_lifecycle.state() == VramLifecycleState::WarmStandby
+        {
+            return Ok(0);
+        }
+        let before = self.vq_cache_active_chunks();
+        let target = before.saturating_add(lent);
+        if self.vq_cache.is_some() {
+            self.resize_vq_expert_cache_chunks(cortex, target)
+                .map_err(|e| format!("borrow_vram_end failed to restore headroom: {e}"))?;
+        }
+        Ok(self.vq_cache_active_chunks().saturating_sub(before))
+    }
+
+    /// Evaluate and apply a `100 ms` NVML/`MemAvailable` [`WatchdogSample`] in 1 tick.
+    pub fn apply_watchdog_sample(
+        &mut self,
+        cortex: &mut dyn HotCortexPort,
+        sample: WatchdogSample,
+        floor_vram_mib: f64,
+        floor_ram_mib: f64,
+    ) -> Result<WatchdogAction, String> {
+        let action = evaluate_watchdog_guardrails(
+            sample,
+            floor_vram_mib,
+            floor_ram_mib,
+            self.vq_cache_active_chunks(),
+            self.vram_lifecycle.state(),
+        );
+        match action {
+            WatchdogAction::Hold => {}
+            WatchdogAction::ShedChunks { count, .. } => {
+                let (freed, _, evicted) =
+                    evict_coldest_chunks_from_vq_cache(&mut self.vq_cache, cortex, count)
+                        .map_err(|e| format!("watchdog shed failed: {e}"))?;
+                if freed > 0 {
+                    self.rebuild_and_upload_residency_bitmap(cortex)
+                        .map_err(|e| format!("watchdog bitmap sync failed: {e}"))?;
+                    self.vram_lifecycle.merge_refill_candidates(evicted);
+                }
+            }
+            WatchdogAction::EnterWarmStandby => {
+                let _ = self.transition_vram_lifecycle(cortex, VramLifecycleState::WarmStandby)?;
+            }
+            WatchdogAction::EnterColdReclaimed => {
+                let _ = self.transition_vram_lifecycle(cortex, VramLifecycleState::ColdReclaimed)?;
+            }
+        }
+        Ok(action)
+    }
+
+    /// Opt in to `256-token` progressive [`PagedKvPool`] (`M12`) and optional `kv_host_kv` (`X06`),
+    /// immediately reclaiming legacy static `max_seq_len` `kv_cache_buf` VRAM.
+    pub fn enable_paged_kv(
+        &mut self,
+        cortex: &mut dyn HotCortexPort,
+        dtype: PagedKvDtype,
+        placement: KvPlacement,
+    ) -> Result<(), CortexError> {
+        self.ensure_live()?;
+        if let Some(mut prev) = self.paged_kv.take() {
+            let _ = prev.release_all(cortex)?;
+        }
+        let pool = PagedKvPool::new(
+            self.num_gqa_layers.max(1),
+            self.header.num_kv_heads as usize,
+            self.header.head_dim as usize,
+            dtype,
+            placement,
+        )
+        .map_err(|_| CortexError::InvalidKernelLaunchConfig)?;
+        if self.kv_cache_buf_bytes > 64 {
+            let sentinel = cortex.alloc_device_buffer(64)?;
+            let old_kv = self.kv_cache_buf;
+            self.kv_cache_buf = sentinel;
+            self.kv_cache_buf_bytes = 64;
+            let _ = cortex.free_device_buffer(old_kv);
+        }
+        self.paged_kv = Some(pool);
+        Ok(())
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn paged_kv_pool(&self) -> Option<&PagedKvPool> {
+        self.paged_kv.as_ref()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn paged_kv_pool_mut(&mut self) -> Option<&mut PagedKvPool> {
+        self.paged_kv.as_mut()
+    }
+
+    /// Run `DuoAttention` sink+window compaction on [`PagedKvPool`], leaving `DeltaNet`/`KDA`
+    /// recurrent buffers (`state_buf`, `deltanet_slot_b_buf`) 100% untouched.
+    pub fn compact_paged_kv_duo_attention(
+        &mut self,
+        cortex: &mut dyn HotCortexPort,
+        sink_tokens: usize,
+        window_tokens: usize,
+    ) -> Result<DuoAttentionCompactionReport, CortexError> {
+        self.ensure_live()?;
+        let pool = self
+            .paged_kv
+            .as_mut()
+            .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+        pool.compact_sink_and_window(cortex, sink_tokens, window_tokens)
+    }
+
+    /// Download raw `DeltaNet` / recurrent `state_buf` bytes for invariant/parity verification.
+    pub fn snapshot_deltanet_state_bytes(
+        &self,
+        cortex: &mut dyn HotCortexPort,
+    ) -> Result<Vec<u8>, CortexError> {
+        self.ensure_live()?;
+        let mut raw = vec![0u8; self.state_buf_bytes];
+        cortex.download_device_buffer(self.state_buf, 0, &mut raw)?;
+        Ok(raw)
+    }
+}
+
+fn evict_coldest_chunks_from_vq_cache(
+    vq_cache: &mut Option<GpuVqExpertCache>,
+    cortex: &mut dyn HotCortexPort,
+    chunks_to_evict: usize,
+) -> Result<(usize, u64, Vec<EvictedHotExpertRef>), CortexError> {
+    let Some(cache) = vq_cache.as_mut() else {
+        return Ok((0, 0, Vec::new()));
+    };
+    let n_chunks = cache.chunks.len();
+    if chunks_to_evict == 0 || n_chunks == 0 || cache.legacy_slots_per_layer > 0 {
+        return Ok((0, 0, Vec::new()));
+    }
+    let to_evict = chunks_to_evict.min(n_chunks);
+    let mut chunk_heats: Vec<(u64, usize)> = Vec::with_capacity(n_chunks);
+    for c_idx in 0..n_chunks {
+        let start = cache.chunk_slot_bases[c_idx];
+        let end = if c_idx + 1 < n_chunks {
+            cache.chunk_slot_bases[c_idx + 1]
+        } else {
+            cache.global_slots.len()
+        };
+        let mut heat: u64 = 0;
+        for slot in &cache.global_slots[start..end] {
+            if slot.expert_id.is_some() {
+                heat = heat.saturating_add((slot.freq as u64) * 4 + (slot.hits as u64) + 1);
+            }
+        }
+        chunk_heats.push((heat, c_idx));
+    }
+    let evict_mask = select_coldest_chunk_mask(&chunk_heats, to_evict);
+
+    let mut evicted_experts = Vec::new();
+    let mut new_chunks = Vec::with_capacity(n_chunks - to_evict);
+    let mut new_bases = Vec::with_capacity(n_chunks - to_evict);
+    let mut new_slots = Vec::with_capacity(cache.global_slots.len());
+    let mut freed_count = 0usize;
+    let mut freed_bytes = 0u64;
+
+    for c_idx in 0..n_chunks {
+        let start = cache.chunk_slot_bases[c_idx];
+        let end = if c_idx + 1 < n_chunks {
+            cache.chunk_slot_bases[c_idx + 1]
+        } else {
+            cache.global_slots.len()
+        };
+        let buf = cache.chunks[c_idx];
+        if evict_mask[c_idx] {
+            for slot in &cache.global_slots[start..end] {
+                if let (Some(l), Some(e)) = (slot.layer_idx, slot.expert_id) {
+                    evicted_experts.push(EvictedHotExpertRef {
+                        layer_idx: l,
+                        expert_id: e,
+                        freq: slot.freq,
+                        hits: slot.hits,
+                    });
+                }
+            }
+            cortex.free_device_buffer(buf)?;
+            freed_count += 1;
+            freed_bytes = freed_bytes.saturating_add(cache.chunk_bytes as u64);
+        } else {
+            let new_c_idx = new_chunks.len() as u16;
+            new_bases.push(new_slots.len());
+            new_chunks.push(buf);
+            for mut slot in cache.global_slots[start..end].iter().copied() {
+                slot.chunk_idx = new_c_idx;
+                new_slots.push(slot);
+            }
+        }
+    }
+
+    cache.chunks = new_chunks;
+    cache.chunk_slot_bases = new_bases;
+    cache.global_slots = new_slots;
+    cache.lookup_slot.fill(u32::MAX);
+    for (slot_idx, slot) in cache.global_slots.iter().enumerate() {
+        if let (Some(l), Some(e)) = (slot.layer_idx, slot.expert_id) {
+            if let Some(key) = cache.lookup_key(l as usize, e) {
+                cache.lookup_slot[key] = slot_idx as u32;
+            }
+        }
+    }
+    sort_evicted_by_heat_desc(&mut evicted_experts);
+    Ok((freed_count, freed_bytes, evicted_experts))
+}
+
+impl<T: HotCortexPort + ?Sized> PagedKvBackingStore for T {
+    type Error = CortexError;
+
+    fn alloc_kv_page_buffer(
+        &mut self,
+        byte_len: usize,
+        placement: KvPlacement,
+    ) -> Result<u32, CortexError> {
+        let id = match placement {
+            KvPlacement::DeviceVram => self.alloc_device_buffer(byte_len)?,
+            KvPlacement::HostMappedZeroCopy => self.alloc_host_mapped_device_buffer(byte_len)?,
+        };
+        Ok(id.0)
+    }
+
+    fn free_kv_page_buffer(&mut self, raw_buf_id: u32) -> Result<(), CortexError> {
+        self.free_device_buffer(DeviceBufferId(raw_buf_id))
+    }
+
+    fn upload_kv_page_bytes(
+        &mut self,
+        raw_buf_id: u32,
+        offset: usize,
+        src: &[u8],
+    ) -> Result<(), CortexError> {
+        self.upload_device_buffer(DeviceBufferId(raw_buf_id), offset, src)
+    }
+
+    fn download_kv_page_bytes(
+        &mut self,
+        raw_buf_id: u32,
+        offset: usize,
+        dst: &mut [u8],
+    ) -> Result<(), CortexError> {
+        self.download_device_buffer(DeviceBufferId(raw_buf_id), offset, dst)
+    }
+
+    fn invalid_config_error() -> CortexError {
+        CortexError::InvalidKernelLaunchConfig
+    }
+
+    fn layer_out_of_range_error(layer_idx: usize, num_layers: usize) -> CortexError {
+        CortexError::LayerOutOfRange {
+            layer_idx,
+            num_layers,
+        }
     }
 }

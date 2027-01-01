@@ -70,6 +70,8 @@ impl AsyncStagingRingState {
 struct AllocatedDeviceBuffer {
     id: DeviceBufferId,
     d_ptr: u64,
+    host_ptr: usize,
+    is_host_mapped: bool,
     byte_len: usize,
 }
 
@@ -81,6 +83,7 @@ struct DeviceBufferSlotTable {
     entries: Vec<AllocatedDeviceBuffer>,
     index_by_id: HashMap<DeviceBufferId, usize>,
     total_allocated_bytes: u64,
+    total_host_mapped_bytes: u64,
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -91,6 +94,7 @@ impl DeviceBufferSlotTable {
             entries: Vec::with_capacity(cap),
             index_by_id: HashMap::with_capacity(cap),
             total_allocated_bytes: 0,
+            total_host_mapped_bytes: 0,
         }
     }
 
@@ -103,15 +107,35 @@ impl DeviceBufferSlotTable {
     }
 
     fn insert(&mut self, id: DeviceBufferId, next_id: u32, d_ptr: u64, byte_len: usize) {
+        self.insert_with_backing(id, next_id, d_ptr, 0, false, byte_len);
+    }
+
+    fn insert_with_backing(
+        &mut self,
+        id: DeviceBufferId,
+        next_id: u32,
+        d_ptr: u64,
+        host_ptr: usize,
+        is_host_mapped: bool,
+        byte_len: usize,
+    ) {
         self.next_buf_id = next_id;
         let idx = self.entries.len();
         self.entries.push(AllocatedDeviceBuffer {
             id,
             d_ptr,
+            host_ptr,
+            is_host_mapped,
             byte_len,
         });
         self.index_by_id.insert(id, idx);
-        self.total_allocated_bytes = self.total_allocated_bytes.saturating_add(byte_len as u64);
+        if is_host_mapped {
+            self.total_host_mapped_bytes = self
+                .total_host_mapped_bytes
+                .saturating_add(byte_len as u64);
+        } else {
+            self.total_allocated_bytes = self.total_allocated_bytes.saturating_add(byte_len as u64);
+        }
     }
 
     #[inline]
@@ -135,21 +159,33 @@ impl DeviceBufferSlotTable {
             let moved_id = self.entries[idx].id;
             self.index_by_id.insert(moved_id, idx);
         }
-        self.total_allocated_bytes = self
-            .total_allocated_bytes
-            .saturating_sub(removed.byte_len as u64);
+        if removed.is_host_mapped {
+            self.total_host_mapped_bytes = self
+                .total_host_mapped_bytes
+                .saturating_sub(removed.byte_len as u64);
+        } else {
+            self.total_allocated_bytes = self
+                .total_allocated_bytes
+                .saturating_sub(removed.byte_len as u64);
+        }
         Ok(removed)
     }
 
     fn drain_all(&mut self) -> std::vec::Drain<'_, AllocatedDeviceBuffer> {
         self.index_by_id.clear();
         self.total_allocated_bytes = 0;
+        self.total_host_mapped_bytes = 0;
         self.entries.drain(..)
     }
 
     #[inline]
     const fn total_allocated_bytes(&self) -> u64 {
         self.total_allocated_bytes
+    }
+
+    #[inline]
+    const fn total_host_mapped_bytes(&self) -> u64 {
+        self.total_host_mapped_bytes
     }
 }
 
@@ -176,6 +212,7 @@ mod linux_cuda {
     const RTLD_LAZY: c_int = 0x0001;
     const CU_STREAM_NON_BLOCKING: c_uint = 0x01;
     const CU_EVENT_DISABLE_TIMING: c_uint = 0x02;
+    const CU_MEMHOSTALLOC_DEVICEMAP: c_uint = 0x02;
     /// `4 MiB` pinned host staging buffer:
     /// - Lower `512 KiB` (`128 × 4,096 B`) reserved for zero-sync async staging ring
     ///   (`upload_device_buffer_async` / `stage_typed_ptr_table_async`).
@@ -226,6 +263,8 @@ mod linux_cuda {
     type FnCuMemAlloc = unsafe extern "C" fn(*mut CuDevicePtr, usize) -> CuResult;
     type FnCuMemFree = unsafe extern "C" fn(CuDevicePtr) -> CuResult;
     type FnCuMemHostAlloc = unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> CuResult;
+    type FnCuMemHostGetDevicePointer =
+        unsafe extern "C" fn(*mut CuDevicePtr, *mut c_void, c_uint) -> CuResult;
     type FnCuMemFreeHost = unsafe extern "C" fn(*mut c_void) -> CuResult;
     type FnCuMemcpyHtoD = unsafe extern "C" fn(CuDevicePtr, *const c_void, usize) -> CuResult;
     type FnCuMemcpyDtoH = unsafe extern "C" fn(*mut c_void, CuDevicePtr, usize) -> CuResult;
@@ -273,6 +312,7 @@ mod linux_cuda {
         cu_mem_alloc: FnCuMemAlloc,
         cu_mem_free: FnCuMemFree,
         cu_mem_host_alloc: FnCuMemHostAlloc,
+        cu_mem_host_get_device_pointer: Option<FnCuMemHostGetDevicePointer>,
         cu_mem_free_host: FnCuMemFreeHost,
         cu_memcpy_htod: FnCuMemcpyHtoD,
         cu_memcpy_dtoh: FnCuMemcpyDtoH,
@@ -358,6 +398,13 @@ mod linux_cuda {
                     b"cuMemHostAlloc\0",
                     FnCuMemHostAlloc
                 ),
+                cu_mem_host_get_device_pointer: resolve_sym(
+                    h,
+                    b"cuMemHostGetDevicePointer_v2\0",
+                    b"cuMemHostGetDevicePointer\0",
+                )
+                .ok()
+                .map(|p| core::mem::transmute::<*mut c_void, FnCuMemHostGetDevicePointer>(p)),
                 cu_mem_free_host: sym!(b"cuMemFreeHost\0", b"cuMemFreeHost\0", FnCuMemFreeHost),
                 cu_memcpy_htod: sym!(b"cuMemcpyHtoD_v2\0", b"cuMemcpyHtoD\0", FnCuMemcpyHtoD),
                 cu_memcpy_dtoh: sym!(b"cuMemcpyDtoH_v2\0", b"cuMemcpyDtoH\0", FnCuMemcpyDtoH),
@@ -486,6 +533,15 @@ mod linux_cuda {
     type FnNvmlGetHandleByIndex = unsafe extern "C" fn(c_uint, *mut NvmlDevice) -> NvmlReturn;
     type FnNvmlGetU32 = unsafe extern "C" fn(NvmlDevice, *mut c_uint) -> NvmlReturn;
 
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct NvmlMemory {
+        total: u64,
+        free: u64,
+        used: u64,
+    }
+    type FnNvmlGetMemoryInfo = unsafe extern "C" fn(NvmlDevice, *mut NvmlMemory) -> NvmlReturn;
+
     struct OptionalNvml {
         handle: *mut c_void,
         dev: NvmlDevice,
@@ -496,6 +552,7 @@ mod linux_cuda {
         get_curr_width: Option<FnNvmlGetU32>,
         get_max_gen: Option<FnNvmlGetU32>,
         get_max_width: Option<FnNvmlGetU32>,
+        get_memory_info: Option<FnNvmlGetMemoryInfo>,
     }
 
     impl OptionalNvml {
@@ -548,6 +605,17 @@ mod linux_cuda {
                     Some(core::mem::transmute::<*mut c_void, FnNvmlGetU32>(p))
                 }
             };
+            let get_memory_info_ptr = dlsym(
+                h,
+                b"nvmlDeviceGetMemoryInfo\0".as_ptr().cast::<c_char>(),
+            );
+            let get_memory_info = if get_memory_info_ptr.is_null() {
+                None
+            } else {
+                Some(core::mem::transmute::<*mut c_void, FnNvmlGetMemoryInfo>(
+                    get_memory_info_ptr,
+                ))
+            };
             Some(Self {
                 handle: h,
                 dev,
@@ -558,7 +626,18 @@ mod linux_cuda {
                 get_curr_width: opt_u32(b"nvmlDeviceGetCurrPcieLinkWidth\0"),
                 get_max_gen: opt_u32(b"nvmlDeviceGetMaxPcieLinkGeneration\0"),
                 get_max_width: opt_u32(b"nvmlDeviceGetMaxPcieLinkWidth\0"),
+                get_memory_info,
             })
+        }
+
+        unsafe fn memory_info(&self) -> Option<(u64, u64)> {
+            let f = self.get_memory_info?;
+            let mut mem = NvmlMemory::default();
+            if f(self.dev, &mut mem) == 0 && mem.total > 0 {
+                Some((mem.free, mem.total))
+            } else {
+                None
+            }
         }
 
         unsafe fn sample(&self) -> LiveGpuTelemetry {
@@ -1003,7 +1082,11 @@ mod linux_cuda {
                 let _ = (self.vt.cu_stream_synchronize)(self.stream);
                 let _ = (self.vt.cu_stream_synchronize)(self.stream_dtoh);
                 for buf in self.device_buffers.drain_all() {
-                    if buf.d_ptr != 0 {
+                    if buf.is_host_mapped {
+                        if buf.host_ptr != 0 {
+                            let _ = (self.vt.cu_mem_free_host)(buf.host_ptr as *mut c_void);
+                        }
+                    } else if buf.d_ptr != 0 {
                         let _ = (self.vt.cu_mem_free)(buf.d_ptr);
                     }
                 }
@@ -1079,16 +1162,28 @@ mod linux_cuda {
         }
 
         fn query_free_vram_bytes(&mut self) -> u64 {
+            let (free, _, _) = self.query_physical_vram_info();
+            free
+        }
+
+        fn query_physical_vram_info(&mut self) -> (u64, u64, bool) {
+            if let Some(ref nv) = self.nvml {
+                if let Some((free, total)) = unsafe { nv.memory_info() } {
+                    return (free, total, true);
+                }
+            }
             unsafe {
                 if self.bind_ctx_if_needed().is_ok() {
                     let mut free_vram: usize = 0;
                     let mut total_vram: usize = 0;
-                    if (self.vt.cu_mem_get_info)(&mut free_vram, &mut total_vram) == 0 {
-                        return free_vram as u64;
+                    if (self.vt.cu_mem_get_info)(&mut free_vram, &mut total_vram) == 0
+                        && total_vram > 0
+                    {
+                        return (free_vram as u64, total_vram as u64, false);
                     }
                 }
             }
-            self.caps.free_vram_bytes
+            (self.caps.free_vram_bytes, self.caps.total_vram_bytes, false)
         }
 
         fn power_state(&self) -> GpuPowerState {
@@ -1101,6 +1196,10 @@ mod linux_cuda {
 
         fn allocated_device_bytes(&self) -> u64 {
             self.device_buffers.total_allocated_bytes()
+        }
+
+        fn allocated_host_mapped_bytes(&self) -> u64 {
+            self.device_buffers.total_host_mapped_bytes()
         }
 
         fn p0_kick_count(&self) -> u64 {
@@ -1278,6 +1377,53 @@ mod linux_cuda {
             }
             self.device_buffers.insert(id, next_id, d_ptr, byte_len);
             Ok(id)
+        }
+
+        fn alloc_host_mapped_device_buffer(
+            &mut self,
+            byte_len: usize,
+        ) -> Result<DeviceBufferId, CortexError> {
+            if byte_len == 0 {
+                return Err(CortexError::DeviceBufferOutOfBounds {
+                    buffer_id: DeviceBufferId(0),
+                    offset: 0,
+                    len: 0,
+                    capacity: 0,
+                });
+            }
+            let Some(get_dev_ptr) = self.vt.cu_mem_host_get_device_pointer else {
+                return Err(CortexError::CudaDriverUnavailable(
+                    "cuMemHostGetDevicePointer missing in libcuda.so.1",
+                ));
+            };
+            let (id, next_id) = self.device_buffers.reserve_next_id()?;
+            let mut h_ptr: *mut c_void = ptr::null_mut();
+            let mut d_ptr: CuDevicePtr = 0;
+            unsafe {
+                self.bind_ctx_if_needed()?;
+                check_cu(
+                    "cuMemHostAlloc(DEVICEMAP)",
+                    (self.vt.cu_mem_host_alloc)(&mut h_ptr, byte_len, CU_MEMHOSTALLOC_DEVICEMAP),
+                )?;
+                if let Err(e) = check_cu(
+                    "cuMemHostGetDevicePointer",
+                    get_dev_ptr(&mut d_ptr, h_ptr, 0),
+                ) {
+                    let _ = (self.vt.cu_mem_free_host)(h_ptr);
+                    return Err(e);
+                }
+                ptr::write_bytes(h_ptr.cast::<u8>(), 0, byte_len);
+            }
+            self.device_buffers
+                .insert_with_backing(id, next_id, d_ptr, h_ptr as usize, true, byte_len);
+            Ok(id)
+        }
+
+        fn is_host_mapped_buffer(&self, buffer_id: DeviceBufferId) -> bool {
+            self.device_buffers
+                .find(buffer_id)
+                .map(|b| b.is_host_mapped)
+                .unwrap_or(false)
         }
 
         fn upload_device_buffer(
@@ -1606,12 +1752,22 @@ mod linux_cuda {
         }
 
         fn free_device_buffer(&mut self, buffer_id: DeviceBufferId) -> Result<(), CortexError> {
-            let d_ptr = self.find_live_buffer(buffer_id)?.d_ptr;
+            let (d_ptr, host_ptr, is_host_mapped) = {
+                let b = self.find_live_buffer(buffer_id)?;
+                (b.d_ptr, b.host_ptr, b.is_host_mapped)
+            };
             unsafe {
                 self.bind_ctx_if_needed()?;
                 check_cu("cuStreamSynchronize(free_buf)", (self.vt.cu_stream_synchronize)(self.stream))?;
                 self.async_ring.mark_all_synced();
-                if d_ptr != 0 {
+                if is_host_mapped {
+                    if host_ptr != 0 {
+                        check_cu(
+                            "cuMemFreeHost(host_mapped)",
+                            (self.vt.cu_mem_free_host)(host_ptr as *mut c_void),
+                        )?;
+                    }
+                } else if d_ptr != 0 {
                     check_cu("cuMemFree(user_buf)", (self.vt.cu_mem_free)(d_ptr))?;
                 }
             }
@@ -2079,6 +2235,21 @@ impl HotCortexPort for CudaDriverCortex {
         }
     }
 
+    fn query_physical_vram_info(&mut self) -> (u64, u64, bool) {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.query_physical_vram_info()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            (
+                self.stub_caps.free_vram_bytes,
+                self.stub_caps.total_vram_bytes,
+                false,
+            )
+        }
+    }
+
     fn power_state(&self) -> GpuPowerState {
         #[cfg(target_os = "linux")]
         {
@@ -2105,6 +2276,17 @@ impl HotCortexPort for CudaDriverCortex {
         #[cfg(target_os = "linux")]
         {
             self.inner.allocated_device_bytes()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            0
+        }
+    }
+
+    fn allocated_host_mapped_bytes(&self) -> u64 {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.allocated_host_mapped_bytes()
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -2177,6 +2359,33 @@ impl HotCortexPort for CudaDriverCortex {
         {
             let _ = byte_len;
             Err(CortexError::CudaDriverUnavailable("non-Linux host"))
+        }
+    }
+
+    fn alloc_host_mapped_device_buffer(
+        &mut self,
+        byte_len: usize,
+    ) -> Result<DeviceBufferId, CortexError> {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.alloc_host_mapped_device_buffer(byte_len)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = byte_len;
+            Err(CortexError::CudaDriverUnavailable("non-Linux host"))
+        }
+    }
+
+    fn is_host_mapped_buffer(&self, buffer_id: DeviceBufferId) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.is_host_mapped_buffer(buffer_id)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = buffer_id;
+            false
         }
     }
 

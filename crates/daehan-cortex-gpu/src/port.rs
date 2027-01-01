@@ -3657,6 +3657,15 @@ pub trait HotCortexPort {
         self.device_caps().free_vram_bytes
     }
 
+    /// Query whole-GPU physical `(free_bytes, total_bytes, source_nvml)` using NVML
+    /// `nvmlDeviceGetMemoryInfo` when available, falling back to `cuMemGetInfo`.
+    #[must_use]
+    fn query_physical_vram_info(&mut self) -> (u64, u64, bool) {
+        let free = self.query_free_vram_bytes();
+        let total = self.device_caps().total_vram_bytes;
+        (free, total, false)
+    }
+
     #[must_use]
     fn num_layers(&self) -> usize {
         self.pipeline_config().num_layers
@@ -3676,6 +3685,12 @@ pub trait HotCortexPort {
     /// Live total byte count of currently allocated user `DeviceBufferId` buffers (`0` when all freed).
     #[must_use]
     fn allocated_device_bytes(&self) -> u64 {
+        0
+    }
+
+    /// Live total byte count of zero-copy PCIe host-mapped (`CU_MEMHOSTALLOC_DEVICEMAP`) buffers.
+    #[must_use]
+    fn allocated_host_mapped_bytes(&self) -> u64 {
         0
     }
 
@@ -3704,6 +3719,21 @@ pub trait HotCortexPort {
 
     /// Allocate a bounds-checked device buffer of `byte_len` bytes (`byte_len > 0`).
     fn alloc_device_buffer(&mut self, byte_len: usize) -> Result<DeviceBufferId, CortexError>;
+
+    /// Allocate a zero-copy PCIe host-mapped device buffer (`cuMemHostAlloc(..., DEVICEMAP)` +
+    /// `cuMemHostGetDevicePointer` on CUDA; zero-VRAM host buffer on `SimHotCortex`).
+    fn alloc_host_mapped_device_buffer(
+        &mut self,
+        byte_len: usize,
+    ) -> Result<DeviceBufferId, CortexError> {
+        self.alloc_device_buffer(byte_len)
+    }
+
+    /// Returns `true` iff `buffer_id` is a live zero-copy PCIe host-mapped buffer (`kv_host_kv`).
+    #[must_use]
+    fn is_host_mapped_buffer(&self, _buffer_id: DeviceBufferId) -> bool {
+        false
+    }
 
     /// Synchronously upload `src` into `buffer_id` starting at `byte_offset`.
     fn upload_device_buffer(
