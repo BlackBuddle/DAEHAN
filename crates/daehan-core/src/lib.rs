@@ -17,6 +17,7 @@ pub mod deflate;
 pub mod draft_vocab;
 pub mod family_registry;
 pub mod forward_oracle;
+pub mod fovea_tiles;
 pub mod gbnf_parser;
 pub mod gbnf_pda;
 pub mod general_90tps;
@@ -128,6 +129,11 @@ pub use tokenizer::{
 pub use tool_call_codec::{
     format_multiturn_chatml_messages, parse_qwen_xml_tool_call,
     parse_structured_tool_calls_with_policy, TOOL_RESPONSE_CLOSE, TOOL_RESPONSE_OPEN,
+};
+pub use fovea_tiles::{
+    ActionRoiHint, FoveaConfig, FoveaTileSelector, TileRect, TileSelectionReport,
+    DEFAULT_FOVEA_DIFF_THRESHOLD, DEFAULT_FOVEA_MAX_TILES, DEFAULT_FOVEA_TILE_SIZE,
+    DEFAULT_HIGH_MOTION_FALLBACK_RATIO,
 };
 pub use vision::{
     add_bilinear_pos_embed_f32, apply_vision_rope_token_inplace_f32,
