@@ -2131,6 +2131,13 @@ impl HotGpuModelRuntime {
             let _ = rt.release(cortex);
             return Err(e);
         }
+        // M12/M13: Pin DeltaNet/KDA recurrent state inside L2 persisting window (<= 24 MiB).
+        let _ = cortex.configure_l2_persisting_window(
+            rt.state_buf,
+            0,
+            rt.state_buf_bytes.min(24 * 1024 * 1024),
+            1.0,
+        );
         Ok(rt)
     }
 
@@ -3233,32 +3240,13 @@ impl HotGpuModelRuntime {
 
     fn zero_kv_cache_buffer(&self, cortex: &mut dyn HotCortexPort) -> Result<(), CortexError> {
         let total = self.kv_cache_buf_bytes.max(64);
-        let chunk_len = self.zero_chunk.len().max(1);
-        let mut off = 0usize;
-        while off < total {
-            let n = (total - off).min(chunk_len);
-            cortex.upload_device_buffer(self.kv_cache_buf, off, &self.zero_chunk[..n])?;
-            off += n;
-        }
+        cortex.memset_device_buffer_zero(self.kv_cache_buf, 0, total)?;
         let fb_total = self
             .num_gqa_layers
             .max(1)
             .saturating_mul(self.scratch.rht_fallback_layer_stride);
-        let mut foff = 0usize;
-        while foff < fb_total {
-            let n = (fb_total - foff).min(chunk_len);
-            cortex.upload_device_buffer(
-                self.scratch_buf,
-                self.scratch.rht_k_fallback + foff,
-                &self.zero_chunk[..n],
-            )?;
-            cortex.upload_device_buffer(
-                self.scratch_buf,
-                self.scratch.rht_v_fallback + foff,
-                &self.zero_chunk[..n],
-            )?;
-            foff += n;
-        }
+        cortex.memset_device_buffer_zero(self.scratch_buf, self.scratch.rht_k_fallback, fb_total)?;
+        cortex.memset_device_buffer_zero(self.scratch_buf, self.scratch.rht_v_fallback, fb_total)?;
         Ok(())
     }
 
@@ -3269,6 +3257,7 @@ impl HotGpuModelRuntime {
             return Ok(());
         }
         self.released = true;
+        let _ = cortex.reset_l2_persisting_window();
         let mut r0 = Ok(());
         if let Some(lora) = self.gpu_lm_head_lora.take() {
             for buf in [lora.u_buf, lora.b_buf, lora.a_buf] {
@@ -4475,38 +4464,134 @@ impl HotGpuModelRuntime {
     }
 
     /// Zero all recurrent Dual-Slot `DeltaNet` `Conv1D` + state buffers, `GQA` KV caches, and
-    /// `Q24.40` accumulators in VRAM (`0 B` heap allocation).
+    /// `Q24.40` accumulators in VRAM via device-side `cuMemsetD8Async_v2` (`0 B` heap alloc, `0` PCIe upload).
     pub fn reset_state(&mut self, cortex: &mut dyn HotCortexPort) -> Result<(), CortexError> {
         self.ensure_live()?;
         self.active_deltanet_slot = 0;
-        let chunk_len = self.zero_chunk.len();
-        let mut off = 0usize;
-        while off < self.state_buf_bytes {
-            let n = (self.state_buf_bytes - off).min(chunk_len);
-            cortex.upload_device_buffer(self.state_buf, off, &self.zero_chunk[..n])?;
-            off += n;
-        }
-        let mut off_b = 0usize;
-        while off_b < self.deltanet_slot_b_bytes {
-            let n = (self.deltanet_slot_b_bytes - off_b).min(chunk_len);
-            cortex.upload_device_buffer(self.deltanet_slot_b_buf, off_b, &self.zero_chunk[..n])?;
-            off_b += n;
-        }
+        cortex.memset_device_buffer_zero(self.state_buf, 0, self.state_buf_bytes)?;
+        cortex.memset_device_buffer_zero(
+            self.deltanet_slot_b_buf,
+            0,
+            self.deltanet_slot_b_bytes,
+        )?;
         self.zero_kv_cache_buffer(cortex)?;
         if let Some(pool) = self.paged_kv.as_mut() {
             let _ = pool.reset(cortex)?;
         }
         let q24_bytes = (self.header.hidden_dim as usize) * 8 * MAX_BATCH_M;
-        let mut off_q = 0usize;
-        while off_q < q24_bytes {
-            let n = (q24_bytes - off_q).min(chunk_len);
-            cortex.upload_device_buffer(
-                self.scratch_buf,
-                self.scratch.q24_40_accum + off_q,
-                &self.zero_chunk[..n],
-            )?;
-            off_q += n;
+        cortex.memset_device_buffer_zero(
+            self.scratch_buf,
+            self.scratch.q24_40_accum,
+            q24_bytes,
+        )?;
+        Ok(())
+    }
+
+    /// Fast prefix-scoped state reset (`M01`/`M27`): zeroes `state_buf`, `deltanet_slot_b_buf`,
+    /// `q24_40_accum`, and ONLY the dirty `0..used_seq_len.min(max_seq_len)` prefix per GQA layer
+    /// in `kv_cache_buf` via GPU `memset` (`< 0.3 ms` on RTX 4070 SUPER).
+    pub fn reset_state_prefix(
+        &mut self,
+        cortex: &mut dyn HotCortexPort,
+        used_seq_len: usize,
+    ) -> Result<(), CortexError> {
+        self.ensure_live()?;
+        self.active_deltanet_slot = 0;
+        cortex.memset_device_buffer_zero(self.state_buf, 0, self.state_buf_bytes)?;
+        cortex.memset_device_buffer_zero(
+            self.deltanet_slot_b_buf,
+            0,
+            self.deltanet_slot_b_bytes,
+        )?;
+        let dirty_seq = used_seq_len.min(self.max_seq_len);
+        if dirty_seq > 0 {
+            let gqa_kv_dim = self.header.gqa_kv_dim();
+            let num_kv_heads = self.header.num_kv_heads as usize;
+            let fb_stride = self.scratch.rht_fallback_layer_stride;
+            for layer in &self.layers {
+                if let LayerAttentionTensors::Gqa {
+                    k_cache_offset,
+                    v_cache_offset,
+                    k_scales_offset,
+                    v_scales_offset,
+                    gqa_layer_idx,
+                    ..
+                } = layer.attn
+                {
+                    match self.kv_quant_mode {
+                        KvQuantMode::F32 => {
+                            let bytes = dirty_seq
+                                .checked_mul(gqa_kv_dim)
+                                .and_then(|n| n.checked_mul(4))
+                                .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+                            cortex.memset_device_buffer_zero(
+                                self.kv_cache_buf,
+                                k_cache_offset,
+                                bytes,
+                            )?;
+                            cortex.memset_device_buffer_zero(
+                                self.kv_cache_buf,
+                                v_cache_offset,
+                                bytes,
+                            )?;
+                        }
+                        KvQuantMode::RhtInt8 => {
+                            let codes_bytes = dirty_seq
+                                .checked_mul(gqa_kv_dim)
+                                .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+                            let scales_bytes = dirty_seq
+                                .checked_mul(num_kv_heads)
+                                .and_then(|n| n.checked_mul(4))
+                                .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+                            cortex.memset_device_buffer_zero(
+                                self.kv_cache_buf,
+                                k_cache_offset,
+                                codes_bytes,
+                            )?;
+                            cortex.memset_device_buffer_zero(
+                                self.kv_cache_buf,
+                                k_scales_offset,
+                                scales_bytes,
+                            )?;
+                            cortex.memset_device_buffer_zero(
+                                self.kv_cache_buf,
+                                v_cache_offset,
+                                codes_bytes,
+                            )?;
+                            cortex.memset_device_buffer_zero(
+                                self.kv_cache_buf,
+                                v_scales_offset,
+                                scales_bytes,
+                            )?;
+                            if fb_stride > 0 {
+                                let layer_fb = gqa_layer_idx
+                                    .checked_mul(fb_stride)
+                                    .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+                                cortex.memset_device_buffer_zero(
+                                    self.scratch_buf,
+                                    self.scratch.rht_k_fallback + layer_fb,
+                                    fb_stride,
+                                )?;
+                                cortex.memset_device_buffer_zero(
+                                    self.scratch_buf,
+                                    self.scratch.rht_v_fallback + layer_fb,
+                                    fb_stride,
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
         }
+        if let Some(pool) = self.paged_kv.as_mut() {
+            let _ = pool.reset(cortex)?;
+        }
+        let q24_bytes = (self.header.hidden_dim as usize) * 8 * MAX_BATCH_M;
+        cortex.memset_device_buffer_zero(
+            self.scratch_buf,
+            self.scratch.q24_40_accum,
+            q24_bytes,
+        )?;
         Ok(())
     }
 
@@ -5928,6 +6013,44 @@ impl HotGpuModelRuntime {
                 &mut dst[..h_dim],
             );
         }
+        Ok(())
+    }
+
+    /// Download a single batched hidden-state row at `slot_m` (`0..MAX_BATCH_M`) from
+    /// `scratch.hidden + slot_m * hidden_dim * 4` (`0 B` heap alloc).
+    pub fn download_hidden_slot_on_device(
+        &mut self,
+        cortex: &mut dyn HotCortexPort,
+        slot_m: usize,
+        out_hidden: &mut [f32],
+    ) -> Result<(), CortexError> {
+        self.ensure_live()?;
+        if slot_m >= MAX_BATCH_M {
+            return Err(CortexError::InvalidKernelLaunchConfig);
+        }
+        let h_dim = self.header.hidden_dim as usize;
+        if out_hidden.len() < h_dim {
+            return Err(CortexError::OutputBufferTooSmall {
+                got: out_hidden.len(),
+                min: h_dim,
+            });
+        }
+        let h_bytes = h_dim * 4;
+        let byte_off = self
+            .scratch
+            .hidden
+            .checked_add(
+                slot_m
+                    .checked_mul(h_bytes)
+                    .ok_or(CortexError::InvalidKernelLaunchConfig)?,
+            )
+            .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+        cortex.download_device_buffer(
+            self.scratch_buf,
+            byte_off,
+            &mut self.host_byte_scratch[..h_bytes],
+        )?;
+        read_f32_slice_le(&self.host_byte_scratch[..h_bytes], &mut out_hidden[..h_dim]);
         Ok(())
     }
 
@@ -11202,7 +11325,7 @@ impl HotGpuModelRuntime {
         } else {
             BUILTIN_DELTANET_STEP_F32_MODULE_ID
         };
-        let rec_threads = if delta_head_dim == 128 { 128u32 } else { 32u32 };
+        let rec_threads = if delta_head_dim == 128 { 512u32 } else { 32u32 };
         let rec_spec = KernelLaunchSpec::single_layer_1d(
             rec_module,
             delta_v_heads as u32,

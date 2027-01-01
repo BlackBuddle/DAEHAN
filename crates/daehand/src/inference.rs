@@ -48,16 +48,16 @@ use daehan_core::{
         sam_peak_prob_allows_draft, softmax_probs_top_p_f64, DEFAULT_SAM_T_GT_0_MIN_PEAK_PROB,
     },
     static_hot_experts_dynamic, wtinylfu_should_admit, BackgroundReclaimPolicy,
-    CausalOnlineRidgeGate, CausalSuffixAutomatonDrafter, ElasticVramPlanInput,
+    CausalOnlineRidgeGate, CausalSuffixAutomatonDrafter, CheckpointIdentity, ElasticVramPlanInput,
     ExtendedSamplingParams, GlobalWTinyLfuTracker, HybridConversationPark, HybridRadixManager,
     HybridSamMtpGate, LyapunovDeficitQueues, OnlineCostRatioSpecGate, ParkConfig, ParkDecision,
     ParkError, ParkRequest, PleRamCachePolicy, PromptLookupRing, RadixCacheStats, RadixInsertOptions,
-    RadixLookupQuery, RadixMatchTier, ReclaimDecision, ReclaimSignals, RgbImage,
+    RadixLookupQuery, RadixMatchTier, ReclaimDecision, ReclaimSignals, RgbImage, RoutePredictor,
     SessionShortlistRing, ShortlistCap, ThinkingBudgetAction, ThinkingBudgetConfig,
-    ThinkingBudgetScheduler, TokenizerCodec, UncertaintyTopKController, CHATML_IM_END,
-    CHATML_IM_START, CHUNK_BYTES, DEFAULT_MAX_RAM_CHECKPOINTS, DEFAULT_VRAM_HEADROOM_PCT,
-    MAX_VRAM_HEADROOM_PCT, MIN_VRAM_HEADROOM_PCT, MTP_1L_SHORTLIST_16K_DRAFT_MS, THINK_CLOSE,
-    THINK_OPEN,
+    ThinkingBudgetScheduler, TokenizerCodec, UncertaintyTopKController, UsageStats, Wmp1Weights,
+    CHATML_IM_END, CHATML_IM_START, CHUNK_BYTES, DEFAULT_MAX_RAM_CHECKPOINTS,
+    DEFAULT_VRAM_HEADROOM_PCT, MAX_VRAM_HEADROOM_PCT, MIN_VRAM_HEADROOM_PCT,
+    MTP_1L_SHORTLIST_16K_DRAFT_MS, THINK_CLOSE, THINK_OPEN,
 };
 #[cfg(test)]
 use daehan_core::{check_stop_sequences, StopMatchOutcome};
@@ -951,6 +951,13 @@ pub struct HeterogeneousInferenceEngine {
     turn_full_logits_dtoh_copies: u64,
     turn_compact_sampler_hits: u64,
     last_layer_cold_experts: Vec<Vec<u32>>,
+    route_predictor: RoutePredictor,
+    wmp_pred_scratch: Vec<u32>,
+    wmp_prefetch_scratch: Vec<u32>,
+    usage_stats: Option<UsageStats>,
+    usage_stats_path: Option<PathBuf>,
+    active_conv_id: u64,
+    state_dirty: bool,
     thinking_budget: ThinkingBudgetScheduler,
     uncertainty_top_k: UncertaintyTopKController,
     compact_sampler_provider: Option<Box<dyn CompactGpuSamplerProvider>>,
@@ -1727,6 +1734,68 @@ impl HeterogeneousInferenceEngine {
             .as_ref()
             .map(|_| Box::new(BuiltinDeviceGpuSamplerStats16Provider) as Box<dyn CompactGpuSamplerProvider>);
 
+        let route_predictor = RoutePredictor::new(
+            num_layers.max(1),
+            experts_per_layer.max(1),
+            Wmp1Weights::default(),
+        )?;
+        let (usage_stats, usage_stats_path) = if experts_per_layer > 0 {
+            let mut sample_buf = Vec::new();
+            if let Ok(reader) = slab_store.acquire_reader() {
+                if let Some(gen) = reader.generation() {
+                    'find_sample: for l in 0..num_layers {
+                        for eid in 0..experts_per_layer {
+                            if let Some((_sub, slice)) = gen.layer_expert_slice(l, eid as u32) {
+                                let take = slice.len().min(4096);
+                                sample_buf.extend_from_slice(&slice[..take]);
+                                break 'find_sample;
+                            }
+                        }
+                    }
+                }
+            }
+            if sample_buf.is_empty() {
+                sample_buf.extend_from_slice(&hdr.num_layers.to_le_bytes());
+                sample_buf.extend_from_slice(&hdr.hidden_dim.to_le_bytes());
+                sample_buf.extend_from_slice(&hdr.intermediate_dim.to_le_bytes());
+                sample_buf.extend_from_slice(&hdr.experts_per_layer.to_le_bytes());
+            }
+            let layout_tag = match slab_q4_quant {
+                Some(WeightQuantKind::Iq4Xs) => 1u8,
+                Some(WeightQuantKind::Q4K) => 2u8,
+                _ => 0u8,
+            };
+            let identity = CheckpointIdentity::from_sample_bytes(
+                num_layers as u32,
+                experts_per_layer as u32,
+                h_dim as u32,
+                i_dim as u32,
+                layout_tag,
+                &sample_buf,
+            );
+            let usage_path = model_dir.join(".dh_usage");
+            let stats = fs::read(&usage_path)
+                .ok()
+                .and_then(|bytes| UsageStats::from_dh_usage_bytes(&bytes, &identity).ok())
+                .or_else(|| UsageStats::new(identity).ok());
+            if let Some(ref st) = stats {
+                if st.token_step() > 0 && global_slots > 0 {
+                    let order = st.place_by_conv();
+                    for &gid in order.iter().take(global_slots.min(512)) {
+                        let e = st.entries()[gid];
+                        if e.total_hits > 0 {
+                            let l = gid / experts_per_layer;
+                            let eid = gid % experts_per_layer;
+                            let _ = wtinylfu.record_route(l, eid, global_slots);
+                        }
+                    }
+                }
+            }
+            (stats, Some(usage_path))
+        } else {
+            (None, None)
+        };
+
         let mut engine = Self {
             tokenizer,
             cortex,
@@ -1789,6 +1858,13 @@ impl HeterogeneousInferenceEngine {
             last_layer_cold_experts: (0..num_layers)
                 .map(|_| Vec::with_capacity(MAX_ROUTER_TOP_K))
                 .collect(),
+            route_predictor,
+            wmp_pred_scratch: Vec::with_capacity(MAX_ROUTER_TOP_K),
+            wmp_prefetch_scratch: Vec::with_capacity(MAX_ROUTER_TOP_K * 2),
+            usage_stats,
+            usage_stats_path,
+            active_conv_id: 1,
+            state_dirty: false,
             thinking_budget: ThinkingBudgetScheduler::default(),
             uncertainty_top_k: UncertaintyTopKController::for_base_top_k(hdr.active_top_k as usize),
             compact_sampler_provider,
@@ -2029,6 +2105,7 @@ impl HeterogeneousInferenceEngine {
         self.pos = 0;
         self.mtp_pos = 0;
         self.mrope_next_pos = 0;
+        self.state_dirty = false;
         Ok(())
     }
 
@@ -3590,18 +3667,11 @@ impl HeterogeneousInferenceEngine {
         self.sensory_ring.engage_kill_switch();
     }
 
-    /// Reset recurrent `DeltaNet` states, `GQA` KV caches, causal SAM drafter, and sequence position to `0`.
-    pub fn reset_turn_state(&mut self) -> Result<(), String> {
-        self.gpu
-            .reset_state(&mut *self.cortex)
-            .map_err(|e| format!("HotGpuModelRuntime::reset_state failed: {e}"))?;
-        if let Some(mtp) = self.mtp_gpu.as_mut() {
-            mtp.reset_state(&mut *self.cortex)
-                .map_err(|e| format!("MTP reset_state failed: {e}"))?;
-        }
+    fn clear_turn_bookkeeping(&mut self) {
         self.pos = 0;
         self.mrope_next_pos = 0;
         self.mtp_pos = 0;
+        self.state_dirty = false;
         self.ple_prev_tok1 = self.ple_eos_id;
         self.ple_prev_tok2 = self.ple_eos_id;
         self.ple_seg_pos = 0;
@@ -3631,6 +3701,7 @@ impl HeterogeneousInferenceEngine {
         for row in &mut self.last_layer_cold_experts {
             row.clear();
         }
+        self.route_predictor.discard_speculative();
         self.thinking_budget.reset(false);
         self.uncertainty_top_k.reset();
         self.online_spec_gate.reset();
@@ -3643,7 +3714,70 @@ impl HeterogeneousInferenceEngine {
         self.sam.clear();
         self.ridge_gate.consec_zero_accept = 0;
         self.sensory_ring.reset_episode_reflection();
+    }
+
+    /// Reset recurrent `DeltaNet` states, `GQA` KV caches, causal SAM drafter, and sequence position to `0`.
+    pub fn reset_turn_state(&mut self) -> Result<(), String> {
+        self.gpu
+            .reset_state(&mut *self.cortex)
+            .map_err(|e| format!("HotGpuModelRuntime::reset_state failed: {e}"))?;
+        if let Some(mtp) = self.mtp_gpu.as_mut() {
+            mtp.reset_state(&mut *self.cortex)
+                .map_err(|e| format!("MTP reset_state failed: {e}"))?;
+        }
+        self.clear_turn_bookkeeping();
         Ok(())
+    }
+
+    /// Fast prefix-scoped state reset (`M01`/`M27`): zeroes recurrent DeltaNet state and ONLY the
+    /// dirty `0..used_seq_len` prefix of GQA KV caches via GPU `cuMemsetD8Async_v2`, clearing all
+    /// turn bookkeeping identically to [`Self::reset_turn_state`].
+    pub fn reset_turn_state_prefix(&mut self, used_seq_len: usize) -> Result<(), String> {
+        self.gpu
+            .reset_state_prefix(&mut *self.cortex, used_seq_len)
+            .map_err(|e| format!("HotGpuModelRuntime::reset_state_prefix failed: {e}"))?;
+        let mtp_used = self.mtp_pos;
+        if let Some(mtp) = self.mtp_gpu.as_mut() {
+            if mtp_used > 0 {
+                mtp.reset_state_prefix(&mut *self.cortex, mtp_used)
+                    .map_err(|e| format!("MTP reset_state_prefix failed: {e}"))?;
+            }
+        }
+        self.clear_turn_bookkeeping();
+        Ok(())
+    }
+
+    /// Persist current [`UsageStats`] (`M17`) atomically to `<model_dir>/.dh_usage` (`0` mutations
+    /// to `model.daehan-sleep`). Returns `Ok(false)` when usage tracking is inactive (dense model).
+    pub fn save_usage_stats(&self) -> Result<bool, String> {
+        let (Some(ref stats), Some(ref path)) = (&self.usage_stats, &self.usage_stats_path) else {
+            return Ok(false);
+        };
+        let bytes = stats.to_dh_usage_bytes();
+        let tmp = path.with_extension("dh_usage.tmp");
+        fs::write(&tmp, &bytes).map_err(|e| format!("write {} failed: {e}", tmp.display()))?;
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("rename {} -> {} failed: {e}", tmp.display(), path.display()));
+        }
+        Ok(true)
+    }
+
+    fn finish_usage_turn_and_persist(&mut self) {
+        let Some(ref mut stats) = self.usage_stats else {
+            return;
+        };
+        stats.record_conversation_end();
+        self.active_conv_id = self.active_conv_id.saturating_add(1).max(1);
+        let convs = stats.completed_convs();
+        let should_persist = self.cortex.backend_kind() == CortexBackendKind::CudaDriver
+            || self
+                .usage_stats_path
+                .as_ref()
+                .is_some_and(|p| p.is_file());
+        if should_persist && (convs == 1 || convs % 4 == 0) {
+            let _ = self.save_usage_stats();
+        }
     }
 
     /// Execute one autoregressive heterogeneous token forward pass (`0` hot-loop heap allocations).
@@ -3659,8 +3793,9 @@ impl HeterogeneousInferenceEngine {
         Ok(&self.logits[..vocab_size])
     }
 
-    /// Execute a `0`-token `lm_head`-bypass prefill over `text` and return the real final hidden
-    /// state (`M27`). Always resets turn state before and after so active chat state is never leaked.
+    /// Execute a `0`-token `lm_head`-bypass batched (`M <= MAX_BATCH_M`) prefill over `text` and
+    /// return the real final hidden state (`M27`). Skips redundant leading resets when GPU state
+    /// is already clean and cleans up via prefix-scoped GPU memset so active chat state never leaks.
     pub fn embed_hidden_state(&mut self, text: &str) -> Result<Vec<f32>, String> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -3677,23 +3812,72 @@ impl HeterogeneousInferenceEngine {
                 self.gpu.max_seq_len()
             ));
         }
-        self.reset_turn_state()?;
+        let _ = self
+            .cortex
+            .wake_p0_if_needed()
+            .map_err(|e| format!("wake_p0_if_needed failed: {e}"))?;
+        if self.state_dirty || self.pos != 0 {
+            let dirty_pos = self.pos;
+            if dirty_pos > 0 {
+                self.reset_turn_state_prefix(dirty_pos)?;
+            } else {
+                self.reset_turn_state()?;
+            }
+        }
         let res = (|| -> Result<Vec<f32>, String> {
-            for &tok in &tokens {
-                let p = self.mrope_next_pos;
-                let _ = self.forward_token_with_head_mode(
-                    tok,
-                    [p, p, p],
+            let mut idx = 0usize;
+            let mut last_batch_len = 1usize;
+            while idx < tokens.len() {
+                let batch_len = (tokens.len() - idx).min(MAX_BATCH_M);
+                let mut pos_thws = [[0u32; 3]; MAX_BATCH_M];
+                for m in 0..batch_len {
+                    let tok_id = tokens[idx + m];
+                    self.gpu
+                        .begin_token_hidden(tok_id, &mut self.hidden_batch[m])
+                        .map_err(|e| format!("begin_token_hidden(embed m={m}) failed: {e}"))?;
+                    self.ple_batch_tokens[m] = tok_id;
+                    let p = self.mrope_next_pos.saturating_add(m as u32);
+                    pos_thws[m] = [p, p, p];
+                }
+                let out = self.forward_current_batch_with_head_mode(
+                    batch_len,
+                    &pos_thws[..batch_len],
                     None,
                     FinalHeadMode::SkipLmHead,
                 )?;
+                if batch_len > 1 {
+                    self.gpu
+                        .commit_speculative_deltanet_step_on_device(
+                            &mut *self.cortex,
+                            batch_len,
+                            batch_len,
+                        )
+                        .map_err(|e| {
+                            format!(
+                                "commit_speculative_deltanet_step_on_device(embed m={batch_len}) failed: {e}"
+                            )
+                        })?;
+                }
+                self.advance_ple_context(&tokens[idx..idx + batch_len]);
+                self.commit_final_layer_telemetry(batch_len, &out.sleep_hits_per_tok);
+                self.last_routing_dispersion = out.mean_dispersions[batch_len - 1];
+                self.pos += batch_len;
+                self.mrope_next_pos = self.mrope_next_pos.saturating_add(batch_len as u32);
+                idx += batch_len;
+                last_batch_len = batch_len;
             }
             let h_dim = self.gpu.header().hidden_dim as usize;
             let mut hidden = vec![0.0f32; h_dim];
-            self.download_last_hidden(&mut hidden)?;
+            let last_m = last_batch_len - 1;
+            self.gpu
+                .download_hidden_slot_on_device(&mut *self.cortex, last_m, &mut hidden)
+                .map_err(|e| {
+                    format!("download_hidden_slot_on_device(slot={last_m}) failed: {e}")
+                })?;
             Ok(hidden)
         })();
-        let _ = self.reset_turn_state();
+        let used_pos = self.pos.max(tokens.len());
+        let _ = self.reset_turn_state_prefix(used_pos);
         res
     }
 
@@ -3959,6 +4143,12 @@ impl HeterogeneousInferenceEngine {
             .clamp(1, experts_per_layer.min(MAX_ROUTER_TOP_K));
 
         // Step A: Upload batched initial hidden states and M-RoPE tables onto VRAM (`0 B` alloc).
+        self.state_dirty = true;
+        if let Some(ref mut usage) = self.usage_stats {
+            usage.decay_n_tokens(m_width as u64);
+        }
+        let mut step_cold_misses: u32 = 0;
+        let conv_id = self.active_conv_id;
         {
             let h_refs: [&[f32]; MAX_BATCH_M] =
                 core::array::from_fn(|m| &self.hidden_batch[m][..h_dim]);
@@ -4131,6 +4321,9 @@ impl HeterogeneousInferenceEngine {
                     for k_idx in 0..active_top_k {
                         let eid = self.topk_ids_batch[m][k_idx];
                         let weight = self.topk_weights_batch[m][k_idx];
+                        if let Some(ref mut usage) = self.usage_stats {
+                            usage.record_hit(l, eid as usize, conv_id);
+                        }
                         if !self.gpu.has_hot_expert(l, eid) {
                             let (eff_freq, did_decay) =
                                 self.wtinylfu.record_route(l, eid as usize, cap_global);
@@ -4153,6 +4346,9 @@ impl HeterogeneousInferenceEngine {
                     let weight = self.topk_weights_batch[m][k_idx];
                     if (eid as usize) >= experts_per_layer {
                         continue;
+                    }
+                    if let Some(ref mut usage) = self.usage_stats {
+                        usage.record_hit(l, eid as usize, conv_id);
                     }
                     if self.gpu.has_hot_expert(l, eid) {
                         self.gpu_experts_batch[m].push((eid, weight));
@@ -4235,13 +4431,58 @@ impl HeterogeneousInferenceEngine {
                 self.turn_phase_timings.gpu_enqueue_ms += s.elapsed().as_secs_f64() * 1000.0;
             }
 
-            // 4.5. Layer `l -> l+1` cold-expert CPU L3 prefetch overlapped with GPU execution.
-            if l + 1 < num_layers && !self.last_layer_cold_experts[l + 1].is_empty() {
-                let _ = self.cold_pool.prefetch_next_layer_cold_experts_l3(
-                    l + 1,
-                    &self.last_layer_cold_experts[l + 1],
-                    65_536,
-                );
+            // 4.5. Layer `l -> l+1` cold-expert CPU L3 prefetch overlapped with GPU execution,
+            //      combining last-step cold history with M16 `WMP1` host router lookahead (`0 B` alloc).
+            let mut routed_stack = [(0u32, 0.0f32); MAX_ROUTER_TOP_K];
+            let last_m_idx = m_width - 1;
+            let mut routed_n = 0usize;
+            for k_idx in 0..active_top_k {
+                let eid = self.topk_ids_batch[last_m_idx][k_idx];
+                if (eid as usize) < experts_per_layer && routed_n < MAX_ROUTER_TOP_K {
+                    routed_stack[routed_n] = (eid, self.topk_weights_batch[last_m_idx][k_idx]);
+                    routed_n += 1;
+                }
+            }
+            self.route_predictor
+                .commit_layer_step(l, &routed_stack[..routed_n]);
+            for m in 0..m_width {
+                step_cold_misses =
+                    step_cold_misses.saturating_add(self.cold_experts_batch[m].len() as u32);
+            }
+            if l + 1 < num_layers {
+                self.wmp_prefetch_scratch.clear();
+                for &eid in &self.last_layer_cold_experts[l + 1] {
+                    if self.wmp_prefetch_scratch.len() < self.wmp_prefetch_scratch.capacity()
+                        && !self.wmp_prefetch_scratch.contains(&eid)
+                    {
+                        self.wmp_prefetch_scratch.push(eid);
+                    }
+                }
+                if self.route_predictor.is_lookahead_active() {
+                    self.route_predictor.predict_next_layer_into(
+                        l + 1,
+                        MAX_ROUTER_TOP_K,
+                        &mut self.wmp_pred_scratch,
+                    );
+                    for &eid in &self.wmp_pred_scratch {
+                        if self.wmp_prefetch_scratch.len() >= self.wmp_prefetch_scratch.capacity() {
+                            break;
+                        }
+                        if !self.gpu.has_hot_expert(l + 1, eid)
+                            && !self.gpu.has_cached_vq_expert(l + 1, eid)
+                            && !self.wmp_prefetch_scratch.contains(&eid)
+                        {
+                            self.wmp_prefetch_scratch.push(eid);
+                        }
+                    }
+                }
+                if !self.wmp_prefetch_scratch.is_empty() {
+                    let _ = self.cold_pool.prefetch_next_layer_cold_experts_l3(
+                        l + 1,
+                        &self.wmp_prefetch_scratch,
+                        65_536,
+                    );
+                }
             }
             if let Some(hist) = self.last_layer_cold_experts.get_mut(l) {
                 hist.clear();
@@ -4408,6 +4649,9 @@ impl HeterogeneousInferenceEngine {
             }
         }
 
+        self.route_predictor
+            .record_step_cold_misses(step_cold_misses / (m_width as u32).max(1));
+
         // Step C: Execute selected final head mode BEFORE post-step W-TinyLFU cache uploads.
         let t_head = if prof { Some(Instant::now()) } else { None };
         let mut argmax_ids = [0u32; MAX_BATCH_M];
@@ -4559,10 +4803,22 @@ impl HeterogeneousInferenceEngine {
             for cand in &mut self.promo_candidates {
                 cand.2 = self.wtinylfu.effective_freq(cand.0, cand.1 as usize);
             }
+            let usage_ref = self.usage_stats.as_ref();
             self.promo_candidates.sort_unstable_by(|a, b| {
+                let ha = usage_ref
+                    .and_then(|u| u.global_index(a.0, a.1 as usize).map(|i| u.entries()[i].heat))
+                    .unwrap_or(0.0);
+                let hb = usage_ref
+                    .and_then(|u| u.global_index(b.0, b.1 as usize).map(|i| u.entries()[i].heat))
+                    .unwrap_or(0.0);
+                let sa = (a.2 as f64) + ha.min(4.0) * 0.5;
+                let sb = (b.2 as f64) + hb.min(4.0) * 0.5;
                 let da = (a.0 + num_layers - start_layer) % num_layers.max(1);
                 let db = (b.0 + num_layers - start_layer) % num_layers.max(1);
-                b.2.cmp(&a.2).then_with(|| da.cmp(&db)).then_with(|| a.1.cmp(&b.1))
+                sb.total_cmp(&sa)
+                    .then_with(|| b.2.cmp(&a.2))
+                    .then_with(|| da.cmp(&db))
+                    .then_with(|| a.1.cmp(&b.1))
             });
             let has_any_empty = self.gpu.vq_cache_has_empty_slot();
             // Cycle 4 (Fix 4B): Fast empty-slot warmup fill (`8*M` decode / `32*M` prefill),
@@ -4935,6 +5191,7 @@ impl HeterogeneousInferenceEngine {
         }
         self.pos = lcp;
         self.mrope_next_pos = lcp as u32;
+        self.state_dirty = lcp > 0;
         Ok(true)
     }
 
@@ -5760,6 +6017,7 @@ impl HeterogeneousInferenceEngine {
                             }
                             self.pos = lcp;
                             self.mrope_next_pos = mrope_pos;
+                            self.state_dirty = lcp > 0;
                             prefix_cache_hit_tokens = lcp;
                             prefill_step = lcp;
                             prev_last_batch_len = saved_b;
@@ -7221,6 +7479,8 @@ impl HeterogeneousInferenceEngine {
             cached_prompt_tokens: prefix_cache_hit_tokens.min(u32::MAX as usize) as u32,
             reasoning_tokens: self.thinking_budget.think_tokens_used().min(u32::MAX as usize) as u32,
         };
+
+        self.finish_usage_turn_and_persist();
 
         Ok(InferenceTurnReport {
             backend_kind: self.cortex.backend_kind(),

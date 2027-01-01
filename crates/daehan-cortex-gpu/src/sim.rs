@@ -5695,6 +5695,38 @@ impl HotCortexPort for SimHotCortex {
         Ok(())
     }
 
+    fn memset_device_buffer_zero(
+        &mut self,
+        buffer_id: DeviceBufferId,
+        byte_offset: usize,
+        byte_len: usize,
+    ) -> Result<(), CortexError> {
+        if self.power_state == GpuPowerState::DeepSleep {
+            return Err(CortexError::P0WakeKickRequiredBeforeDma);
+        }
+        let buf = self.find_live_buffer_mut(buffer_id)?;
+        let end = byte_offset
+            .checked_add(byte_len)
+            .ok_or(CortexError::DeviceBufferOutOfBounds {
+                buffer_id,
+                offset: byte_offset,
+                len: byte_len,
+                capacity: buf.data.len(),
+            })?;
+        if end > buf.data.len() {
+            return Err(CortexError::DeviceBufferOutOfBounds {
+                buffer_id,
+                offset: byte_offset,
+                len: byte_len,
+                capacity: buf.data.len(),
+            });
+        }
+        if byte_len > 0 {
+            buf.data[byte_offset..end].fill(0);
+        }
+        Ok(())
+    }
+
     fn free_device_buffer(&mut self, buffer_id: DeviceBufferId) -> Result<(), CortexError> {
         let (freed_len, was_host_mapped) = {
             let buf = self.find_live_buffer_mut(buffer_id)?;

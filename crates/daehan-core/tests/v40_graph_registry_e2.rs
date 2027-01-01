@@ -556,3 +556,42 @@ fn test_m02_m03_and_universal_tokenizer_cross_crate_contracts() {
     assert_eq!(tb.encode("xy"), vec![2]);
     assert_eq!(tb.decode(&[2]).expect("tb dec"), "xy");
 }
+
+#[test]
+fn resolve_nested_qwen4_moe_text_and_qwen4_exp_text_aliases() {
+    let cfg_json = r#"{
+        "model_type": "qwen4_moe",
+        "vision_config": {"hidden_size": 1152},
+        "text_config": {
+            "model_type": "qwen4_moe_text",
+            "hidden_size": 2048,
+            "num_hidden_layers": 4,
+            "vocab_size": 248320,
+            "max_position_embeddings": 32768,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 32,
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128,
+            "full_attention_interval": 4,
+            "num_experts": 256,
+            "num_experts_per_tok": 8,
+            "moe_intermediate_size": 512,
+            "shared_expert_intermediate_size": 512
+        }
+    }"#;
+    let spec = FamilyRegistry::resolve_from_hf_config_json(cfg_json)
+        .expect("nested text_config.model_type = qwen4_moe_text must resolve");
+    assert_eq!(spec.family_id, "qwen4_moe");
+    assert_eq!(spec.model_type, "qwen4_moe_text");
+    assert_eq!(spec.chat_dialect, ChatDialect::QwenXmlTools);
+    assert!(spec.has_vision);
+
+    let exp_json = cfg_json.replace("qwen4_moe_text", "qwen4_exp_text");
+    let exp_spec = FamilyRegistry::resolve_from_hf_config_json(&exp_json)
+        .expect("nested text_config.model_type = qwen4_exp_text must resolve");
+    assert_eq!(exp_spec.family_id, "qwen4_exp");
+    assert_eq!(exp_spec.model_type, "qwen4_exp_text");
+}

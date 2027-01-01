@@ -42,8 +42,8 @@ enum FamilyTag {
 impl FamilyTag {
     fn parse(model_type: &str) -> Option<Self> {
         match model_type.trim().to_ascii_lowercase().as_str() {
-            "qwen4_moe" => Some(Self::Qwen4Moe),
-            "qwen4_exp" => Some(Self::Qwen4Exp),
+            "qwen4_moe" | "qwen4_moe_text" => Some(Self::Qwen4Moe),
+            "qwen4_exp" | "qwen4_exp_text" => Some(Self::Qwen4Exp),
             "qwen3_5_moe" | "qwen3_6_moe" | "qwen3_next" => Some(Self::Qwen35Moe),
             "qwen3_moe" => Some(Self::Qwen3Moe),
             "qwen3" => Some(Self::Qwen3),

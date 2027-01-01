@@ -357,6 +357,9 @@ mod linux_cuda {
         unsafe extern "C" fn(CuDevicePtr, *const c_void, usize, CuStream) -> CuResult;
     type FnCuMemcpyDtoHAsync =
         unsafe extern "C" fn(*mut c_void, CuDevicePtr, usize, CuStream) -> CuResult;
+    type FnCuMemsetD8Async =
+        unsafe extern "C" fn(CuDevicePtr, u8, usize, CuStream) -> CuResult;
+    type FnCuMemsetD8 = unsafe extern "C" fn(CuDevicePtr, u8, usize) -> CuResult;
     type FnCuStreamCreate = unsafe extern "C" fn(*mut CuStream, c_uint) -> CuResult;
     type FnCuStreamCreateWithPriority =
         unsafe extern "C" fn(*mut CuStream, c_uint, c_int) -> CuResult;
@@ -424,6 +427,8 @@ mod linux_cuda {
         cu_memcpy_dtoh: FnCuMemcpyDtoH,
         cu_memcpy_htod_async: FnCuMemcpyHtoDAsync,
         cu_memcpy_dtoh_async: FnCuMemcpyDtoHAsync,
+        cu_memset_d8_async: Option<FnCuMemsetD8Async>,
+        cu_memset_d8: Option<FnCuMemsetD8>,
         cu_stream_create: FnCuStreamCreate,
         cu_stream_create_with_priority: Option<FnCuStreamCreateWithPriority>,
         cu_ctx_get_stream_priority_range: Option<FnCuCtxGetStreamPriorityRange>,
@@ -536,6 +541,20 @@ mod linux_cuda {
                     b"cuMemcpyDtoHAsync\0",
                     FnCuMemcpyDtoHAsync
                 ),
+                cu_memset_d8_async: resolve_sym(
+                    h,
+                    b"cuMemsetD8Async_v2\0",
+                    b"cuMemsetD8Async\0",
+                )
+                .ok()
+                .map(|p| core::mem::transmute::<*mut c_void, FnCuMemsetD8Async>(p)),
+                cu_memset_d8: resolve_sym(
+                    h,
+                    b"cuMemsetD8_v2\0",
+                    b"cuMemsetD8\0",
+                )
+                .ok()
+                .map(|p| core::mem::transmute::<*mut c_void, FnCuMemsetD8>(p)),
                 cu_stream_create: sym!(b"cuStreamCreate\0", b"cuStreamCreate\0", FnCuStreamCreate),
                 cu_stream_create_with_priority: resolve_sym(
                     h,
@@ -1296,7 +1315,26 @@ mod linux_cuda {
             self.use_low_prio_stream
         }
 
-        /// M13: Pin up to `24 MiB` of DeltaNet/KDA recurrent state inside `AD104` `36 MiB` L2.
+        /// Zero `byte_len` bytes in `buffer_id` at `byte_offset` directly on device (`cuMemsetD8Async_v2`).
+    pub fn memset_device_buffer_zero(
+        &mut self,
+        buf: DeviceBufferId,
+        byte_offset: usize,
+        byte_len: usize,
+    ) -> Result<(), CortexError> {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner
+                .memset_device_buffer_zero(buf, byte_offset, byte_len)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (buf, byte_offset, byte_len);
+            Err(CortexError::CudaDriverUnavailable("non-Linux host"))
+        }
+    }
+
+    /// M13: Pin up to `24 MiB` of DeltaNet/KDA recurrent state inside `AD104` `36 MiB` L2.
         /// Gracefully no-ops (`applied: false`) on older drivers lacking L2 persistence APIs.
         pub fn configure_l2_persisting_window(
             &mut self,
@@ -2284,6 +2322,96 @@ mod linux_cuda {
             Ok(())
         }
 
+        fn memset_device_buffer_zero(
+            &mut self,
+            buffer_id: DeviceBufferId,
+            byte_offset: usize,
+            byte_len: usize,
+        ) -> Result<(), CortexError> {
+            if self.power_state == GpuPowerState::DeepSleep {
+                return Err(CortexError::P0WakeKickRequiredBeforeDma);
+            }
+            let (d_ptr, cap) = {
+                let b = self.find_live_buffer(buffer_id)?;
+                (b.d_ptr, b.byte_len)
+            };
+            let end = byte_offset
+                .checked_add(byte_len)
+                .ok_or(CortexError::DeviceBufferOutOfBounds {
+                    buffer_id,
+                    offset: byte_offset,
+                    len: byte_len,
+                    capacity: cap,
+                })?;
+            if end > cap {
+                return Err(CortexError::DeviceBufferOutOfBounds {
+                    buffer_id,
+                    offset: byte_offset,
+                    len: byte_len,
+                    capacity: cap,
+                });
+            }
+            if byte_len == 0 {
+                return Ok(());
+            }
+            if let Some(memset_async) = self.vt.cu_memset_d8_async {
+                unsafe {
+                    self.bind_ctx_if_needed()?;
+                    check_cu(
+                        "cuMemsetD8Async",
+                        memset_async(d_ptr + (byte_offset as u64), 0, byte_len, self.stream),
+                    )?;
+                }
+                return Ok(());
+            }
+            if let Some(memset_sync) = self.vt.cu_memset_d8 {
+                unsafe {
+                    self.bind_ctx_if_needed()?;
+                    check_cu(
+                        "cuStreamSynchronize(memset_sync)",
+                        (self.vt.cu_stream_synchronize)(self.stream),
+                    )?;
+                    self.async_ring.mark_all_synced();
+                    check_cu(
+                        "cuMemsetD8",
+                        memset_sync(d_ptr + (byte_offset as u64), 0, byte_len),
+                    )?;
+                }
+                return Ok(());
+            }
+            // Fallback only if neither cuMemsetD8Async nor cuMemsetD8 symbols exist in libcuda.
+            let zeros = vec![0u8; byte_len.min(64 * 1024)];
+            let mut off = 0usize;
+            while off < byte_len {
+                let n = (byte_len - off).min(zeros.len());
+                self.upload_device_buffer(buffer_id, byte_offset + off, &zeros[..n])?;
+                off += n;
+            }
+            Ok(())
+        }
+
+        fn configure_l2_persisting_window(
+            &mut self,
+            buffer_id: DeviceBufferId,
+            byte_offset: usize,
+            byte_len: usize,
+            hit_ratio: f32,
+        ) -> Result<bool, CortexError> {
+            let rep = LinuxCudaDriverCortex::configure_l2_persisting_window(
+                self,
+                buffer_id,
+                byte_offset,
+                byte_len,
+                byte_len.min(AD104_L2_MAX_PERSIST_BYTES),
+                hit_ratio,
+            )?;
+            Ok(rep.applied)
+        }
+
+        fn reset_l2_persisting_window(&mut self) -> Result<bool, CortexError> {
+            LinuxCudaDriverCortex::reset_l2_persisting_window(self)
+        }
+
         fn free_device_buffer(&mut self, buffer_id: DeviceBufferId) -> Result<(), CortexError> {
             let (d_ptr, host_ptr, is_host_mapped) = {
                 let b = self.find_live_buffer(buffer_id)?;
@@ -2714,6 +2842,25 @@ impl CudaDriverCortex {
             Err(CortexError::CudaDriverUnavailable(
                 "runtime libcuda.so.1 dlopen requires Linux target; falling back to SimHotCortex",
             ))
+        }
+    }
+
+    /// Zero `byte_len` bytes in `buffer_id` at `byte_offset` directly on device (`cuMemsetD8Async_v2`).
+    pub fn memset_device_buffer_zero(
+        &mut self,
+        buf: DeviceBufferId,
+        byte_offset: usize,
+        byte_len: usize,
+    ) -> Result<(), CortexError> {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner
+                .memset_device_buffer_zero(buf, byte_offset, byte_len)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (buf, byte_offset, byte_len);
+            Err(CortexError::CudaDriverUnavailable("non-Linux host"))
         }
     }
 
@@ -3153,6 +3300,37 @@ impl HotCortexPort for CudaDriverCortex {
             let _ = (buffer_id, byte_offset, dst);
             Err(CortexError::CudaDriverUnavailable("non-Linux host"))
         }
+    }
+
+    fn memset_device_buffer_zero(
+        &mut self,
+        buffer_id: DeviceBufferId,
+        byte_offset: usize,
+        byte_len: usize,
+    ) -> Result<(), CortexError> {
+        CudaDriverCortex::memset_device_buffer_zero(self, buffer_id, byte_offset, byte_len)
+    }
+
+    fn configure_l2_persisting_window(
+        &mut self,
+        buffer_id: DeviceBufferId,
+        byte_offset: usize,
+        byte_len: usize,
+        hit_ratio: f32,
+    ) -> Result<bool, CortexError> {
+        let rep = CudaDriverCortex::configure_l2_persisting_window(
+            self,
+            buffer_id,
+            byte_offset,
+            byte_len,
+            byte_len.min(AD104_L2_MAX_PERSIST_BYTES),
+            hit_ratio,
+        )?;
+        Ok(rep.applied)
+    }
+
+    fn reset_l2_persisting_window(&mut self) -> Result<bool, CortexError> {
+        CudaDriverCortex::reset_l2_persisting_window(self)
     }
 
     fn free_device_buffer(&mut self, buffer_id: DeviceBufferId) -> Result<(), CortexError> {

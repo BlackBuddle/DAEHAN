@@ -802,7 +802,8 @@ where
                 return Err(CortexError::InvalidKernelLaunchConfig);
             }
             if !(spec.block_dim == [32, 1, 1]
-                || (spec.block_dim == [128, 1, 1] && head_dim == 128))
+                || (spec.block_dim == [128, 1, 1] && head_dim == 128)
+                || (spec.block_dim == [512, 1, 1] && head_dim == 128))
                 || (spec.grid_dim[0] as usize) < num_v_heads
                 || num_v_heads % num_k_heads != 0
             {
@@ -3771,6 +3772,32 @@ pub trait HotCortexPort {
         byte_offset: usize,
         dst: &mut [u8],
     ) -> Result<(), CortexError>;
+
+    /// Zero `byte_len` bytes in `buffer_id` starting at `byte_offset` directly on device
+    /// (`cuMemsetD8Async_v2` on CUDA; direct slice zero on `SimHotCortex`, `0` PCIe traffic).
+    fn memset_device_buffer_zero(
+        &mut self,
+        buffer_id: DeviceBufferId,
+        byte_offset: usize,
+        byte_len: usize,
+    ) -> Result<(), CortexError>;
+
+    /// Configure an L2 persisting access-policy window over `[byte_offset..byte_offset + byte_len)`
+    /// of `buffer_id` (`M12`/`M13`). Returns `Ok(false)` when unsupported (e.g. `SimHotCortex`).
+    fn configure_l2_persisting_window(
+        &mut self,
+        _buffer_id: DeviceBufferId,
+        _byte_offset: usize,
+        _byte_len: usize,
+        _hit_ratio: f32,
+    ) -> Result<bool, CortexError> {
+        Ok(false)
+    }
+
+    /// Release any active L2 persisting cache window (`M12`/`M13`). Returns `Ok(false)` when unsupported.
+    fn reset_l2_persisting_window(&mut self) -> Result<bool, CortexError> {
+        Ok(false)
+    }
 
     /// Release a previously allocated [`DeviceBufferId`].
     fn free_device_buffer(&mut self, buffer_id: DeviceBufferId) -> Result<(), CortexError>;

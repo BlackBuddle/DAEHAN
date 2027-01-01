@@ -939,7 +939,10 @@ fn test_all_builtin_ptx70_kernels_syntax_signatures_and_registers() {
         );
         let text = core::str::from_utf8(&ptx_bytes[..ptx_bytes.len() - 1])
             .expect("PTX must be valid UTF-8");
-        assert!(text.contains(".version 7.0"), "{mod_id} missing .version 7.0");
+        assert!(
+            text.contains(".version 7.0") || text.contains(".version 7.4"),
+            "{mod_id} missing .version 7.0 or 7.4"
+        );
         assert!(text.contains(".target sm_80"), "{mod_id} missing .target sm_80");
         assert!(
             text.contains(".address_size 64"),

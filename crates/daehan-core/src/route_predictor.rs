@@ -261,6 +261,81 @@ impl RoutePredictor {
         self.record_committed_cold_misses(cold_misses);
     }
 
+    /// Zero-allocation single-layer routing update for the decode hot loop (`0 B` heap alloc).
+    pub fn commit_layer_step(&mut self, layer_idx: usize, active_experts: &[(u32, f32)]) {
+        if layer_idx < self.num_layers {
+            self.histories[layer_idx].commit_step(active_experts, self.ema_alpha);
+        }
+    }
+
+    /// Zero-allocation committed cold-miss counter update for the miss-demand gate.
+    pub fn record_step_cold_misses(&mut self, cold_misses: u32) {
+        self.record_committed_cold_misses(cold_misses);
+    }
+
+    /// Zero-allocation top-`top_k` lookahead prediction into caller-owned `out_ids` (`0 B` heap
+    /// alloc when `out_ids.capacity() >= top_k`). Automatically skips when the miss-demand gate
+    /// is closed (`recent_cold_misses_per_token() < threshold`).
+    pub fn predict_next_layer_into(
+        &mut self,
+        next_layer: usize,
+        top_k: usize,
+        out_ids: &mut Vec<u32>,
+    ) {
+        out_ids.clear();
+        if next_layer >= self.num_layers || top_k == 0 {
+            return;
+        }
+        if !self.is_lookahead_active() {
+            self.lookahead_paused_events = self.lookahead_paused_events.saturating_add(1);
+            return;
+        }
+        let hist = &self.histories[next_layer];
+        let w = self.weights;
+        let k = top_k.min(self.num_experts).min(32);
+        let mut best_id = [0u32; 32];
+        let mut best_score = [f32::NEG_INFINITY; 32];
+        let mut filled = 0usize;
+
+        for e in 0..self.num_experts {
+            let p1 = hist.prev1[e];
+            let p2 = hist.prev2[e];
+            let ema = hist.ema[e];
+            if p1 == 0.0 && p2 == 0.0 && ema == 0.0 {
+                continue;
+            }
+            let s = finite_or_zero(w.bias_c + w.sc1_prev1 * p1 + w.sc2_prev2 * p2 + w.sc_ema * ema);
+            if s <= 0.0 {
+                continue;
+            }
+            if filled < k {
+                let mut pos = filled;
+                while pos > 0 && s > best_score[pos - 1] {
+                    best_score[pos] = best_score[pos - 1];
+                    best_id[pos] = best_id[pos - 1];
+                    pos -= 1;
+                }
+                best_score[pos] = s;
+                best_id[pos] = e as u32;
+                filled += 1;
+            } else if s > best_score[k - 1] {
+                let mut pos = k - 1;
+                while pos > 0 && s > best_score[pos - 1] {
+                    best_score[pos] = best_score[pos - 1];
+                    best_id[pos] = best_id[pos - 1];
+                    pos -= 1;
+                }
+                best_score[pos] = s;
+                best_id[pos] = e as u32;
+            }
+        }
+        for &eid in &best_id[..filled] {
+            if out_ids.len() < out_ids.capacity() {
+                out_ids.push(eid);
+            }
+        }
+    }
+
     /// Stage a speculative draft row (e.g., `row_idx = 1`) WITHOUT mutating committed history.
     ///
     /// Call [`Self::keep`] after verification so only accepted rows commit and rejected drafts

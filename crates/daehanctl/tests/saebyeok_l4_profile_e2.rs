@@ -303,13 +303,17 @@ fn import_synthetic_native_model(root: &Path, tag: &str) -> PathBuf {
     out_dir
 }
 
-fn write_token_file_0600(path: &Path, token: &str) {
-    fs::write(path, format!("{token}\n")).expect("write token file");
+fn write_file_0600(path: &Path, content: &str) {
+    fs::write(path, content).expect("write 0600 fixture file");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
     }
+}
+
+fn write_token_file_0600(path: &Path, token: &str) {
+    write_file_0600(path, &format!("{token}\n"));
 }
 
 #[test]
@@ -446,12 +450,12 @@ fn e2_saebyeok_profile_rbac_rate_limit_shutdown_404_ros2_models_pin_mcp_and_acp(
         generate_model_pin_toml_entry("resident-v38", &model_dir, Some("model.daehan-hot"))
             .expect("generate pin toml");
     let pins_path = dir.0.join("models.toml");
-    fs::write(&pins_path, &pin_toml).unwrap();
+    write_file_0600(&pins_path, &pin_toml);
 
     // Tampered pin check -> startup must fail closed!
     let bad_pins_path = dir.0.join("bad_models.toml");
     let bad_toml = pin_toml.replace(&to_hex(&pinned_meta.sha256), &"0".repeat(64));
-    fs::write(&bad_pins_path, &bad_toml).unwrap();
+    write_file_0600(&bad_pins_path, &bad_toml);
 
     let bad_start = Command::new(bin_path())
         .args([
@@ -1037,7 +1041,7 @@ fn e2_sec_redteam_regressions_blockers_majors_nit() {
         generate_model_pin_toml_entry("model-a", &model_a, Some("model.daehan-hot"))
             .expect("pin model_a");
     let pins_a_path = dir.0.join("pins_a.toml");
-    fs::write(&pins_a_path, &pin_toml_a).unwrap();
+    write_file_0600(&pins_a_path, &pin_toml_a);
 
     // Unpinned model_b with pins_a.toml MUST fail closed at startup!
     let cfg_unpinned = OpenAiServerConfig {

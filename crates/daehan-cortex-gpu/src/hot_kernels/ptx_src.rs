@@ -634,20 +634,23 @@ pub const GATED_DELTANET_STEP_F32_PTX: &[u8] = b"\
 {\n\
     .shared .align 4 .f32 s_q[128];\n\
     .shared .align 4 .f32 s_k[128];\n\
-    .shared .align 4 .f32 s_red[8];\n\
-    .reg .pred %p<10>;\n\
+    .shared .align 4 .f32 s_red[516];\n\
+    .reg .pred %p<12>;\n\
     .reg .b32 %r<16>;\n\
     .reg .b64 %rd<26>;\n\
-    .reg .f32 %f<48>;\n\
+    .reg .f32 %f<52>;\n\
 \n\
     mov.u32 %r10, %ntid.x;\n\
     ld.param.u32 %r0, [param_num_k_heads];\n\
     ld.param.u32 %r1, [param_num_v_heads];\n\
     ld.param.u32 %r2, [param_head_dim];\n\
+    setp.eq.u32 %p10, %r10, 512;\n\
+    setp.eq.and.u32 %p10, %r2, 128, %p10;\n\
     setp.eq.u32 %p9, %r10, 128;\n\
     setp.eq.and.u32 %p9, %r2, 128, %p9;\n\
     setp.eq.u32 %p0, %r10, 32;\n\
     or.pred %p0, %p0, %p9;\n\
+    or.pred %p0, %p0, %p10;\n\
     @!%p0 bra L_done;\n\
     mov.u32 %r3, %ctaid.x;\n\
     mov.u32 %r4, %tid.x;\n\
@@ -707,6 +710,7 @@ pub const GATED_DELTANET_STEP_F32_PTX: &[u8] = b"\
     mov.f32 %f22, 0f41A00000;\n\
     ld.param.f32 %f23, [param_rms_eps];\n\
 \n\
+    @%p10 bra L_hd128_512t_entry;\n\
     @%p9 bra L_hd128_128t_entry;\n\
 \n\
     mov.f32 %f1, 0f00000000;\n\
@@ -1479,6 +1483,315 @@ L_t128_rsync:\n\
     ex2.approx.f32 %f15, %f15;\n\
     add.rn.f32 %f15, %f16, %f15;\n\
     div.rn.f32 %f15, %f16, %f15;\n\
+    mul.rn.f32 %f14, %f14, %f15;\n\
+    mul.rn.f32 %f8, %f8, %f14;\n\
+    st.global.f32 [%rd11], %f8;\n\
+    bra L_done;\n\
+\n\
+L_hd128_512t_entry:\n\
+    shr.u32 %r13, %r4, 7;\n\
+    and.b32 %r14, %r4, 127;\n\
+    mul.wide.u32 %rd10, %r14, 4;\n\
+    mov.u64 %rd20, s_q;\n\
+    mov.u64 %rd21, s_k;\n\
+    mov.u64 %rd24, s_red;\n\
+    setp.eq.u32 %p11, %r13, 0;\n\
+    @!%p11 bra L_t512_nsync;\n\
+    add.u64 %rd11, %rd1, %rd10;\n\
+    ld.global.f32 %f30, [%rd11];\n\
+    mul.rn.f32 %f1, %f30, %f30;\n\
+    add.u64 %rd11, %rd2, %rd10;\n\
+    ld.global.f32 %f31, [%rd11];\n\
+    mul.rn.f32 %f2, %f31, %f31;\n\
+    mov.b32 %r7, %f1;\n\
+    shfl.sync.bfly.b32 %r8, %r7, 16, 31, 0xffffffff;\n\
+    mov.b32 %f8, %r8;\n\
+    add.rn.f32 %f1, %f1, %f8;\n\
+    mov.b32 %r7, %f1;\n\
+    shfl.sync.bfly.b32 %r8, %r7, 8, 31, 0xffffffff;\n\
+    mov.b32 %f8, %r8;\n\
+    add.rn.f32 %f1, %f1, %f8;\n\
+    mov.b32 %r7, %f1;\n\
+    shfl.sync.bfly.b32 %r8, %r7, 4, 31, 0xffffffff;\n\
+    mov.b32 %f8, %r8;\n\
+    add.rn.f32 %f1, %f1, %f8;\n\
+    mov.b32 %r7, %f1;\n\
+    shfl.sync.bfly.b32 %r8, %r7, 2, 31, 0xffffffff;\n\
+    mov.b32 %f8, %r8;\n\
+    add.rn.f32 %f1, %f1, %f8;\n\
+    mov.b32 %r7, %f1;\n\
+    shfl.sync.bfly.b32 %r8, %r7, 1, 31, 0xffffffff;\n\
+    mov.b32 %f8, %r8;\n\
+    add.rn.f32 %f1, %f1, %f8;\n\
+    mov.b32 %r7, %f2;\n\
+    shfl.sync.bfly.b32 %r8, %r7, 16, 31, 0xffffffff;\n\
+    mov.b32 %f8, %r8;\n\
+    add.rn.f32 %f2, %f2, %f8;\n\
+    mov.b32 %r7, %f2;\n\
+    shfl.sync.bfly.b32 %r8, %r7, 8, 31, 0xffffffff;\n\
+    mov.b32 %f8, %r8;\n\
+    add.rn.f32 %f2, %f2, %f8;\n\
+    mov.b32 %r7, %f2;\n\
+    shfl.sync.bfly.b32 %r8, %r7, 4, 31, 0xffffffff;\n\
+    mov.b32 %f8, %r8;\n\
+    add.rn.f32 %f2, %f2, %f8;\n\
+    mov.b32 %r7, %f2;\n\
+    shfl.sync.bfly.b32 %r8, %r7, 2, 31, 0xffffffff;\n\
+    mov.b32 %f8, %r8;\n\
+    add.rn.f32 %f2, %f2, %f8;\n\
+    mov.b32 %r7, %f2;\n\
+    shfl.sync.bfly.b32 %r8, %r7, 1, 31, 0xffffffff;\n\
+    mov.b32 %f8, %r8;\n\
+    add.rn.f32 %f2, %f2, %f8;\n\
+    shr.u32 %r5, %r4, 5;\n\
+    and.b32 %r6, %r4, 31;\n\
+    setp.eq.u32 %p1, %r6, 0;\n\
+    @!%p1 bra L_t512_nsync;\n\
+    mul.wide.u32 %rd25, %r5, 4;\n\
+    add.u64 %rd25, %rd24, %rd25;\n\
+    st.shared.f32 [%rd25], %f1;\n\
+    st.shared.f32 [%rd25+16], %f2;\n\
+L_t512_nsync:\n\
+    bar.sync 0;\n\
+    @!%p11 bra L_t512_beta;\n\
+    ld.shared.f32 %f1, [%rd24];\n\
+    ld.shared.f32 %f8, [%rd24+4];\n\
+    add.rn.f32 %f1, %f1, %f8;\n\
+    ld.shared.f32 %f8, [%rd24+8];\n\
+    ld.shared.f32 %f9, [%rd24+12];\n\
+    add.rn.f32 %f8, %f8, %f9;\n\
+    add.rn.f32 %f1, %f1, %f8;\n\
+    ld.shared.f32 %f2, [%rd24+16];\n\
+    ld.shared.f32 %f8, [%rd24+20];\n\
+    add.rn.f32 %f2, %f2, %f8;\n\
+    ld.shared.f32 %f8, [%rd24+24];\n\
+    ld.shared.f32 %f9, [%rd24+28];\n\
+    add.rn.f32 %f8, %f8, %f9;\n\
+    add.rn.f32 %f2, %f2, %f8;\n\
+    mov.f32 %f24, 0f43000000;\n\
+    sqrt.rn.f32 %f24, %f24;\n\
+    add.rn.f32 %f1, %f1, %f17;\n\
+    sqrt.rn.f32 %f1, %f1;\n\
+    mul.rn.f32 %f1, %f1, %f24;\n\
+    div.rn.f32 %f1, %f16, %f1;\n\
+    add.rn.f32 %f2, %f2, %f17;\n\
+    sqrt.rn.f32 %f2, %f2;\n\
+    div.rn.f32 %f2, %f16, %f2;\n\
+    mul.rn.f32 %f30, %f30, %f1;\n\
+    mul.rn.f32 %f31, %f31, %f2;\n\
+    add.u64 %rd22, %rd20, %rd10;\n\
+    st.shared.f32 [%rd22], %f30;\n\
+    add.u64 %rd22, %rd21, %rd10;\n\
+    st.shared.f32 [%rd22], %f31;\n\
+L_t512_beta:\n\
+    mul.wide.u32 %rd17, %r3, 4;\n\
+    ld.param.u64 %rd18, [param_b_raw];\n\
+    cvta.to.global.u64 %rd18, %rd18;\n\
+    add.u64 %rd18, %rd18, %rd17;\n\
+    ld.global.f32 %f8, [%rd18];\n\
+    neg.f32 %f9, %f8;\n\
+    mul.rn.f32 %f9, %f9, %f18;\n\
+    max.f32 %f9, %f9, %f19;\n\
+    min.f32 %f9, %f9, %f20;\n\
+    ex2.approx.f32 %f9, %f9;\n\
+    add.rn.f32 %f9, %f16, %f9;\n\
+    div.rn.f32 %f3, %f16, %f9;\n\
+    ld.param.u64 %rd18, [param_a_raw];\n\
+    cvta.to.global.u64 %rd18, %rd18;\n\
+    add.u64 %rd18, %rd18, %rd17;\n\
+    ld.global.f32 %f8, [%rd18];\n\
+    ld.param.u64 %rd18, [param_dt_bias];\n\
+    cvta.to.global.u64 %rd18, %rd18;\n\
+    add.u64 %rd18, %rd18, %rd17;\n\
+    ld.global.f32 %f9, [%rd18];\n\
+    add.rn.f32 %f10, %f8, %f9;\n\
+    mul.rn.f32 %f11, %f10, %f18;\n\
+    max.f32 %f11, %f11, %f19;\n\
+    min.f32 %f11, %f11, %f20;\n\
+    ex2.approx.f32 %f11, %f11;\n\
+    add.rn.f32 %f11, %f16, %f11;\n\
+    lg2.approx.f32 %f11, %f11;\n\
+    mul.rn.f32 %f11, %f11, %f21;\n\
+    setp.gt.f32 %p7, %f10, %f22;\n\
+    selp.f32 %f10, %f10, %f11, %p7;\n\
+    ld.param.u64 %rd18, [param_a_log];\n\
+    cvta.to.global.u64 %rd18, %rd18;\n\
+    add.u64 %rd18, %rd18, %rd17;\n\
+    ld.global.f32 %f12, [%rd18];\n\
+    mul.rn.f32 %f12, %f12, %f18;\n\
+    max.f32 %f12, %f12, %f19;\n\
+    min.f32 %f12, %f12, %f20;\n\
+    ex2.approx.f32 %f12, %f12;\n\
+    mul.rn.f32 %f13, %f12, %f10;\n\
+    neg.f32 %f13, %f13;\n\
+    mul.rn.f32 %f13, %f13, %f18;\n\
+    max.f32 %f13, %f13, %f19;\n\
+    min.f32 %f13, %f13, %f20;\n\
+    ex2.approx.f32 %f4, %f13;\n\
+    bar.sync 0;\n\
+\n\
+    shl.b32 %r5, %r13, 14;\n\
+    shl.b32 %r6, %r14, 2;\n\
+    add.u32 %r5, %r5, %r6;\n\
+    cvt.u64.u32 %rd11, %r5;\n\
+    add.u64 %rd11, %rd6, %rd11;\n\
+    shl.b32 %r5, %r13, 7;\n\
+    cvt.u64.u32 %rd12, %r5;\n\
+    add.u64 %rd13, %rd20, %rd12;\n\
+    add.u64 %rd12, %rd21, %rd12;\n\
+    mov.f32 %f5, 0f00000000;\n\
+    ld.global.f32 %f20, [%rd11];       ld.shared.f32 %f9, [%rd12];     mul.rn.f32 %f20, %f20, %f4; fma.rn.f32 %f5, %f20, %f9, %f5;\n\
+    ld.global.f32 %f21, [%rd11+512];   ld.shared.f32 %f9, [%rd12+4];   mul.rn.f32 %f21, %f21, %f4; fma.rn.f32 %f5, %f21, %f9, %f5;\n\
+    ld.global.f32 %f22, [%rd11+1024];  ld.shared.f32 %f9, [%rd12+8];   mul.rn.f32 %f22, %f22, %f4; fma.rn.f32 %f5, %f22, %f9, %f5;\n\
+    ld.global.f32 %f23, [%rd11+1536];  ld.shared.f32 %f9, [%rd12+12];  mul.rn.f32 %f23, %f23, %f4; fma.rn.f32 %f5, %f23, %f9, %f5;\n\
+    ld.global.f32 %f24, [%rd11+2048];  ld.shared.f32 %f9, [%rd12+16];  mul.rn.f32 %f24, %f24, %f4; fma.rn.f32 %f5, %f24, %f9, %f5;\n\
+    ld.global.f32 %f25, [%rd11+2560];  ld.shared.f32 %f9, [%rd12+20];  mul.rn.f32 %f25, %f25, %f4; fma.rn.f32 %f5, %f25, %f9, %f5;\n\
+    ld.global.f32 %f26, [%rd11+3072];  ld.shared.f32 %f9, [%rd12+24];  mul.rn.f32 %f26, %f26, %f4; fma.rn.f32 %f5, %f26, %f9, %f5;\n\
+    ld.global.f32 %f27, [%rd11+3584];  ld.shared.f32 %f9, [%rd12+28];  mul.rn.f32 %f27, %f27, %f4; fma.rn.f32 %f5, %f27, %f9, %f5;\n\
+    ld.global.f32 %f28, [%rd11+4096];  ld.shared.f32 %f9, [%rd12+32];  mul.rn.f32 %f28, %f28, %f4; fma.rn.f32 %f5, %f28, %f9, %f5;\n\
+    ld.global.f32 %f29, [%rd11+4608];  ld.shared.f32 %f9, [%rd12+36];  mul.rn.f32 %f29, %f29, %f4; fma.rn.f32 %f5, %f29, %f9, %f5;\n\
+    ld.global.f32 %f30, [%rd11+5120];  ld.shared.f32 %f9, [%rd12+40];  mul.rn.f32 %f30, %f30, %f4; fma.rn.f32 %f5, %f30, %f9, %f5;\n\
+    ld.global.f32 %f31, [%rd11+5632];  ld.shared.f32 %f9, [%rd12+44];  mul.rn.f32 %f31, %f31, %f4; fma.rn.f32 %f5, %f31, %f9, %f5;\n\
+    ld.global.f32 %f32, [%rd11+6144];  ld.shared.f32 %f9, [%rd12+48];  mul.rn.f32 %f32, %f32, %f4; fma.rn.f32 %f5, %f32, %f9, %f5;\n\
+    ld.global.f32 %f33, [%rd11+6656];  ld.shared.f32 %f9, [%rd12+52];  mul.rn.f32 %f33, %f33, %f4; fma.rn.f32 %f5, %f33, %f9, %f5;\n\
+    ld.global.f32 %f34, [%rd11+7168];  ld.shared.f32 %f9, [%rd12+56];  mul.rn.f32 %f34, %f34, %f4; fma.rn.f32 %f5, %f34, %f9, %f5;\n\
+    ld.global.f32 %f35, [%rd11+7680];  ld.shared.f32 %f9, [%rd12+60];  mul.rn.f32 %f35, %f35, %f4; fma.rn.f32 %f5, %f35, %f9, %f5;\n\
+    ld.global.f32 %f36, [%rd11+8192];  ld.shared.f32 %f9, [%rd12+64];  mul.rn.f32 %f36, %f36, %f4; fma.rn.f32 %f5, %f36, %f9, %f5;\n\
+    ld.global.f32 %f37, [%rd11+8704];  ld.shared.f32 %f9, [%rd12+68];  mul.rn.f32 %f37, %f37, %f4; fma.rn.f32 %f5, %f37, %f9, %f5;\n\
+    ld.global.f32 %f38, [%rd11+9216];  ld.shared.f32 %f9, [%rd12+72];  mul.rn.f32 %f38, %f38, %f4; fma.rn.f32 %f5, %f38, %f9, %f5;\n\
+    ld.global.f32 %f39, [%rd11+9728];  ld.shared.f32 %f9, [%rd12+76];  mul.rn.f32 %f39, %f39, %f4; fma.rn.f32 %f5, %f39, %f9, %f5;\n\
+    ld.global.f32 %f40, [%rd11+10240]; ld.shared.f32 %f9, [%rd12+80];  mul.rn.f32 %f40, %f40, %f4; fma.rn.f32 %f5, %f40, %f9, %f5;\n\
+    ld.global.f32 %f41, [%rd11+10752]; ld.shared.f32 %f9, [%rd12+84];  mul.rn.f32 %f41, %f41, %f4; fma.rn.f32 %f5, %f41, %f9, %f5;\n\
+    ld.global.f32 %f42, [%rd11+11264]; ld.shared.f32 %f9, [%rd12+88];  mul.rn.f32 %f42, %f42, %f4; fma.rn.f32 %f5, %f42, %f9, %f5;\n\
+    ld.global.f32 %f43, [%rd11+11776]; ld.shared.f32 %f9, [%rd12+92];  mul.rn.f32 %f43, %f43, %f4; fma.rn.f32 %f5, %f43, %f9, %f5;\n\
+    ld.global.f32 %f44, [%rd11+12288]; ld.shared.f32 %f9, [%rd12+96];  mul.rn.f32 %f44, %f44, %f4; fma.rn.f32 %f5, %f44, %f9, %f5;\n\
+    ld.global.f32 %f45, [%rd11+12800]; ld.shared.f32 %f9, [%rd12+100]; mul.rn.f32 %f45, %f45, %f4; fma.rn.f32 %f5, %f45, %f9, %f5;\n\
+    ld.global.f32 %f46, [%rd11+13312]; ld.shared.f32 %f9, [%rd12+104]; mul.rn.f32 %f46, %f46, %f4; fma.rn.f32 %f5, %f46, %f9, %f5;\n\
+    ld.global.f32 %f47, [%rd11+13824]; ld.shared.f32 %f9, [%rd12+108]; mul.rn.f32 %f47, %f47, %f4; fma.rn.f32 %f5, %f47, %f9, %f5;\n\
+    ld.global.f32 %f48, [%rd11+14336]; ld.shared.f32 %f9, [%rd12+112]; mul.rn.f32 %f48, %f48, %f4; fma.rn.f32 %f5, %f48, %f9, %f5;\n\
+    ld.global.f32 %f49, [%rd11+14848]; ld.shared.f32 %f9, [%rd12+116]; mul.rn.f32 %f49, %f49, %f4; fma.rn.f32 %f5, %f49, %f9, %f5;\n\
+    ld.global.f32 %f50, [%rd11+15360]; ld.shared.f32 %f9, [%rd12+120]; mul.rn.f32 %f50, %f50, %f4; fma.rn.f32 %f5, %f50, %f9, %f5;\n\
+    ld.global.f32 %f51, [%rd11+15872]; ld.shared.f32 %f9, [%rd12+124]; mul.rn.f32 %f51, %f51, %f4; fma.rn.f32 %f5, %f51, %f9, %f5;\n\
+\n\
+    mul.wide.u32 %rd14, %r4, 4;\n\
+    add.u64 %rd14, %rd24, %rd14;\n\
+    st.shared.f32 [%rd14], %f5;\n\
+    bar.sync 0;\n\
+    add.u64 %rd15, %rd24, %rd10;\n\
+    ld.shared.f32 %f5, [%rd15];\n\
+    ld.shared.f32 %f9, [%rd15+512];\n\
+    add.rn.f32 %f5, %f5, %f9;\n\
+    ld.shared.f32 %f10, [%rd15+1024];\n\
+    ld.shared.f32 %f11, [%rd15+1536];\n\
+    add.rn.f32 %f10, %f10, %f11;\n\
+    add.rn.f32 %f5, %f5, %f10;\n\
+    add.u64 %rd16, %rd3, %rd10;\n\
+    ld.global.f32 %f9, [%rd16];\n\
+    sub.rn.f32 %f7, %f9, %f5;\n\
+    mul.rn.f32 %f7, %f7, %f3;\n\
+\n\
+    mov.f32 %f8, 0f00000000;\n\
+    ld.shared.f32 %f9, [%rd12];     ld.shared.f32 %f10, [%rd13];     fma.rn.f32 %f20, %f9, %f7, %f20; st.global.f32 [%rd11], %f20;       fma.rn.f32 %f8, %f20, %f10, %f8;\n\
+    ld.shared.f32 %f9, [%rd12+4];   ld.shared.f32 %f10, [%rd13+4];   fma.rn.f32 %f21, %f9, %f7, %f21; st.global.f32 [%rd11+512], %f21;   fma.rn.f32 %f8, %f21, %f10, %f8;\n\
+    ld.shared.f32 %f9, [%rd12+8];   ld.shared.f32 %f10, [%rd13+8];   fma.rn.f32 %f22, %f9, %f7, %f22; st.global.f32 [%rd11+1024], %f22;  fma.rn.f32 %f8, %f22, %f10, %f8;\n\
+    ld.shared.f32 %f9, [%rd12+12];  ld.shared.f32 %f10, [%rd13+12];  fma.rn.f32 %f23, %f9, %f7, %f23; st.global.f32 [%rd11+1536], %f23;  fma.rn.f32 %f8, %f23, %f10, %f8;\n\
+    ld.shared.f32 %f9, [%rd12+16];  ld.shared.f32 %f10, [%rd13+16];  fma.rn.f32 %f24, %f9, %f7, %f24; st.global.f32 [%rd11+2048], %f24;  fma.rn.f32 %f8, %f24, %f10, %f8;\n\
+    ld.shared.f32 %f9, [%rd12+20];  ld.shared.f32 %f10, [%rd13+20];  fma.rn.f32 %f25, %f9, %f7, %f25; st.global.f32 [%rd11+2560], %f25;  fma.rn.f32 %f8, %f25, %f10, %f8;\n\
+    ld.shared.f32 %f9, [%rd12+24];  ld.shared.f32 %f10, [%rd13+24];  fma.rn.f32 %f26, %f9, %f7, %f26; st.global.f32 [%rd11+3072], %f26;  fma.rn.f32 %f8, %f26, %f10, %f8;\n\
+    ld.shared.f32 %f9, [%rd12+28];  ld.shared.f32 %f10, [%rd13+28];  fma.rn.f32 %f27, %f9, %f7, %f27; st.global.f32 [%rd11+3584], %f27;  fma.rn.f32 %f8, %f27, %f10, %f8;\n\
+    ld.shared.f32 %f9, [%rd12+32];  ld.shared.f32 %f10, [%rd13+32];  fma.rn.f32 %f28, %f9, %f7, %f28; st.global.f32 [%rd11+4096], %f28;  fma.rn.f32 %f8, %f28, %f10, %f8;\n\
+    ld.shared.f32 %f9, [%rd12+36];  ld.shared.f32 %f10, [%rd13+36];  fma.rn.f32 %f29, %f9, %f7, %f29; st.global.f32 [%rd11+4608], %f29;  fma.rn.f32 %f8, %f29, %f10, %f8;\n\
+    ld.shared.f32 %f9, [%rd12+40];  ld.shared.f32 %f10, [%rd13+40];  fma.rn.f32 %f30, %f9, %f7, %f30; st.global.f32 [%rd11+5120], %f30;  fma.rn.f32 %f8, %f30, %f10, %f8;\n\
+    ld.shared.f32 %f9, [%rd12+44];  ld.shared.f32 %f10, [%rd13+44];  fma.rn.f32 %f31, %f9, %f7, %f31; st.global.f32 [%rd11+5632], %f31;  fma.rn.f32 %f8, %f31, %f10, %f8;\n\
+    ld.shared.f32 %f9, [%rd12+48];  ld.shared.f32 %f10, [%rd13+48];  fma.rn.f32 %f32, %f9, %f7, %f32; st.global.f32 [%rd11+6144], %f32;  fma.rn.f32 %f8, %f32, %f10, %f8;\n\
+    ld.shared.f32 %f9, [%rd12+52];  ld.shared.f32 %f10, [%rd13+52];  fma.rn.f32 %f33, %f9, %f7, %f33; st.global.f32 [%rd11+6656], %f33;  fma.rn.f32 %f8, %f33, %f10, %f8;\n\
+    ld.shared.f32 %f9, [%rd12+56];  ld.shared.f32 %f10, [%rd13+56];  fma.rn.f32 %f34, %f9, %f7, %f34; st.global.f32 [%rd11+7168], %f34;  fma.rn.f32 %f8, %f34, %f10, %f8;\n\
+    ld.shared.f32 %f9, [%rd12+60];  ld.shared.f32 %f10, [%rd13+60];  fma.rn.f32 %f35, %f9, %f7, %f35; st.global.f32 [%rd11+7680], %f35;  fma.rn.f32 %f8, %f35, %f10, %f8;\n\
+    ld.shared.f32 %f9, [%rd12+64];  ld.shared.f32 %f10, [%rd13+64];  fma.rn.f32 %f36, %f9, %f7, %f36; st.global.f32 [%rd11+8192], %f36;  fma.rn.f32 %f8, %f36, %f10, %f8;\n\
+    ld.shared.f32 %f9, [%rd12+68];  ld.shared.f32 %f10, [%rd13+68];  fma.rn.f32 %f37, %f9, %f7, %f37; st.global.f32 [%rd11+8704], %f37;  fma.rn.f32 %f8, %f37, %f10, %f8;\n\
+    ld.shared.f32 %f9, [%rd12+72];  ld.shared.f32 %f10, [%rd13+72];  fma.rn.f32 %f38, %f9, %f7, %f38; st.global.f32 [%rd11+9216], %f38;  fma.rn.f32 %f8, %f38, %f10, %f8;\n\
+    ld.shared.f32 %f9, [%rd12+76];  ld.shared.f32 %f10, [%rd13+76];  fma.rn.f32 %f39, %f9, %f7, %f39; st.global.f32 [%rd11+9728], %f39;  fma.rn.f32 %f8, %f39, %f10, %f8;\n\
+    ld.shared.f32 %f9, [%rd12+80];  ld.shared.f32 %f10, [%rd13+80];  fma.rn.f32 %f40, %f9, %f7, %f40; st.global.f32 [%rd11+10240], %f40; fma.rn.f32 %f8, %f40, %f10, %f8;\n\
+    ld.shared.f32 %f9, [%rd12+84];  ld.shared.f32 %f10, [%rd13+84];  fma.rn.f32 %f41, %f9, %f7, %f41; st.global.f32 [%rd11+10752], %f41; fma.rn.f32 %f8, %f41, %f10, %f8;\n\
+    ld.shared.f32 %f9, [%rd12+88];  ld.shared.f32 %f10, [%rd13+88];  fma.rn.f32 %f42, %f9, %f7, %f42; st.global.f32 [%rd11+11264], %f42; fma.rn.f32 %f8, %f42, %f10, %f8;\n\
+    ld.shared.f32 %f9, [%rd12+92];  ld.shared.f32 %f10, [%rd13+92];  fma.rn.f32 %f43, %f9, %f7, %f43; st.global.f32 [%rd11+11776], %f43; fma.rn.f32 %f8, %f43, %f10, %f8;\n\
+    ld.shared.f32 %f9, [%rd12+96];  ld.shared.f32 %f10, [%rd13+96];  fma.rn.f32 %f44, %f9, %f7, %f44; st.global.f32 [%rd11+12288], %f44; fma.rn.f32 %f8, %f44, %f10, %f8;\n\
+    ld.shared.f32 %f9, [%rd12+100]; ld.shared.f32 %f10, [%rd13+100]; fma.rn.f32 %f45, %f9, %f7, %f45; st.global.f32 [%rd11+12800], %f45; fma.rn.f32 %f8, %f45, %f10, %f8;\n\
+    ld.shared.f32 %f9, [%rd12+104]; ld.shared.f32 %f10, [%rd13+104]; fma.rn.f32 %f46, %f9, %f7, %f46; st.global.f32 [%rd11+13312], %f46; fma.rn.f32 %f8, %f46, %f10, %f8;\n\
+    ld.shared.f32 %f9, [%rd12+108]; ld.shared.f32 %f10, [%rd13+108]; fma.rn.f32 %f47, %f9, %f7, %f47; st.global.f32 [%rd11+13824], %f47; fma.rn.f32 %f8, %f47, %f10, %f8;\n\
+    ld.shared.f32 %f9, [%rd12+112]; ld.shared.f32 %f10, [%rd13+112]; fma.rn.f32 %f48, %f9, %f7, %f48; st.global.f32 [%rd11+14336], %f48; fma.rn.f32 %f8, %f48, %f10, %f8;\n\
+    ld.shared.f32 %f9, [%rd12+116]; ld.shared.f32 %f10, [%rd13+116]; fma.rn.f32 %f49, %f9, %f7, %f49; st.global.f32 [%rd11+14848], %f49; fma.rn.f32 %f8, %f49, %f10, %f8;\n\
+    ld.shared.f32 %f9, [%rd12+120]; ld.shared.f32 %f10, [%rd13+120]; fma.rn.f32 %f50, %f9, %f7, %f50; st.global.f32 [%rd11+15360], %f50; fma.rn.f32 %f8, %f50, %f10, %f8;\n\
+    ld.shared.f32 %f9, [%rd12+124]; ld.shared.f32 %f10, [%rd13+124]; fma.rn.f32 %f51, %f9, %f7, %f51; st.global.f32 [%rd11+15872], %f51; fma.rn.f32 %f8, %f51, %f10, %f8;\n\
+\n\
+    bar.sync 0;\n\
+    st.shared.f32 [%rd14], %f8;\n\
+    bar.sync 0;\n\
+    @!%p11 bra L_t512_rsync;\n\
+    ld.shared.f32 %f8, [%rd15];\n\
+    ld.shared.f32 %f9, [%rd15+512];\n\
+    add.rn.f32 %f8, %f8, %f9;\n\
+    ld.shared.f32 %f10, [%rd15+1024];\n\
+    ld.shared.f32 %f11, [%rd15+1536];\n\
+    add.rn.f32 %f10, %f10, %f11;\n\
+    add.rn.f32 %f8, %f8, %f10;\n\
+    mul.rn.f32 %f5, %f8, %f8;\n\
+    mov.b32 %r7, %f5;\n\
+    shfl.sync.bfly.b32 %r9, %r7, 16, 31, 0xffffffff;\n\
+    mov.b32 %f9, %r9;\n\
+    add.rn.f32 %f5, %f5, %f9;\n\
+    mov.b32 %r7, %f5;\n\
+    shfl.sync.bfly.b32 %r9, %r7, 8, 31, 0xffffffff;\n\
+    mov.b32 %f9, %r9;\n\
+    add.rn.f32 %f5, %f5, %f9;\n\
+    mov.b32 %r7, %f5;\n\
+    shfl.sync.bfly.b32 %r9, %r7, 4, 31, 0xffffffff;\n\
+    mov.b32 %f9, %r9;\n\
+    add.rn.f32 %f5, %f5, %f9;\n\
+    mov.b32 %r7, %f5;\n\
+    shfl.sync.bfly.b32 %r9, %r7, 2, 31, 0xffffffff;\n\
+    mov.b32 %f9, %r9;\n\
+    add.rn.f32 %f5, %f5, %f9;\n\
+    mov.b32 %r7, %f5;\n\
+    shfl.sync.bfly.b32 %r9, %r7, 1, 31, 0xffffffff;\n\
+    mov.b32 %f9, %r9;\n\
+    add.rn.f32 %f5, %f5, %f9;\n\
+    shr.u32 %r5, %r4, 5;\n\
+    and.b32 %r6, %r4, 31;\n\
+    setp.eq.u32 %p1, %r6, 0;\n\
+    @!%p1 bra L_t512_rsync;\n\
+    mul.wide.u32 %rd25, %r5, 4;\n\
+    add.u64 %rd25, %rd24, %rd25;\n\
+    st.shared.f32 [%rd25+2048], %f5;\n\
+L_t512_rsync:\n\
+    bar.sync 0;\n\
+    @!%p11 bra L_done;\n\
+    ld.shared.f32 %f5, [%rd24+2048];\n\
+    ld.shared.f32 %f9, [%rd24+2052];\n\
+    add.rn.f32 %f5, %f5, %f9;\n\
+    ld.shared.f32 %f9, [%rd24+2056];\n\
+    ld.shared.f32 %f10, [%rd24+2060];\n\
+    add.rn.f32 %f9, %f9, %f10;\n\
+    add.rn.f32 %f5, %f5, %f9;\n\
+    ld.param.f32 %f12, [param_rms_eps];\n\
+    div.rn.f32 %f13, %f5, 0f43000000;\n\
+    add.rn.f32 %f13, %f13, %f12;\n\
+    sqrt.rn.f32 %f13, %f13;\n\
+    div.rn.f32 %f13, 0f3F800000, %f13;\n\
+    add.u64 %rd11, %rd7, %rd10;\n\
+    add.u64 %rd12, %rd5, %rd10;\n\
+    add.u64 %rd13, %rd4, %rd10;\n\
+    ld.global.f32 %f9, [%rd12];\n\
+    mul.rn.f32 %f8, %f8, %f13;\n\
+    mul.rn.f32 %f8, %f8, %f9;\n\
+    ld.global.f32 %f14, [%rd13];\n\
+    neg.f32 %f15, %f14;\n\
+    mul.rn.f32 %f15, %f15, 0f3FB8AA3B;\n\
+    max.f32 %f15, %f15, 0fC2FC0000;\n\
+    min.f32 %f15, %f15, 0f42FC0000;\n\
+    ex2.approx.f32 %f15, %f15;\n\
+    add.rn.f32 %f15, 0f3F800000, %f15;\n\
+    div.rn.f32 %f15, 0f3F800000, %f15;\n\
     mul.rn.f32 %f14, %f14, %f15;\n\
     mul.rn.f32 %f8, %f8, %f14;\n\
     st.global.f32 [%rd11], %f8;\n\
