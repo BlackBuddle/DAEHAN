@@ -11,8 +11,9 @@ use std::time::Instant;
 use daehan_contract::{NeuralGraphSpec, ResidualBusKind};
 use daehan_core::{
     check_stop_sequences, deltanet_conv1d_silu_step_f32, format_chat_prompt,
-    gated_deltanet_step_f32, gated_deltanet_step_sigmoid_f32_with_scratch, sample_token_f32,
-    sample_token_top_p_f32, PlannerGeometry, StopMatchOutcome, UniversalTokenizer,
+    gated_deltanet_step_f32, gated_deltanet_step_sigmoid_f32_with_scratch, parse_json,
+    sample_token_f32, sample_token_top_p_f32, JsonValue, PlannerGeometry, StopMatchOutcome,
+    UniversalTokenizer,
 };
 use daehan_slab::{DirectSafetensorsMount, PleDirectStore, DEFAULT_PLE_FILENAME};
 
@@ -95,11 +96,95 @@ fn hc_post_inject_f32(streams: &mut [f32], sub_out: &[f32], w: &HcSublayerWeight
     }
 }
 
+const CANONICAL_EOS_MARKERS: &[&str] = &[
+    "<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>", "<end_of_turn>", "<|end|>",
+];
+
+fn push_json_eos_ids(val: &JsonValue, out: &mut Vec<u32>) {
+    match val {
+        JsonValue::Int(i) if *i >= 0 => {
+            if let Ok(id) = u32::try_from(*i) { out.push(id); }
+        }
+        JsonValue::Array(arr) => {
+            for elem in arr {
+                if let JsonValue::Int(i) = elem {
+                    if let Ok(id) = u32::try_from(*i) { out.push(id); }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_eos_token_ids(model_dir: &Path, tok_json: &str, tokenizer: &UniversalTokenizer) -> Vec<u32> {
+    let mut ids: Vec<u32> = Vec::new();
+    let mut markers: Vec<String> = CANONICAL_EOS_MARKERS.iter().map(|&s| s.to_owned()).collect();
+    for fname in ["config.json", "generation_config.json", "tokenizer_config.json"] {
+        let Ok(raw) = fs::read_to_string(model_dir.join(fname)) else { continue };
+        let Ok(root) = parse_json(&raw) else { continue };
+        for cont in [Some(&root), root.get("text_config")].into_iter().flatten() {
+            for key in ["eos_token_id", "eos_token_ids"] {
+                if let Some(v) = cont.get(key) { push_json_eos_ids(v, &mut ids); }
+            }
+            match cont.get("eos_token") {
+                Some(JsonValue::String(s)) if !s.is_empty() => markers.push(s.clone()),
+                Some(JsonValue::Object(_)) => {
+                    if let Some(s) = cont.get("eos_token").and_then(|o| o.get("content")).and_then(JsonValue::as_str) {
+                        if !s.is_empty() { markers.push(s.to_owned()); }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let UniversalTokenizer::ByteLevelBpe(ref codec) = tokenizer {
+        for m in &markers {
+            if let Some(id) = codec.token_to_id(m) { ids.push(id); }
+        }
+    }
+    if let Ok(root) = parse_json(tok_json) {
+        if let Some(JsonValue::Array(added)) = root.get("added_tokens") {
+            for item in added {
+                if let (Some(c), Some(JsonValue::Int(i))) = (item.get("content").and_then(JsonValue::as_str), item.get("id")) {
+                    if let Ok(id) = u32::try_from(*i) {
+                        if markers.iter().any(|m| m == c) { ids.push(id); }
+                    }
+                }
+            }
+        }
+        match root.get("model").and_then(|m| m.get("vocab")) {
+            Some(JsonValue::Object(entries)) => {
+                for (tok, v) in entries {
+                    if let JsonValue::Int(i) = v {
+                        if let Ok(id) = u32::try_from(*i) {
+                            if markers.iter().any(|m| m == tok) { ids.push(id); }
+                        }
+                    }
+                }
+            }
+            Some(JsonValue::Array(entries)) => {
+                for (idx, item) in entries.iter().enumerate() {
+                    if let JsonValue::Array(pair) = item {
+                        if pair.first().and_then(JsonValue::as_str).is_some_and(|t| markers.iter().any(|m| m == t)) {
+                            if let Ok(id) = u32::try_from(idx) { ids.push(id); }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 /// Declarative zero-conversion runtime executing arbitrary [`NeuralGraphSpec`] checkpoints.
 pub struct UniversalGraphRuntime {
     spec: NeuralGraphSpec,
     planner_geometry: PlannerGeometry,
     tokenizer: UniversalTokenizer,
+    eos_token_ids: Vec<u32>,
     embed_tokens: Vec<f32>,
     final_norm: Vec<f32>,
     lm_head: Vec<f32>,
@@ -137,6 +222,7 @@ impl UniversalGraphRuntime {
             .map_err(|e| format!("read '{}': {e}", tok_path.display()))?;
         let tokenizer = UniversalTokenizer::from_tokenizer_json(&tok_json)
             .map_err(|e| format!("parse '{}': {e}", tok_path.display()))?;
+        let eos_token_ids = collect_eos_token_ids(model_dir, &tok_json, &tokenizer);
 
         let embed_tokens = req_vec(&mount, "model.embed_tokens.weight")?;
         let final_norm = req_vec(&mount, "model.norm.weight")?;
@@ -181,6 +267,7 @@ impl UniversalGraphRuntime {
             spec,
             planner_geometry,
             tokenizer,
+            eos_token_ids,
             embed_tokens,
             final_norm,
             lm_head,
@@ -215,6 +302,12 @@ impl UniversalGraphRuntime {
     #[must_use]
     pub fn tokenizer(&self) -> &UniversalTokenizer {
         &self.tokenizer
+    }
+
+    /// Resolved EOS stop token IDs loaded from tokenizer/config metadata.
+    #[must_use]
+    pub fn eos_token_ids(&self) -> &[u32] {
+        &self.eos_token_ids
     }
 
     #[must_use]
@@ -476,6 +569,7 @@ impl UniversalGraphRuntime {
         let mut generated_ids = Vec::with_capacity(max_new_tokens);
         let mut rng_state = seed.unwrap_or(0xDAE4_A101_0000_0001).max(1);
         let mut finish_by_stop = false;
+        let mut stop_truncated_text: Option<String> = None;
 
         for step in 0..max_new_tokens {
             let next_tok = if temperature <= 0.0 {
@@ -483,23 +577,32 @@ impl UniversalGraphRuntime {
             } else {
                 sample_token_top_p_f32(&logits, temperature, top_p, &mut rng_state)
             };
+            if self.eos_token_ids.contains(&next_tok) {
+                finish_by_stop = true;
+                break;
+            }
             generated_ids.push(next_tok);
             let decoded_all = self.tokenizer.decode(&generated_ids).unwrap_or_default();
+            if let StopMatchOutcome::Matched { prefix_len, .. } =
+                check_stop_sequences(&decoded_all, stop_sequences)
+            {
+                let cut = prefix_len.min(decoded_all.len());
+                stop_truncated_text = Some(decoded_all[..cut].to_owned());
+                finish_by_stop = true;
+                break;
+            }
             if let Some(cb) = on_token.as_mut() {
                 let piece = self.tokenizer.decode(&[next_tok]).unwrap_or_default();
                 if !cb(next_tok, &piece, prompt_len, step + 1) {
                     break;
                 }
             }
-            if matches!(check_stop_sequences(&decoded_all, stop_sequences), StopMatchOutcome::Matched { .. }) {
-                finish_by_stop = true;
-                break;
-            }
             if step + 1 < max_new_tokens {
                 logits = self.forward_token_logits(next_tok, prompt_len + step)?;
             }
         }
-        let response_text = self.tokenizer.decode(&generated_ids).unwrap_or_default();
+        let response_text = stop_truncated_text
+            .unwrap_or_else(|| self.tokenizer.decode(&generated_ids).unwrap_or_default());
         Ok(UniversalTurnOutput {
             prompt_tokens: prompt_len,
             generated_ids,

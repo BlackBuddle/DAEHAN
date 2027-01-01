@@ -19,22 +19,22 @@ use std::time::Instant;
 use daehan_contract::{
     compute_hot_tensor_payload_crc32c, compute_sol_pct, crc32c_update,
     validate_hot_weights_metadata, AttentionKind, ChannelMixerKind, ChatDialect, ChatTemplateKind,
-    FfnKind, GpuPowerState, HotTensorDescriptor, HotTensorDtype, HotTensorRole, HotTensorRoleExt,
-    HotTensorRoleV3, HotWeightsHeader, KvQuantMode, ModelArchSpec, NeuralGraphSpec,
-    ResidualBusKind, ResidualKind, SequenceMixerKind, SpecWidthBucket, TurnTimingsReport,
-    VisionWeightsHeader, DAEHAN_HOT_ABI_VERSION, DAEHAN_HOT_ABI_VERSION_V3, DAEHAN_HOT_MAGIC,
-    HOT_LAYER_GLOBAL, HOT_TENSOR_DESCRIPTOR_SIZE, HOT_WEIGHTS_HEADER_SIZE, PLE_HEAD_DIM,
-    PLE_TOTAL_HEADS,
+    FfnKind, GpuPowerState, HotTensorDescriptor, HotTensorDtype, HotTensorDtypeV3, HotTensorRole,
+    HotTensorRoleExt, HotTensorRoleV3, HotWeightsHeader, KvQuantMode, ModelArchSpec,
+    NeuralGraphSpec, ResidualBusKind, ResidualKind, SequenceMixerKind, SpecWidthBucket,
+    TurnTimingsReport, VisionWeightsHeader, DAEHAN_HOT_ABI_VERSION, DAEHAN_HOT_ABI_VERSION_V3,
+    DAEHAN_HOT_MAGIC, HOT_LAYER_GLOBAL, HOT_TENSOR_DESCRIPTOR_SIZE, HOT_WEIGHTS_HEADER_SIZE,
+    PLE_HEAD_DIM, PLE_TOTAL_HEADS,
 };
 use daehan_core::{
     build_universal_shortlist_for_tokenizer, check_stop_sequences,
     compute_free_vram_floor_mib_pct, compute_mrope_cos_sin_f32, deltanet_conv1d_silu_step_f32,
     f32_to_q24_40, format_chat_prompt, gated_deltanet_step_f32,
-    gated_deltanet_step_sigmoid_f32_with_scratch, moe_top_k_weights_f32,
+    gated_deltanet_step_sigmoid_f32_with_scratch, moe_top_k_weights_f32, parse_json,
     partial_mrope_inplace_f32, q24_40_to_f32, qsa_selected_token_count, quantize_row_symmetric_i8,
     safe_utf8_slice, sample_logits_extended_f32, sample_token_f32, sample_token_top_p_f32,
     swiglu_f32, BackendCapabilities, BackendKind, CausalSuffixAutomatonDrafter,
-    ExtendedSamplingParams, HybridSamMtpGate, ModelDescriptor, OnlineCostRatioSpecGate,
+    ExtendedSamplingParams, HybridSamMtpGate, JsonValue, ModelDescriptor, OnlineCostRatioSpecGate,
     PlannerGeometry, PleRamCachePolicy, PromptLookupRing, ReclaimDecision, RgbImage, ShortlistCap,
     SpecDraftMode, StopMatchOutcome, TokenizerCodec, DEFAULT_VRAM_HEADROOM_PCT,
     MIN_VRAM_HEADROOM_PCT, MTP_1L_SHORTLIST_16K_DRAFT_MS, QWEN4_STEP_WCET_MS,
@@ -45,9 +45,11 @@ use daehan_cortex_gpu::{
     launch_hc4_post_inject_f32, launch_hc4_pre_mix_f32, launch_mtp_combine_hidden_embed_f32,
     launch_qsa_indexer_topk_f32, load_builtin_hot_kernels, load_builtin_vision_kernels,
     open_hot_cortex_with_config, qsa_compress_k_block_f32, reduce_shortlist_argmax_partials,
-    sigmoid_f32, CortexBackendKind, CortexPipelineConfig, DeviceBufferId, GpuFfnOp, HotCortexPort,
-    PowerTransitionReport, VisionGpuModelRuntime, DEFAULT_LM_HEAD_SHORTLIST_ROWS,
-    MAX_LAYER_ACTIVATION_DMA_BYTES, MIN_LAYER_ACTIVATION_DMA_BYTES,
+    sigmoid_f32, CortexBackendKind, CortexPipelineConfig, DeviceBufferId, GpuFfnOp,
+    GpuParallelSampler, GpuSamplerParams, HotCortexPort, HotGpuModelRuntime,
+    PowerTransitionReport, PrefixStateSnapshot, VisionGpuModelRuntime,
+    DEFAULT_LM_HEAD_SHORTLIST_ROWS, MAX_BATCH_M, MAX_LAYER_ACTIVATION_DMA_BYTES,
+    MIN_LAYER_ACTIVATION_DMA_BYTES,
 };
 use daehan_slab::{
     eval_cold_expert_vq_ffn_slice, eval_dense_ffn_i8_into, DenseFfnScratch, DenseI8MatrixView,
@@ -3659,8 +3661,956 @@ fn chat_template_to_dialect(tpl: ChatTemplateKind, arch_name: &str) -> ChatDiale
     }
 }
 
+fn infer_dense_arch_spec_for_unified(
+    hdr: &HotWeightsHeader,
+    model_dir: &Path,
+    tokenizer: &TokenizerCodec,
+) -> (ModelArchSpec, u32) {
+    let dir_name = model_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Dense")
+        .to_owned();
+    let low = dir_name.to_ascii_lowercase();
+    let is_gemma = low.contains("gemma");
+    let is_qwen = low.contains("qwen");
+    let is_llama = low.contains("llama");
+    let is_mistral = low.contains("mistral");
+    let is_smollm = low.contains("smollm");
+
+    let chat_template = if is_gemma || tokenizer.token_to_id("<end_of_turn>").is_some() {
+        ChatTemplateKind::Gemma
+    } else if is_qwen {
+        ChatTemplateKind::Qwen
+    } else if is_llama || tokenizer.token_to_id("<|eot_id|>").is_some() {
+        ChatTemplateKind::Llama3
+    } else if is_smollm || is_mistral || tokenizer.token_to_id("<|im_end|>").is_some() {
+        ChatTemplateKind::ChatMl
+    } else {
+        ChatTemplateKind::ChatMl
+    };
+
+    let ffn_kind = if is_gemma {
+        FfnKind::DenseGeGlu
+    } else {
+        FfnKind::DenseSwiGlu
+    };
+    let eos_token_id = ["<|im_end|>", "<|eot_id|>", "<end_of_turn>", "<|endoftext|>", "</s>"]
+        .iter()
+        .find_map(|tok| tokenizer.token_to_id(tok))
+        .unwrap_or(2);
+
+    let spec = ModelArchSpec {
+        arch_name: dir_name,
+        num_layers: hdr.num_layers,
+        hidden_dim: hdr.hidden_dim,
+        intermediate_dim: hdr.intermediate_dim,
+        vocab_size: hdr.vocab_size,
+        layer_attention: (0..hdr.num_layers)
+            .map(|l| {
+                if hdr.is_deltanet_layer(l) {
+                    AttentionKind::GatedDeltaNet
+                } else {
+                    AttentionKind::Gqa
+                }
+            })
+            .collect(),
+        residual_kind: ResidualKind::Standard,
+        hc_count: 1,
+        hc_lowrank: 0,
+        ffn_kind,
+        experts_per_layer: 0,
+        active_top_k: 0,
+        has_ple: false,
+        ple_layer_indices: Vec::new(),
+        qsa_indexer_budget: 0,
+        qsa_compress_ratio: 1,
+        mtp_num_layers: 0,
+        chat_template,
+        gemma_rms_norm_offset: is_gemma,
+        deltanet_output_gate_sigmoid: false,
+    };
+    (spec, eos_token_id)
+}
+
+fn collect_dense_eos_ids(model_dir: &Path, tokenizer: &TokenizerCodec, primary_eos: u32) -> Vec<u32> {
+    let mut ids = vec![primary_eos];
+    for marker in [
+        "<|im_end|>",
+        "<|endoftext|>",
+        "<|eot_id|>",
+        "</s>",
+        "<end_of_turn>",
+        "<|end|>",
+    ] {
+        if let Some(id) = tokenizer.token_to_id(marker) {
+            ids.push(id);
+        }
+    }
+    for fname in ["config.json", "generation_config.json", "tokenizer_config.json"] {
+        if let Ok(raw) = fs::read_to_string(model_dir.join(fname)) {
+            if let Ok(root) = parse_json(&raw) {
+                for cont in [Some(&root), root.get("text_config")].into_iter().flatten() {
+                    for key in ["eos_token_id", "eos_token_ids"] {
+                        match cont.get(key) {
+                            Some(JsonValue::Int(i)) if *i >= 0 => {
+                                if let Ok(id) = u32::try_from(*i) {
+                                    ids.push(id);
+                                }
+                            }
+                            Some(JsonValue::Array(arr)) => {
+                                for item in arr {
+                                    if let JsonValue::Int(i) = item {
+                                        if let Ok(id) = u32::try_from(*i) {
+                                            ids.push(id);
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// 100%-GPU Dense Hot Spine backend backed directly by the single [`HotGpuModelRuntime`] +
+/// [`GpuParallelSampler`] (`0` per-layer CPU `HostI8Matrix::matvec_f32`, `0` PCIe ping-pong).
+struct DenseGpuBackend {
+    arch_spec: ModelArchSpec,
+    eos_token_ids: Vec<u32>,
+    tokenizer: TokenizerCodec,
+    valid_vocab_mask: Vec<bool>,
+    cortex: Box<dyn HotCortexPort + Send>,
+    gpu: HotGpuModelRuntime,
+    gpu_sampler: GpuParallelSampler,
+    lm_head_lora: Option<LmHeadLoraAdapter>,
+    max_seq_len: usize,
+    vram_headroom_pct: f64,
+    pos: usize,
+    pending_extended_sampling: Option<ExtendedSamplingParams>,
+    pending_allowed_token_ids: Vec<u32>,
+    last_turn_timings: TurnTimingsReport,
+    last_kv_free_pct: f32,
+    last_hidden_single: Vec<f32>,
+    embed_batch_scratch: [Vec<f32>; MAX_BATCH_M],
+    logits_scratch: Vec<f32>,
+    cached_prefix_tokens: Vec<u32>,
+    cached_prefix_snap: Option<PrefixStateSnapshot>,
+    cached_prefix_logits: Vec<f32>,
+    cached_prefix_tainted: bool,
+    telemetry: ComposableV3Telemetry,
+    turn_counter: u64,
+}
+
+impl Drop for DenseGpuBackend {
+    fn drop(&mut self) {
+        let _ = self.gpu_sampler.release(&mut *self.cortex);
+        let _ = self.gpu.release(&mut *self.cortex);
+    }
+}
+
+impl DenseGpuBackend {
+    fn load_with_headroom(
+        model_dir: &Path,
+        prefer_sim: bool,
+        max_seq_len: usize,
+        vram_headroom_pct: f64,
+    ) -> Result<Self, String> {
+        if max_seq_len == 0 {
+            return Err("max_seq_len must be >= 1".to_owned());
+        }
+        let vram_headroom_pct = if vram_headroom_pct.is_finite() {
+            vram_headroom_pct.max(MIN_VRAM_HEADROOM_PCT)
+        } else {
+            MIN_VRAM_HEADROOM_PCT
+        };
+
+        let tok_path = model_dir.join("tokenizer.json");
+        let tok_json = fs::read_to_string(&tok_path)
+            .map_err(|e| format!("failed to read '{}': {e}", tok_path.display()))?;
+        let tokenizer = TokenizerCodec::from_tokenizer_json(&tok_json)
+            .map_err(|e| format!("failed to parse '{}': {e}", tok_path.display()))?;
+
+        let hot_path = model_dir.join("model.daehan-hot");
+        let hdr = {
+            let mut f = File::open(&hot_path)
+                .map_err(|e| format!("failed to open '{}': {e}", hot_path.display()))?;
+            let mut hdr_buf = [0u8; HOT_WEIGHTS_HEADER_SIZE];
+            f.read_exact(&mut hdr_buf)
+                .map_err(|e| format!("read DHHOT002 header '{}': {e}", hot_path.display()))?;
+            HotWeightsHeader::from_le_bytes(&hdr_buf)
+        };
+        if hdr.experts_per_layer != 0 {
+            return Err("DenseGpuBackend requires experts_per_layer == 0".to_owned());
+        }
+
+        let sidecar_path = model_dir.join(MODEL_ARCH_SIDECAR_FILENAME);
+        let (arch_spec, primary_eos) = if sidecar_path.is_file() {
+            let sidecar_json = fs::read_to_string(&sidecar_path)
+                .map_err(|e| format!("failed to read '{}': {e}", sidecar_path.display()))?;
+            let sidecar = ModelArchSidecar::from_json(&sidecar_json)?;
+            if sidecar.spec.has_ple
+                || sidecar.spec.residual_kind != ResidualKind::Standard
+                || sidecar
+                    .spec
+                    .layer_attention
+                    .iter()
+                    .any(|a| matches!(a, AttentionKind::Mla | AttentionKind::Qsa))
+            {
+                return Err("sidecar declares non-standard Dense topology (fallback)".to_owned());
+            }
+            (sidecar.spec, sidecar.eos_token_id)
+        } else {
+            infer_dense_arch_spec_for_unified(&hdr, model_dir, &tokenizer)
+        };
+
+        let num_layers = hdr.num_layers as usize;
+        let h_dim = hdr.hidden_dim as usize;
+        let vocab_size = hdr.vocab_size as usize;
+        let raw_act_bytes = (h_dim * 4)
+            .div_ceil(MIN_LAYER_ACTIVATION_DMA_BYTES)
+            .saturating_mul(MIN_LAYER_ACTIVATION_DMA_BYTES)
+            .clamp(MIN_LAYER_ACTIVATION_DMA_BYTES, MAX_LAYER_ACTIVATION_DMA_BYTES);
+        let pipe_cfg = CortexPipelineConfig::new(num_layers, raw_act_bytes)
+            .map_err(|e| format!("invalid CortexPipelineConfig: {e}"))?;
+        let mut cortex = open_hot_cortex_with_config(prefer_sim, pipe_cfg)
+            .map_err(|e| format!("open HotCortexPort failed: {e}"))?;
+        let _ = cortex
+            .wake_p0_if_needed()
+            .map_err(|e| format!("P0 wake failed: {e}"))?;
+
+        let mut gpu = HotGpuModelRuntime::load_from_file(&mut *cortex, &hot_path, max_seq_len)
+            .map_err(|e| format!("HotGpuModelRuntime::load_from_file (dense) failed: {e}"))?;
+        gpu.set_dense_ffn_kind(arch_spec.ffn_kind);
+        gpu.set_dense_zero_centered_rms_norm(arch_spec.gemma_rms_norm_offset);
+
+        let valid_vocab_mask: Vec<bool> = (0..vocab_size)
+            .map(|id| tokenizer.id_to_token(id as u32).is_some())
+            .collect();
+        if !valid_vocab_mask.iter().any(|&ok| ok) {
+            let _ = gpu.release(&mut *cortex);
+            return Err("tokenizer has no valid token IDs within model vocab_size".to_owned());
+        }
+        if let Err(e) = gpu.upload_valid_vocab_mask(&mut *cortex, &valid_vocab_mask) {
+            let _ = gpu.release(&mut *cortex);
+            return Err(format!("upload_valid_vocab_mask failed: {e}"));
+        }
+
+        let gpu_sampler = match GpuParallelSampler::init(&mut *cortex, vocab_size) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = gpu.release(&mut *cortex);
+                return Err(format!("GpuParallelSampler::init failed: {e}"));
+            }
+        };
+
+        let eos_token_ids = collect_dense_eos_ids(model_dir, &tokenizer, primary_eos);
+        Ok(Self {
+            arch_spec,
+            eos_token_ids,
+            tokenizer,
+            valid_vocab_mask,
+            cortex,
+            gpu,
+            gpu_sampler,
+            lm_head_lora: None,
+            max_seq_len,
+            vram_headroom_pct,
+            pos: 0,
+            pending_extended_sampling: None,
+            pending_allowed_token_ids: Vec::new(),
+            last_turn_timings: TurnTimingsReport::default(),
+            last_kv_free_pct: 100.0,
+            last_hidden_single: vec![0.0f32; h_dim],
+            embed_batch_scratch: core::array::from_fn(|_| vec![0.0f32; h_dim]),
+            logits_scratch: vec![0.0f32; vocab_size],
+            cached_prefix_tokens: Vec::new(),
+            cached_prefix_snap: None,
+            cached_prefix_logits: Vec::new(),
+            cached_prefix_tainted: false,
+            telemetry: ComposableV3Telemetry::default(),
+            turn_counter: 0,
+        })
+    }
+
+    fn header(&self) -> &HotWeightsHeader {
+        self.gpu.header()
+    }
+
+    fn arch_spec(&self) -> &ModelArchSpec {
+        &self.arch_spec
+    }
+
+    fn tokenizer(&self) -> &TokenizerCodec {
+        &self.tokenizer
+    }
+
+    fn backend_kind(&self) -> CortexBackendKind {
+        self.cortex.backend_kind()
+    }
+
+    fn allocated_device_bytes(&self) -> u64 {
+        self.cortex.allocated_device_bytes()
+    }
+
+    fn release_gpu_resources(&mut self) -> Result<u64, String> {
+        let _ = self.gpu_sampler.release(&mut *self.cortex);
+        self.gpu
+            .release(&mut *self.cortex)
+            .map_err(|e| format!("DenseGpuBackend::gpu.release failed: {e}"))?;
+        self.clear_prefix_cache();
+        Ok(self.cortex.allocated_device_bytes())
+    }
+
+    fn kv_quant_mode(&self) -> KvQuantMode {
+        self.gpu.kv_quant_mode()
+    }
+
+    fn set_kv_quant_mode(&mut self, mode: KvQuantMode) -> Result<(), String> {
+        self.gpu
+            .set_kv_quant_mode(&mut *self.cortex, mode)
+            .map_err(|e| format!("DenseGpuBackend::set_kv_quant_mode failed: {e}"))?;
+        self.clear_prefix_cache();
+        self.pos = 0;
+        Ok(())
+    }
+
+    fn set_pending_extended_sampling(&mut self, params: Option<ExtendedSamplingParams>) {
+        self.pending_extended_sampling = params;
+    }
+
+    fn set_pending_allowed_token_ids(&mut self, allowed: &[u32]) {
+        self.pending_allowed_token_ids.clear();
+        self.pending_allowed_token_ids.extend_from_slice(allowed);
+    }
+
+    fn last_turn_timings(&self) -> TurnTimingsReport {
+        self.last_turn_timings
+    }
+
+    fn last_kv_free_pct(&self) -> f32 {
+        self.last_kv_free_pct
+    }
+
+    fn last_hidden_single(&self) -> &[f32] {
+        &self.last_hidden_single
+    }
+
+    fn telemetry(&self) -> &ComposableV3Telemetry {
+        &self.telemetry
+    }
+
+    fn set_lm_head_lora(&mut self, adapter: Option<LmHeadLoraAdapter>) -> Result<(), String> {
+        let h_dim = self.gpu.header().hidden_dim as usize;
+        let vocab_size = self.gpu.header().vocab_size as usize;
+        if let Some(ref lora) = adapter {
+            if lora.hidden_dim() != h_dim || lora.vocab_size() != vocab_size {
+                return Err(format!(
+                    "lm_head LoRA shape mismatch: adapter is ({}, {}), model is ({}, {})",
+                    lora.hidden_dim(),
+                    lora.vocab_size(),
+                    h_dim,
+                    vocab_size
+                ));
+            }
+            self.gpu
+                .upload_lm_head_lora(
+                    &mut *self.cortex,
+                    lora.rank(),
+                    lora.scale(),
+                    lora.a_f32(),
+                    lora.b_gpu_bytes(),
+                    lora.b_gpu_is_bf16(),
+                )
+                .map_err(|e| format!("DenseGpuBackend::upload_lm_head_lora failed: {e}"))?;
+        } else {
+            self.gpu
+                .clear_lm_head_lora(&mut *self.cortex)
+                .map_err(|e| format!("DenseGpuBackend::clear_lm_head_lora failed: {e}"))?;
+        }
+        self.lm_head_lora = adapter;
+        self.clear_prefix_cache();
+        Ok(())
+    }
+
+    fn load_lm_head_lora(&mut self, path: &Path) -> Result<(), String> {
+        let h_dim = self.gpu.header().hidden_dim as usize;
+        let vocab_size = self.gpu.header().vocab_size as usize;
+        let adapter = LmHeadLoraAdapter::load_from_path(path, h_dim, vocab_size)?;
+        self.set_lm_head_lora(Some(adapter))
+    }
+
+    fn clear_prefix_cache(&mut self) {
+        self.cached_prefix_tokens.clear();
+        self.cached_prefix_snap = None;
+        self.cached_prefix_logits.clear();
+    }
+
+    fn reset_kv_and_state(&mut self) {
+        let _ = self.gpu.reset_state(&mut *self.cortex);
+        let _ = self.gpu_sampler.reset_history(&mut *self.cortex);
+        self.pos = 0;
+        self.last_hidden_single.fill(0.0);
+    }
+
+    fn forward_token_logits(&mut self, token_id: u32, seq_pos: usize) -> Result<Vec<f32>, String> {
+        if seq_pos >= self.max_seq_len {
+            return Err(format!("seq_pos {seq_pos} >= max_seq_len {}", self.max_seq_len));
+        }
+        let p = seq_pos as u32;
+        self.gpu
+            .run_dense_token_forward_logits_on_device(
+                &mut *self.cortex,
+                token_id,
+                seq_pos,
+                [p, p, p],
+                &mut self.embed_batch_scratch[0],
+                &mut self.logits_scratch,
+            )
+            .map_err(|e| format!("DenseGpuBackend::forward_token_logits failed: {e}"))?;
+        self.telemetry.dense_gpu_ffn_launches += u64::from(self.gpu.header().num_layers);
+        self.pos = seq_pos + 1;
+        Ok(self.logits_scratch.clone())
+    }
+
+    fn embed_hidden_state(&mut self, text: &str) -> Result<Vec<f32>, String> {
+        let tokens = self.tokenizer.encode(text);
+        if tokens.is_empty() {
+            return Err("embed_hidden_state tokenizer produced 0 tokens".to_owned());
+        }
+        if tokens.len() > self.max_seq_len {
+            return Err(format!(
+                "embed_hidden_state token count {} exceeds max_seq_len {}",
+                tokens.len(),
+                self.max_seq_len
+            ));
+        }
+        self.reset_kv_and_state();
+        let h_dim = self.gpu.header().hidden_dim as usize;
+        let res = (|| -> Result<Vec<f32>, String> {
+            let mut idx = 0usize;
+            while idx < tokens.len() {
+                let m = (tokens.len() - idx).min(MAX_BATCH_M);
+                let mut pos_thw = [[0u32; 3]; MAX_BATCH_M];
+                for j in 0..m {
+                    let p = (idx + j) as u32;
+                    pos_thw[j] = [p, p, p];
+                    self.gpu
+                        .begin_token_hidden(tokens[idx + j], &mut self.embed_batch_scratch[j])
+                        .map_err(|e| format!("begin_token_hidden failed: {e}"))?;
+                }
+                let refs: [&[f32]; MAX_BATCH_M] =
+                    core::array::from_fn(|j| &self.embed_batch_scratch[j][..h_dim]);
+                self.gpu
+                    .run_dense_forward_batch_on_device(
+                        &mut *self.cortex,
+                        &refs[..m],
+                        &pos_thw[..m],
+                        idx,
+                        m,
+                    )
+                    .map_err(|e| format!("run_dense_forward_batch_on_device failed: {e}"))?;
+                self.telemetry.dense_gpu_ffn_launches +=
+                    (m as u64) * u64::from(self.gpu.header().num_layers);
+                idx += m;
+            }
+            let last_slot = (tokens.len() - 1) % MAX_BATCH_M;
+            let mut hidden_slot = vec![0.0f32; h_dim];
+            self.gpu
+                .download_hidden_slot_on_device(&mut *self.cortex, last_slot, &mut hidden_slot)
+                .map_err(|e| format!("download_hidden_slot_on_device failed: {e}"))?;
+            // Move last token hidden into slot 0 and apply final_norm on GPU.
+            self.gpu
+                .begin_token_on_device(&mut *self.cortex, &hidden_slot, [0, 0, 0])
+                .map_err(|e| format!("begin_token_on_device failed: {e}"))?;
+            self.gpu
+                .download_final_norm_single_on_device(
+                    &mut *self.cortex,
+                    &mut self.last_hidden_single,
+                )
+                .map_err(|e| format!("download_final_norm_single_on_device failed: {e}"))?;
+            Ok(self.last_hidden_single.clone())
+        })();
+        self.reset_kv_and_state();
+        res
+    }
+
+    fn eval_teacher_forced_tokens(
+        &mut self,
+        token_ids: &[u32],
+        capture_log_probs: bool,
+    ) -> Result<(f64, usize, Vec<Vec<f32>>), String> {
+        let eval_len = token_ids.len().min(self.max_seq_len);
+        if eval_len < 2 {
+            return Ok((0.0, 0, Vec::new()));
+        }
+        self.reset_kv_and_state();
+        let vocab_size = self.gpu.header().vocab_size as usize;
+        let mut nll_sum = 0.0f64;
+        let mut count = 0usize;
+        let mut captured = if capture_log_probs {
+            Vec::with_capacity(eval_len - 1)
+        } else {
+            Vec::new()
+        };
+        for t in 0..(eval_len - 1) {
+            let logits = self.forward_token_logits(token_ids[t], t)?;
+            let mut lp_buf = if capture_log_probs {
+                Vec::with_capacity(vocab_size)
+            } else {
+                Vec::new()
+            };
+            let nll = crate::ppl_eval::masked_log_softmax_f64_to_f32(
+                &logits[..vocab_size.min(logits.len())],
+                &self.valid_vocab_mask,
+                token_ids[t + 1],
+                if capture_log_probs {
+                    Some(&mut lp_buf)
+                } else {
+                    None
+                },
+            )?;
+            nll_sum += nll;
+            count += 1;
+            if capture_log_probs {
+                captured.push(lp_buf);
+            }
+        }
+        Ok((nll_sum, count, captured))
+    }
+
+    fn generate_turn_with_options(
+        &mut self,
+        prompt_text: &str,
+        max_new_tokens: usize,
+        sampling: (f32, f32, Option<u64>, bool),
+        stop_sequences: &[String],
+        mut on_token: Option<&mut dyn FnMut(u32, &str, usize, usize) -> bool>,
+    ) -> Result<ComposableTurnResult, String> {
+        let (temperature, top_p, seed, tainted) = sampling;
+        let t0 = Instant::now();
+        self.reset_kv_and_state();
+
+        let h_dim = self.gpu.header().hidden_dim as usize;
+        let vocab_size = self.gpu.header().vocab_size as usize;
+        let num_layers_u64 = u64::from(self.gpu.header().num_layers);
+
+        let base_ids = self.tokenizer.encode(prompt_text);
+        let prompt_ids = if base_ids.is_empty() {
+            vec![1u32]
+        } else {
+            base_ids
+        };
+        let prompt_tokens = prompt_ids.len();
+        if prompt_tokens > self.max_seq_len {
+            return Err(format!(
+                "encoded prompt length {prompt_tokens} exceeds max_seq_len {}",
+                self.max_seq_len
+            ));
+        }
+
+        let ext_sampling = self.pending_extended_sampling.take();
+        let allowed_ids_turn = std::mem::take(&mut self.pending_allowed_token_ids);
+        let is_greedy = !temperature.is_finite() || temperature <= 1e-5;
+        self.turn_counter = self.turn_counter.wrapping_add(1);
+        let mut rng_state = seed.unwrap_or(0x9E37_79B9_7F4A_7C15u64 ^ self.turn_counter);
+        let prev_reused = self.telemetry.prefix_cache_reused_tokens;
+
+        // Prefix KV snapshot reuse with strict tainted isolation and ENG-06 partial-prefix cap.
+        let mut lcp = 0usize;
+        let mut exact_match = false;
+        if let Some(ref snap) = self.cached_prefix_snap {
+            if self.cached_prefix_tainted != tainted {
+                self.telemetry.prefix_cache_taint_blocks =
+                    self.telemetry.prefix_cache_taint_blocks.saturating_add(1);
+            } else {
+                let max_cmp = self.cached_prefix_tokens.len().min(prompt_tokens);
+                while lcp < max_cmp && self.cached_prefix_tokens[lcp] == prompt_ids[lcp] {
+                    lcp += 1;
+                }
+                let exact = lcp == self.cached_prefix_tokens.len() && lcp > 0;
+                let partial_lcp = lcp.min(prompt_tokens.saturating_sub(1));
+                let partial_ok = !exact && partial_lcp > 0 && lcp < self.cached_prefix_tokens.len();
+                if exact || partial_ok {
+                    if partial_ok {
+                        lcp = partial_lcp;
+                    }
+                    if self.gpu.restore_prefix_state(&mut *self.cortex, snap).is_ok() {
+                        if partial_ok {
+                            let _ = self.gpu.truncate_to_pos(
+                                &mut *self.cortex,
+                                lcp,
+                                self.cached_prefix_tokens.len(),
+                            );
+                        }
+                        exact_match = exact;
+                        self.pos = lcp;
+                        self.telemetry.prefix_cache_hits =
+                            self.telemetry.prefix_cache_hits.saturating_add(1);
+                        self.telemetry.prefix_cache_reused_tokens = self
+                            .telemetry
+                            .prefix_cache_reused_tokens
+                            .saturating_add(lcp as u64);
+                    } else {
+                        lcp = 0;
+                    }
+                } else {
+                    lcp = 0;
+                }
+            }
+        }
+
+        // Batched GPU prefill (`M = MAX_BATCH_M` for bulk tokens; final token runs `M = 1` for
+        // `first_token_logits` + `final_norm` hidden state).
+        let first_token_logits =
+            if exact_match && lcp == prompt_tokens && !self.cached_prefix_logits.is_empty() {
+                self.cached_prefix_logits.clone()
+            } else {
+                let bulk_end = prompt_tokens.saturating_sub(1);
+                let mut idx = lcp;
+                while idx < bulk_end {
+                    let m = (bulk_end - idx).min(MAX_BATCH_M);
+                    let mut pos_thw = [[0u32; 3]; MAX_BATCH_M];
+                    for j in 0..m {
+                        let p = (idx + j) as u32;
+                        pos_thw[j] = [p, p, p];
+                        self.gpu
+                            .begin_token_hidden(prompt_ids[idx + j], &mut self.embed_batch_scratch[j])
+                            .map_err(|e| format!("begin_token_hidden failed: {e}"))?;
+                    }
+                    let refs: [&[f32]; MAX_BATCH_M] =
+                        core::array::from_fn(|j| &self.embed_batch_scratch[j][..h_dim]);
+                    self.gpu
+                        .run_dense_forward_batch_on_device(
+                            &mut *self.cortex,
+                            &refs[..m],
+                            &pos_thw[..m],
+                            idx,
+                            m,
+                        )
+                        .map_err(|e| format!("dense prefill batch failed: {e}"))?;
+                    self.telemetry.dense_gpu_ffn_launches += (m as u64) * num_layers_u64;
+                    idx += m;
+                    self.pos = idx;
+                }
+                // Final prompt token (`M = 1`) computes logits on GPU.
+                let last_idx = prompt_tokens - 1;
+                let p = last_idx as u32;
+                self.gpu
+                    .run_dense_token_forward_logits_on_device(
+                        &mut *self.cortex,
+                        prompt_ids[last_idx],
+                        last_idx,
+                        [p, p, p],
+                        &mut self.embed_batch_scratch[0],
+                        &mut self.logits_scratch,
+                    )
+                    .map_err(|e| format!("dense prefill final token failed: {e}"))?;
+                self.telemetry.dense_gpu_ffn_launches += num_layers_u64;
+                self.pos = prompt_tokens;
+                let _ = self.gpu.download_final_norm_single_on_device(
+                    &mut *self.cortex,
+                    &mut self.last_hidden_single,
+                );
+                let snap_res = self.gpu.snapshot_prefix_state(
+                    &mut *self.cortex,
+                    &prompt_ids,
+                    &[],
+                    &self.last_hidden_single,
+                );
+                if let Ok(snap) = snap_res {
+                    self.cached_prefix_tokens = prompt_ids.clone();
+                    self.cached_prefix_snap = Some(snap);
+                    self.cached_prefix_logits = self.logits_scratch.clone();
+                    self.cached_prefix_tainted = tainted;
+                }
+                self.logits_scratch.clone()
+            };
+
+        let ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let decode_t0 = Instant::now();
+
+        let has_valid_mask = self.valid_vocab_mask.iter().any(|&v| v);
+        let first_valid_id = self
+            .valid_vocab_mask
+            .iter()
+            .position(|&v| v)
+            .unwrap_or(0);
+        let mut masked_logits = vec![f32::NEG_INFINITY; vocab_size];
+        let mask_logits_into = |src: &[f32], mask: &[bool], dst: &mut [f32]| {
+            let n = src.len().min(dst.len());
+            if has_valid_mask {
+                for i in 0..n {
+                    dst[i] = if mask.get(i).copied().unwrap_or(false) {
+                        src[i]
+                    } else {
+                        f32::NEG_INFINITY
+                    };
+                }
+            } else {
+                dst[..n].copy_from_slice(&src[..n]);
+            }
+            if !allowed_ids_turn.is_empty() {
+                let mut keep = vec![false; n];
+                let mut any_keep = false;
+                for &aid in &allowed_ids_turn {
+                    let idx = aid as usize;
+                    if idx < n && dst[idx].is_finite() {
+                        keep[idx] = true;
+                        any_keep = true;
+                    }
+                }
+                if any_keep {
+                    for i in 0..n {
+                        if !keep[i] {
+                            dst[i] = f32::NEG_INFINITY;
+                        }
+                    }
+                }
+            }
+        };
+
+        let ext_params = ext_sampling.unwrap_or_default();
+        let has_ext_penalties = ext_sampling.is_some_and(|p| {
+            p.min_p > 0.0
+                || p.presence_penalty != 0.0
+                || p.frequency_penalty != 0.0
+                || (p.repetition_penalty - 1.0).abs() > 1e-6
+        });
+
+        let mut generated_ids = Vec::with_capacity(max_new_tokens);
+        let mut finish_by_stop = false;
+        let mut cancelled = false;
+        let mut stop_truncated_text: Option<String> = None;
+        let mut stream_decoder = IncrementalUtf8StreamDecoder::new(true);
+        let mut emitted_bytes = 0usize;
+        let mut last_tok: Option<u32> = None;
+
+        for step in 0..max_new_tokens {
+            let next_tok = if step == 0 {
+                mask_logits_into(&first_token_logits, &self.valid_vocab_mask, &mut masked_logits);
+                if has_ext_penalties {
+                    let mut p = ext_params;
+                    p.temperature = temperature;
+                    p.top_p = top_p;
+                    sample_logits_extended_f32(&masked_logits, &generated_ids, &p, &mut rng_state)
+                } else if is_greedy {
+                    sample_token_f32(&masked_logits, 0.0)
+                } else {
+                    sample_token_top_p_f32(&masked_logits, temperature, top_p, &mut rng_state)
+                }
+            } else {
+                if self.pos >= self.max_seq_len {
+                    break;
+                }
+                let prev_tok = last_tok.unwrap_or(first_valid_id as u32);
+                let cur_pos = self.pos;
+                let p_u32 = cur_pos as u32;
+                if !allowed_ids_turn.is_empty() {
+                    self.gpu
+                        .run_dense_token_forward_logits_on_device(
+                            &mut *self.cortex,
+                            prev_tok,
+                            cur_pos,
+                            [p_u32, p_u32, p_u32],
+                            &mut self.embed_batch_scratch[0],
+                            &mut self.logits_scratch,
+                        )
+                        .map_err(|e| format!("dense decode logits failed: {e}"))?;
+                    self.telemetry.dense_gpu_ffn_launches += num_layers_u64;
+                    self.pos += 1;
+                    mask_logits_into(&self.logits_scratch, &self.valid_vocab_mask, &mut masked_logits);
+                    if has_ext_penalties {
+                        let mut p = ext_params;
+                        p.temperature = temperature;
+                        p.top_p = top_p;
+                        sample_logits_extended_f32(&masked_logits, &generated_ids, &p, &mut rng_state)
+                    } else if is_greedy {
+                        sample_token_f32(&masked_logits, 0.0)
+                    } else {
+                        sample_token_top_p_f32(&masked_logits, temperature, top_p, &mut rng_state)
+                    }
+                } else if is_greedy && !has_ext_penalties {
+                    self.gpu
+                        .begin_token_hidden(prev_tok, &mut self.embed_batch_scratch[0])
+                        .map_err(|e| format!("begin_token_hidden failed: {e}"))?;
+                    let refs = [&self.embed_batch_scratch[0][..h_dim]];
+                    self.gpu
+                        .run_dense_forward_batch_on_device(
+                            &mut *self.cortex,
+                            &refs,
+                            &[[p_u32, p_u32, p_u32]],
+                            cur_pos,
+                            1,
+                        )
+                        .map_err(|e| format!("dense decode step failed: {e}"))?;
+                    let (argmax_id, _, _) = self
+                        .gpu
+                        .run_final_lm_head_greedy_stats_on_device(&mut *self.cortex)
+                        .map_err(|e| format!("dense decode greedy stats failed: {e}"))?;
+                    self.telemetry.dense_gpu_ffn_launches += num_layers_u64;
+                    self.pos += 1;
+                    argmax_id
+                } else {
+                    rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let mut gp = if is_greedy {
+                        GpuSamplerParams::greedy()
+                    } else {
+                        GpuSamplerParams::stochastic(temperature, top_p, ext_params.min_p, rng_state)
+                    };
+                    if has_ext_penalties {
+                        gp = gp.with_penalties(
+                            ext_params.presence_penalty,
+                            ext_params.frequency_penalty,
+                            ext_params.repetition_penalty,
+                        );
+                    }
+                    gp.auto_record_sampled = true;
+                    let stats = self
+                        .gpu
+                        .run_dense_token_forward_sample_on_device(
+                            &mut *self.cortex,
+                            &mut self.gpu_sampler,
+                            prev_tok,
+                            cur_pos,
+                            [p_u32, p_u32, p_u32],
+                            &mut self.embed_batch_scratch[0],
+                            &gp,
+                        )
+                        .map_err(|e| format!("dense decode gpu_sampler failed: {e}"))?;
+                    self.telemetry.dense_gpu_ffn_launches += num_layers_u64;
+                    self.pos += 1;
+                    stats.sampled_id
+                }
+            };
+
+            if self.eos_token_ids.contains(&next_tok) {
+                finish_by_stop = true;
+                break;
+            }
+            if step == 0 && has_ext_penalties {
+                let _ = self.gpu_sampler.record_token(&mut *self.cortex, next_tok);
+            }
+            generated_ids.push(next_tok);
+            last_tok = Some(next_tok);
+
+            if let Ok(cur_text) = stream_decoder.push_token(&self.tokenizer, next_tok) {
+                match check_stop_sequences(cur_text, stop_sequences) {
+                    StopMatchOutcome::Continue { safe_emit_len } => {
+                        if safe_emit_len > emitted_bytes {
+                            if let Some(cb) = on_token.as_mut() {
+                                let delta = safe_utf8_slice(cur_text, emitted_bytes, safe_emit_len);
+                                if !delta.is_empty()
+                                    && !cb(next_tok, delta, prompt_tokens, generated_ids.len())
+                                {
+                                    emitted_bytes = safe_emit_len;
+                                    cancelled = true;
+                                    break;
+                                }
+                            }
+                            emitted_bytes = safe_emit_len;
+                        }
+                    }
+                    StopMatchOutcome::Matched { prefix_len, .. } => {
+                        if prefix_len > emitted_bytes {
+                            if let Some(cb) = on_token.as_mut() {
+                                let delta = safe_utf8_slice(cur_text, emitted_bytes, prefix_len);
+                                if !delta.is_empty() {
+                                    let _ = cb(next_tok, delta, prompt_tokens, generated_ids.len());
+                                }
+                            }
+                            emitted_bytes = prefix_len;
+                        }
+                        stop_truncated_text = Some(safe_utf8_slice(cur_text, 0, prefix_len).to_owned());
+                        finish_by_stop = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        let full_decoded = stream_decoder.finish();
+        let response_text = if let Some(trunc) = stop_truncated_text {
+            trunc
+        } else {
+            if !cancelled && full_decoded.len() > emitted_bytes {
+                if let Some(cb) = on_token.as_mut() {
+                    let tail = safe_utf8_slice(&full_decoded, emitted_bytes, full_decoded.len());
+                    if !tail.is_empty() {
+                        let lt = generated_ids.last().copied().unwrap_or(0);
+                        let _ = cb(lt, tail, prompt_tokens, generated_ids.len());
+                    }
+                }
+            }
+            full_decoded
+        };
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
+        let reused_delta = self
+            .telemetry
+            .prefix_cache_reused_tokens
+            .saturating_sub(prev_reused);
+        let executed_prefill = prompt_tokens.saturating_sub(reused_delta as usize).max(1);
+        let prefill_tok_s = if ttft_ms > 0.0 {
+            (executed_prefill as f64) * 1000.0 / ttft_ms
+        } else {
+            0.0
+        };
+        let decode_tok_s = if decode_ms > 0.0 {
+            (generated_ids.len() as f64) * 1000.0 / decode_ms
+        } else {
+            0.0
+        };
+        let sol_rep = compute_sol_pct(
+            self.cortex.allocated_device_bytes().min(u64::MAX / 4),
+            (self.gpu.header().hidden_dim as u64)
+                .saturating_mul(self.gpu.header().num_layers as u64)
+                .saturating_mul(generated_ids.len().max(1) as u64)
+                .saturating_mul(4),
+            (decode_ms / 1000.0).max(1e-6),
+            self.cortex.device_caps().estimated_vram_bw_gbs.max(1.0) as f64,
+            20.0,
+        );
+        self.last_kv_free_pct = if self.max_seq_len > 0 {
+            ((self.max_seq_len.saturating_sub(self.pos) as f32) * 100.0
+                / (self.max_seq_len as f32))
+                .clamp(0.0, 100.0)
+        } else {
+            100.0
+        };
+        self.last_turn_timings = TurnTimingsReport {
+            ttft_ms,
+            prefill_tok_s,
+            decode_tok_s,
+            spec_proposed: 0,
+            spec_accepted: 0,
+            gpu_hit_pct: 100.0,
+            sol_pct: sol_rep.effective_sol_pct,
+            cached_prompt_tokens: reused_delta.min(u32::MAX as u64) as u32,
+            reasoning_tokens: 0,
+        };
+
+        Ok(ComposableTurnResult {
+            prompt_tokens,
+            generated_ids,
+            response_text,
+            elapsed_ms,
+            finish_by_stop,
+            telemetry: self.telemetry.clone(),
+            first_token_logits,
+        })
+    }
+}
+
 enum UnifiedEngineCore {
     HeterogeneousGpu(Box<HeterogeneousInferenceEngine>),
+    DenseGpu(Box<DenseGpuBackend>),
     CompactComposable(Box<CompactComposableBackend>),
     UniversalGraph(Box<UniversalGraphRuntime>),
     Unloaded,
@@ -3777,6 +4727,8 @@ impl UnifiedComposableEngine {
                 let is_large_moe_v3 = hdr.experts_per_layer > 0
                     && model_dir.join("model.daehan-slab").is_file()
                     && (hdr.hidden_dim >= 1024 || !has_arch_sidecar);
+                let has_vision_sidecar = model_dir.join("model.daehan-vis").is_file();
+                let try_dense_gpu = hdr.experts_per_layer == 0 && !has_vision_sidecar;
                 if is_large_moe_v3 {
                     let eng = HeterogeneousInferenceEngine::load_with_headroom(
                         model_dir,
@@ -3821,6 +4773,89 @@ impl UnifiedComposableEngine {
                         desc,
                         dir_id,
                     ))
+                } else if try_dense_gpu {
+                    match DenseGpuBackend::load_with_headroom(
+                        model_dir,
+                        prefer_sim,
+                        max_seq_len,
+                        vram_headroom_pct,
+                    ) {
+                        Ok(eng) => {
+                            let arch = eng.arch_spec().clone();
+                            let caps = BackendCapabilities {
+                                supports_streaming: true,
+                                supports_tools: true,
+                                supports_vision: false,
+                                supports_speculative: false,
+                                supports_ple: false,
+                                max_context_tokens: max_seq_len as u32,
+                            };
+                            let quant_label = match eng.gpu.detected_dense_weight_dtype() {
+                                HotTensorDtypeV3::Iq4Xs => "W4+IQ4_XS",
+                                HotTensorDtypeV3::Q4K => "W4+Q4_K",
+                                HotTensorDtypeV3::F32 => "F32",
+                                _ => "I8RowScale",
+                            }
+                            .to_owned();
+                            let desc = ModelDescriptor {
+                                id: dir_id.clone(),
+                                display_name: format!(
+                                    "{} (Native DHHOT002 v3 Dense GPU)",
+                                    arch.arch_name
+                                ),
+                                backend: BackendKind::NativeDaehan,
+                                arch_spec: Some(arch.clone()),
+                                capabilities: caps,
+                                quantization_label: quant_label,
+                            };
+                            Ok((
+                                UnifiedEngineCore::DenseGpu(Box::new(eng)),
+                                arch,
+                                desc,
+                                dir_id,
+                            ))
+                        }
+                        Err(dense_err) if has_arch_sidecar => {
+                            let eng = CompactComposableBackend::load_with_headroom(
+                                model_dir,
+                                prefer_sim,
+                                max_seq_len,
+                                vram_headroom_pct,
+                            )
+                            .map_err(|fb_err| {
+                                format!("DenseGpu load failed ({dense_err}); fallback failed: {fb_err}")
+                            })?;
+                            let arch = eng.arch_spec().clone();
+                            let caps = BackendCapabilities {
+                                supports_streaming: true,
+                                supports_tools: true,
+                                supports_vision: has_vision_sidecar,
+                                supports_speculative: arch.mtp_num_layers > 0,
+                                supports_ple: arch.has_ple,
+                                max_context_tokens: max_seq_len as u32,
+                            };
+                            let quant_label = if arch.has_ple {
+                                "W4+IQ4_XS+NF4_G32".to_owned()
+                            } else {
+                                "I8RowScale".to_owned()
+                            };
+                            let desc = ModelDescriptor {
+                                id: dir_id.clone(),
+                                display_name: format!("{} (Native DHHOT002 v3)", arch.arch_name),
+                                backend: BackendKind::NativeDaehan,
+                                arch_spec: Some(arch.clone()),
+                                capabilities: caps,
+                                quantization_label: quant_label,
+                            };
+                            Ok((
+                                UnifiedEngineCore::CompactComposable(Box::new(eng)),
+                                arch,
+                                desc,
+                                dir_id,
+                            ))
+                        }
+                        Err(dense_err) => Err(dense_err),
+                    }
                 } else {
                     let eng = CompactComposableBackend::load_with_headroom(
                         model_dir,
@@ -3832,7 +4867,7 @@ impl UnifiedComposableEngine {
                     let caps = BackendCapabilities {
                         supports_streaming: true,
                         supports_tools: true,
-                        supports_vision: model_dir.join("model.daehan-vis").is_file(),
+                        supports_vision: has_vision_sidecar,
                         supports_speculative: arch.mtp_num_layers > 0,
                         supports_ple: arch.has_ple,
                         max_context_tokens: max_seq_len as u32,
@@ -3903,6 +4938,11 @@ impl UnifiedComposableEngine {
                     let _ = eng.set_kv_quant_mode(kv_quant_mode);
                 }
             }
+            UnifiedEngineCore::DenseGpu(eng) => {
+                if eng.kv_quant_mode() != kv_quant_mode {
+                    let _ = eng.set_kv_quant_mode(kv_quant_mode);
+                }
+            }
             UnifiedEngineCore::CompactComposable(eng) => {
                 eng.set_kv_quant_mode(kv_quant_mode)?;
             }
@@ -3968,6 +5008,7 @@ impl UnifiedComposableEngine {
     pub fn release_gpu_resources(&mut self) -> Result<u64, String> {
         let rem = match &mut self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.release_gpu_resources()?,
+            UnifiedEngineCore::DenseGpu(eng) => eng.release_gpu_resources()?,
             UnifiedEngineCore::CompactComposable(eng) => eng.release_gpu_resources()?,
             UnifiedEngineCore::UniversalGraph(_) | UnifiedEngineCore::Unloaded => 0,
         };
@@ -4005,6 +5046,7 @@ impl UnifiedComposableEngine {
     pub fn allocated_device_bytes(&self) -> u64 {
         match &self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.allocated_device_bytes(),
+            UnifiedEngineCore::DenseGpu(eng) => eng.allocated_device_bytes(),
             UnifiedEngineCore::CompactComposable(eng) => eng.allocated_device_bytes(),
             UnifiedEngineCore::UniversalGraph(_) | UnifiedEngineCore::Unloaded => 0,
         }
@@ -4032,9 +5074,10 @@ impl UnifiedComposableEngine {
     pub fn forward_token_logits(&mut self, token_id: u32, seq_pos: usize) -> Result<Vec<f32>, String> {
         match &mut self.core {
             UnifiedEngineCore::UniversalGraph(rt) => rt.forward_token_logits(token_id, seq_pos),
+            UnifiedEngineCore::DenseGpu(eng) => eng.forward_token_logits(token_id, seq_pos),
             UnifiedEngineCore::CompactComposable(eng) => eng.forward_token_logits(token_id, seq_pos),
             UnifiedEngineCore::HeterogeneousGpu(_) => {
-                Err("forward_token_logits direct step is supported on UniversalGraph / CompactComposable cores".to_owned())
+                Err("forward_token_logits direct step is supported on UniversalGraph / DenseGpu / CompactComposable cores".to_owned())
             }
             UnifiedEngineCore::Unloaded => Err("UnifiedComposableEngine is unloaded".to_owned()),
         }
@@ -4049,6 +5092,7 @@ impl UnifiedComposableEngine {
         }
         match &mut self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.embed_hidden_state(trimmed),
+            UnifiedEngineCore::DenseGpu(eng) => eng.embed_hidden_state(trimmed),
             UnifiedEngineCore::CompactComposable(eng) => {
                 let tokens = eng.tokenizer.encode(trimmed);
                 if tokens.is_empty() {
@@ -4118,6 +5162,13 @@ impl UnifiedComposableEngine {
         matches!(self.core, UnifiedEngineCore::HeterogeneousGpu(_))
     }
 
+    /// Returns `true` when executing a Dense (`experts_per_layer == 0`) model on the single
+    /// `HotGpuModelRuntime` GPU Hot Spine (`0` per-layer CPU `matvec_f32`, `0` PCIe ping-pong).
+    #[must_use]
+    pub fn is_dense_gpu(&self) -> bool {
+        matches!(self.core, UnifiedEngineCore::DenseGpu(_))
+    }
+
     #[must_use]
     pub fn as_heterogeneous(&self) -> Option<&HeterogeneousInferenceEngine> {
         match &self.core {
@@ -4158,6 +5209,7 @@ impl UnifiedComposableEngine {
     pub fn header(&self) -> &HotWeightsHeader {
         match &self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.header(),
+            UnifiedEngineCore::DenseGpu(eng) => eng.header(),
             UnifiedEngineCore::CompactComposable(eng) => eng.header(),
             UnifiedEngineCore::UniversalGraph(_) | UnifiedEngineCore::Unloaded => {
                 panic!("UnifiedComposableEngine has no DHHOT002 header")
@@ -4169,6 +5221,7 @@ impl UnifiedComposableEngine {
     pub fn backend_kind(&self) -> CortexBackendKind {
         match &self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.backend_kind(),
+            UnifiedEngineCore::DenseGpu(eng) => eng.backend_kind(),
             UnifiedEngineCore::CompactComposable(eng) => eng.backend_kind(),
             UnifiedEngineCore::UniversalGraph(_) | UnifiedEngineCore::Unloaded => {
                 CortexBackendKind::SimFallback
@@ -4179,6 +5232,7 @@ impl UnifiedComposableEngine {
     #[must_use]
     pub fn telemetry(&self) -> &ComposableV3Telemetry {
         match &self.core {
+            UnifiedEngineCore::DenseGpu(eng) => eng.telemetry(),
             UnifiedEngineCore::CompactComposable(eng) => eng.telemetry(),
             _ => &self.default_telemetry,
         }
@@ -4188,6 +5242,7 @@ impl UnifiedComposableEngine {
     pub fn last_hidden_single(&self) -> &[f32] {
         match &self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.last_final_post_norm(),
+            UnifiedEngineCore::DenseGpu(eng) => eng.last_hidden_single(),
             UnifiedEngineCore::CompactComposable(eng) => eng.last_hidden_single(),
             UnifiedEngineCore::UniversalGraph(rt) => rt.last_hidden(),
             UnifiedEngineCore::Unloaded => &[],
@@ -4199,7 +5254,9 @@ impl UnifiedComposableEngine {
         match &self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.is_slab_file_backed(),
             UnifiedEngineCore::CompactComposable(eng) => eng.is_slab_file_backed(),
-            UnifiedEngineCore::UniversalGraph(_) | UnifiedEngineCore::Unloaded => false,
+            UnifiedEngineCore::DenseGpu(_)
+            | UnifiedEngineCore::UniversalGraph(_)
+            | UnifiedEngineCore::Unloaded => false,
         }
     }
 
@@ -4209,7 +5266,7 @@ impl UnifiedComposableEngine {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.has_vision_encoder(),
             UnifiedEngineCore::CompactComposable(eng) => eng.has_vision_encoder(),
             UnifiedEngineCore::UniversalGraph(rt) => rt.neural_graph().has_vision,
-            UnifiedEngineCore::Unloaded => false,
+            UnifiedEngineCore::DenseGpu(_) | UnifiedEngineCore::Unloaded => false,
         }
     }
 
@@ -4221,6 +5278,10 @@ impl UnifiedComposableEngine {
                 let (tot, free, _) = eng.query_effective_free_vram_mib();
                 (free, tot)
             }
+            UnifiedEngineCore::DenseGpu(eng) => (
+                eng.cortex.query_free_vram_bytes() as f64 / 1_048_576.0,
+                eng.cortex.device_caps().total_vram_bytes as f64 / 1_048_576.0,
+            ),
             UnifiedEngineCore::CompactComposable(eng) => (
                 eng.cortex.query_free_vram_bytes() as f64 / 1_048_576.0,
                 eng.cortex.device_caps().total_vram_bytes as f64 / 1_048_576.0,
@@ -4265,6 +5326,7 @@ impl UnifiedComposableEngine {
     pub fn vram_headroom_pct(&self) -> f64 {
         match &self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.vram_headroom_pct(),
+            UnifiedEngineCore::DenseGpu(eng) => eng.vram_headroom_pct,
             _ => self.vram_headroom_pct,
         }
     }
@@ -4285,7 +5347,9 @@ impl UnifiedComposableEngine {
                 eng.set_speculative_decoding_enabled(enabled);
             }
             UnifiedEngineCore::CompactComposable(eng) => eng.set_speculative_enabled(enabled),
-            UnifiedEngineCore::UniversalGraph(_) | UnifiedEngineCore::Unloaded => {}
+            UnifiedEngineCore::DenseGpu(_)
+            | UnifiedEngineCore::UniversalGraph(_)
+            | UnifiedEngineCore::Unloaded => {}
         }
     }
 
@@ -4293,6 +5357,7 @@ impl UnifiedComposableEngine {
     pub fn kv_quant_mode(&self) -> KvQuantMode {
         match &self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.kv_quant_mode(),
+            UnifiedEngineCore::DenseGpu(eng) => eng.kv_quant_mode(),
             UnifiedEngineCore::CompactComposable(eng) => eng.kv_quant_mode(),
             UnifiedEngineCore::UniversalGraph(_) | UnifiedEngineCore::Unloaded => KvQuantMode::RhtInt8,
         }
@@ -4301,6 +5366,7 @@ impl UnifiedComposableEngine {
     pub fn set_kv_quant_mode(&mut self, mode: KvQuantMode) -> Result<(), String> {
         match &mut self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.set_kv_quant_mode(mode),
+            UnifiedEngineCore::DenseGpu(eng) => eng.set_kv_quant_mode(mode),
             UnifiedEngineCore::CompactComposable(eng) => eng.set_kv_quant_mode(mode),
             UnifiedEngineCore::UniversalGraph(_) | UnifiedEngineCore::Unloaded => Ok(()),
         }
@@ -4309,6 +5375,7 @@ impl UnifiedComposableEngine {
     pub fn set_pending_extended_sampling(&mut self, params: Option<ExtendedSamplingParams>) {
         match &mut self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.set_pending_extended_sampling(params),
+            UnifiedEngineCore::DenseGpu(eng) => eng.set_pending_extended_sampling(params),
             UnifiedEngineCore::CompactComposable(eng) => eng.set_pending_extended_sampling(params),
             UnifiedEngineCore::UniversalGraph(_) | UnifiedEngineCore::Unloaded => {}
         }
@@ -4318,6 +5385,7 @@ impl UnifiedComposableEngine {
     pub fn last_turn_timings(&self) -> TurnTimingsReport {
         match &self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.last_turn_timings(),
+            UnifiedEngineCore::DenseGpu(eng) => eng.last_turn_timings(),
             UnifiedEngineCore::CompactComposable(eng) => eng.last_turn_timings(),
             UnifiedEngineCore::UniversalGraph(_) | UnifiedEngineCore::Unloaded => {
                 TurnTimingsReport::default()
@@ -4329,6 +5397,7 @@ impl UnifiedComposableEngine {
     pub fn last_kv_free_pct(&self) -> f32 {
         match &self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.last_kv_free_pct(),
+            UnifiedEngineCore::DenseGpu(eng) => eng.last_kv_free_pct(),
             UnifiedEngineCore::CompactComposable(eng) => eng.last_kv_free_pct(),
             UnifiedEngineCore::UniversalGraph(_) | UnifiedEngineCore::Unloaded => 100.0,
         }
@@ -4337,6 +5406,7 @@ impl UnifiedComposableEngine {
     pub fn set_lm_head_lora(&mut self, adapter: Option<LmHeadLoraAdapter>) -> Result<(), String> {
         match &mut self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.set_lm_head_lora(adapter),
+            UnifiedEngineCore::DenseGpu(eng) => eng.set_lm_head_lora(adapter),
             UnifiedEngineCore::CompactComposable(eng) => eng.set_lm_head_lora(adapter),
             UnifiedEngineCore::UniversalGraph(_) => {
                 Err("LM-head LoRA not attached on UniversalGraph core".to_owned())
@@ -4348,6 +5418,7 @@ impl UnifiedComposableEngine {
     pub fn load_lm_head_lora(&mut self, path: &Path) -> Result<(), String> {
         match &mut self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.load_lm_head_lora(path),
+            UnifiedEngineCore::DenseGpu(eng) => eng.load_lm_head_lora(path),
             UnifiedEngineCore::CompactComposable(eng) => eng.load_lm_head_lora(path),
             UnifiedEngineCore::UniversalGraph(_) => {
                 Err("LM-head LoRA not attached on UniversalGraph core".to_owned())
@@ -4360,6 +5431,7 @@ impl UnifiedComposableEngine {
     pub fn has_lm_head_lora(&self) -> bool {
         match &self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.has_lm_head_lora(),
+            UnifiedEngineCore::DenseGpu(eng) => eng.lm_head_lora.is_some(),
             UnifiedEngineCore::CompactComposable(eng) => eng.has_lm_head_lora(),
             UnifiedEngineCore::UniversalGraph(_) | UnifiedEngineCore::Unloaded => false,
         }
@@ -4369,6 +5441,7 @@ impl UnifiedComposableEngine {
     pub fn lm_head_lora(&self) -> Option<&LmHeadLoraAdapter> {
         match &self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.lm_head_lora(),
+            UnifiedEngineCore::DenseGpu(eng) => eng.lm_head_lora.as_ref(),
             UnifiedEngineCore::CompactComposable(eng) => eng.lm_head_lora(),
             UnifiedEngineCore::UniversalGraph(_) | UnifiedEngineCore::Unloaded => None,
         }
@@ -4377,6 +5450,7 @@ impl UnifiedComposableEngine {
     pub fn clear_prefix_cache(&mut self) {
         match &mut self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.clear_prefix_cache(),
+            UnifiedEngineCore::DenseGpu(eng) => eng.clear_prefix_cache(),
             UnifiedEngineCore::CompactComposable(eng) => eng.clear_prefix_cache(),
             UnifiedEngineCore::UniversalGraph(rt) => rt.reset_state(),
             UnifiedEngineCore::Unloaded => {}
@@ -4385,6 +5459,7 @@ impl UnifiedComposableEngine {
 
     pub fn reset_kv_and_state(&mut self) {
         match &mut self.core {
+            UnifiedEngineCore::DenseGpu(eng) => eng.reset_kv_and_state(),
             UnifiedEngineCore::CompactComposable(eng) => eng.reset_kv_and_state(),
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.clear_prefix_cache(),
             UnifiedEngineCore::UniversalGraph(rt) => rt.reset_state(),
@@ -4399,6 +5474,18 @@ impl UnifiedComposableEngine {
         match &mut self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.apply_background_reclaim(dec),
             UnifiedEngineCore::CompactComposable(eng) => eng.apply_background_reclaim(dec),
+            UnifiedEngineCore::DenseGpu(eng) => Ok(BackgroundReclaimReport {
+                triggered: false,
+                reason: dec.reason,
+                vq_chunks_before: 0,
+                vq_chunks_after: 0,
+                mtp_vq_chunks_after: 0,
+                slab_reclaimed: false,
+                ple_slots_after: 0,
+                ple_bytes_after: 0,
+                vram_free_mib: eng.cortex.query_free_vram_bytes() as f64 / 1_048_576.0,
+                mem_available_mib: read_host_meminfo_mib().1,
+            }),
             UnifiedEngineCore::UniversalGraph(_) | UnifiedEngineCore::Unloaded => {
                 Ok(BackgroundReclaimReport {
                     triggered: false,
@@ -4420,12 +5507,14 @@ impl UnifiedComposableEngine {
         match &mut self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => eng.reclaim_memory_now(),
             UnifiedEngineCore::CompactComposable(eng) => eng.reclaim_memory_now(),
-            UnifiedEngineCore::UniversalGraph(_) | UnifiedEngineCore::Unloaded => {
+            UnifiedEngineCore::DenseGpu(_)
+            | UnifiedEngineCore::UniversalGraph(_)
+            | UnifiedEngineCore::Unloaded => {
                 self.apply_background_reclaim(&ReclaimDecision {
                     release_vram_chunks: false,
                     madvise_slab_dontneed: false,
                     ple_target_mib: None,
-                    reason: "unloaded",
+                    reason: "dense_or_unloaded",
                 })
             }
         }
@@ -4456,6 +5545,7 @@ impl UnifiedComposableEngine {
     pub fn encode_text_tokens(&self, text: &str) -> Result<Vec<u32>, String> {
         match &self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => Ok(eng.tokenizer().encode(text)),
+            UnifiedEngineCore::DenseGpu(eng) => Ok(eng.tokenizer().encode(text)),
             UnifiedEngineCore::CompactComposable(eng) => Ok(eng.encode_text_tokens(text)),
             UnifiedEngineCore::UniversalGraph(rt) => Ok(rt.tokenizer().encode(text)),
             UnifiedEngineCore::Unloaded => Err("UnifiedComposableEngine is unloaded".to_owned()),
@@ -4471,6 +5561,9 @@ impl UnifiedComposableEngine {
     ) -> Result<(f64, usize, Vec<Vec<f32>>), String> {
         match &mut self.core {
             UnifiedEngineCore::HeterogeneousGpu(eng) => {
+                eng.eval_teacher_forced_tokens(token_ids, capture_log_probs)
+            }
+            UnifiedEngineCore::DenseGpu(eng) => {
                 eng.eval_teacher_forced_tokens(token_ids, capture_log_probs)
             }
             UnifiedEngineCore::CompactComposable(eng) => {
@@ -4533,6 +5626,13 @@ impl UnifiedComposableEngine {
         on_token: Option<&mut dyn FnMut(u32, &str, usize, usize) -> bool>,
     ) -> Result<ComposableTurnResult, String> {
         match &mut self.core {
+            UnifiedEngineCore::DenseGpu(eng) => eng.generate_turn_with_options(
+                prompt_text,
+                max_new_tokens,
+                (temperature, top_p, seed, tainted),
+                stop_sequences,
+                on_token,
+            ),
             UnifiedEngineCore::CompactComposable(eng) => eng.generate_turn_with_options(
                 prompt_text,
                 max_new_tokens,
@@ -4616,6 +5716,18 @@ impl UnifiedComposableEngine {
             return Err("active UniversalGraph checkpoint does not declare vision inputs".to_owned());
         }
         match &mut self.core {
+            UnifiedEngineCore::DenseGpu(eng) => {
+                if !images.is_empty() {
+                    return Err("active DenseGpu model does not have a vision encoder".to_owned());
+                }
+                eng.generate_turn_with_options(
+                    prompt_text,
+                    max_new_tokens,
+                    (temperature, top_p, seed, tainted),
+                    stop_sequences,
+                    on_token,
+                )
+            }
             UnifiedEngineCore::CompactComposable(eng) => eng.generate_multimodal_turn_with_options(
                 prompt_text,
                 images,
@@ -4752,6 +5864,68 @@ impl UnifiedComposableEngine {
                     kv_free_pct,
                     first_token_logprobs,
                 ))
+            }
+            UnifiedEngineCore::DenseGpu(eng) => {
+                if !images.is_empty() {
+                    return Err("active DenseGpu model does not have a vision encoder".to_owned());
+                }
+                eng.set_pending_allowed_token_ids(opts.allowed_token_ids);
+                let dialect = chat_template_to_dialect(chat_template, &self.arch_spec.arch_name);
+                let full_prompt = format_chat_prompt(
+                    dialect,
+                    system_prompt,
+                    &[],
+                    user_prompt,
+                    opts.enable_thinking,
+                );
+                let mut was_cancelled = false;
+                let has_stream_cb = on_token.is_some();
+                let mut stream_cb = on_token;
+                let mut adapter = |tok: u32, delta: &str, p_toks: usize, g_toks: usize| -> bool {
+                    if let Some(cb) = stream_cb.as_mut() {
+                        let keep = cb(tok, delta, p_toks, g_toks);
+                        if !keep {
+                            was_cancelled = true;
+                        }
+                        keep
+                    } else {
+                        true
+                    }
+                };
+                let cb_opt: Option<&mut dyn FnMut(u32, &str, usize, usize) -> bool> =
+                    if has_stream_cb {
+                        Some(&mut adapter)
+                    } else {
+                        None
+                    };
+                let res = eng.generate_turn_with_options(
+                    &full_prompt,
+                    max_new_tokens,
+                    (temperature, opts.top_p, opts.seed, tainted),
+                    opts.stop_sequences,
+                    cb_opt,
+                )?;
+                let first_token_logprobs = crate::logprob_capture::build_first_token_logprobs(
+                    &res.first_token_logits,
+                    opts.allowed_token_ids,
+                    opts.top_logprobs,
+                    eng.tokenizer(),
+                );
+                Ok(UnifiedTurnReport {
+                    prompt_tokens: res.prompt_tokens,
+                    generated_tokens: res.generated_ids.len(),
+                    generated_token_ids: res.generated_ids,
+                    response_text: res.response_text,
+                    elapsed_ms: res.elapsed_ms,
+                    decode_ms: res.elapsed_ms,
+                    reflection_turns_used: 0,
+                    finish_by_stop: res.finish_by_stop,
+                    cancelled: was_cancelled,
+                    validated_tool_calls: Vec::new(),
+                    timings: eng.last_turn_timings(),
+                    kv_free_pct: eng.last_kv_free_pct(),
+                    first_token_logprobs,
+                })
             }
             UnifiedEngineCore::CompactComposable(eng) => {
                 eng.set_pending_allowed_token_ids(opts.allowed_token_ids);
