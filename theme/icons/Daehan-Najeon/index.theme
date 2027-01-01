@@ -1,29 +1,74 @@
 [Icon Theme]
 Name=Daehan-Najeon
-Comment=Korean Obsidian Lacquer & Mother-of-Pearl Icon Theme for DAEHAN BrainOS
+Comment=Korean Obsidian Lacquer & Mother-of-Pearl 3D RGBA PNG Icon Theme for DAEHAN BrainOS
 Inherits=Adwaita,hicolor
 Example=folder
-Directories=scalable/apps,scalable/places,scalable/status,symbolic/apps,symbolic/status
+Directories=48x48/apps,48x48/places,48x48/status,64x64/apps,64x64/places,64x64/status,128x128/apps,128x128/places,128x128/status,256x256/apps,256x256/places,256x256/status,symbolic/apps,symbolic/status
 
-[scalable/apps]
+[48x48/apps]
+Context=Applications
+Size=48
+Type=Fixed
+
+[48x48/places]
+Context=Places
+Size=48
+Type=Fixed
+
+[48x48/status]
+Context=Status
+Size=48
+Type=Fixed
+
+[64x64/apps]
 Context=Applications
 Size=64
-MinSize=16
-MaxSize=256
-Type=Scalable
+Type=Fixed
 
-[scalable/places]
+[64x64/places]
 Context=Places
 Size=64
-MinSize=16
-MaxSize=256
-Type=Scalable
+Type=Fixed
 
-[scalable/status]
+[64x64/status]
 Context=Status
 Size=64
+Type=Fixed
+
+[128x128/apps]
+Context=Applications
+Size=128
+Type=Fixed
+
+[128x128/places]
+Context=Places
+Size=128
+Type=Fixed
+
+[128x128/status]
+Context=Status
+Size=128
+Type=Fixed
+
+[256x256/apps]
+Context=Applications
+Size=256
 MinSize=16
-MaxSize=256
+MaxSize=512
+Type=Scalable
+
+[256x256/places]
+Context=Places
+Size=256
+MinSize=16
+MaxSize=512
+Type=Scalable
+
+[256x256/status]
+Context=Status
+Size=256
+MinSize=16
+MaxSize=512
 Type=Scalable
 
 [symbolic/apps]

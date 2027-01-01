@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // Required Notice: Copyright (c) 2026 BlackBuddle (https://github.com/BlackBuddle/DAEHAN)
-//! Pure-Rust Castagnoli CRC32C, FIPS 180-4 SHA-256, RFC 2104 HMAC-SHA256,
-//! and constant-time equality (`0` unsafe, `0` OS I/O, `0` external crates).
+//! Pure-Rust Castagnoli CRC32C (`Slicing-by-8` 8 KiB L1 LUT), FIPS 180-4 SHA-256,
+//! RFC 2104 HMAC-SHA256, and constant-time equality (`0` unsafe, `0` OS I/O, `0` external crates).
 
 use core::hint::black_box;
 
 /// Reflected Castagnoli polynomial (`0x1EDC6F41` bit-reversed).
 const CRC32C_POLY_REFLECTED: u32 = 0x82F6_3B78;
 
-const fn build_crc32c_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
+const fn build_crc32c_tables_8() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
     let mut i = 0usize;
     while i < 256 {
         let mut crc = i as u32;
@@ -22,21 +22,61 @@ const fn build_crc32c_table() -> [u32; 256] {
             }
             bit += 1;
         }
-        table[i] = crc;
+        tables[0][i] = crc;
         i += 1;
     }
-    table
+
+    let mut t = 1usize;
+    while t < 8 {
+        let mut idx = 0usize;
+        while idx < 256 {
+            let prev = tables[t - 1][idx];
+            tables[t][idx] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            idx += 1;
+        }
+        t += 1;
+    }
+    tables
 }
 
-const CRC32C_TABLE: [u32; 256] = build_crc32c_table();
+/// Compile-time `8 KiB` Slicing-by-8 Castagnoli CRC32C lookup tables.
+const CRC32C_TABLES_8: [[u32; 256]; 8] = build_crc32c_tables_8();
 
-/// Incremental Castagnoli CRC32C update starting from a previous finalized CRC (`0` initially).
+/// Reference 1-byte-at-a-time Castagnoli CRC32C update retained for bit-exact parity auditing.
 #[must_use]
-pub fn crc32c_update(prev_crc: u32, bytes: &[u8]) -> u32 {
+pub fn crc32c_update_scalar_1b(prev_crc: u32, bytes: &[u8]) -> u32 {
     let mut crc = !prev_crc;
     for &b in bytes {
         let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
-        crc = (crc >> 8) ^ CRC32C_TABLE[idx];
+        crc = (crc >> 8) ^ CRC32C_TABLES_8[0][idx];
+    }
+    !crc
+}
+
+/// Incremental Castagnoli CRC32C update starting from a previous finalized CRC (`0` initially),
+/// accelerated via Safe Rust `Slicing-by-8` parallel table lookups.
+#[must_use]
+pub fn crc32c_update(prev_crc: u32, bytes: &[u8]) -> u32 {
+    let mut crc = !prev_crc;
+    let chunks = bytes.chunks_exact(8);
+    let rem = chunks.remainder();
+
+    for chunk in chunks {
+        let lo = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ crc;
+        let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        crc = CRC32C_TABLES_8[7][(lo & 0xFF) as usize]
+            ^ CRC32C_TABLES_8[6][((lo >> 8) & 0xFF) as usize]
+            ^ CRC32C_TABLES_8[5][((lo >> 16) & 0xFF) as usize]
+            ^ CRC32C_TABLES_8[4][(lo >> 24) as usize]
+            ^ CRC32C_TABLES_8[3][(hi & 0xFF) as usize]
+            ^ CRC32C_TABLES_8[2][((hi >> 8) & 0xFF) as usize]
+            ^ CRC32C_TABLES_8[1][((hi >> 16) & 0xFF) as usize]
+            ^ CRC32C_TABLES_8[0][(hi >> 24) as usize];
+    }
+
+    for &b in rem {
+        let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ CRC32C_TABLES_8[0][idx];
     }
     !crc
 }

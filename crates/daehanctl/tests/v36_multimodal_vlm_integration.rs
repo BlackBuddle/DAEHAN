@@ -109,6 +109,7 @@ impl InferenceBackendPort for VisionRecordingBackend {
             completion_tokens: 24,
             elapsed_ms: 12.0,
             tokens_per_sec: 2000.0,
+            first_token_logprobs: Vec::new(),
         })
     }
 
@@ -373,6 +374,7 @@ fn v36_ipc_ring_stages_multimodal_sensory_slots_and_propagates_timings_and_kv_fr
                                 reasoning_tokens: 0,
                             }),
                             kv_free_pct: 73.25,
+                            first_token_logprobs: Vec::new(),
                         };
                         let encoded = resp_payload.encode_bytes().expect("encode resp");
                         let frames = encode_message_frames(

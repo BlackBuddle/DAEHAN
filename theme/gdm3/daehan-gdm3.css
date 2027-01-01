@@ -1,11 +1,11 @@
-/* DAEHAN-NAJEON-THEME: GDM3 Lock & Login Screen Override
- * HPE-BrainOS (DAEHAN v3.6.0) — Obsidian Lacquer & Jade Najeon
- * Spec: DESIGN.md Sections 1, 2 & 4 (B-01 WCAG AA, M-05)
+/* DAEHAN-NAJEON-THEME | DAEHAN-SAEBYEOK-S3: GDM3 Lock & Login Screen Override
+ * HPE-BrainOS (DAEHAN-SAEBYEOK S3) — 5-Axis CNC Space-Black Titanium x Dichroic Sapphire Prism
+ * Spec: DESIGN.md Sections 1, 2 & 4 (WCAG 2.2 AA/AAA, Zero Purple/Magenta)
  */
 
-/* ── 1. Obsidian Lacquer Blurred Backdrop ─────────────────────────────────── */
+/* ── 1. Space-Black Titanium Blurred Backdrop ────────────────────────────── */
 #lockDialogGroup {
-  background-color: #0B0E11;
+  background-color: #06090E;
   background-image: url("resource:///org/gnome/shell/theme/daehan-najeon-gdm-blur.png");
   background-repeat: no-repeat;
   background-size: cover;
@@ -14,138 +14,141 @@
 
 .login-dialog {
   background-color: transparent;
-  color: #E6F2EE;
+  color: #EEF5FA;
 }
 
-/* ── 2. Centered Login Card & User List ───────────────────────────────────── */
+/* ── 2. CNC Titanium Login Card & User List ──────────────────────────────── */
 .login-dialog-user-list-view,
 .login-dialog-prompt-layout {
-  background-color: rgba(19, 24, 30, 0.92);
-  border: 1px solid #26323D;
-  border-top: 2px solid #C9B27C;
+  background-color: rgba(18, 26, 38, 0.92);
+  border: 1px solid #223044;
+  border-top: 2px solid #FFA46E;
   border-radius: 14px;
   padding: 20px 24px;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.56);
+  box-shadow: inset 0 1px 0 rgba(238, 245, 250, 0.11), 0 14px 36px rgba(0, 0, 0, 0.64);
 }
 
 .login-dialog-banner {
-  color: #9AB0AC;
+  color: #9FB2C4;
 }
 
 .login-dialog-username,
 .user-widget-label {
-  color: #E6F2EE;
+  color: #EEF5FA;
   font-weight: 600;
 }
 
 .login-dialog-user-list .login-dialog-user-list-item {
-  background-color: #1B232C;
-  color: #E6F2EE;
-  border: 1px solid #26323D;
+  background-color: #1A2535;
+  color: #EEF5FA;
+  border: 1px solid #223044;
   border-radius: 10px;
+  box-shadow: inset 0 1px 0 rgba(238, 245, 250, 0.11);
   transition-duration: 120ms;
 }
 
 .login-dialog-user-list .login-dialog-user-list-item:hover,
 .login-dialog-user-list .login-dialog-user-list-item:focus {
-  background-color: #222C37;
-  border-color: #3EC9B0;
+  background-color: #213044;
+  border-color: #66ECE0;
 }
 
 .login-dialog-user-list .login-dialog-user-list-item:selected {
-  background-color: rgba(62, 201, 176, 0.16);
-  border-color: #3EC9B0;
+  background-color: rgba(102, 236, 224, 0.16);
+  border-color: #66ECE0;
 }
 
-/* ── 3. Password Entry, Focus Ring & Primary CTA ──────────────────────────── */
+/* ── 3. Password Entry, Focus Ring & Primary CTA ─────────────────────────── */
 .login-dialog-prompt-label {
-  color: #9AB0AC;
+  color: #9FB2C4;
 }
 
 .login-dialog-prompt-entry,
 .login-dialog StEntry {
-  background-color: #0F141A;
-  color: #E6F2EE;
-  border: 1px solid #4A5D6E;
+  background-color: #0C121B;
+  color: #EEF5FA;
+  border: 1px solid #58728F;
   border-radius: 8px;
-  caret-color: #3EC9B0;
-  selection-background-color: #3EC9B0;
-  selected-color: #0B0E11;
+  caret-color: #66ECE0;
+  selection-background-color: #66ECE0;
+  selected-color: #06090E;
 }
 
 .login-dialog-prompt-entry:hover,
 .login-dialog StEntry:hover {
-  border-color: #3EC9B0;
+  border-color: #66ECE0;
+  background-color: #121A26;
 }
 
 .login-dialog-prompt-entry:focus,
 .login-dialog StEntry:focus {
-  border: 2px solid #3EC9B0;
-  background-color: #13181E;
+  border: 2px solid #66ECE0;
+  background-color: #121A26;
 }
 
 .login-dialog-button,
 .login-dialog .modal-dialog-button {
-  background-color: #1B232C;
-  color: #E6F2EE;
-  border: 1px solid #4A5D6E;
+  background-color: #1A2535;
+  color: #EEF5FA;
+  border: 1px solid #58728F;
   border-radius: 8px;
+  box-shadow: inset 0 1px 0 rgba(238, 245, 250, 0.11);
   transition-duration: 120ms;
 }
 
 .login-dialog-button:hover,
 .login-dialog .modal-dialog-button:hover {
-  background-color: #222C37;
-  border-color: #3EC9B0;
+  background-color: #213044;
+  border-color: #66ECE0;
 }
 
 .login-dialog-button:focus,
 .login-dialog .modal-dialog-button:focus {
-  border: 2px solid #3EC9B0;
+  border: 2px solid #66ECE0;
 }
 
-/* Mandatory dark ink #0B0E11 on #3EC9B0 CTA button (B-01) */
+/* Mandatory dark ink #06090E on #66ECE0 CTA button */
 .login-dialog-button.default,
 .login-dialog .modal-dialog-button:default,
 .login-dialog-button.ok-button {
-  background-color: #3EC9B0;
-  color: #0B0E11;
-  border-color: #3EC9B0;
+  background-color: #66ECE0;
+  color: #06090E;
+  border-color: #66ECE0;
   font-weight: 600;
 }
 
 .login-dialog-button.default:hover,
 .login-dialog .modal-dialog-button:default:hover,
 .login-dialog-button.ok-button:hover {
-  background-color: #54D6BF;
-  color: #0B0E11;
-  border-color: #C9B27C;
+  background-color: #84F3E9;
+  color: #06090E;
+  border-color: #FFA46E;
 }
 
 .login-dialog-not-listed-button {
-  color: #9AB0AC;
+  color: #9FB2C4;
 }
 
 .login-dialog-not-listed-button:hover,
 .login-dialog-not-listed-button:focus {
-  color: #3EC9B0;
+  color: #66ECE0;
 }
 
-/* ── 4. Auth Error & Warning Messages (WCAG AA on #13181E) ────────────────── */
+/* ── 4. Auth Error & Warning Messages (WCAG 2.2 AA) ──────────────────────── */
 .login-dialog-message-warning,
 .login-dialog-message-error {
-  color: #E26D67;
+  color: #EB6A5E;
   font-weight: 600;
 }
 
 .login-dialog-message-hint {
-  color: #E0B866;
+  color: #F2B866;
 }
 
-/* ── 5. Phoenix-Taegeuk Emblem & Lock Clock ───────────────────────────────── */
+/* ── 5. Sculptural S-Ribbon Taegeuk Emblem & Lock Clock ──────────────────── */
 .login-dialog-logo-bin {
   padding: 20px 0 8px 0;
-  min-height: 72px;
+  min-height: 76px;
   background-image: url("resource:///org/gnome/shell/theme/daehan-logo.png");
   background-repeat: no-repeat;
   background-position: center;
@@ -153,26 +156,27 @@
 }
 
 .unlock-dialog-clock {
-  color: #E6F2EE;
+  color: #EEF5FA;
 }
 
 .unlock-dialog-clock-time {
-  color: #E6F2EE;
+  color: #EEF5FA;
   font-feature-settings: "tnum" 1;
 }
 
 .unlock-dialog-clock-date {
-  color: #9AB0AC;
+  color: #9FB2C4;
 }
 
 .unlock-dialog-clock-hint {
-  color: #C9B27C;
+  color: #FFA46E;
 }
 
 /* GDM Top Bar */
 #panel.login-screen,
 #panel.unlock-screen {
-  background-color: rgba(11, 14, 17, 0.88);
-  border-bottom: 1px solid rgba(62, 201, 176, 0.22);
-  color: #E6F2EE;
+  background-color: rgba(6, 9, 14, 0.88);
+  border-bottom: 1px solid rgba(102, 236, 224, 0.24);
+  box-shadow: inset 0 1px 0 rgba(238, 245, 250, 0.11);
+  color: #EEF5FA;
 }

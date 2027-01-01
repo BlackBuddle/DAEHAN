@@ -16,7 +16,9 @@ pub mod forward_oracle;
 pub mod general_90tps;
 pub mod host_planner;
 pub mod image_codec;
+pub mod jpeg_codec;
 pub mod json_mini;
+pub mod logprob_subspace;
 pub mod math;
 pub mod motor_sleep;
 pub mod prompt_lookup;
@@ -28,6 +30,7 @@ pub mod safetensors;
 pub mod shortlist;
 pub mod speculation;
 pub mod speculation_sampling;
+pub mod thinking_budget;
 pub mod thinking_split;
 pub mod tokenizer;
 pub mod tool_call_codec;
@@ -36,8 +39,9 @@ pub mod vision;
 pub use backend_port::{
     BackendCapabilities, BackendChatMessage, BackendChatRole, BackendError, BackendFinishReason,
     BackendInferRequest, BackendInferResponse, BackendKind, BackendToolCall, BackendToolDef,
-    InferenceBackendPort, ModelDescriptor, StreamTokenChunk, ToolChoicePolicy,
+    InferenceBackendPort, ModelDescriptor, StreamTokenChunk, TokenLogprobEntry, ToolChoicePolicy,
 };
+pub use logprob_subspace::{extract_top_logprobs_subspace, softmax_temp_probs};
 pub use cfg_validator::{
     validate_action_packet, CfgValidationError, MAX_MUTATE_PAYLOAD_BYTES,
     MAX_SCRATCH_PAYLOAD_BYTES,
@@ -57,26 +61,35 @@ pub use forward_oracle::{
     ReferenceModelWeights4L, MROPE_SECTIONS_QWEN36,
 };
 pub use general_90tps::{
-    chunks_to_global_vq_slots, chunks_to_global_vq_slots_dynamic, compute_free_vram_floor_mib,
+    chunks_to_global_vq_slots, chunks_to_global_vq_slots_dynamic,
+    compute_elastic_active_vram_cap_mib, compute_free_vram_floor_mib,
     compute_free_vram_floor_mib_pct, deltanet_step_2x2, dual_slot_deltanet_verify_and_commit_2x2,
     f32_to_q24_40, plan_dual_slot_deltanet_commit, plan_elastic_chunks, plan_elastic_chunks_capped,
-    plan_elastic_chunks_dynamic, q24_40_cross_tier_reduce, q24_40_to_f32, round_robin_start_layer,
-    static_hot_experts_dynamic, static_hot_experts_per_layer, vq165_exp_deterministic_f32,
-    vq165_swiglu_elem_f32, wtinylfu_decay_shift_slice, wtinylfu_decay_window,
-    wtinylfu_should_admit, BackgroundReclaimPolicy, CausalOnlineRidgeGate,
-    CausalSuffixAutomatonDrafter, DeltaNetCommitAction, GlobalWTinyLfuTracker, ReclaimDecision,
-    ReclaimSignals, CHUNK_BYTES, CHUNK_MIB, CPU_ONLY_STEP_WCET_MS,
+    plan_elastic_chunks_dynamic, plan_elastic_chunks_v37, q24_40_cross_tier_reduce, q24_40_to_f32,
+    round_robin_start_layer, static_hot_experts_dynamic, static_hot_experts_per_layer,
+    vq165_exp_deterministic_f32, vq165_swiglu_elem_f32, wtinylfu_decay_shift_slice,
+    wtinylfu_decay_window, wtinylfu_should_admit, BackgroundReclaimPolicy, CausalOnlineRidgeGate,
+    CausalSuffixAutomatonDrafter, DeltaNetCommitAction, ElasticVramPlanInput,
+    ElasticVramRetreatDecision, GlobalWTinyLfuTracker, ReclaimDecision, ReclaimSignals,
+    CHUNK_BYTES, CHUNK_MIB,
+    CPU_ONLY_STEP_WCET_MS, DEFAULT_STATIC_HOT_EXPERTS_PER_LAYER, DEFAULT_VRAM_HEADROOM_PCT,
     GENERAL_90TPS_EXPERTS_PER_LAYER, GENERAL_90TPS_NUM_LAYERS, GENERAL_90TPS_TOTAL_ROUTED_EXPERTS,
     MAX_SLAB_CHUNKS, MAX_VRAM_HEADROOM_PCT, MIN_VRAM_FLOOR_MIB, MIN_VRAM_HEADROOM_PCT,
-    Q24_40_FRAC_BITS, Q24_40_INV_SCALE_F64, Q24_40_MAX_TERMS, Q24_40_SCALE_F64,
-    Q24_40_TERM_MAX_F32, Q24_40_TERM_MAX_I64, SAM_BIGRAM_BUCKET_DEPTH, SAM_DEFAULT_MAX_RING,
-    SAM_DEFAULT_MAX_STATES, SLOTS_PER_CHUNK_GLOBAL, STEP_WCET_MS, VQFF_CANONICAL_2048_512_BYTES,
+    PRESSURE_RETREAT_ACTIVE_VRAM_FLOOR_PCT, Q24_40_FRAC_BITS, Q24_40_INV_SCALE_F64,
+    Q24_40_MAX_TERMS, Q24_40_SCALE_F64, Q24_40_TERM_MAX_F32, Q24_40_TERM_MAX_I64,
+    SAM_BIGRAM_BUCKET_DEPTH, SAM_DEFAULT_MAX_RING, SAM_DEFAULT_MAX_STATES,
+    SLOTS_PER_CHUNK_GLOBAL, STEP_WCET_MS, VQFF_CANONICAL_2048_512_BYTES,
 };
 pub use json_mini::{
     json_escape_str, parse_json, parse_json_strict_unique, JsonError, JsonValue,
 };
 pub use image_codec::{
-    decode_base64, encode_base64, MAX_CODEC_IMAGE_DIM, MAX_PNG_DECOMPRESSED_BYTES,
+    decode_base64, decode_bmp_to_rgb24, decode_data_uri_image, decode_data_uri_payload,
+    decode_image_auto, decode_image_bytes, decode_png_to_rgb24, encode_base64, encode_bmp_24,
+    encode_png_rgb8, MAX_CODEC_IMAGE_DIM, MAX_PNG_DECOMPRESSED_BYTES,
+};
+pub use jpeg_codec::{
+    decode_jpeg_rgb8, decode_jpeg_to_rgb24, encode_baseline_jpeg_rgb24, JPEG_SOI_MAGIC,
 };
 pub use safetensors::{
     bf16_le_to_f32, decode_tensor_bytes_to_f32, f16_le_to_f32, f32_to_bf16_le, fp8_e4m3fn_to_f32,
@@ -183,6 +196,14 @@ pub use speculation::{
     DEFAULT_SAM_DEPTH_DECAY_GAMMA, DEFAULT_SAM_T_GT_0_MIN_PEAK_PROB, EXPLORE_INTERVAL_ROUNDS,
     MAX_SPECULATIVE_VERIFY_WIDTH, SPEC_EMA_NEW_WEIGHT, SPEC_EMA_OLD_WEIGHT, SPEC_MIN_ROUND_MS,
     SPEC_ZERO_ACCEPT_STREAK_LIMIT,
+};
+pub use thinking_budget::{
+    ThinkCloseReason, ThinkingBudgetAction, ThinkingBudgetConfig, ThinkingBudgetScheduler,
+    TopKEscalationDecision, TopKFallbackReason, UncertaintyTopKConfig, UncertaintyTopKController,
+    DEFAULT_BASE_TOP_K, DEFAULT_ESCALATED_TOP_K, DEFAULT_TOPK_ENTER_DISPERSION_ABOVE,
+    DEFAULT_TOPK_ENTER_ENTROPY, DEFAULT_TOPK_ENTER_TOP1_BELOW, DEFAULT_TOPK_EXIT_ENTROPY,
+    DEFAULT_TOPK_LATENCY_GUARD_MS, DEFAULT_TOPK_MAX_ESCALATED_PER_TURN,
+    DEFAULT_TOPK_OVERRUN_COOLDOWN_TOKENS,
 };
 pub use thinking_split::{
     split_thinking_and_content, ThinkingSplitDelta, ThinkingStreamSplitter,

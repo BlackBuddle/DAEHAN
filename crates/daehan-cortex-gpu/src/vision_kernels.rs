@@ -7,7 +7,8 @@
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use daehan_contract::{
     crc32c_update, validate_vision_weights_image, validate_vision_weights_metadata, HotTensorDtype,
@@ -22,15 +23,24 @@ use daehan_core::vision::{
 
 use crate::hot_kernels::{
     load_builtin_hot_kernels, BUILTIN_BATCH_QUANTIZE_ROW_I8_F32_MODULE_ID,
-    BUILTIN_COPY_F32_MODULE_ID, BUILTIN_DP4A_GEMM_M4_DSCALE_MODULE_ID,
-    BUILTIN_DP4A_GEMV_DSCALE_MODULE_ID, BUILTIN_HOT_GEMM_F32_M4_MODULE_ID,
-    BUILTIN_RESIDUAL_SCALE_ADD_F32_MODULE_ID, BUILTIN_ROPE_INPLACE_F32_MODULE_ID,
+    BUILTIN_RESIDUAL_SCALE_ADD_F32_MODULE_ID,
 };
 use crate::port::{CortexError, DeviceBufferId, HotCortexPort, KernelArg, KernelLaunchSpec};
-use crate::vision_ptx::{
-    BUILTIN_VISION_EXTRA_PTX_MODULES, BUILTIN_VIS_BIAS_ADD_2D_F32_MODULE_ID,
-    BUILTIN_VIS_GELU_ERF_F32_MODULE_ID, BUILTIN_VIS_GELU_TANH_F32_MODULE_ID,
+use crate::vision_live_pipeline::{
+    launch_vis_bias_add_2d, launch_vis_dp4a_gemm_batched_dscale, launch_vis_f32_gemm_batched,
+    launch_vis_gelu_erf_inplace, launch_vis_gelu_tanh_inplace, launch_vis_mha_batched,
+    launch_vis_qkv_split_rope_2d,
 };
+use crate::vision_ptx::BUILTIN_VISION_EXTRA_PTX_MODULES;
+use crate::vision_ptx_ext::BUILTIN_VISION_BATCHED_PTX_MODULES;
+
+static UNRELEASED_VISION_RUNTIME_DROPS: AtomicU64 = AtomicU64::new(0);
+
+/// Number of [`VisionGpuModelRuntime`] instances dropped with resident GPU VRAM still unreleased.
+#[must_use]
+pub fn unreleased_vision_runtime_drop_count() -> u64 {
+    UNRELEASED_VISION_RUNTIME_DROPS.load(Ordering::Acquire)
+}
 
 const VIS_STREAM_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 
@@ -426,6 +436,11 @@ pub fn load_builtin_vision_kernels(cortex: &mut dyn HotCortexPort) -> Result<(),
             cortex.load_module_image(module_id, ptx, entry)?;
         }
     }
+    for &(module_id, ptx, entry) in BUILTIN_VISION_BATCHED_PTX_MODULES {
+        if cortex.query_kernel_jit_attr(module_id).is_err() {
+            cortex.load_module_image(module_id, ptx, entry)?;
+        }
+    }
     Ok(())
 }
 
@@ -529,13 +544,23 @@ struct VisBlockTensors {
     fc2_b: VisTensorRef,
 }
 
+#[derive(Debug)]
+enum LazyVisionBacking {
+    None,
+    FilePath(PathBuf),
+    Bytes(Vec<u8>),
+}
+
 /// GPU-resident `.daehan-vis` (`DHVIS001`) runtime for native `Qwen/Qwen3.6-35B-A3B` `27L ViT`
 /// + `2x2` `PatchMerger` executing on `HotCortexPort` (`CudaDriverCortex` PTX 7.0 & `SimHotCortex`).
+///
+/// Supports lazy-load / immediate-free (`0 MiB` VRAM on text turns, `0 B` VRAM leak on release).
 #[derive(Debug)]
 pub struct VisionGpuModelRuntime {
     header: VisionWeightsHeader,
     gpu_upload_bytes: usize,
-    weights_buf: DeviceBufferId,
+    weights_buf: Option<DeviceBufferId>,
+    backing: LazyVisionBacking,
     released: bool,
     patch_embed_w: VisTensorRef,
     patch_embed_b: VisTensorRef,
@@ -610,11 +635,12 @@ fn read_f32_vec_from_slice(img: &[u8], tref: VisTensorRef) -> Vec<f32> {
 
 impl VisionGpuModelRuntime {
     fn parse_and_build<F>(
-        cortex: &mut dyn HotCortexPort,
+        cortex: Option<&mut dyn HotCortexPort>,
         header: VisionWeightsHeader,
         descriptors: &[VisionTensorDescriptor],
-        weights_buf: DeviceBufferId,
+        weights_buf: Option<DeviceBufferId>,
         gpu_upload_bytes: usize,
+        backing: LazyVisionBacking,
         mut load_f32_vec: F,
     ) -> Result<Self, CortexError>
     where
@@ -749,12 +775,15 @@ impl VisionGpuModelRuntime {
 
         let pos_embed_f32 = load_f32_vec(pos_emb_ref)?;
 
-        load_builtin_vision_kernels(cortex)?;
+        if let Some(c) = cortex {
+            load_builtin_vision_kernels(c)?;
+        }
 
         Ok(Self {
             header,
             gpu_upload_bytes,
             weights_buf,
+            backing,
             released: false,
             patch_embed_w,
             patch_embed_b: patch_embed_b_ref,
@@ -767,6 +796,67 @@ impl VisionGpuModelRuntime {
             merger_fc2_w,
             merger_fc2_b: merger_fc2_b_ref,
         })
+    }
+
+    /// Construct a lazy-loading vision runtime from a `.daehan-vis` file (`0 B` GPU VRAM allocated
+    /// until [`Self::ensure_loaded`] or [`Self::encode_image_and_unload`] is called on an image turn).
+    pub fn new_lazy_from_file(vis_path: &Path) -> Result<Self, CortexError> {
+        let mut file =
+            File::open(vis_path).map_err(|_| vis_err("failed to open DHVIS001 file"))?;
+        let file_len = file
+            .metadata()
+            .map_err(|_| vis_err("failed to stat DHVIS001 file"))?
+            .len();
+        if file_len < VISION_WEIGHTS_HEADER_SIZE as u64 {
+            return Err(vis_err("DHVIS001 file shorter than 64B header"));
+        }
+        let mut hdr_buf = [0u8; VISION_WEIGHTS_HEADER_SIZE];
+        file.read_exact(&mut hdr_buf)
+            .map_err(|_| vis_err("failed to read DHVIS001 header"))?;
+        let preview = VisionWeightsHeader::from_le_bytes(&hdr_buf);
+        let desc_bytes = (preview.tensor_count as usize)
+            .checked_mul(VISION_TENSOR_DESCRIPTOR_SIZE)
+            .ok_or_else(|| vis_err("DHVIS001 descriptor table size overflow"))?;
+        if (desc_bytes as u64) > file_len.saturating_sub(VISION_WEIGHTS_HEADER_SIZE as u64) {
+            return Err(vis_err("DHVIS001 descriptor table exceeds file length"));
+        }
+        let mut desc_table = vec![0u8; desc_bytes];
+        file.read_exact(&mut desc_table)
+            .map_err(|_| vis_err("failed to read DHVIS001 descriptor table"))?;
+        let (header, descriptors) =
+            validate_vision_weights_metadata(file_len, &hdr_buf, &desc_table)
+                .map_err(|_| vis_err("DHVIS001 metadata validation failed"))?;
+        let upload_len = usize::try_from(file_len)
+            .map_err(|_| vis_err("DHVIS001 file length overflows usize"))?;
+        Self::parse_and_build(
+            None,
+            header,
+            &descriptors,
+            None,
+            upload_len,
+            LazyVisionBacking::FilePath(vis_path.to_path_buf()),
+            |tref| read_f32_vec_from_file(&mut file, tref),
+        )
+    }
+
+    /// Construct a lazy-loading vision runtime from an in-memory `.daehan-vis` image (`0 B` GPU VRAM
+    /// allocated on text turns; call [`Self::encode_image_and_unload`] for immediate post-turn free).
+    pub fn new_lazy_from_bytes(vis_bytes: Vec<u8>) -> Result<Self, CortexError> {
+        let (header, descriptors) = validate_vision_weights_image(&vis_bytes)
+            .map_err(|_| vis_err("DHVIS001 image validation failed"))?;
+        let upload_len = vis_bytes.len();
+        let pos_bytes = &vis_bytes;
+        let mut rt = Self::parse_and_build(
+            None,
+            header,
+            &descriptors,
+            None,
+            upload_len,
+            LazyVisionBacking::None,
+            |tref| Ok(read_f32_vec_from_slice(pos_bytes, tref)),
+        )?;
+        rt.backing = LazyVisionBacking::Bytes(vis_bytes);
+        Ok(rt)
     }
 
     /// Stream-validate and upload `.daehan-vis` (`DHVIS001`) into GPU VRAM in bounded `<= 16 MiB` chunks.
@@ -842,9 +932,15 @@ impl VisionGpuModelRuntime {
         }
         drop(chunk_buf);
 
-        match Self::parse_and_build(cortex, header, &descriptors, weights_buf, upload_len, |tref| {
-            read_f32_vec_from_file(&mut file, tref)
-        }) {
+        match Self::parse_and_build(
+            Some(cortex),
+            header,
+            &descriptors,
+            Some(weights_buf),
+            upload_len,
+            LazyVisionBacking::FilePath(vis_path.to_path_buf()),
+            |tref| read_f32_vec_from_file(&mut file, tref),
+        ) {
             Ok(rt) => Ok(rt),
             Err(e) => {
                 let _ = cortex.free_device_buffer(weights_buf);
@@ -866,11 +962,12 @@ impl VisionGpuModelRuntime {
             return Err(e);
         }
         match Self::parse_and_build(
-            cortex,
+            Some(cortex),
             header,
             &descriptors,
-            weights_buf,
+            Some(weights_buf),
             vis_bytes.len(),
+            LazyVisionBacking::None,
             |tref| Ok(read_f32_vec_from_slice(vis_bytes, tref)),
         ) {
             Ok(rt) => Ok(rt),
@@ -891,13 +988,114 @@ impl VisionGpuModelRuntime {
         self.gpu_upload_bytes
     }
 
-    /// Release GPU VRAM owned by this vision runtime.
+    /// Returns `true` iff vision weights are currently resident in GPU VRAM.
+    #[must_use]
+    pub const fn is_vram_resident(&self) -> bool {
+        self.weights_buf.is_some() && !self.released
+    }
+
+    /// Current GPU VRAM bytes held by this vision runtime (`0` when lazy/unloaded/released).
+    #[must_use]
+    pub const fn resident_vram_bytes(&self) -> usize {
+        if self.is_vram_resident() {
+            self.gpu_upload_bytes
+        } else {
+            0
+        }
+    }
+
+    /// Lazily upload vision weights into GPU VRAM if not already resident (`0 B` on text turns).
+    pub fn ensure_loaded(&mut self, cortex: &mut dyn HotCortexPort) -> Result<(), CortexError> {
+        if self.released {
+            return Err(CortexError::InvalidDeviceBuffer(DeviceBufferId(0)));
+        }
+        if self.weights_buf.is_some() {
+            return Ok(());
+        }
+        load_builtin_vision_kernels(cortex)?;
+        match &self.backing {
+            LazyVisionBacking::Bytes(bytes) => {
+                let buf = cortex.alloc_device_buffer(bytes.len())?;
+                if let Err(e) = cortex.upload_device_buffer(buf, 0, bytes) {
+                    let _ = cortex.free_device_buffer(buf);
+                    return Err(e);
+                }
+                self.weights_buf = Some(buf);
+                Ok(())
+            }
+            LazyVisionBacking::FilePath(path) => {
+                let mut file =
+                    File::open(path).map_err(|_| vis_err("failed to reopen DHVIS001 for lazy load"))?;
+                let file_len = file
+                    .metadata()
+                    .map_err(|_| vis_err("failed to stat DHVIS001 for lazy load"))?
+                    .len();
+                let upload_len = usize::try_from(file_len)
+                    .map_err(|_| vis_err("DHVIS001 file length overflows usize"))?;
+                let buf = cortex.alloc_device_buffer(upload_len)?;
+                let mut chunk_buf = vec![0u8; upload_len.clamp(4096, VIS_STREAM_CHUNK_BYTES)];
+                let mut off = 0usize;
+                while off < upload_len {
+                    let take = (upload_len - off).min(chunk_buf.len());
+                    if file.read_exact(&mut chunk_buf[..take]).is_err() {
+                        let _ = cortex.free_device_buffer(buf);
+                        return Err(vis_err("failed to read DHVIS001 lazy upload chunk"));
+                    }
+                    if let Err(e) = cortex.upload_device_buffer(buf, off, &chunk_buf[..take]) {
+                        let _ = cortex.free_device_buffer(buf);
+                        return Err(e);
+                    }
+                    off += take;
+                }
+                self.weights_buf = Some(buf);
+                Ok(())
+            }
+            LazyVisionBacking::None => Err(vis_err("vision runtime has no lazy reload backing")),
+        }
+    }
+
+    /// Immediately free GPU VRAM weights (`0 B` VRAM leak) while keeping lightweight metadata so a
+    /// future multimodal turn can reload on demand via [`Self::ensure_loaded`].
+    pub fn unload_vram(&mut self, cortex: &mut dyn HotCortexPort) -> Result<(), CortexError> {
+        if let Some(buf) = self.weights_buf.take() {
+            cortex.free_device_buffer(buf)?;
+        }
+        Ok(())
+    }
+
+    /// Lazy-load vision weights, encode `image`, and immediately free GPU VRAM before returning
+    /// (guaranteed even on encode failure -> `0 MiB` retained on text turns, `0 B` VRAM leak).
+    pub fn encode_image_and_unload(
+        &mut self,
+        cortex: &mut dyn HotCortexPort,
+        image: &RgbImage,
+    ) -> Result<VisionEncodedOutput, CortexError> {
+        self.ensure_loaded(cortex)?;
+        let res = self.encode_image(cortex, image);
+        let free_res = self.unload_vram(cortex);
+        match (res, free_res) {
+            (Ok(out), Ok(())) => Ok(out),
+            (Err(e), _) => Err(e),
+            (Ok(_), Err(e)) => Err(e),
+        }
+    }
+
+    /// Permanently release GPU VRAM owned by this vision runtime (`0 B` VRAM leak).
     pub fn release(&mut self, cortex: &mut dyn HotCortexPort) -> Result<(), CortexError> {
         if self.released {
             return Ok(());
         }
         self.released = true;
-        cortex.free_device_buffer(self.weights_buf)
+        self.unload_vram(cortex)
+    }
+
+    #[inline]
+    fn live_weights_buf(&self) -> Result<DeviceBufferId, CortexError> {
+        if self.released {
+            return Err(CortexError::InvalidDeviceBuffer(DeviceBufferId(0)));
+        }
+        self.weights_buf
+            .ok_or(CortexError::InvalidDeviceBuffer(DeviceBufferId(0)))
     }
 
     fn launch_residual_add_f32(
@@ -932,60 +1130,13 @@ impl VisionGpuModelRuntime {
         cortex.launch_kernel_with_args(&spec, &args)
     }
 
-    fn launch_copy_f32(
-        cortex: &mut dyn HotCortexPort,
-        dst_buf: DeviceBufferId,
-        dst_off: usize,
-        src_buf: DeviceBufferId,
-        src_off: usize,
-        len: usize,
-    ) -> Result<(), CortexError> {
-        let len_u32 = u32::try_from(len).map_err(|_| CortexError::InvalidKernelLaunchConfig)?;
-        let threads = 256u32;
-        let blocks = if len_u32 >= 1024 && (len_u32 & 3) == 0 && ((dst_off | src_off) & 15) == 0 {
-            (len_u32 / 4).div_ceil(threads)
-        } else {
-            len_u32.max(1).div_ceil(threads)
-        };
-        let spec =
-            KernelLaunchSpec::single_layer_1d(BUILTIN_COPY_F32_MODULE_ID, blocks, threads, 0);
-        let args = [
-            KernelArg::DeviceBuffer {
-                buffer_id: dst_buf,
-                byte_offset: dst_off,
-            },
-            KernelArg::DeviceBuffer {
-                buffer_id: src_buf,
-                byte_offset: src_off,
-            },
-            KernelArg::U32(len_u32),
-        ];
-        cortex.launch_kernel_with_args(&spec, &args)
-    }
-
     fn launch_vis_gelu_tanh_inplace(
         cortex: &mut dyn HotCortexPort,
         scratch_buf: DeviceBufferId,
         data_off: usize,
         len: usize,
     ) -> Result<(), CortexError> {
-        let len_u32 = u32::try_from(len).map_err(|_| CortexError::InvalidKernelLaunchConfig)?;
-        let threads = 128u32;
-        let blocks = len_u32.max(1).div_ceil(threads);
-        let spec = KernelLaunchSpec::single_layer_1d(
-            BUILTIN_VIS_GELU_TANH_F32_MODULE_ID,
-            blocks,
-            threads,
-            0,
-        );
-        let args = [
-            KernelArg::DeviceBuffer {
-                buffer_id: scratch_buf,
-                byte_offset: data_off,
-            },
-            KernelArg::U32(len_u32),
-        ];
-        cortex.launch_kernel_with_args(&spec, &args)
+        launch_vis_gelu_tanh_inplace(cortex, scratch_buf, data_off, len)
     }
 
     fn launch_vis_gelu_erf_inplace(
@@ -994,23 +1145,7 @@ impl VisionGpuModelRuntime {
         data_off: usize,
         len: usize,
     ) -> Result<(), CortexError> {
-        let len_u32 = u32::try_from(len).map_err(|_| CortexError::InvalidKernelLaunchConfig)?;
-        let threads = 128u32;
-        let blocks = len_u32.max(1).div_ceil(threads);
-        let spec = KernelLaunchSpec::single_layer_1d(
-            BUILTIN_VIS_GELU_ERF_F32_MODULE_ID,
-            blocks,
-            threads,
-            0,
-        );
-        let args = [
-            KernelArg::DeviceBuffer {
-                buffer_id: scratch_buf,
-                byte_offset: data_off,
-            },
-            KernelArg::U32(len_u32),
-        ];
-        cortex.launch_kernel_with_args(&spec, &args)
+        launch_vis_gelu_erf_inplace(cortex, scratch_buf, data_off, len)
     }
 
     fn launch_vis_bias_add_2d(
@@ -1022,33 +1157,7 @@ impl VisionGpuModelRuntime {
         num_rows: usize,
         cols: usize,
     ) -> Result<(), CortexError> {
-        let num_rows_u32 =
-            u32::try_from(num_rows).map_err(|_| CortexError::InvalidKernelLaunchConfig)?;
-        let cols_u32 = u32::try_from(cols).map_err(|_| CortexError::InvalidKernelLaunchConfig)?;
-        let total = num_rows_u32
-            .checked_mul(cols_u32)
-            .ok_or(CortexError::InvalidKernelLaunchConfig)?;
-        let threads = 128u32;
-        let blocks = total.max(1).div_ceil(threads);
-        let spec = KernelLaunchSpec::single_layer_1d(
-            BUILTIN_VIS_BIAS_ADD_2D_F32_MODULE_ID,
-            blocks,
-            threads,
-            0,
-        );
-        let args = [
-            KernelArg::DeviceBuffer {
-                buffer_id: out_buf,
-                byte_offset: out_off,
-            },
-            KernelArg::DeviceBuffer {
-                buffer_id: bias_buf,
-                byte_offset: bias_off,
-            },
-            KernelArg::U32(num_rows_u32),
-            KernelArg::U32(cols_u32),
-        ];
-        cortex.launch_kernel_with_args(&spec, &args)
+        launch_vis_bias_add_2d(cortex, out_buf, out_off, bias_buf, bias_off, num_rows, cols)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1063,6 +1172,7 @@ impl VisionGpuModelRuntime {
         num_rows: usize,
         dim: usize,
     ) -> Result<(), CortexError> {
+        let weights_buf = self.live_weights_buf()?;
         let num_rows_u32 =
             u32::try_from(num_rows).map_err(|_| CortexError::InvalidKernelLaunchConfig)?;
         let dim_u32 = u32::try_from(dim).map_err(|_| CortexError::InvalidKernelLaunchConfig)?;
@@ -1078,11 +1188,11 @@ impl VisionGpuModelRuntime {
                 byte_offset: x_off,
             },
             KernelArg::DeviceBuffer {
-                buffer_id: self.weights_buf,
+                buffer_id: weights_buf,
                 byte_offset: w_ref.data_offset,
             },
             KernelArg::DeviceBuffer {
-                buffer_id: self.weights_buf,
+                buffer_id: weights_buf,
                 byte_offset: b_ref.data_offset,
             },
             KernelArg::DeviceBuffer {
@@ -1109,14 +1219,22 @@ impl VisionGpuModelRuntime {
         out_off: usize,
         num_rows: usize,
     ) -> Result<(), CortexError> {
+        let weights_buf = self.live_weights_buf()?;
         let rows = tref.rows as usize;
         let cols = tref.cols as usize;
+        let num_rows_u32 =
+            u32::try_from(num_rows).map_err(|_| CortexError::InvalidKernelLaunchConfig)?;
+        if num_rows_u32 == 0 {
+            return Err(CortexError::InvalidKernelLaunchConfig);
+        }
         match tref.dtype {
             HotTensorDtype::I8RowScale => {
                 let act_i8_stride_bytes = (cols + 3) & !3;
+                let act_stride_u32 = u32::try_from(act_i8_stride_bytes)
+                    .map_err(|_| CortexError::InvalidKernelLaunchConfig)?;
                 let quant_spec = KernelLaunchSpec::single_layer_1d(
                     BUILTIN_BATCH_QUANTIZE_ROW_I8_F32_MODULE_ID,
-                    u32::try_from(num_rows).map_err(|_| CortexError::InvalidKernelLaunchConfig)?,
+                    num_rows_u32,
                     256,
                     0,
                 );
@@ -1134,138 +1252,42 @@ impl VisionGpuModelRuntime {
                         byte_offset: act_scales_off,
                     },
                     KernelArg::U32(tref.cols),
-                    KernelArg::U32(num_rows as u32),
+                    KernelArg::U32(num_rows_u32),
                     KernelArg::U32(tref.cols),
-                    KernelArg::U32(act_i8_stride_bytes as u32),
+                    KernelArg::U32(act_stride_u32),
                 ];
                 cortex.launch_kernel_with_args(&quant_spec, &quant_args)?;
 
-                let warps_per_block = if tref.rows <= 256 { 4u32 } else { 8u32 };
-                let blocks = tref.rows.max(1).div_ceil(warps_per_block);
-                let mut t = 0usize;
-                while t < num_rows {
-                    let m = (num_rows - t).min(4);
-                    let x_row_i8_off = act_i8_off + t * act_i8_stride_bytes;
-                    let scale_row_off = act_scales_off + t * 4;
-                    let out_row_off = out_off + t * rows * 4;
-                    if m == 1 {
-                        let spec = KernelLaunchSpec::single_layer_1d(
-                            BUILTIN_DP4A_GEMV_DSCALE_MODULE_ID,
-                            blocks,
-                            warps_per_block * 32,
-                            0,
-                        );
-                        let args = [
-                            KernelArg::DeviceBuffer {
-                                buffer_id: self.weights_buf,
-                                byte_offset: tref.data_offset,
-                            },
-                            KernelArg::DeviceBuffer {
-                                buffer_id: self.weights_buf,
-                                byte_offset: tref.scale_offset,
-                            },
-                            KernelArg::DeviceBuffer {
-                                buffer_id: scratch_buf,
-                                byte_offset: x_row_i8_off,
-                            },
-                            KernelArg::DeviceBuffer {
-                                buffer_id: scratch_buf,
-                                byte_offset: out_row_off,
-                            },
-                            KernelArg::U32(tref.rows),
-                            KernelArg::U32(tref.cols),
-                            KernelArg::DeviceBuffer {
-                                buffer_id: scratch_buf,
-                                byte_offset: scale_row_off,
-                            },
-                        ];
-                        cortex.launch_kernel_with_args(&spec, &args)?;
-                    } else {
-                        let spec = KernelLaunchSpec::single_layer_1d(
-                            BUILTIN_DP4A_GEMM_M4_DSCALE_MODULE_ID,
-                            blocks,
-                            warps_per_block * 32,
-                            0,
-                        );
-                        let args = [
-                            KernelArg::DeviceBuffer {
-                                buffer_id: self.weights_buf,
-                                byte_offset: tref.data_offset,
-                            },
-                            KernelArg::DeviceBuffer {
-                                buffer_id: self.weights_buf,
-                                byte_offset: tref.scale_offset,
-                            },
-                            KernelArg::DeviceBuffer {
-                                buffer_id: scratch_buf,
-                                byte_offset: x_row_i8_off,
-                            },
-                            KernelArg::DeviceBuffer {
-                                buffer_id: scratch_buf,
-                                byte_offset: scale_row_off,
-                            },
-                            KernelArg::DeviceBuffer {
-                                buffer_id: scratch_buf,
-                                byte_offset: out_row_off,
-                            },
-                            KernelArg::U32(tref.rows),
-                            KernelArg::U32(tref.cols),
-                            KernelArg::U32(m as u32),
-                            KernelArg::U32(act_i8_stride_bytes as u32),
-                            KernelArg::U32(tref.rows),
-                        ];
-                        cortex.launch_kernel_with_args(&spec, &args)?;
-                    }
-                    t += m;
-                }
+                launch_vis_dp4a_gemm_batched_dscale(
+                    cortex,
+                    weights_buf,
+                    tref.data_offset,
+                    tref.scale_offset,
+                    scratch_buf,
+                    act_i8_off,
+                    act_scales_off,
+                    out_off,
+                    tref.rows,
+                    tref.cols,
+                    num_rows,
+                    act_i8_stride_bytes,
+                    tref.rows,
+                )?;
             }
             HotTensorDtype::F32 => {
-                let mut t = 0usize;
-                while t < num_rows {
-                    let m = (num_rows - t).min(4);
-                    let (blocks, threads) = if tref.rows <= 32 && tref.cols >= 512 {
-                        (tref.rows.max(1) * (m as u32), 256u32)
-                    } else {
-                        let warps_per_block = if tref.rows > 256 {
-                            8u32
-                        } else if tref.rows >= 64 {
-                            4u32
-                        } else {
-                            1u32
-                        };
-                        (
-                            tref.rows.max(1).div_ceil(warps_per_block),
-                            warps_per_block * 32,
-                        )
-                    };
-                    let spec = KernelLaunchSpec::single_layer_1d(
-                        BUILTIN_HOT_GEMM_F32_M4_MODULE_ID,
-                        blocks,
-                        threads,
-                        0,
-                    );
-                    let args = [
-                        KernelArg::DeviceBuffer {
-                            buffer_id: self.weights_buf,
-                            byte_offset: tref.data_offset,
-                        },
-                        KernelArg::DeviceBuffer {
-                            buffer_id: scratch_buf,
-                            byte_offset: x_f32_off + t * cols * 4,
-                        },
-                        KernelArg::DeviceBuffer {
-                            buffer_id: scratch_buf,
-                            byte_offset: out_off + t * rows * 4,
-                        },
-                        KernelArg::U32(tref.rows),
-                        KernelArg::U32(tref.cols),
-                        KernelArg::U32(m as u32),
-                        KernelArg::U32(tref.cols),
-                        KernelArg::U32(tref.rows),
-                    ];
-                    cortex.launch_kernel_with_args(&spec, &args)?;
-                    t += m;
-                }
+                launch_vis_f32_gemm_batched(
+                    cortex,
+                    weights_buf,
+                    tref.data_offset,
+                    scratch_buf,
+                    x_f32_off,
+                    out_off,
+                    tref.rows,
+                    tref.cols,
+                    num_rows,
+                    tref.cols,
+                    tref.rows,
+                )?;
             }
             HotTensorDtype::BF16 => return Err(vis_err("BF16 unsupported in vision linear")),
         }
@@ -1275,7 +1297,7 @@ impl VisionGpuModelRuntime {
             cortex,
             scratch_buf,
             out_off,
-            self.weights_buf,
+            weights_buf,
             bias_ref.data_offset,
             num_rows,
             rows,
@@ -1307,9 +1329,7 @@ impl VisionGpuModelRuntime {
         cortex: &mut dyn HotCortexPort,
         prep: &PreprocessedVisionPatches,
     ) -> Result<VisionEncodedOutput, CortexError> {
-        if self.released {
-            return Err(CortexError::InvalidDeviceBuffer(self.weights_buf));
-        }
+        let _ = self.live_weights_buf()?;
         let seq_len = prep.seq_len;
         let h = self.header.hidden_size as usize;
         let inter = self.header.intermediate_size as usize;
@@ -1355,7 +1375,12 @@ impl VisionGpuModelRuntime {
         let act_scales_off = alloc_span(seq_len.max(merged_tokens) * 4)?;
         let rope_cos_off = alloc_span(seq_len * half * 4)?;
         let rope_sin_off = alloc_span(seq_len * half * 4)?;
-        let mha_scores_off = alloc_span(num_heads * seq_len * 4)?;
+        let use_batched_mha = head_dim <= 128 && head_dim % 2 == 0;
+        let mha_scores_off = if use_batched_mha {
+            0
+        } else {
+            alloc_span(num_heads * seq_len * 4)?
+        };
         let scratch_buf = cortex.alloc_device_buffer(cursor)?;
 
         let result = (|| -> Result<VisionEncodedOutput, CortexError> {
@@ -1433,16 +1458,6 @@ impl VisionGpuModelRuntime {
             )?;
 
             let h_bytes = h * 4;
-            let half_bytes = half * 4;
-            let rope_pairs = (num_heads * half) as u32;
-            let rope_threads = 64u32;
-            let rope_blocks = rope_pairs.max(1).div_ceil(rope_threads);
-            let rope_spec = KernelLaunchSpec::single_layer_1d(
-                BUILTIN_ROPE_INPLACE_F32_MODULE_ID,
-                rope_blocks,
-                rope_threads,
-                0,
-            );
             let mha_spec = KernelLaunchSpec::single_layer_1d(
                 BUILTIN_VIT_MHA_STEP_F32_MODULE_ID,
                 num_heads as u32,
@@ -1477,105 +1492,65 @@ impl VisionGpuModelRuntime {
                     seq_len,
                 )?;
 
-                // 3c. GPU-only QKV split + 2D axial RoPE on Q and K
-                for t in 0..seq_len {
-                    let tok_off = t * h_bytes;
-                    let qkv_tok_off = qkv_off + t * 3 * h_bytes;
-                    Self::launch_copy_f32(
+                // 3c. Single-launch fused QKV split + 2D axial RoPE across all `seq_len` patches
+                launch_vis_qkv_split_rope_2d(
+                    cortex,
+                    scratch_buf,
+                    qkv_off,
+                    rope_cos_off,
+                    rope_sin_off,
+                    q_all_off,
+                    k_all_off,
+                    v_all_off,
+                    seq_len,
+                    num_heads,
+                    head_dim,
+                )?;
+
+                // 3d. Single-launch parallel online-softmax bidirectional MHA (`head_dim <= 128`),
+                // falling back to `daehan_vit_mha_step_f32` loop ONLY when `head_dim > 128`.
+                if use_batched_mha {
+                    launch_vis_mha_batched(
                         cortex,
                         scratch_buf,
-                        q_all_off + tok_off,
-                        scratch_buf,
-                        qkv_tok_off,
-                        h,
+                        q_all_off,
+                        k_all_off,
+                        v_all_off,
+                        attn_inner_off,
+                        seq_len,
+                        num_heads,
+                        head_dim,
                     )?;
-                    Self::launch_copy_f32(
-                        cortex,
-                        scratch_buf,
-                        k_all_off + tok_off,
-                        scratch_buf,
-                        qkv_tok_off + h_bytes,
-                        h,
-                    )?;
-                    Self::launch_copy_f32(
-                        cortex,
-                        scratch_buf,
-                        v_all_off + tok_off,
-                        scratch_buf,
-                        qkv_tok_off + 2 * h_bytes,
-                        h,
-                    )?;
-
-                    let cos_tok_off = rope_cos_off + t * half_bytes;
-                    let sin_tok_off = rope_sin_off + t * half_bytes;
-                    let q_rope_args = [
-                        KernelArg::DeviceBuffer {
-                            buffer_id: scratch_buf,
-                            byte_offset: q_all_off + tok_off,
-                        },
-                        KernelArg::DeviceBuffer {
-                            buffer_id: scratch_buf,
-                            byte_offset: cos_tok_off,
-                        },
-                        KernelArg::DeviceBuffer {
-                            buffer_id: scratch_buf,
-                            byte_offset: sin_tok_off,
-                        },
-                        KernelArg::U32(num_heads as u32),
-                        KernelArg::U32(head_dim as u32),
-                        KernelArg::U32(head_dim as u32),
-                    ];
-                    cortex.launch_kernel_with_args(&rope_spec, &q_rope_args)?;
-
-                    let k_rope_args = [
-                        KernelArg::DeviceBuffer {
-                            buffer_id: scratch_buf,
-                            byte_offset: k_all_off + tok_off,
-                        },
-                        KernelArg::DeviceBuffer {
-                            buffer_id: scratch_buf,
-                            byte_offset: cos_tok_off,
-                        },
-                        KernelArg::DeviceBuffer {
-                            buffer_id: scratch_buf,
-                            byte_offset: sin_tok_off,
-                        },
-                        KernelArg::U32(num_heads as u32),
-                        KernelArg::U32(head_dim as u32),
-                        KernelArg::U32(head_dim as u32),
-                    ];
-                    cortex.launch_kernel_with_args(&rope_spec, &k_rope_args)?;
-                }
-
-                // 3d. GPU-only bidirectional MHA (`q_all, k_all, v_all -> attn_inner`)
-                for t in 0..seq_len {
-                    let tok_off = t * h_bytes;
-                    let mha_args = [
-                        KernelArg::DeviceBuffer {
-                            buffer_id: scratch_buf,
-                            byte_offset: q_all_off + tok_off,
-                        },
-                        KernelArg::DeviceBuffer {
-                            buffer_id: scratch_buf,
-                            byte_offset: k_all_off,
-                        },
-                        KernelArg::DeviceBuffer {
-                            buffer_id: scratch_buf,
-                            byte_offset: v_all_off,
-                        },
-                        KernelArg::DeviceBuffer {
-                            buffer_id: scratch_buf,
-                            byte_offset: attn_inner_off + tok_off,
-                        },
-                        KernelArg::DeviceBuffer {
-                            buffer_id: scratch_buf,
-                            byte_offset: mha_scores_off,
-                        },
-                        KernelArg::U32(seq_len as u32),
-                        KernelArg::U32(num_heads as u32),
-                        KernelArg::U32(head_dim as u32),
-                    ];
-                    cortex.launch_kernel_with_args(&mha_spec, &mha_args)?;
+                } else {
+                    for t in 0..seq_len {
+                        let tok_off = t * h_bytes;
+                        let mha_args = [
+                            KernelArg::DeviceBuffer {
+                                buffer_id: scratch_buf,
+                                byte_offset: q_all_off + tok_off,
+                            },
+                            KernelArg::DeviceBuffer {
+                                buffer_id: scratch_buf,
+                                byte_offset: k_all_off,
+                            },
+                            KernelArg::DeviceBuffer {
+                                buffer_id: scratch_buf,
+                                byte_offset: v_all_off,
+                            },
+                            KernelArg::DeviceBuffer {
+                                buffer_id: scratch_buf,
+                                byte_offset: attn_inner_off + tok_off,
+                            },
+                            KernelArg::DeviceBuffer {
+                                buffer_id: scratch_buf,
+                                byte_offset: mha_scores_off,
+                            },
+                            KernelArg::U32(seq_len as u32),
+                            KernelArg::U32(num_heads as u32),
+                            KernelArg::U32(head_dim as u32),
+                        ];
+                        cortex.launch_kernel_with_args(&mha_spec, &mha_args)?;
+                    }
                 }
 
                 // 3e. Batched Attn Proj + Residual (`x += proj(attn_inner)`)
@@ -1727,5 +1702,13 @@ impl VisionGpuModelRuntime {
 
         let _ = cortex.free_device_buffer(scratch_buf);
         result
+    }
+}
+
+impl Drop for VisionGpuModelRuntime {
+    fn drop(&mut self) {
+        if !self.released && self.weights_buf.is_some() {
+            UNRELEASED_VISION_RUNTIME_DROPS.fetch_add(1, Ordering::AcqRel);
+        }
     }
 }

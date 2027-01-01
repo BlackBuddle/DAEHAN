@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Required Notice: Copyright (c) 2026 BlackBuddle (https://github.com/BlackBuddle/DAEHAN)
+# SAEBYEOK CLI wrapper over unified v3.8 `daehanctl` (defaults `serve-openai` to `--profile saebyeok`).
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+
+resolve_bin() {
+  for cand in \
+    "${SAEBYEOK_DAEHANCTL_BIN:-}" \
+    "${SCRIPT_DIR}/daehanctl" \
+    "${REPO_ROOT}/target/release/daehanctl" \
+    "${REPO_ROOT}/target/debug/daehanctl" \
+    "/opt/saebyeok/bin/daehanctl"; do
+    if [[ -n "${cand}" && -x "${cand}" ]]; then
+      printf '%s\n' "${cand}"
+      return 0
+    fi
+  done
+  command -v daehanctl 2>/dev/null || return 1
+}
+
+BIN="$(resolve_bin)" || {
+  echo "[saebyeokctl] ERROR: daehanctl binary not found (run: cargo build --release -p daehanctl)" >&2
+  exit 127
+}
+
+if [[ "${1:-}" == "serve-openai" ]]; then
+  shift
+  has_profile=0
+  mapped_args=()
+  for arg in "$@"; do
+    case "${arg}" in
+      --profile|--profile=*)
+        has_profile=1
+        mapped_args+=("${arg}")
+        ;;
+      --models-toml)
+        mapped_args+=("--models-pin")
+        ;;
+      --health-hmac-key)
+        mapped_args+=("--health-hmac-key-file")
+        ;;
+      --allowed-host)
+        mapped_args+=("--allow-host")
+        ;;
+      *)
+        mapped_args+=("${arg}")
+        ;;
+    esac
+  done
+  if [[ "${has_profile}" -eq 0 ]]; then
+    exec "${BIN}" serve-openai --profile saebyeok "${mapped_args[@]}"
+  fi
+  exec "${BIN}" serve-openai "${mapped_args[@]}"
+fi
+
+exec "${BIN}" "$@"

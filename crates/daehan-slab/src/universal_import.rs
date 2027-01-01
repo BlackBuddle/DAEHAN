@@ -14,10 +14,10 @@
 
 use std::fs::{self, File};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use daehan_contract::{
-    compute_hot_gpu_upload_end, compute_hot_tensor_payload_crc32c, crc32c_update,
+    compute_hot_gpu_upload_end, compute_hot_tensor_payload_crc32c, crc32c, crc32c_update,
     encode_ple_shard_table, finalize_ple_sector, validate_hot_weights_metadata, AttentionKind,
     ChatTemplateKind, FfnKind, HotTensorDescriptor, HotTensorDtype, HotTensorDtypeV3,
     HotTensorRole, HotTensorRoleExt, HotTensorRoleV3, HotWeightsHeader, ModelArchSpec,
@@ -29,8 +29,8 @@ use daehan_contract::{
     QUANT_FORMAT_Q4_K_4_50B, QUANT_FORMAT_VQ_1_65B, Q4_SUPERBLOCK_WEIGHTS,
 };
 use daehan_core::{
-    f32_to_bf16_le, json_escape_str, parse_json, quantize_row_symmetric_i8, JsonValue,
-    Nf4G32Quantizer,
+    f32_to_bf16_le, f64_to_f16_clamped_bits, json_escape_str, parse_json,
+    quantize_row_symmetric_i8, JsonValue, Nf4G32Quantizer,
 };
 
 use crate::checkpoint_stream::{
@@ -38,6 +38,10 @@ use crate::checkpoint_stream::{
     LayerExpertSource, SafetensorsDirectoryStreamer, StreamingSuperSlabWriter, TrunkQuantPolicy,
 };
 use crate::gguf_import::{import_gguf_model, GgufImportOptions, GgufImportReport};
+use crate::reuse_artifacts::{
+    verify_and_reuse_dhple001, verify_and_reuse_dhslab02, verify_and_reuse_dhvis001_if_present,
+    SlabReuseSpec,
+};
 use crate::simd_q4::{pack_cold_expert_q4_ffn, q4_packed_row_bytes, q4_quantize_rows_into};
 use crate::slab_store::{
     serialize_dhslab02_with_topology, ColdExpertBuildEntry, LayerSuperSlabBuildEntry,
@@ -329,7 +333,7 @@ impl ModelArchSidecar {
 }
 
 /// Options for [`import_huggingface_model`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct UniversalImportOptions {
     pub hot_expert_ratio: f64,
     pub ple_quant: PleQuantKind,
@@ -341,11 +345,15 @@ pub struct UniversalImportOptions {
     /// `SharedExpert`, `LmHead`), supporting uniform `I8RowScale`/`IQ4_XS`/`Q4_K` or selective
     /// [`TrunkQuantPolicy::MixedQ4K`]. When `None`, inherits `weight_quant`.
     pub trunk_quant: Option<TrunkQuantPolicy>,
+    /// Optional directory containing pre-verified immutable `DHSLAB02` (`model.daehan-slab`,
+    /// `model.daehan-mtp-slab`), `DHPLE001` (`model.daehan-ple`), and optional `DHVIS001`
+    /// (`model.daehan-vis`) artifacts to hard-link instead of re-streaming on `Qwen4Moe` import.
+    pub reuse_slab_ple_from: Option<PathBuf>,
 }
 
 impl UniversalImportOptions {
     #[must_use]
-    pub const fn effective_trunk_policy(self) -> Option<TrunkQuantPolicy> {
+    pub const fn effective_trunk_policy(&self) -> Option<TrunkQuantPolicy> {
         match self.trunk_quant {
             Some(p) => Some(p),
             None => match self.weight_quant {
@@ -363,6 +371,7 @@ impl Default for UniversalImportOptions {
             ple_quant: PleQuantKind::Nf4G32,
             weight_quant: None,
             trunk_quant: None,
+            reuse_slab_ple_from: None,
         }
     }
 }
@@ -732,6 +741,54 @@ impl HotV3FileWriter {
         Ok(())
     }
 
+    fn write_f16_from_f32(
+        &mut self,
+        layer_idx: u16,
+        role: HotTensorRoleV3,
+        expert_id: u32,
+        rows: u32,
+        cols: u32,
+        values: &[f32],
+    ) -> Result<(), String> {
+        let expected = (rows as usize)
+            .checked_mul(cols as usize)
+            .ok_or_else(|| "F16 tensor size overflow".to_owned())?;
+        if values.len() != expected {
+            return Err(format!(
+                "F16 tensor len {} != {}x{}",
+                values.len(),
+                rows,
+                cols
+            ));
+        }
+        let data_offset = self.pad_to_align()?;
+        let mut raw = Vec::with_capacity(expected * 2);
+        for &v in values {
+            let bits = f64_to_f16_clamped_bits(f64::from(v));
+            raw.extend_from_slice(&bits.to_le_bytes());
+        }
+        let crc = crc32c(&raw);
+        let data_len = raw.len() as u64;
+        self.file
+            .write_all(&raw)
+            .map_err(|e| format!("failed to write F16 weights: {e}"))?;
+        self.cursor += data_len;
+        self.descriptors.push(HotTensorDescriptor::new_v3_w4(
+            layer_idx,
+            role.as_u16(),
+            HotTensorDtypeV3::F16,
+            expert_id,
+            rows,
+            cols,
+            data_offset,
+            data_len,
+            0,
+            0,
+            crc,
+        ));
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn write_matrix_from_f32(
         &mut self,
@@ -747,6 +804,9 @@ impl HotV3FileWriter {
             p.resolve_v3_role(layer_idx, self.num_layers, role, rows, cols)
         });
         if let Some(q) = resolved {
+            if q == WeightQuantKind::F16 {
+                return self.write_f16_from_f32(layer_idx, role, expert_id, rows, cols, values);
+            }
             if q.is_unified_4bit()
                 && (cols as usize) >= Q4_SUPERBLOCK_WEIGHTS
                 && (cols as usize) % Q4_SUPERBLOCK_WEIGHTS == 0
@@ -847,6 +907,14 @@ impl HotV3FileWriter {
             p.resolve_v3_role(layer_idx, self.num_layers, role, rows, cols)
         });
         if let Some(q) = resolved {
+            if q == WeightQuantKind::F16 {
+                let elems = (rows as usize)
+                    .checked_mul(cols as usize)
+                    .ok_or_else(|| "F16 tensor size overflow".to_owned())?;
+                let mut f32_buf = vec![0.0f32; elems];
+                streamer.read_tensor_f32(tensor_name, &mut f32_buf)?;
+                return self.write_f16_from_f32(layer_idx, role, expert_id, rows, cols, &f32_buf);
+            }
             if q.is_unified_4bit()
                 && (cols as usize) >= Q4_SUPERBLOCK_WEIGHTS
                 && (cols as usize) % Q4_SUPERBLOCK_WEIGHTS == 0
@@ -2174,15 +2242,28 @@ pub fn import_huggingface_model(
                     ],
                 )
                 .ok_or_else(|| format!("Mixtral layer {l} missing router gate weight"))?;
-                writer.stream_i8_rowscale_from_safetensors(
-                    &streamer,
-                    &router_name,
-                    l,
-                    HotTensorRoleV3::Base(HotTensorRole::MoeRouterGate),
-                    0,
-                    u32::from(experts_per_layer),
-                    hidden_dim,
-                )?;
+                if matches!(effective_trunk_quant, Some(TrunkQuantPolicy::MixedQ1Protected)) {
+                    writer.stream_matrix_from_safetensors(
+                        &streamer,
+                        &router_name,
+                        l,
+                        HotTensorRoleV3::Base(HotTensorRole::MoeRouterGate),
+                        0,
+                        u32::from(experts_per_layer),
+                        hidden_dim,
+                        effective_trunk_quant,
+                    )?;
+                } else {
+                    writer.stream_i8_rowscale_from_safetensors(
+                        &streamer,
+                        &router_name,
+                        l,
+                        HotTensorRoleV3::Base(HotTensorRole::MoeRouterGate),
+                        0,
+                        u32::from(experts_per_layer),
+                        hidden_dim,
+                    )?;
+                }
 
                 let mut layer_exps = Vec::with_capacity(experts_per_layer as usize);
                 for e in 0..experts_per_layer {
@@ -2425,36 +2506,73 @@ pub fn import_huggingface_model(
             spec.validate()
                 .map_err(|e| format!("Qwen4 ModelArchSpec invalid: {e}"))?;
 
-            // 1. Stream PLE shards -> DHPLE001 (`NF4_G32` 68 B/row, 4 KiB-aligned, CRC32C).
+            let reuse_dir = opts.reuse_slab_ple_from.as_deref();
+
+            // 1. Stream or reuse verified DHPLE001 (`NF4_G32` 68 B/row, 4 KiB-aligned, CRC32C).
             let (ple_file_bytes, ple_total_rows, ple_shards, ple_multipliers) = if has_ple {
                 let ple_path = output_dir.join(DEFAULT_PLE_FILENAME);
-                let (b, rows, shards, mults) = stream_qwen4_ple_to_dhple001(
-                    &streamer,
-                    prefix,
-                    ple_layer_idx,
-                    &ple_path,
-                    opts.ple_quant,
-                    eos_token_id,
-                    vocab_size,
-                    &root,
-                    text_cfg,
-                )?;
-                (Some(b), rows, shards, mults)
+                if let Some(rdir) = reuse_dir {
+                    let (b, rows, shards, mults) = verify_and_reuse_dhple001(
+                        &rdir.join(DEFAULT_PLE_FILENAME),
+                        &ple_path,
+                        opts.ple_quant,
+                        ple_layer_idx,
+                        vocab_size,
+                    )?;
+                    eprintln!(
+                        "[daehan-import] Reused verified DHPLE001 from '{}' ({b} B, {rows} rows)",
+                        rdir.display()
+                    );
+                    (Some(b), rows, shards, mults)
+                } else {
+                    let (b, rows, shards, mults) = stream_qwen4_ple_to_dhple001(
+                        &streamer,
+                        prefix,
+                        ple_layer_idx,
+                        &ple_path,
+                        opts.ple_quant,
+                        eos_token_id,
+                        vocab_size,
+                        &root,
+                        text_cfg,
+                    )?;
+                    (Some(b), rows, shards, mults)
+                }
             } else {
                 (None, 0, 0, PLE_QWEN4_LAYER_MULTIPLIERS)
             };
 
-            // 2. Stream DHHOT002 v3 + DHSLAB02 (`VQFF` MoE experts, O(1) RAM layer-by-layer!).
+            // 2. Stream DHHOT002 v3 + stream or reuse verified DHSLAB02 (`O(1)` RAM layer-by-layer!).
             let max_descs = (num_layers as usize) * 36 + 32;
             let hot_path = output_dir.join("model.daehan-hot");
-            let mut writer = HotV3FileWriter::create(&hot_path, max_descs, num_layers)?;
             let slab_path = output_dir.join("model.daehan-slab");
-            let mut slab_writer = StreamingSuperSlabWriter::create(
-                &slab_path,
-                num_layers,
-                u32::from(experts_per_layer),
-                0,
-            )?;
+            let (reused_slab_bytes, mut slab_writer) = if let Some(rdir) = reuse_dir {
+                let b = verify_and_reuse_dhslab02(
+                    &rdir.join("model.daehan-slab"),
+                    &slab_path,
+                    SlabReuseSpec {
+                        layers: num_layers,
+                        experts: experts_per_layer,
+                        hidden_dim,
+                        inter_dim: intermediate_dim,
+                        weight_quant: opts.weight_quant,
+                    },
+                )?;
+                eprintln!(
+                    "[daehan-import] Reused verified DHSLAB02 from '{}' ({b} B)",
+                    rdir.display()
+                );
+                (Some(b), None)
+            } else {
+                let sw = StreamingSuperSlabWriter::create(
+                    &slab_path,
+                    num_layers,
+                    u32::from(experts_per_layer),
+                    0,
+                )?;
+                (None, Some(sw))
+            };
+            let mut writer = HotV3FileWriter::create(&hot_path, max_descs, num_layers)?;
 
             let h_usize = hidden_dim as usize;
             let hc_flat = usize::from(hc_count) * h_usize;
@@ -3181,7 +3299,18 @@ pub fn import_huggingface_model(
 
                 // MoE router + optional shared expert (+ scalar sigmoid gate) + streaming DHSLAB02 experts.
                 let router_name = format!("{lp}.mlp.gate.weight");
-                if use_fast_gpu_quant {
+                if matches!(effective_trunk_quant, Some(TrunkQuantPolicy::MixedQ1Protected)) {
+                    writer.stream_matrix_from_safetensors(
+                        &streamer,
+                        &router_name,
+                        l,
+                        HotTensorRoleV3::Base(HotTensorRole::MoeRouterGate),
+                        0,
+                        u32::from(experts_per_layer),
+                        hidden_dim,
+                        effective_trunk_quant,
+                    )?;
+                } else if use_fast_gpu_quant {
                     let mut r_f32 = vec![0.0f32; usize::from(experts_per_layer) * h_usize];
                     streamer.read_tensor_f32(&router_name, &mut r_f32)?;
                     writer.write_f32_tensor(
@@ -3249,31 +3378,38 @@ pub fn import_huggingface_model(
                     }
                 }
 
-                // Stream layer cold experts directly to DHSLAB02 in bounded batches (`<= 256 MiB` RAM)!
-                let exp_src = LayerExpertSource::detect(
-                    &streamer,
-                    prefix,
-                    l,
-                    usize::from(experts_per_layer),
-                    intermediate_dim as usize,
-                    h_usize,
-                )?;
-                let is_dn = spec.layer_attention[usize::from(l)] == AttentionKind::GatedDeltaNet;
-                slab_writer.write_layer_streaming_from_source(
-                    &streamer,
-                    &exp_src,
-                    l,
-                    is_dn,
-                    &cold_ids,
-                    intermediate_dim,
-                    hidden_dim,
-                    opts.weight_quant,
-                )?;
+                // Stream layer cold experts directly to DHSLAB02 unless reusing verified slab!
+                if let Some(ref mut sw) = slab_writer {
+                    let exp_src = LayerExpertSource::detect(
+                        &streamer,
+                        prefix,
+                        l,
+                        usize::from(experts_per_layer),
+                        intermediate_dim as usize,
+                        h_usize,
+                    )?;
+                    let is_dn = spec.layer_attention[usize::from(l)] == AttentionKind::GatedDeltaNet;
+                    sw.write_layer_streaming_from_source(
+                        &streamer,
+                        &exp_src,
+                        l,
+                        is_dn,
+                        &cold_ids,
+                        intermediate_dim,
+                        hidden_dim,
+                        opts.weight_quant,
+                    )?;
+                }
                 if num_layers >= 8 && ((l + 1) % 4 == 0 || l + 1 == num_layers) {
                     eprintln!(
-                        "[daehan-import] Qwen4 layer {}/{} written (DHHOT002v3 + DHSLAB02)",
+                        "[daehan-import] Qwen4 layer {}/{} written ({})",
                         l + 1,
-                        num_layers
+                        num_layers,
+                        if slab_writer.is_some() {
+                            "DHHOT002v3 + DHSLAB02"
+                        } else {
+                            "DHHOT002v3 only; DHSLAB02 reused"
+                        }
                     );
                 }
             }
@@ -3309,7 +3445,13 @@ pub fn import_huggingface_model(
 
             let (hot_bytes, gpu_upload_bytes, tensor_count) = writer.finish(header)?;
             let topo = ModelTopologySpec::new(hidden_dim, intermediate_dim, 2, active_top_k);
-            let slab_bytes = slab_writer.finish_and_verify(topo)?;
+            let slab_bytes = if let Some(b) = reused_slab_bytes {
+                b
+            } else {
+                slab_writer
+                    .expect("slab_writer initialized when not reusing")
+                    .finish_and_verify(topo)?
+            };
 
             // 3. Optional full 1L MTP (`mtp.layers.0.*` + `mtp.hyper_connection_mixer.*`) companion files!
             if mtp_num_layers > 0
@@ -3518,33 +3660,50 @@ pub fn import_huggingface_model(
                 .with_abi_version_v3();
                 let _ = mw.finish(mtp_hdr)?;
 
-                let mtp_exp_src = LayerExpertSource::detect(
-                    &streamer,
-                    "mtp",
-                    0,
-                    usize::from(experts_per_layer),
-                    intermediate_dim as usize,
-                    h_usize,
-                )?;
                 let mtp_slab_path = output_dir.join(DEFAULT_MTP_SLAB_FILENAME);
-                let mut msw = StreamingSuperSlabWriter::create(
-                    &mtp_slab_path,
-                    1,
-                    u32::from(experts_per_layer),
-                    0,
-                )?;
-                msw.write_layer_streaming_from_source(
-                    &streamer,
-                    &mtp_exp_src,
-                    0,
-                    false,
-                    &cold_ids,
-                    intermediate_dim,
-                    hidden_dim,
-                    opts.weight_quant,
-                )?;
-                let _ = msw.finish_and_verify(topo)?;
-                eprintln!("[daehan-import] Qwen4 1L MTP (model.daehan-mtp-hot + model.daehan-mtp-slab) written");
+                if let Some(rdir) = reuse_dir {
+                    let b = verify_and_reuse_dhslab02(
+                        &rdir.join(DEFAULT_MTP_SLAB_FILENAME),
+                        &mtp_slab_path,
+                        SlabReuseSpec {
+                            layers: 1,
+                            experts: experts_per_layer,
+                            hidden_dim,
+                            inter_dim: intermediate_dim,
+                            weight_quant: opts.weight_quant,
+                        },
+                    )?;
+                    eprintln!(
+                        "[daehan-import] Qwen4 1L MTP (model.daehan-mtp-hot written + reused model.daehan-mtp-slab {b} B)"
+                    );
+                } else {
+                    let mtp_exp_src = LayerExpertSource::detect(
+                        &streamer,
+                        "mtp",
+                        0,
+                        usize::from(experts_per_layer),
+                        intermediate_dim as usize,
+                        h_usize,
+                    )?;
+                    let mut msw = StreamingSuperSlabWriter::create(
+                        &mtp_slab_path,
+                        1,
+                        u32::from(experts_per_layer),
+                        0,
+                    )?;
+                    msw.write_layer_streaming_from_source(
+                        &streamer,
+                        &mtp_exp_src,
+                        0,
+                        false,
+                        &cold_ids,
+                        intermediate_dim,
+                        hidden_dim,
+                        opts.weight_quant,
+                    )?;
+                    let _ = msw.finish_and_verify(topo)?;
+                    eprintln!("[daehan-import] Qwen4 1L MTP (model.daehan-mtp-hot + model.daehan-mtp-slab) written");
+                }
             }
 
             let sidecar = ModelArchSidecar {
@@ -3560,7 +3719,11 @@ pub fn import_huggingface_model(
             fs::write(output_dir.join(MODEL_ARCH_SIDECAR_FILENAME), sidecar.to_json())
                 .map_err(|e| format!("failed to write model_arch.json: {e}"))?;
             copy_tokenizer_if_present(input_dir, output_dir)?;
-            let vis_bytes = maybe_convert_vision(input_dir, output_dir);
+            let vis_bytes = if let Some(rdir) = reuse_dir {
+                verify_and_reuse_dhvis001_if_present(rdir, output_dir)?
+            } else {
+                maybe_convert_vision(input_dir, output_dir)
+            };
 
             Ok(UniversalImportReport {
                 family,

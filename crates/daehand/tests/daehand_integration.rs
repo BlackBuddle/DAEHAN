@@ -568,8 +568,13 @@ fn phase3a_heterogeneous_engine_4l_oracle_parity_ipc_roundtrip_and_tool_gate() {
     assert_eq!(conv.host_tail_embed_bytes, 512 * 256 * 2);
     assert!(conv.hot_gpu_upload_bytes < conv.hot_file_bytes);
 
-    let mut engine = HeterogeneousInferenceEngine::load(&model_dir, true, 64)
-        .expect("load HeterogeneousInferenceEngine (sim)");
+    let mut engine = HeterogeneousInferenceEngine::load_with_headroom(
+        &model_dir,
+        true,
+        64,
+        daehan_core::MIN_VRAM_HEADROOM_PCT,
+    )
+    .expect("load HeterogeneousInferenceEngine (sim)");
     assert_eq!(engine.backend_kind(), CortexBackendKind::SimFallback);
     assert_eq!(engine.host_tail_embed_bytes(), 512 * 256 * 2);
     assert_eq!(engine.gpu_upload_bytes() as u64, conv.hot_gpu_upload_bytes);
@@ -2464,8 +2469,13 @@ fn p2_clause8_external_vram_spike_1turn_shrink_and_recovery_zero_oom() {
     let _ref_model = emit_deterministic_4l_fixture(&fixture_dir).expect("emit 4L fixture");
     let _conv = convert_safetensors_to_daehan(&fixture_dir, &model_dir, 0.5).expect("convert 4L");
 
-    let mut engine = HeterogeneousInferenceEngine::load(&model_dir, true, 64)
-        .expect("load HeterogeneousInferenceEngine (sim)");
+    let mut engine = HeterogeneousInferenceEngine::load_with_headroom(
+        &model_dir,
+        true,
+        64,
+        daehan_core::MIN_VRAM_HEADROOM_PCT,
+    )
+    .expect("load HeterogeneousInferenceEngine (sim)");
     let init_chunks = engine.vq_cache_active_chunks();
     assert!(
         init_chunks >= 4,

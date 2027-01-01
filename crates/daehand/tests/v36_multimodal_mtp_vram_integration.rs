@@ -79,6 +79,8 @@ fn infer_req(model_id: String, messages: Vec<BackendChatMessage>, max_tokens: u3
         tool_choice: ToolChoicePolicy::Auto,
         seed: None,
         enable_thinking: false,
+        top_logprobs: 0,
+        allowed_token_ids: Vec::new(),
     }
 }
 
@@ -99,6 +101,8 @@ fn large_ipc_req(request_id: u64, prompt: &str, sensory_slots: Vec<String>) -> I
         sensory_slots,
         system_utf8: String::new(),
         tool_choice_utf8: String::new(),
+        top_logprobs: 0,
+        allowed_token_ids: Vec::new(),
     }
 }
 

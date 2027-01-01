@@ -13,6 +13,61 @@ use daehan_core::{vq165_packed_row_bytes, VQ165_BLOCK_BYTES, VQ165_BLOCK_WEIGHTS
 /// Required `64 B` (`AVX-512` cacheline) slice alignment enforced by `Vq165LutDispatcher`.
 pub const AVX512_SLICE_ALIGN_BYTES: usize = 64;
 
+/// Safely prefetch `bytes` into CPU L3 cache (`_MM_HINT_T2`) at 64-byte cacheline stride.
+///
+/// Guarded by `#[cfg(target_arch = "x86_64")]` with a deterministic no-op fallback on other
+/// architectures. Safe on empty, unaligned, or arbitrary-length slices (`0 B` heap alloc).
+#[inline]
+pub fn prefetch_slice_l3(bytes: &[u8]) {
+    prefetch_slice_avx512_impl(bytes, false);
+}
+
+/// Safely prefetch `bytes` into CPU L2 cache (`_MM_HINT_T1`) at 64-byte cacheline stride.
+///
+/// Guarded by `#[cfg(target_arch = "x86_64")]` with a deterministic no-op fallback on other
+/// architectures. Safe on empty, unaligned, or arbitrary-length slices (`0 B` heap alloc).
+#[inline]
+pub fn prefetch_slice_l2(bytes: &[u8]) {
+    prefetch_slice_avx512_impl(bytes, true);
+}
+
+#[inline]
+fn prefetch_slice_avx512_impl(bytes: &[u8], l2_hint: bool) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T1, _MM_HINT_T2};
+        let len = bytes.len();
+        if len == 0 {
+            return;
+        }
+        let ptr = bytes.as_ptr();
+        let mut off = 0usize;
+        if l2_hint {
+            while off < len {
+                // SAFETY: `off < len`, so `ptr.add(off)` is within the valid byte slice;
+                // `_mm_prefetch` is a non-faulting architectural hint.
+                unsafe {
+                    _mm_prefetch(ptr.add(off).cast::<i8>(), _MM_HINT_T1);
+                }
+                off = off.saturating_add(64);
+            }
+        } else {
+            while off < len {
+                // SAFETY: `off < len`, so `ptr.add(off)` is within the valid byte slice;
+                // `_mm_prefetch` is a non-faulting architectural hint.
+                unsafe {
+                    _mm_prefetch(ptr.add(off).cast::<i8>(), _MM_HINT_T2);
+                }
+                off = off.saturating_add(64);
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (bytes, l2_hint);
+    }
+}
+
 /// Runtime CPUID check verifying the complete `AVX-512 VBMI+VNNI` instruction subset required by
 /// `vq165_dot_packed_avx512` and `vq165_gemv_avx512`.
 #[must_use]

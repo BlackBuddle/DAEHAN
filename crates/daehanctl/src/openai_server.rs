@@ -13,7 +13,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use daehan_contract::{
@@ -25,17 +25,24 @@ use daehan_core::{
     parse_json, parse_structured_tool_calls_with_policy, BackendCapabilities, BackendError,
     BackendFinishReason, BackendInferRequest, BackendInferResponse, BackendKind, BackendToolCall,
     BackendToolDef, CascadeRouteDecision, CascadeRouterPolicy, ExtendedSamplingParams,
-    InferenceBackendPort, JsonValue, ModelDescriptor, StreamTokenChunk, ToolChoicePolicy,
+    InferenceBackendPort, JsonValue, ModelDescriptor, StreamTokenChunk, TokenLogprobEntry,
+    ToolChoicePolicy,
+};
+use crate::apps::saebyeok::{
+    compute_healthz_hmac, evaluate_pre_body_shield, load_or_create_health_hmac_key, now_unix_secs,
+    read_ros2_state_http_response, required_scope_for_route, resolve_wire_model_alias,
+    validate_loopback_bind_addr, AuthFailure, AuthFailureLimiter, GatewayProfile, ModelPinError,
+    ModelPinRegistry, PerTokenRateLimiter, PreBodyHead, RouteScopeRequirement, TokenStore,
 };
 use crate::apps::vlm::{
     smart_resize_for_slot_cap, MAX_IMAGES_PER_REQUEST, MAX_MULTIMODAL_BODY_BYTES,
 };
 use crate::openai_wire::{
-    estimate_reasoning_tokens, format_health_json, format_timings_json, format_usage_json,
-    format_wire_error_json, http_status_text, map_backend_error_to_wire, parse_chat_request_v36,
-    probe_tcp_peer_disconnected, split_non_stream_reasoning, validate_http_json_body_bounds,
-    GatewayAdmissionControl, SseReasoningAndToolSplitter, DEFAULT_QUEUE_TIMEOUT_SECS,
-    MAX_OPENAI_BODY_BYTES,
+    estimate_reasoning_tokens, format_health_json, format_logprobs_openai_json,
+    format_timings_json, format_usage_json, format_wire_error_json, http_status_text,
+    map_backend_error_to_wire, parse_chat_request_v36, probe_tcp_peer_disconnected,
+    split_non_stream_reasoning, validate_http_json_body_bounds, GatewayAdmissionControl,
+    SseReasoningAndToolSplitter, DEFAULT_QUEUE_TIMEOUT_SECS, MAX_OPENAI_BODY_BYTES,
 };
 use daehan_gate::{
     ActionPacket, ApprovalToken, ChannelKind, DaehanGate, GateError, GateOutcome, TaintSource,
@@ -73,9 +80,16 @@ impl OpenAiServerBackendMode {
     }
 }
 
-use crate::agent_compat::handle_anthropic_messages_routed;
-use crate::agent_compat_responses::handle_openai_responses_routed;
-use crate::apps::solace::{handle_solace_route, SolaceBridgeState};
+use crate::agent_compat::{
+    handle_anthropic_messages_routed, parse_anthropic_messages_request_v36,
+};
+use crate::agent_compat_responses::{
+    handle_openai_responses_routed, parse_openai_responses_request_v36,
+};
+use crate::apps::solace::{
+    handle_solace_route, query_live_vram_free_pct, read_linux_psi_10ms_pct, SolaceBridgeState,
+    SolaceRuntimeContext,
+};
 use crate::http_gateway_util::{
     build_routed_turn_request, classify_ipc_backend_error, format_openai_error_json,
     map_backend_err_status, unix_epoch_secs, validate_gateway_infer_request, write_http_json,
@@ -111,6 +125,20 @@ pub struct OpenAiServerConfig {
     pub kv_quant_mode: KvQuantMode,
     /// Maximum concurrent active inference slots guarded by the FIFO admission queue.
     pub max_infer_slots: u32,
+    /// Gateway security profile (`desktop` default; `saebyeok` hardened robotics/gateway mode).
+    pub profile: GatewayProfile,
+    /// Optional path to `0600` `dht_`/`sbt_` token store JSON (enables `saebyeok` profile + RBAC).
+    pub token_store_path: Option<PathBuf>,
+    /// Optional path to `models.toml` SHA-256 artifact pin registry verified at startup & load.
+    pub models_pin_path: Option<PathBuf>,
+    /// Optional path override for read-only `GET /v1/ros2/state` snapshot file.
+    pub ros2_state_file: Option<PathBuf>,
+    /// Explicit `--allow-host` hostnames/authorities permitted by the Pre-Body `Host`/`Origin` shield.
+    pub allowed_hosts: Vec<String>,
+    /// Optional `0600` 32-byte HMAC key file for `/healthz?n=<nonce>` proofs.
+    pub health_hmac_key_file: Option<PathBuf>,
+    /// Optional per-token sliding-window request rate limit (requests per 60 s window).
+    pub rate_limit_per_min: Option<usize>,
 }
 
 impl Default for OpenAiServerConfig {
@@ -134,6 +162,13 @@ impl Default for OpenAiServerConfig {
             queue_timeout_secs: DEFAULT_QUEUE_TIMEOUT_SECS,
             kv_quant_mode: KvQuantMode::RhtInt8,
             max_infer_slots: 1,
+            profile: GatewayProfile::Desktop,
+            token_store_path: None,
+            models_pin_path: None,
+            ros2_state_file: None,
+            allowed_hosts: Vec::new(),
+            health_hmac_key_file: None,
+            rate_limit_per_min: None,
         }
     }
 }
@@ -229,6 +264,7 @@ pub struct IpcRingOpenAiBackend {
     ipc_ring_path: PathBuf,
     model_id: RwLock<String>,
     req_seq: AtomicU64,
+    multimodal_stage_lock: Mutex<()>,
     last_turn_timings: RwLock<TurnTimingsReport>,
     last_kv_free_pct: RwLock<f32>,
 }
@@ -240,6 +276,7 @@ impl IpcRingOpenAiBackend {
             ipc_ring_path,
             model_id: RwLock::new(model_id.into()),
             req_seq: AtomicU64::new(1),
+            multimodal_stage_lock: Mutex::new(()),
             last_turn_timings: RwLock::new(TurnTimingsReport::default()),
             last_kv_free_pct: RwLock::new(100.0),
         }
@@ -283,6 +320,10 @@ impl IpcRingOpenAiBackend {
                 images.len()
             )));
         }
+        let _stage_guard = self
+            .multimodal_stage_lock
+            .lock()
+            .map_err(|_| BackendError::BackendUnavailable("multimodal stage lock poisoned".to_owned()))?;
         let sensory_path = derive_multi_sensory_ring_path(&self.ipc_ring_path);
         let ring = MultiSlotSensoryRing::create_or_open_default(&sensory_path).map_err(|e| {
             BackendError::BackendUnavailable(format!(
@@ -291,6 +332,18 @@ impl IpcRingOpenAiBackend {
         })?;
         let now_ns = unix_epoch_secs().saturating_mul(1_000_000_000);
         let cap = ring.slot_payload_cap();
+        // v3.7 zero-copy fast path: reuse sensory://screen when identical without ipc_0 re-copy.
+        if images.len() == 1 {
+            let img = images[0];
+            if let Ok(snap) = ring.read_rgb24("screen") {
+                if snap.width as usize == img.width
+                    && snap.height as usize == img.height
+                    && snap.rgb24 == img.data
+                {
+                    return Ok(vec!["screen".to_owned()]);
+                }
+            }
+        }
         let mut slot_names = Vec::with_capacity(images.len());
         for (idx, img) in images.into_iter().enumerate() {
             let slot_name = format!("ipc_{idx}");
@@ -344,6 +397,8 @@ impl IpcRingOpenAiBackend {
             sensory_slots,
             system_utf8,
             tool_choice_utf8,
+            top_logprobs: req.top_logprobs,
+            allowed_token_ids: req.allowed_token_ids.clone(),
         }
     }
 }
@@ -409,6 +464,15 @@ impl InferenceBackendPort for IpcRingOpenAiBackend {
         };
         let elapsed_ms = rtt_ms.max(t0.elapsed().as_secs_f64() * 1000.0).max(0.001);
         let tps = f64::from(resp.completion_tokens) * 1000.0 / elapsed_ms;
+        let first_token_logprobs = resp
+            .first_token_logprobs
+            .into_iter()
+            .map(|e| TokenLogprobEntry {
+                token_id: e.token_id,
+                token_utf8: String::from_utf8_lossy(&e.token_bytes).into_owned(),
+                logprob: e.logprob_f32,
+            })
+            .collect();
         Ok(BackendInferResponse {
             model_id: self.current_model_id(),
             content: resp.text_utf8,
@@ -418,6 +482,7 @@ impl InferenceBackendPort for IpcRingOpenAiBackend {
             completion_tokens: resp.completion_tokens,
             elapsed_ms,
             tokens_per_sec: tps,
+            first_token_logprobs,
         })
     }
 
@@ -516,6 +581,7 @@ impl InferenceBackendPort for IpcRingOpenAiBackend {
             completion_tokens,
             elapsed_ms,
             tokens_per_sec: tps,
+            first_token_logprobs: Vec::new(),
         })
     }
 
@@ -589,6 +655,15 @@ impl InferenceBackendPort for IpcRingOpenAiBackend {
                 "resident daehand not active".to_owned(),
             ));
         }
+        #[cfg(target_os = "linux")]
+        {
+            let pid = ring.daemon_pid();
+            if !Path::new(&format!("/proc/{pid}")).exists() {
+                return Err(BackendError::BackendUnavailable(
+                    "DAEMON_UNAVAILABLE: resident daehand process is not running".to_owned(),
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -604,6 +679,14 @@ fn build_backend_with_native(
     ),
     String,
 > {
+    if (cfg.profile.is_saebyeok() || cfg.token_store_path.is_some())
+        && cfg.backend_mode != OpenAiServerBackendMode::Native
+    {
+        return Err(
+            "saebyeok profile rejects external/companion --backend openai fail-closed; use local --model-dir or --ipc-ring"
+                .to_owned(),
+        );
+    }
     if cfg.backend_mode == OpenAiServerBackendMode::LocalCompanion {
         let ep = cfg
             .openai_endpoint
@@ -627,7 +710,7 @@ fn build_backend_with_native(
             model_dir,
             cfg.prefer_sim,
             cfg.max_seq_len,
-            daehan_core::MIN_VRAM_HEADROOM_PCT,
+            daehan_core::DEFAULT_VRAM_HEADROOM_PCT,
             cfg.kv_quant_mode,
         )?);
         let default_id = backend.model_id();
@@ -705,7 +788,7 @@ impl Read for DeadlineTcpReader {
 enum HttpHeadError {
     HeaderTooLarge(&'static str),
     BadRequest(String),
-    NotImplemented(String),
+    Forbidden(String),
     TimedOut,
     Io(String),
 }
@@ -745,9 +828,49 @@ fn read_bounded_http_line<R: BufRead>(
     Ok(Some((n, line)))
 }
 
-fn read_http_request_head<R: BufRead>(
+struct HttpHeadEnvelope {
+    head: ParsedHttpHead,
+    raw_query: Option<String>,
+    has_transfer_encoding: bool,
+    host: Option<String>,
+    origin: Option<String>,
+    sec_fetch_site: Option<String>,
+    authorization: Option<String>,
+    x_api_key: Option<String>,
+    x_goog_api_key: Option<String>,
+}
+
+fn write_http_json_with_extra_headers(
+    stream: &mut TcpStream,
+    status_code: u16,
+    status_text: &str,
+    extra_headers: &[(&str, String)],
+    json_body: &str,
+) -> std::io::Result<()> {
+    let bytes = json_body.as_bytes();
+    let mut header = format!(
+        "HTTP/1.1 {status_code} {status_text}\r\n\
+         Content-Type: application/json; charset=utf-8\r\n\
+         X-Daehan-Server: daehanctl\r\n\
+         Content-Length: {}\r\n\
+         Cache-Control: no-store\r\n",
+        bytes.len()
+    );
+    for (k, v) in extra_headers {
+        header.push_str(k);
+        header.push_str(": ");
+        header.push_str(v);
+        header.push_str("\r\n");
+    }
+    header.push_str("Connection: close\r\n\r\n");
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(bytes)?;
+    stream.flush()
+}
+
+fn read_http_request_head_envelope<R: BufRead>(
     reader: &mut R,
-) -> Result<Option<ParsedHttpHead>, HttpHeadError> {
+) -> Result<Option<HttpHeadEnvelope>, HttpHeadError> {
     let Some((req_n, req_line)) =
         read_bounded_http_line(reader, MAX_REQUEST_LINE_BYTES, "read HTTP request line")?
     else {
@@ -757,13 +880,23 @@ fn read_http_request_head<R: BufRead>(
     let mut parts = req_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_owned();
     let raw_target = parts.next().unwrap_or("/");
-    let path = raw_target.split('?').next().unwrap_or("/").to_owned();
+    let (path, raw_query) = match raw_target.split_once('?') {
+        Some((p, q)) => (p.to_owned(), Some(q.to_owned())),
+        None => (raw_target.to_owned(), None),
+    };
     if method.is_empty() {
         return Err(HttpHeadError::BadRequest("empty HTTP request method".to_owned()));
     }
 
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
+    let mut has_transfer_encoding = false;
+    let mut host: Option<String> = None;
+    let mut origin: Option<String> = None;
+    let mut sec_fetch_site: Option<String> = None;
+    let mut authorization: Option<String> = None;
+    let mut x_api_key: Option<String> = None;
+    let mut x_goog_api_key: Option<String> = None;
     let mut session_id: Option<String> = None;
     let mut caller_taint = TaintLevel::Clean;
     let mut raw_overflow_confirm_header: Option<String> = None;
@@ -804,32 +937,70 @@ fn read_http_request_head<R: BufRead>(
         }
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim();
+            let val = v.trim();
             if key.eq_ignore_ascii_case("content-length") {
                 if content_length.is_some() {
                     return Err(HttpHeadError::BadRequest(
                         "duplicate Content-Length header rejected".to_owned(),
                     ));
                 }
-                let parsed = v.trim().parse::<usize>().map_err(|_| {
+                let parsed = val.parse::<usize>().map_err(|_| {
                     HttpHeadError::BadRequest("invalid Content-Length header".to_owned())
                 })?;
                 content_length = Some(parsed);
             } else if key.eq_ignore_ascii_case("transfer-encoding") {
-                let low = v.trim().to_ascii_lowercase();
-                if low == "chunked" {
+                has_transfer_encoding = true;
+                if val.eq_ignore_ascii_case("chunked") {
                     is_chunked = true;
-                } else {
-                    return Err(HttpHeadError::NotImplemented(format!(
-                        "unsupported Transfer-Encoding '{low}'"
-                    )));
                 }
+            } else if key.eq_ignore_ascii_case("host") {
+                if host.is_some() {
+                    return Err(HttpHeadError::BadRequest(
+                        "duplicate Host header rejected".to_owned(),
+                    ));
+                }
+                host = Some(val.to_owned());
+            } else if key.eq_ignore_ascii_case("origin") {
+                if origin.is_some() {
+                    return Err(HttpHeadError::BadRequest(
+                        "duplicate Origin header rejected".to_owned(),
+                    ));
+                }
+                origin = Some(val.to_owned());
+            } else if key.eq_ignore_ascii_case("sec-fetch-site") {
+                if sec_fetch_site.is_some() {
+                    return Err(HttpHeadError::Forbidden(
+                        "duplicate Sec-Fetch-Site header rejected".to_owned(),
+                    ));
+                }
+                sec_fetch_site = Some(val.to_owned());
+            } else if key.eq_ignore_ascii_case("authorization") {
+                if authorization.is_some() {
+                    return Err(HttpHeadError::BadRequest(
+                        "duplicate Authorization header rejected".to_owned(),
+                    ));
+                }
+                authorization = Some(val.to_owned());
+            } else if key.eq_ignore_ascii_case("x-api-key") {
+                if x_api_key.is_some() {
+                    return Err(HttpHeadError::BadRequest(
+                        "duplicate x-api-key header rejected".to_owned(),
+                    ));
+                }
+                x_api_key = Some(val.to_owned());
+            } else if key.eq_ignore_ascii_case("x-goog-api-key") {
+                if x_goog_api_key.is_some() {
+                    return Err(HttpHeadError::BadRequest(
+                        "duplicate x-goog-api-key header rejected".to_owned(),
+                    ));
+                }
+                x_goog_api_key = Some(val.to_owned());
             } else if key.eq_ignore_ascii_case("x-daehan-session-id") {
-                let sid = v.trim();
-                if !sid.is_empty() && sid.len() <= 128 {
-                    session_id = Some(sid.to_owned());
+                if !val.is_empty() && val.len() <= 128 {
+                    session_id = Some(val.to_owned());
                 }
             } else if key.eq_ignore_ascii_case("x-daehan-taint") {
-                match v.trim().to_ascii_lowercase().as_str() {
+                match val.to_ascii_lowercase().as_str() {
                     "untrusted" | "untrustedread" | "untrusted_read" | "tainted" => {
                         caller_taint = caller_taint.join(TaintLevel::UntrustedRead);
                     }
@@ -839,23 +1010,22 @@ fn read_http_request_head<R: BufRead>(
                     _ => {}
                 }
             } else if key.eq_ignore_ascii_case("x-daehan-overflow-confirm") {
-                raw_overflow_confirm_header = Some(v.trim().to_owned());
+                raw_overflow_confirm_header = Some(val.to_owned());
             } else if key.eq_ignore_ascii_case("x-daehan-interactive-cli") {
-                raw_interactive_cli_header = Some(v.trim().to_owned());
+                raw_interactive_cli_header = Some(val.to_owned());
             } else if key.eq_ignore_ascii_case("x-daehan-unattended") {
-                let lv = v.trim().to_ascii_lowercase();
+                let lv = val.to_ascii_lowercase();
                 explicit_unattended_header = Some(matches!(lv.as_str(), "true" | "1" | "yes"));
             } else if key.eq_ignore_ascii_case("x-daehan-route-mode") {
-                raw_route_mode_header = Some(v.trim().to_owned());
+                raw_route_mode_header = Some(val.to_owned());
             } else if key.eq_ignore_ascii_case(HEADER_APPROVAL_TOKEN) {
                 if approval_token_header.is_some() {
                     return Err(HttpHeadError::BadRequest(
                         "duplicate X-Daehan-Approval-Token header rejected".to_owned(),
                     ));
                 }
-                let tok = v.trim();
-                if !tok.is_empty() && tok.len() <= 512 {
-                    approval_token_header = Some(tok.to_owned());
+                if !val.is_empty() && val.len() <= 512 {
+                    approval_token_header = Some(val.to_owned());
                 } else {
                     approval_token_header = Some(String::new());
                 }
@@ -869,25 +1039,37 @@ fn read_http_request_head<R: BufRead>(
             "incomplete HTTP request headers (EOF before blank line)".to_owned(),
         ));
     }
-    if is_chunked && content_length.is_some() {
-        return Err(HttpHeadError::BadRequest(
-            "conflicting Transfer-Encoding and Content-Length headers".to_owned(),
-        ));
-    }
 
-    Ok(Some(ParsedHttpHead {
-        method,
-        path,
-        content_length: content_length.unwrap_or(0),
-        is_chunked,
-        session_id,
-        caller_taint,
-        raw_overflow_confirm_header,
-        raw_interactive_cli_header,
-        explicit_unattended_header,
-        raw_route_mode_header,
-        approval_token_header,
+    Ok(Some(HttpHeadEnvelope {
+        head: ParsedHttpHead {
+            method,
+            path,
+            content_length: content_length.unwrap_or(0),
+            is_chunked,
+            session_id,
+            caller_taint,
+            raw_overflow_confirm_header,
+            raw_interactive_cli_header,
+            explicit_unattended_header,
+            raw_route_mode_header,
+            approval_token_header,
+        },
+        raw_query,
+        has_transfer_encoding,
+        host,
+        origin,
+        sec_fetch_site,
+        authorization,
+        x_api_key,
+        x_goog_api_key,
     }))
+}
+
+#[cfg(test)]
+fn read_http_request_head<R: BufRead>(
+    reader: &mut R,
+) -> Result<Option<ParsedHttpHead>, HttpHeadError> {
+    read_http_request_head_envelope(reader).map(|opt| opt.map(|e| e.head))
 }
 
 fn read_chunked_request_body<R: BufRead>(
@@ -970,6 +1152,36 @@ fn read_chunked_request_body<R: BufRead>(
     }
 }
 
+/// Runtime L4 `apps::saebyeok` security state shared across HTTP worker threads.
+pub struct SaebyeokGatewaySecurity {
+    pub profile: GatewayProfile,
+    pub allowed_hosts: Vec<String>,
+    pub token_store: Option<Arc<TokenStore>>,
+    pub auth_limiter: Arc<AuthFailureLimiter>,
+    pub token_rate_limiter: Arc<PerTokenRateLimiter>,
+    pub model_pins: Option<Arc<ModelPinRegistry>>,
+    pub health_hmac_key: Option<[u8; 32]>,
+    pub ros2_state_file: Option<PathBuf>,
+    pub multimodal_stage_lock: Arc<Mutex<()>>,
+}
+
+impl SaebyeokGatewaySecurity {
+    #[must_use]
+    pub fn desktop_default() -> Self {
+        Self {
+            profile: GatewayProfile::Desktop,
+            allowed_hosts: Vec::new(),
+            token_store: None,
+            auth_limiter: Arc::new(AuthFailureLimiter::default_config()),
+            token_rate_limiter: Arc::new(PerTokenRateLimiter::default_config()),
+            model_pins: None,
+            health_hmac_key: None,
+            ros2_state_file: None,
+            multimodal_stage_lock: Arc::new(Mutex::new(())),
+        }
+    }
+}
+
 struct ServerState {
     backend: Arc<dyn InferenceBackendPort>,
     native_backend: Option<Arc<NativeDaehanBackend>>,
@@ -983,6 +1195,7 @@ struct ServerState {
     router: Arc<CascadeRouter>,
     admission: Arc<GatewayAdmissionControl>,
     queue_timeout: Duration,
+    security: Arc<SaebyeokGatewaySecurity>,
 }
 
 struct WorkerSlotGuard {
@@ -1148,10 +1361,44 @@ pub fn handle_http_connection_v35(
     )
 }
 
-/// Full DAEHAN v3.6 HTTP/1.1 handler with multimodal `4 MiB`/`32 MiB` DoS bounds,
-/// `sensory://<slot>` + `--ipc-ring` telemetry parity, unified FIFO wait-queue/`Drain`/`CascadeRouter`
-/// across `/v1/chat/completions`, `/v1/messages`, and `/v1/responses`.
+/// Full DAEHAN v3.6 HTTP/1.1 handler wrapper delegating to [`handle_http_connection_v38`]
+/// under the default `desktop` profile (Pre-Body shield ON, zero-config loopback UX preserved).
 pub fn handle_http_connection_v36(
+    stream: TcpStream,
+    backend: &dyn InferenceBackendPort,
+    native_backend: Option<&NativeDaehanBackend>,
+    ipc_backend: Option<&IpcRingOpenAiBackend>,
+    sensory_ring_path: Option<&Path>,
+    default_model_id: &RwLock<String>,
+    req_counter: &AtomicU64,
+    shutdown_flag: &AtomicBool,
+    solace: &SolaceBridgeState,
+    router: &CascadeRouter,
+    admission: &GatewayAdmissionControl,
+    queue_timeout: Duration,
+) -> Result<(), String> {
+    let security = SaebyeokGatewaySecurity::desktop_default();
+    handle_http_connection_v38(
+        stream,
+        backend,
+        native_backend,
+        ipc_backend,
+        sensory_ring_path,
+        default_model_id,
+        req_counter,
+        shutdown_flag,
+        solace,
+        router,
+        admission,
+        queue_timeout,
+        &security,
+    )
+}
+
+/// Full DAEHAN v3.8 HTTP/1.1 handler with always-on Pre-Body shield (`411/421/403/400`),
+/// dual security profiles (`desktop` | `saebyeok`), `dht_`/`sbt_` RBAC + rate limiter,
+/// `/v1/ros2/state`, `models.toml` pin checks, wire aliases, and serialized VLM staging.
+pub fn handle_http_connection_v38(
     mut stream: TcpStream,
     backend: &dyn InferenceBackendPort,
     native_backend: Option<&NativeDaehanBackend>,
@@ -1164,6 +1411,7 @@ pub fn handle_http_connection_v36(
     router: &CascadeRouter,
     admission: &GatewayAdmissionControl,
     queue_timeout: Duration,
+    security: &SaebyeokGatewaySecurity,
 ) -> Result<(), String> {
     let res = (|| -> Result<(), String> {
     let peer_addr = stream.peer_addr().ok();
@@ -1180,7 +1428,7 @@ pub fn handle_http_connection_v36(
         read_deadline,
     );
     let mut reader = BufReader::new(deadline_stream);
-    let head = match read_http_request_head(&mut reader) {
+    let env_head = match read_http_request_head_envelope(&mut reader) {
         Ok(Some(h)) => h,
         Ok(None) => return Ok(()),
         Err(HttpHeadError::HeaderTooLarge(msg)) => {
@@ -1193,9 +1441,12 @@ pub fn handle_http_connection_v36(
             let _ = write_http_json(&mut stream, 400, "Bad Request", &json);
             return Ok(());
         }
-        Err(HttpHeadError::NotImplemented(msg)) => {
-            let json = format_wire_error_json(OpenAiErrorCode::InvalidRequest, &msg);
-            let _ = write_http_json(&mut stream, 501, "Not Implemented", &json);
+        Err(HttpHeadError::Forbidden(msg)) => {
+            let json = format!(
+                "{{\"error\":{{\"code\":\"cross_origin_rejected\",\"message\":{}}}}}",
+                json_escape_str(&msg),
+            );
+            let _ = write_http_json(&mut stream, 403, "Forbidden", &json);
             return Ok(());
         }
         Err(HttpHeadError::TimedOut) => {
@@ -1209,20 +1460,192 @@ pub fn handle_http_connection_v36(
         }
         Err(HttpHeadError::Io(msg)) => return Err(msg),
     };
+    let head = env_head.head;
     let method = head.method.as_str();
     let path = head.path.as_str();
     let content_length = head.content_length;
 
+    // Always-on Pre-Body HTTP Shield across ALL profiles (0 body bytes read!).
+    if let Err(rej) = evaluate_pre_body_shield(
+        &PreBodyHead {
+            raw_query: env_head.raw_query.as_deref(),
+            has_transfer_encoding: env_head.has_transfer_encoding,
+            host: env_head.host.as_deref(),
+            origin: env_head.origin.as_deref(),
+            sec_fetch_site: env_head.sec_fetch_site.as_deref(),
+        },
+        &security.allowed_hosts,
+    ) {
+        let _ = write_http_json(&mut stream, rej.status_code, rej.status_text, &rej.json_body);
+        return Ok(());
+    }
+
+    // Unauthenticated liveness probe `/healthz` + optional `?n=<nonce>` HMAC-SHA256 proof.
+    if method == "GET" && path == "/healthz" {
+        match env_head.raw_query.as_deref() {
+            None | Some("") => {
+                let json = format!(
+                    "{{\"status\":\"alive\",\"service\":\"daehan-gateway\",\"profile\":{},\"proto_version\":1}}",
+                    json_escape_str(security.profile.as_str())
+                );
+                let _ = write_http_json(&mut stream, 200, "OK", &json);
+            }
+            Some(q) => {
+                let Some(nonce_raw) = q.strip_prefix("n=").filter(|v| !v.contains('&')) else {
+                    let _ = write_http_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        "{\"error\":{\"code\":\"invalid_nonce\",\"message\":\"expected single query parameter n=<32..64 hex>\"}}",
+                    );
+                    return Ok(());
+                };
+                let Some(ref key) = security.health_hmac_key else {
+                    let _ = write_http_json(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        "{\"error\":{\"code\":\"health_hmac_not_configured\",\"message\":\"health HMAC key is not configured\"}}",
+                    );
+                    return Ok(());
+                };
+                match compute_healthz_hmac(key, nonce_raw) {
+                    Ok((norm_nonce, proof)) => {
+                        let json = format!(
+                            "{{\"status\":\"alive\",\"service\":\"daehan-gateway\",\"profile\":{},\"nonce\":{},\"proof\":{}}}",
+                            json_escape_str(security.profile.as_str()),
+                            json_escape_str(&norm_nonce),
+                            json_escape_str(&proof),
+                        );
+                        let _ = write_http_json(&mut stream, 200, "OK", &json);
+                    }
+                    Err(code) => {
+                        let json = format!(
+                            "{{\"error\":{{\"code\":{},\"message\":\"nonce must be 32..=64 ASCII hex chars\"}}}}",
+                            json_escape_str(code)
+                        );
+                        let _ = write_http_json(&mut stream, 400, "Bad Request", &json);
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    // In `--profile saebyeok`, `/v1/shutdown` and `/shutdown` are permanently disabled (404).
+    if security.profile.is_saebyeok()
+        && method == "POST"
+        && (path == "/v1/shutdown" || path == "/shutdown")
+    {
+        let _ = write_http_json(
+            &mut stream,
+            404,
+            "Not Found",
+            "{\"error\":{\"code\":\"endpoint_removed\",\"message\":\"shutdown endpoint is disabled in saebyeok profile\"}}",
+        );
+        return Ok(());
+    }
+
+    // Pre-Body `dht_`/`sbt_` Bearer RBAC + per-token sliding-window rate limiter in `saebyeok` profile.
+    if security.profile.is_saebyeok() {
+        let req_scope = required_scope_for_route(method, path);
+        if req_scope != RouteScopeRequirement::Unauthenticated {
+            let Some(ref store) = security.token_store else {
+                let _ = write_http_json_with_extra_headers(
+                    &mut stream,
+                    401,
+                    "Unauthorized",
+                    &[(
+                        "WWW-Authenticate",
+                        "Bearer realm=\"daehan-saebyeok\"".to_owned(),
+                    )],
+                    "{\"error\":{\"code\":\"token_store_unconfigured\",\"message\":\"authentication required: saebyeok profile has no token store configured\"}}",
+                );
+                return Ok(());
+            };
+            let now_s = now_unix_secs();
+            match store.authenticate_headers(
+                &security.auth_limiter,
+                env_head.authorization.as_deref(),
+                env_head.x_api_key.as_deref(),
+                env_head.x_goog_api_key.as_deref(),
+                now_s,
+            ) {
+                Ok(principal) => {
+                    if !req_scope.is_satisfied_by(principal.scope_mask) {
+                        let json = format!(
+                            "{{\"error\":{{\"code\":\"insufficient_scope\",\"message\":\"token lacks required 4-bit RBAC scope\",\"required_mask\":{},\"token_mask\":{}}}}}",
+                            req_scope.required_bits(),
+                            principal.scope_mask.bits()
+                        );
+                        let _ = write_http_json(&mut stream, 403, "Forbidden", &json);
+                        return Ok(());
+                    }
+                    if let Err(retry_after_s) = security.token_rate_limiter.check_and_record(
+                        &principal.token_id,
+                        principal.rate_limit_per_window,
+                        now_s,
+                    ) {
+                        let json = format!(
+                            "{{\"error\":{{\"code\":\"token_rate_limited\",\"retryable\":true,\"retry_after_s\":{retry_after_s},\"message\":\"per-token rate limit exceeded\"}}}}"
+                        );
+                        let _ = write_http_json_with_extra_headers(
+                            &mut stream,
+                            429,
+                            "Too Many Requests",
+                            &[("Retry-After", retry_after_s.to_string())],
+                            &json,
+                        );
+                        return Ok(());
+                    }
+                }
+                Err(AuthFailure::RateLimited { retry_after_s }) => {
+                    let json = format!(
+                        "{{\"error\":{{\"code\":\"auth_rate_limited\",\"retryable\":true,\"retry_after_s\":{retry_after_s},\"message\":\"too many failed authentication attempts\"}}}}"
+                    );
+                    let _ = write_http_json_with_extra_headers(
+                        &mut stream,
+                        429,
+                        "Too Many Requests",
+                        &[("Retry-After", retry_after_s.to_string())],
+                        &json,
+                    );
+                    return Ok(());
+                }
+                Err(err) => {
+                    let (code, text) = err.http_status();
+                    let json = format!(
+                        "{{\"error\":{{\"code\":{},\"message\":\"authentication required\"}}}}",
+                        json_escape_str(err.error_code())
+                    );
+                    let _ = write_http_json_with_extra_headers(
+                        &mut stream,
+                        code,
+                        text,
+                        &[(
+                            "WWW-Authenticate",
+                            "Bearer realm=\"daehan-saebyeok\"".to_owned(),
+                        )],
+                        &json,
+                    );
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    let is_solace_plan = method == "POST" && path == "/v1/solace/plan";
     let is_infer_route = method == "POST"
         && matches!(
             path,
             "/v1/chat/completions" | "/v1/messages" | "/v1/responses"
         );
-    let max_transport_body = if is_infer_route && backend.capabilities().supports_vision {
-        MAX_MULTIMODAL_BODY_BYTES
-    } else {
-        MAX_REQUEST_BODY_BYTES
-    };
+    let max_transport_body =
+        if is_solace_plan || (is_infer_route && backend.capabilities().supports_vision) {
+            MAX_MULTIMODAL_BODY_BYTES
+        } else {
+            MAX_REQUEST_BODY_BYTES
+        };
     let body_bytes = if head.is_chunked {
         match read_chunked_request_body(&mut reader, max_transport_body) {
             Ok(b) => b,
@@ -1277,17 +1700,52 @@ pub fn handle_http_connection_v36(
         }
     };
 
-    if let Some((code, status_text, json_body)) = handle_solace_route(
-        method,
-        path,
-        &body_str,
-        peer_addr,
-        backend,
-        default_model_id,
-        solace,
-    ) {
-        let _ = write_http_json(&mut stream, code, status_text, &json_body);
-        return Ok(());
+    if path.starts_with("/v1/solace/") {
+        let kv_free_pct = if let Some(nb) = native_backend {
+            let pct = nb.last_kv_free_pct();
+            admission.update_kv_free_pct(pct);
+            pct
+        } else if let Some(ib) = ipc_backend {
+            let pct = ib.last_kv_free_pct();
+            admission.update_kv_free_pct(pct);
+            pct
+        } else {
+            admission.health_snapshot(true).kv_free_pct
+        };
+        let wait_stream_clone = stream.try_clone().ok();
+        let disconnected_fn = || {
+            wait_stream_clone
+                .as_ref()
+                .is_some_and(probe_tcp_peer_disconnected)
+        };
+        let solace_ctx = SolaceRuntimeContext {
+            admission,
+            queue_timeout,
+            router: Some(router),
+            kv_free_pct,
+            vram_free_pct: query_live_vram_free_pct(),
+            psi_10ms_pct: read_linux_psi_10ms_pct(),
+            sensory_dir: sensory_ring_path,
+            disconnected_fn: Some(&disconnected_fn),
+        };
+        if let Some((code, status_text, json_body)) = handle_solace_route(
+            method,
+            path,
+            &body_str,
+            peer_addr,
+            backend,
+            default_model_id,
+            solace,
+            &solace_ctx,
+        ) {
+            if let Some(nb) = native_backend {
+                admission.update_kv_free_pct(nb.last_kv_free_pct());
+            } else if let Some(ib) = ipc_backend {
+                admission.update_kv_free_pct(ib.last_kv_free_pct());
+            }
+            let _ = write_http_json(&mut stream, code, status_text, &json_body);
+            return Ok(());
+        }
     }
 
     match (method, path) {
@@ -1342,6 +1800,11 @@ pub fn handle_http_connection_v36(
                 let _ = write_http_json(&mut stream, code, text, &json);
             }
         },
+        ("GET", "/v1/ros2/state") => {
+            let (code, text, json) =
+                read_ros2_state_http_response(security.ros2_state_file.as_deref());
+            let _ = write_http_json(&mut stream, code, text, &json);
+        }
         ("POST", "/v1/models/load") => {
             // GATE-12: Restrict model loading strictly to loopback peers!
             if !is_loopback_peer {
@@ -1353,11 +1816,16 @@ pub fn handle_http_connection_v36(
                 );
                 return Ok(());
             }
-            let model_dir = parse_json(&body_str)
+            let raw_model_req = parse_json(&body_str)
                 .ok()
-                .and_then(|v| v.get("model_dir").and_then(JsonValue::as_str).map(str::to_owned))
+                .and_then(|v| {
+                    v.get("model_id")
+                        .or_else(|| v.get("model_dir"))
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_owned)
+                })
                 .unwrap_or_default();
-            if model_dir.trim().is_empty() {
+            if raw_model_req.trim().is_empty() {
                 let _ = write_http_json(
                     &mut stream,
                     400,
@@ -1366,6 +1834,29 @@ pub fn handle_http_connection_v36(
                 );
                 return Ok(());
             }
+            let model_dir = if let Some(ref pins) = security.model_pins {
+                match pins.verify_model_load(&raw_model_req) {
+                    Ok(pinned) => pinned.path.to_string_lossy().into_owned(),
+                    Err(err @ (ModelPinError::NotAllowlisted(_) | ModelPinError::HashMismatch { .. })) => {
+                        let json = format!(
+                            "{{\"error\":{{\"code\":\"model_pin_rejected\",\"message\":{}}}}}",
+                            json_escape_str(&err.public_http_message())
+                        );
+                        let _ = write_http_json(&mut stream, 403, "Forbidden", &json);
+                        return Ok(());
+                    }
+                    Err(err @ ModelPinError::Io(_)) => {
+                        let json = format!(
+                            "{{\"error\":{{\"code\":\"model_pin_io_error\",\"message\":{}}}}}",
+                            json_escape_str(&err.public_http_message())
+                        );
+                        let _ = write_http_json(&mut stream, 503, "Service Unavailable", &json);
+                        return Ok(());
+                    }
+                }
+            } else {
+                raw_model_req
+            };
             let drain_guard = admission.begin_drain_and_wait(Duration::from_secs(30));
             if !drain_guard.drained_cleanly() {
                 drop(drain_guard);
@@ -1436,9 +1927,8 @@ pub fn handle_http_connection_v36(
             }
         }
         ("POST", "/v1/messages") => {
-            if let Err(wire_err) =
-                validate_http_json_body_bounds(body_str, backend.capabilities().supports_vision)
-            {
+            let supports_vision = backend.capabilities().supports_vision;
+            if let Err(wire_err) = validate_http_json_body_bounds(body_str, supports_vision) {
                 let json = format!(
                     "{{\"type\":\"error\",\"error\":{{\"type\":\"invalid_request_error\",\"message\":{}}}}}",
                     json_escape_str(&wire_err.message),
@@ -1476,6 +1966,44 @@ pub fn handle_http_connection_v36(
                     return Ok(());
                 }
             };
+            let cur_default = default_model_id
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| "daehan".to_owned());
+            let (mut infer_req, want_stream) = match parse_anthropic_messages_request_v36(
+                body_str,
+                &cur_default,
+                supports_vision,
+                sensory_ring_path,
+            ) {
+                Ok(v) => v,
+                Err(wire_err) => {
+                    let json = format!(
+                        "{{\"type\":\"error\",\"error\":{{\"type\":\"invalid_request_error\",\"message\":{}}}}}",
+                        json_escape_str(&wire_err.message),
+                    );
+                    let _ = write_http_json(
+                        &mut stream,
+                        wire_err.http_status,
+                        http_status_text(wire_err.http_status),
+                        &json,
+                    );
+                    return Ok(());
+                }
+            };
+            let _multimodal_stage_guard =
+                match apply_saebyeok_infer_guards(security, &mut infer_req, &cur_default) {
+                    Ok(g) => g,
+                    Err((status, text, err_type, msg)) => {
+                        let json = format!(
+                            "{{\"type\":\"error\",\"error\":{{\"type\":{},\"message\":{}}}}}",
+                            json_escape_str(err_type),
+                            json_escape_str(msg),
+                        );
+                        let _ = write_http_json(&mut stream, status, text, &json);
+                        return Ok(());
+                    }
+                };
             return handle_anthropic_messages_routed(
                 &mut stream,
                 &head,
@@ -1485,13 +2013,12 @@ pub fn handle_http_connection_v36(
                 req_counter,
                 router,
                 sensory_ring_path,
-                None,
+                Some((infer_req, want_stream)),
             );
         }
         ("POST", "/v1/responses") => {
-            if let Err(wire_err) =
-                validate_http_json_body_bounds(body_str, backend.capabilities().supports_vision)
-            {
+            let supports_vision = backend.capabilities().supports_vision;
+            if let Err(wire_err) = validate_http_json_body_bounds(body_str, supports_vision) {
                 let _ = write_http_json(
                     &mut stream,
                     wire_err.http_status,
@@ -1521,6 +2048,40 @@ pub fn handle_http_connection_v36(
                     return Ok(());
                 }
             };
+            let cur_default = default_model_id
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| "daehan".to_owned());
+            let (mut infer_req, want_stream) = match parse_openai_responses_request_v36(
+                body_str,
+                &cur_default,
+                supports_vision,
+                sensory_ring_path,
+            ) {
+                Ok(v) => v,
+                Err(wire_err) => {
+                    let _ = write_http_json(
+                        &mut stream,
+                        wire_err.http_status,
+                        http_status_text(wire_err.http_status),
+                        &wire_err.to_json(),
+                    );
+                    return Ok(());
+                }
+            };
+            let _multimodal_stage_guard =
+                match apply_saebyeok_infer_guards(security, &mut infer_req, &cur_default) {
+                    Ok(g) => g,
+                    Err((status, text, code, msg)) => {
+                        let json = format!(
+                            "{{\"error\":{{\"code\":{},\"message\":{}}}}}",
+                            json_escape_str(code),
+                            json_escape_str(msg),
+                        );
+                        let _ = write_http_json(&mut stream, status, text, &json);
+                        return Ok(());
+                    }
+                };
             return handle_openai_responses_routed(
                 &mut stream,
                 &head,
@@ -1530,7 +2091,7 @@ pub fn handle_http_connection_v36(
                 req_counter,
                 router,
                 sensory_ring_path,
-                None,
+                Some((infer_req, want_stream)),
             );
         }
         ("POST", "/v1/chat/completions") => {
@@ -1587,10 +2148,23 @@ pub fn handle_http_connection_v36(
                     return Ok(());
                 }
             };
-            let infer_req = parsed.infer_req;
+            let mut infer_req = parsed.infer_req;
             let want_stream = parsed.stream;
             let include_usage = parsed.include_usage;
             let extended_sampling = parsed.extended_sampling;
+            let _multimodal_stage_guard =
+                match apply_saebyeok_infer_guards(security, &mut infer_req, &cur_default) {
+                    Ok(g) => g,
+                    Err((status, text, code, msg)) => {
+                        let json = format!(
+                            "{{\"error\":{{\"code\":{},\"message\":{}}}}}",
+                            json_escape_str(code),
+                            json_escape_str(msg),
+                        );
+                        let _ = write_http_json(&mut stream, status, text, &json);
+                        return Ok(());
+                    }
+                };
             if let Err(err) = validate_gateway_infer_request(&infer_req) {
                 let (_, code, text, json) = map_backend_error_to_wire(&err);
                 let _ = write_http_json(&mut stream, code, text, &json);
@@ -1939,8 +2513,16 @@ pub fn handle_http_connection_v36(
                             reasoning_tokens,
                         );
                         let timings_json = format_timings_json(&timings);
+                        let logprobs_prefix = if resp.first_token_logprobs.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                "\"logprobs\":{},",
+                                format_logprobs_openai_json(&resp.first_token_logprobs)
+                            )
+                        };
                         let json = format!(
-                            "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{created},\"model\":{},\"provider_origin\":{},\"hippocampus_persist_allowed\":{},\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}{reasoning_field}{tool_calls_field}}},\"finish_reason\":{}}}],\"usage\":{usage_json},\"timings\":{timings_json}}}",
+                            "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{created},\"model\":{},\"provider_origin\":{},\"hippocampus_persist_allowed\":{},\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}{reasoning_field}{tool_calls_field}}},{logprobs_prefix}\"finish_reason\":{}}}],\"usage\":{usage_json},\"timings\":{timings_json}}}",
                             json_escape_str(&chat_id),
                             json_escape_str(&resp.model_id),
                             json_escape_str(origin_str),
@@ -2006,12 +2588,114 @@ pub fn handle_http_connection_v36(
     res
 }
 
+/// Enforce shared `saebyeok` profile inference guards across `/v1/chat/completions`,
+/// `/v1/messages`, and `/v1/responses`:
+/// 1. Hard-reject `cloud/` & `sub/` external escalation (`403 Forbidden`).
+/// 2. Resolve `"daehan-saebyeok"` / `"saebyeok-resident"` wire aliases to active resident model.
+/// 3. Acquire `multimodal_stage_lock` fail-closed (`503 Service Unavailable` on `PoisonError`).
+fn apply_saebyeok_infer_guards<'a>(
+    security: &'a SaebyeokGatewaySecurity,
+    infer_req: &mut BackendInferRequest,
+    cur_default: &str,
+) -> Result<Option<std::sync::MutexGuard<'a, ()>>, (u16, &'static str, &'static str, &'static str)> {
+    let low_model = infer_req.model_id.trim().to_ascii_lowercase();
+    if security.profile.is_saebyeok()
+        && (low_model.starts_with("cloud/") || low_model.starts_with("sub/"))
+    {
+        return Err((
+            403,
+            "Forbidden",
+            "cloud_fallback_disabled",
+            "cloud/external escalation is hard-disabled in saebyeok profile",
+        ));
+    }
+    infer_req.model_id = resolve_wire_model_alias(&infer_req.model_id, cur_default).to_owned();
+    if security.profile.is_saebyeok() && infer_req.messages.iter().any(|m| !m.images.is_empty()) {
+        match security.multimodal_stage_lock.lock() {
+            Ok(guard) => Ok(Some(guard)),
+            Err(_) => Err((
+                503,
+                "Service Unavailable",
+                "multimodal_stage_lock_poisoned",
+                "multimodal stage lock poisoned; failing closed",
+            )),
+        }
+    } else {
+        Ok(None)
+    }
+}
+
 /// Bind and serve OpenAI-compatible HTTP/1.1 requests on a bounded multi-threaded worker pool
 /// (`<= 16` concurrent worker threads) until `shutdown_flag` or `max_requests`.
 pub fn run_openai_server(
     cfg: &OpenAiServerConfig,
     shutdown_flag: Arc<AtomicBool>,
 ) -> Result<(SocketAddr, u64), String> {
+    let effective_profile = if cfg.token_store_path.is_some() {
+        GatewayProfile::Saebyeok
+    } else {
+        cfg.profile
+    };
+    if effective_profile.is_saebyeok() {
+        let _ = validate_loopback_bind_addr(&cfg.bind_addr)?;
+        if cfg.token_store_path.is_none() {
+            return Err("saebyeok profile requires --token-store <PATH>".to_owned());
+        }
+        if cfg.backend_mode != OpenAiServerBackendMode::Native {
+            return Err(
+                "saebyeok profile rejects external/companion --backend openai fail-closed; use local --model-dir or --ipc-ring"
+                    .to_owned(),
+            );
+        }
+    }
+
+    let model_pins = if let Some(ref pin_path) = cfg.models_pin_path {
+        let reg = ModelPinRegistry::load_from_file(pin_path)?;
+        reg.verify_all_pins()
+            .map_err(|e| format!("models-pin startup verification failed: {e}"))?;
+        if let Some(ref model_dir) = cfg.model_dir {
+            let model_dir_str = model_dir.to_string_lossy();
+            reg.verify_model_load(&model_dir_str).map_err(|e| {
+                format!(
+                    "models-pin startup verification failed for --model-dir '{}': {e}",
+                    model_dir.display()
+                )
+            })?;
+        }
+        Some(Arc::new(reg))
+    } else {
+        None
+    };
+
+    let token_store = if let Some(ref ts_path) = cfg.token_store_path {
+        Some(Arc::new(TokenStore::load_from_file(ts_path, false)?))
+    } else {
+        None
+    };
+
+    let health_hmac_key = if let Some(ref hk_path) = cfg.health_hmac_key_file {
+        Some(load_or_create_health_hmac_key(hk_path)?)
+    } else {
+        None
+    };
+
+    let token_rate_limiter = match cfg.rate_limit_per_min {
+        Some(rpm) => Arc::new(PerTokenRateLimiter::new(60, rpm.max(1))),
+        None => Arc::new(PerTokenRateLimiter::default_config()),
+    };
+
+    let security = Arc::new(SaebyeokGatewaySecurity {
+        profile: effective_profile,
+        allowed_hosts: cfg.allowed_hosts.clone(),
+        token_store,
+        auth_limiter: Arc::new(AuthFailureLimiter::default_config()),
+        token_rate_limiter,
+        model_pins,
+        health_hmac_key,
+        ros2_state_file: cfg.ros2_state_file.clone(),
+        multimodal_stage_lock: Arc::new(Mutex::new(())),
+    });
+
     let (backend, native_backend, ipc_backend, default_model_id) = build_backend_with_native(cfg)?;
     let sensory_ring_path = cfg.sensory_ring_path.clone().or_else(|| {
         cfg.ipc_ring_path
@@ -2028,20 +2712,27 @@ pub fn run_openai_server(
         .map_err(|e| format!("set_nonblocking failed: {e}"))?;
 
     println!(
-        "daehanctl serve-openai listening on http://{local_addr} (model={default_model_id}, backend={:?}, max_workers={MAX_CONCURRENT_HTTP_WORKERS}, kv_quant={}, queue_timeout={}s)",
+        "daehanctl serve-openai listening on http://{local_addr} (profile={}, model={default_model_id}, backend={:?}, max_workers={MAX_CONCURRENT_HTTP_WORKERS}, kv_quant={}, queue_timeout={}s)",
+        effective_profile.as_str(),
         backend.backend_kind(),
         cfg.kv_quant_mode.as_str(),
         cfg.queue_timeout_secs,
     );
     let _ = std::io::stdout().flush();
 
-    let router = Arc::new(CascadeRouter::new(
-        cfg.cascade_policy.clone(),
-        cfg.workspace_root.clone(),
-    ));
-    if let Some(ref key_file) = cfg.hmac_key_file {
-        router.set_approval_hmac_key_file(key_file.clone());
-    }
+    let router = if effective_profile.is_saebyeok() {
+        // Hard-disable CascadeRouter / cloud fallback (0 cloud escalation in saebyeok profile).
+        Arc::new(CascadeRouter::local_only())
+    } else {
+        let r = Arc::new(CascadeRouter::new(
+            cfg.cascade_policy.clone(),
+            cfg.workspace_root.clone(),
+        ));
+        if let Some(ref key_file) = cfg.hmac_key_file {
+            r.set_approval_hmac_key_file(key_file.clone());
+        }
+        r
+    };
     let admission = Arc::new(GatewayAdmissionControl::new(
         cfg.max_infer_slots.max(1),
         cfg.kv_quant_mode,
@@ -2063,6 +2754,7 @@ pub fn run_openai_server(
         router,
         admission,
         queue_timeout: Duration::from_secs(cfg.queue_timeout_secs),
+        security,
     });
 
     let mut served = 0u64;
@@ -2094,7 +2786,7 @@ pub fn run_openai_server(
                         let _guard = WorkerSlotGuard {
                             counter: Arc::clone(&st),
                         };
-                        if let Err(err) = handle_http_connection_v36(
+                        if let Err(err) = handle_http_connection_v38(
                             stream,
                             st.backend.as_ref(),
                             st.native_backend.as_deref(),
@@ -2107,6 +2799,7 @@ pub fn run_openai_server(
                             st.router.as_ref(),
                             st.admission.as_ref(),
                             st.queue_timeout,
+                            st.security.as_ref(),
                         ) {
                             eprintln!("daehanctl serve-openai connection error: {err}");
                         }
@@ -2208,6 +2901,7 @@ mod tests {
                 completion_tokens: 3,
                 elapsed_ms: 10.0,
                 tokens_per_sec: 300.0,
+                first_token_logprobs: Vec::new(),
             })
         }
         fn infer_stream(
@@ -2239,6 +2933,7 @@ mod tests {
                         completion_tokens: (idx + 1) as u32,
                         elapsed_ms: 60.0,
                         tokens_per_sec: 16.0,
+                        first_token_logprobs: Vec::new(),
                     });
                 }
             }
@@ -2251,6 +2946,7 @@ mod tests {
                 completion_tokens: pieces.len() as u32,
                 elapsed_ms: 300.0,
                 tokens_per_sec: 16.0,
+                first_token_logprobs: Vec::new(),
             })
         }
         fn health_check(&self) -> Result<(), BackendError> {
@@ -2340,6 +3036,7 @@ mod tests {
             router: Arc::new(CascadeRouter::local_only()),
             admission: Arc::new(GatewayAdmissionControl::new(1, KvQuantMode::RhtInt8)),
             queue_timeout: Duration::from_secs(DEFAULT_QUEUE_TIMEOUT_SECS),
+            security: Arc::new(SaebyeokGatewaySecurity::desktop_default()),
         });
 
         // Accept 2 concurrent connections: (1) slow streaming completion, (2) concurrent /v1/models
@@ -2449,6 +3146,7 @@ mod tests {
                 completion_tokens: 12,
                 elapsed_ms: 4.0,
                 tokens_per_sec: 3000.0,
+                first_token_logprobs: Vec::new(),
             })
         }
         fn health_check(&self) -> Result<(), BackendError> {

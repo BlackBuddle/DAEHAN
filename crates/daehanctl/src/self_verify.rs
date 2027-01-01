@@ -23,8 +23,10 @@ use daehan_core::{
 use daehan_cortex_gpu::{
     f32_kv_token_bytes, kv_mode_byte_savings_fraction, load_builtin_hot_kernels,
     open_hot_cortex_auto, open_hot_cortex_from_header, planar_rht_kv_token_bytes,
-    CortexBackendKind, CortexError, KernelArg, KernelLaunchSpec, DEFAULT_PIPELINE_LAYERS,
-    LAYER_ACTIVATION_DMA_BYTES,
+    AllGpuFastPathFlag, CortexBackendKind, CortexError, HotExpertResidencyBitmap, KernelArg,
+    KernelLaunchSpec, ALL_GPU_FASTPATH_FLAG_BYTES,
+    BUILTIN_CHECK_RESIDENCY_BITMAP_FASTPATH_U32_MODULE_ID, DEFAULT_PIPELINE_LAYERS,
+    LAYER_ACTIVATION_DMA_BYTES, RESIDENCY_BITMAP_BYTES, ROUTER_TOPK_RECORD_BYTES,
 };
 use daehan_slab::{
     host_supports_avx512_vbmi_vnni, read_linux_anon_hugepages_kb,
@@ -736,6 +738,121 @@ pub fn cmd_self_verify(args: &[String]) -> Result<(), String> {
     cortex.free_device_buffer(buf_s).map_err(|e| e.to_string())?;
     cortex.free_device_buffer(buf_x).map_err(|e| e.to_string())?;
     cortex.free_device_buffer(buf_y).map_err(|e| e.to_string())?;
+
+    // 4b-2. v3.7 40x256 Residency Bitmap GPU PTX fast-path gate (`daehan_check_residency_bitmap_fastpath_u32`):
+    // exercises the GPU-side PTX kernel directly on live CUDA/Sim cortex (all-resident -> true,
+    // 1-cold-miss -> false, matching `HotExpertResidencyBitmap::all_routed_experts_resident`).
+    {
+        const FASTPATH_M: usize = 4;
+        const FASTPATH_K: usize = 8;
+        const FASTPATH_LAYER: usize = 7;
+        let mut bm = HotExpertResidencyBitmap::new();
+        let mut router_raw = vec![0u8; FASTPATH_M * ROUTER_TOPK_RECORD_BYTES];
+        let mut sample_ids = [0u32; FASTPATH_K];
+        for m in 0..FASTPATH_M {
+            for k in 0..FASTPATH_K {
+                let eid = ((m * 17 + k * 29) % 256) as u32;
+                if m == 0 {
+                    sample_ids[k] = eid;
+                }
+                let off = m * ROUTER_TOPK_RECORD_BYTES + k * 4;
+                router_raw[off..off + 4].copy_from_slice(&eid.to_le_bytes());
+                let _ = bm.update_residency_bitmap_bit(FASTPATH_LAYER, eid, true);
+            }
+        }
+        let b_router = cortex
+            .alloc_device_buffer(router_raw.len())
+            .map_err(|e| e.to_string())?;
+        let b_bitmap = cortex
+            .alloc_device_buffer(RESIDENCY_BITMAP_BYTES)
+            .map_err(|e| {
+                let _ = cortex.free_device_buffer(b_router);
+                e.to_string()
+            })?;
+        let b_flag = cortex
+            .alloc_device_buffer(ALL_GPU_FASTPATH_FLAG_BYTES)
+            .map_err(|e| {
+                let _ = cortex.free_device_buffer(b_bitmap);
+                let _ = cortex.free_device_buffer(b_router);
+                e.to_string()
+            })?;
+        let fastpath_res: Result<(), String> = (|| {
+            cortex
+                .upload_device_buffer(b_router, 0, &router_raw)
+                .map_err(|e| e.to_string())?;
+            cortex
+                .upload_device_buffer(b_bitmap, 0, &bm.to_le_bytes())
+                .map_err(|e| e.to_string())?;
+            let fp_spec = KernelLaunchSpec::single_layer_1d(
+                BUILTIN_CHECK_RESIDENCY_BITMAP_FASTPATH_U32_MODULE_ID,
+                1,
+                32,
+                FASTPATH_LAYER,
+            );
+            let fp_args = [
+                KernelArg::DeviceBuffer {
+                    buffer_id: b_router,
+                    byte_offset: 0,
+                },
+                KernelArg::DeviceBuffer {
+                    buffer_id: b_bitmap,
+                    byte_offset: 0,
+                },
+                KernelArg::DeviceBuffer {
+                    buffer_id: b_flag,
+                    byte_offset: 0,
+                },
+                KernelArg::U32(FASTPATH_LAYER as u32),
+                KernelArg::U32(FASTPATH_M as u32),
+                KernelArg::U32(FASTPATH_K as u32),
+            ];
+            cortex
+                .launch_kernel_with_args(&fp_spec, &fp_args)
+                .map_err(|e| e.to_string())?;
+            let mut flag_raw = [0u8; ALL_GPU_FASTPATH_FLAG_BYTES];
+            cortex
+                .download_device_buffer(b_flag, 0, &mut flag_raw)
+                .map_err(|e| e.to_string())?;
+            let flag_all = AllGpuFastPathFlag::from_le_bytes(flag_raw);
+            if !flag_all.is_all_gpu() || !bm.all_routed_experts_resident(FASTPATH_LAYER, &sample_ids)
+            {
+                return Err(format!(
+                    "residency bitmap fast-path PTX expected all_resident=1, got {:?}",
+                    flag_all
+                ));
+            }
+            let _ = bm.update_residency_bitmap_bit(FASTPATH_LAYER, sample_ids[0], false);
+            cortex
+                .upload_device_buffer(b_bitmap, 0, &bm.to_le_bytes())
+                .map_err(|e| e.to_string())?;
+            cortex
+                .launch_kernel_with_args(&fp_spec, &fp_args)
+                .map_err(|e| e.to_string())?;
+            cortex
+                .download_device_buffer(b_flag, 0, &mut flag_raw)
+                .map_err(|e| e.to_string())?;
+            let flag_miss = AllGpuFastPathFlag::from_le_bytes(flag_raw);
+            if flag_miss.is_all_gpu() || bm.all_routed_experts_resident(FASTPATH_LAYER, &sample_ids)
+            {
+                return Err(format!(
+                    "residency bitmap fast-path PTX expected all_resident=0 after clear, got {:?}",
+                    flag_miss
+                ));
+            }
+            Ok(())
+        })();
+        let r_f = cortex.free_device_buffer(b_flag).map_err(|e| e.to_string());
+        let r_b = cortex
+            .free_device_buffer(b_bitmap)
+            .map_err(|e| e.to_string());
+        let r_r = cortex
+            .free_device_buffer(b_router)
+            .map_err(|e| e.to_string());
+        fastpath_res?;
+        r_f?;
+        r_b?;
+        r_r?;
+    }
 
     // 4c. Phase 2-A: Dynamic PARTLABEL/sysfs discovery + adaptive lookahead + 2 MiB coalescing + io_uring probe
     validate_raw_hippocampus_device_path(Path::new(DEFAULT_RAW_HIPPOCAMPUS_PARTLABEL))?;

@@ -19,11 +19,26 @@ use super::contract::{
     SolaceOverlayOp, SolacePlanRequest, SolacePlanResponse, SolaceRollbackResponse,
     SolaceStatusResponse, SOLACE_MAX_ELEMENTS, SOLACE_MAX_MONITORS, SOLACE_REDACTED_MASK,
 };
+use super::fast_lane::FastLaneMemory;
 use super::session_fsm::SolaceSessionFsm;
+use super::vlm_bridge::PreparedVlmImage;
+
+/// TTL (`8 s`) for `POST /v1/solace/prewarm` prepared VLM image cache entries.
+pub const SOLACE_PREWARM_TTL_SECS: u64 = 8;
+
+/// Cached prewarmed VLM frame keyed by `screen_luma_hash`.
+#[derive(Debug, Clone)]
+pub struct PrewarmCacheEntry {
+    pub screen_luma_hash: u64,
+    pub prepared: PreparedVlmImage,
+    pub cached_at: Instant,
+}
 
 /// Shared per-server state for `/v1/solace/*` routes inside `daehanctl serve-openai`.
 pub struct SolaceBridgeState {
     pub(crate) fsm: Mutex<SolaceSessionFsm>,
+    pub(crate) fast_lane_mem: Mutex<FastLaneMemory>,
+    pub(crate) prewarm_cache: Mutex<Option<PrewarmCacheEntry>>,
     pub(crate) active_cancel_flag: Mutex<Option<Arc<AtomicBool>>>,
     pub(crate) cancel_epoch: AtomicU64,
     pub(crate) mono_baseline: Instant,
@@ -32,6 +47,8 @@ pub struct SolaceBridgeState {
     pub(crate) prefer_sim: bool,
     pub(crate) nonce_seq: AtomicU64,
     pub(crate) plan_seq: AtomicU64,
+    pub(crate) last_decode_tok_s_bits: AtomicU64,
+    pub(crate) last_ttft_ms_bits: AtomicU64,
 }
 
 impl SolaceBridgeState {
@@ -43,6 +60,8 @@ impl SolaceBridgeState {
     ) -> Self {
         Self {
             fsm: Mutex::new(SolaceSessionFsm::new()),
+            fast_lane_mem: Mutex::new(FastLaneMemory::default()),
+            prewarm_cache: Mutex::new(None),
             active_cancel_flag: Mutex::new(None),
             cancel_epoch: AtomicU64::new(1),
             mono_baseline: Instant::now(),
@@ -51,7 +70,55 @@ impl SolaceBridgeState {
             prefer_sim,
             nonce_seq: AtomicU64::new(1),
             plan_seq: AtomicU64::new(1),
+            last_decode_tok_s_bits: AtomicU64::new(0.0_f64.to_bits()),
+            last_ttft_ms_bits: AtomicU64::new(0.0_f64.to_bits()),
         }
+    }
+
+    pub fn store_prewarm(&self, screen_luma_hash: u64, prepared: PreparedVlmImage) {
+        if let Ok(mut g) = self.prewarm_cache.lock() {
+            *g = Some(PrewarmCacheEntry {
+                screen_luma_hash,
+                prepared,
+                cached_at: Instant::now(),
+            });
+        }
+    }
+
+    #[must_use]
+    pub fn take_valid_prewarm(&self, screen_luma_hash: Option<u64>) -> Option<PreparedVlmImage> {
+        let want = screen_luma_hash?;
+        let mut g = self.prewarm_cache.lock().ok()?;
+        let entry = g.as_ref()?;
+        if entry.screen_luma_hash == want
+            && entry.cached_at.elapsed().as_secs() < SOLACE_PREWARM_TTL_SECS
+        {
+            Some(entry.prepared.clone())
+        } else {
+            if entry.cached_at.elapsed().as_secs() >= SOLACE_PREWARM_TTL_SECS {
+                *g = None;
+            }
+            None
+        }
+    }
+
+    pub fn record_infer_telemetry(&self, ttft_ms: f64, decode_tok_s: f64) {
+        let safe_ttft = if ttft_ms.is_finite() && ttft_ms >= 0.0 { ttft_ms } else { 0.0 };
+        let safe_tps = if decode_tok_s.is_finite() && decode_tok_s >= 0.0 { decode_tok_s } else { 0.0 };
+        self.last_ttft_ms_bits.store(safe_ttft.to_bits(), Ordering::Release);
+        self.last_decode_tok_s_bits.store(safe_tps.to_bits(), Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn last_decode_tok_s(&self) -> f32 {
+        let v = f64::from_bits(self.last_decode_tok_s_bits.load(Ordering::Acquire));
+        if v.is_finite() && v >= 0.0 { v as f32 } else { 0.0 }
+    }
+
+    #[must_use]
+    pub fn last_ttft_ms(&self) -> f64 {
+        let v = f64::from_bits(self.last_ttft_ms_bits.load(Ordering::Acquire));
+        if v.is_finite() && v >= 0.0 { v } else { 0.0 }
     }
 
     pub(crate) fn mono_now_ms(&self) -> u64 {
@@ -185,6 +252,34 @@ pub(crate) fn parse_plan_request_with_sim(
         }
     }
 
+    let screen_image = match root.get("screen_image") {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() { None } else { Some(trimmed.to_owned()) }
+        }
+        Some(_) => return Err("field 'screen_image' must be a string or null".to_owned()),
+    };
+    let screen_monitor = match root.get("screen_monitor") {
+        None | Some(JsonValue::Null) => None,
+        Some(v) => {
+            let raw_idx = v
+                .as_u64()
+                .ok_or_else(|| "field 'screen_monitor' must be a non-negative integer".to_owned())?;
+            let idx = usize::try_from(raw_idx)
+                .map_err(|_| "field 'screen_monitor' index overflow".to_owned())?;
+            Some(idx)
+        }
+    };
+
+    let cursor_pos_px = parse_i32_arr2(root.get("cursor_pos_px"));
+    let screen_luma_hash = root.get("screen_luma_hash").and_then(JsonValue::as_u64);
+    let previous_goal = root
+        .get("previous_goal")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+
     Ok(SolacePlanRequest {
         session_id,
         goal,
@@ -193,7 +288,20 @@ pub(crate) fn parse_plan_request_with_sim(
         monitors,
         elements,
         solace_window_bounds: parse_i32_arr4(root.get("solace_window_bounds")),
+        screen_image,
+        screen_monitor,
+        cursor_pos_px,
+        screen_luma_hash,
+        previous_goal,
     })
+}
+
+fn parse_i32_arr2(v: Option<&JsonValue>) -> Option<[i32; 2]> {
+    let arr = v?.as_array()?;
+    if arr.len() != 2 {
+        return None;
+    }
+    Some([arr[0].as_i64()? as i32, arr[1].as_i64()? as i32])
 }
 
 fn parse_i32_arr4(v: Option<&JsonValue>) -> Option<[i32; 4]> {
@@ -227,16 +335,27 @@ pub(crate) fn parse_approve_request(body: &str) -> Result<SolaceApproveRequest, 
         .and_then(JsonValue::as_str)
         .ok_or_else(|| "missing 'action_digest_hex'".to_owned())?
         .to_owned();
-    let provided_hmac_hex = root
-        .get("provided_hmac_hex")
+    let spoken_code = root
+        .get("spoken_code")
+        .and_then(JsonValue::as_u64)
+        .and_then(|v| u8::try_from(v).ok());
+    let spoken_transcript = root
+        .get("spoken_transcript")
         .and_then(JsonValue::as_str)
-        .ok_or_else(|| "missing 'provided_hmac_hex'".to_owned())?
-        .to_owned();
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    let provided_hmac_hex = match root.get("provided_hmac_hex").and_then(JsonValue::as_str) {
+        Some(s) => s.to_owned(),
+        None if spoken_code.is_some() || spoken_transcript.is_some() => String::new(),
+        None => return Err("missing 'provided_hmac_hex'".to_owned()),
+    };
     Ok(SolaceApproveRequest {
         session_id,
         nonce_hex,
         action_digest_hex,
         provided_hmac_hex,
+        spoken_code,
+        spoken_transcript,
     })
 }
 
@@ -284,6 +403,27 @@ fn serialize_desktop_exec_op(op: &SolaceDesktopExecOp) -> String {
         ),
         SolaceDesktopExecOp::Scroll { x_px, y_px, delta_x, delta_y } => format!(
             "{{\"kind\":\"Scroll\",\"x_px\":{x_px},\"y_px\":{y_px},\"delta_x\":{delta_x},\"delta_y\":{delta_y}}}"
+        ),
+        SolaceDesktopExecOp::SemanticAtspiAct { mark_id, action_kind, value_utf8 } => format!(
+            "{{\"kind\":\"SemanticAtspiAct\",\"mark_id\":{mark_id},\"action_kind\":{},\"value_utf8\":{}}}",
+            json_escape_str(action_kind),
+            opt_str_json(value_utf8.as_deref()),
+        ),
+        SolaceDesktopExecOp::PathStroke { points_px, button, duration_ms } => {
+            let pts = points_px.iter().map(|[x, y]| format!("[{x},{y}]")).collect::<Vec<_>>().join(",");
+            format!("{{\"kind\":\"PathStroke\",\"points_px\":[{pts}],\"button\":{button},\"duration_ms\":{duration_ms}}}")
+        }
+        SolaceDesktopExecOp::KeyHold { keycode, duration_ms } => format!(
+            "{{\"kind\":\"KeyHold\",\"keycode\":{keycode},\"duration_ms\":{duration_ms}}}"
+        ),
+        SolaceDesktopExecOp::WindowManage { op, rect_px } => {
+            let r = rect_px.map_or_else(|| "null".to_owned(), |[x, y, w, h]| format!("[{x},{y},{w},{h}]"));
+            format!("{{\"kind\":\"WindowManage\",\"op\":{},\"rect_px\":{r}}}", json_escape_str(op))
+        }
+        SolaceDesktopExecOp::PasswordHandoff { mark_id, prompt_ko } => format!(
+            "{{\"kind\":\"PasswordHandoff\",\"mark_id\":{},\"prompt_ko\":{}}}",
+            opt_u8_json(*mark_id),
+            json_escape_str(prompt_ko),
         ),
     }
 }
@@ -363,6 +503,31 @@ fn serialize_intent(intent: &SolaceActionIntent) -> String {
         SolaceActionIntent::Rollback { reason } => {
             format!("{{\"intent\":\"Rollback\",\"reason\":{}}}", json_escape_str(reason))
         }
+        SolaceActionIntent::ClickVisualPoint { x_px, y_px, button, tap_count, label } => format!(
+            "{{\"intent\":\"ClickVisualPoint\",\"x_px\":{x_px},\"y_px\":{y_px},\"button\":{button},\"tap_count\":{tap_count},\"label\":{}}}",
+            json_escape_str(label),
+        ),
+        SolaceActionIntent::SemanticAtspiAct { mark_id, action_kind, value_utf8 } => format!(
+            "{{\"intent\":\"SemanticAtspiAct\",\"mark_id\":{mark_id},\"action_kind\":{},\"value_utf8\":{}}}",
+            json_escape_str(action_kind),
+            opt_str_json(value_utf8.as_deref()),
+        ),
+        SolaceActionIntent::PathStroke { points_px, button, duration_ms } => {
+            let pts = points_px.iter().map(|[x, y]| format!("[{x},{y}]")).collect::<Vec<_>>().join(",");
+            format!("{{\"intent\":\"PathStroke\",\"points_px\":[{pts}],\"button\":{button},\"duration_ms\":{duration_ms}}}")
+        }
+        SolaceActionIntent::KeyHold { keycode, duration_ms } => format!(
+            "{{\"intent\":\"KeyHold\",\"keycode\":{keycode},\"duration_ms\":{duration_ms}}}"
+        ),
+        SolaceActionIntent::WindowManage { op, rect_px } => {
+            let r = rect_px.map_or_else(|| "null".to_owned(), |[x, y, w, h]| format!("[{x},{y},{w},{h}]"));
+            format!("{{\"intent\":\"WindowManage\",\"op\":{},\"rect_px\":{r}}}", json_escape_str(op))
+        }
+        SolaceActionIntent::PasswordHandoff { mark_id, prompt_ko } => format!(
+            "{{\"intent\":\"PasswordHandoff\",\"mark_id\":{},\"prompt_ko\":{}}}",
+            opt_u8_json(*mark_id),
+            json_escape_str(prompt_ko),
+        ),
     }
 }
 
@@ -372,7 +537,7 @@ fn serialize_plan(plan: &SolaceActionPlan) -> String {
     let bounded_gui_ops = plan.bounded_gui_ops.iter().map(serialize_bounded_gui_op).collect::<Vec<_>>().join(",");
     let desktop_exec_ops = plan.desktop_exec_ops.iter().map(serialize_desktop_exec_op).collect::<Vec<_>>().join(",");
     format!(
-        "{{\"plan_id\":{},\"session_id\":{},\"mode\":{},\"motion_profile\":{},\"risk_tier\":{},\"requires_approval\":{},\"tainted_context\":{},\"assistant_message_ko\":{},\"intents\":[{intents}],\"overlay_ops\":[{overlay_ops}],\"bounded_gui_ops\":[{bounded_gui_ops}],\"desktop_exec_ops\":[{desktop_exec_ops}],\"plan_sha256\":{}}}",
+        "{{\"plan_id\":{},\"session_id\":{},\"mode\":{},\"motion_profile\":{},\"risk_tier\":{},\"requires_approval\":{},\"tainted_context\":{},\"decision_tier\":{},\"goal_hijack_flagged\":{},\"password_handoff_required\":{},\"spoken_challenge_code\":{},\"assistant_message_ko\":{},\"intents\":[{intents}],\"overlay_ops\":[{overlay_ops}],\"bounded_gui_ops\":[{bounded_gui_ops}],\"desktop_exec_ops\":[{desktop_exec_ops}],\"plan_sha256\":{}}}",
         json_escape_str(&plan.plan_id),
         json_escape_str(&plan.session_id),
         json_escape_str(plan.mode.as_str()),
@@ -380,14 +545,19 @@ fn serialize_plan(plan: &SolaceActionPlan) -> String {
         json_escape_str(plan.risk_tier.as_str()),
         plan.requires_approval,
         plan.tainted_context,
+        json_escape_str(&plan.decision_tier),
+        plan.goal_hijack_flagged,
+        plan.password_handoff_required,
+        opt_u8_json(plan.spoken_challenge_code),
         json_escape_str(&plan.assistant_message_ko),
         json_escape_str(&to_hex_lower(&plan.plan_sha256)),
     )
 }
 
 pub(crate) fn serialize_plan_response(resp: &SolacePlanResponse) -> String {
+    let safe = |v: f64| if v.is_finite() && v >= 0.0 { v } else { 0.0 };
     format!(
-        "{{\"state\":{},\"plan\":{},\"approval_nonce_hex\":{},\"approval_session_id\":{},\"action_digest_hex\":{},\"approval_expires_unix_ms\":{},\"model_id\":{},\"elapsed_ms\":{:.3},\"tokens_per_sec\":{:.2}}}",
+        "{{\"state\":{},\"plan\":{},\"approval_nonce_hex\":{},\"approval_session_id\":{},\"action_digest_hex\":{},\"approval_expires_unix_ms\":{},\"model_id\":{},\"elapsed_ms\":{:.3},\"tokens_per_sec\":{:.2},\"reasoning_summary\":{},\"ttft_ms\":{:.3},\"decode_tok_s\":{:.2},\"vlm_used\":{},\"decision_tier\":{},\"goal_hijack_flagged\":{},\"password_handoff_required\":{},\"spoken_challenge_code\":{}}}",
         json_escape_str(resp.state.as_str()),
         serialize_plan(&resp.plan),
         opt_str_json(resp.approval_nonce_hex.as_deref()),
@@ -395,8 +565,16 @@ pub(crate) fn serialize_plan_response(resp: &SolacePlanResponse) -> String {
         opt_str_json(resp.action_digest_hex.as_deref()),
         opt_u64_json(resp.approval_expires_unix_ms),
         json_escape_str(&resp.model_id),
-        resp.elapsed_ms,
-        resp.tokens_per_sec,
+        safe(resp.elapsed_ms),
+        safe(resp.tokens_per_sec),
+        json_escape_str(&resp.reasoning_summary),
+        safe(resp.ttft_ms),
+        safe(resp.decode_tok_s),
+        resp.vlm_used,
+        json_escape_str(&resp.decision_tier),
+        resp.goal_hijack_flagged,
+        resp.password_handoff_required,
+        opt_u8_json(resp.spoken_challenge_code),
     )
 }
 
@@ -423,8 +601,13 @@ pub(crate) fn serialize_cancel_response(resp: &SolaceCancelResponse) -> String {
 }
 
 pub(crate) fn serialize_status_response(resp: &SolaceStatusResponse) -> String {
+    let kv_free = if resp.kv_free_pct.is_finite() { resp.kv_free_pct.clamp(0.0, 100.0) } else { 0.0 };
+    let psi = if resp.psi_10ms_pct.is_finite() { resp.psi_10ms_pct.clamp(0.0, 100.0) } else { 0.0 };
+    let tps = if resp.decode_tok_s.is_finite() && resp.decode_tok_s >= 0.0 { resp.decode_tok_s } else { 0.0 };
+    let ttft = if resp.ttft_ms.is_finite() && resp.ttft_ms >= 0.0 { resp.ttft_ms } else { 0.0 };
+    let vram = if resp.vram_free_pct.is_finite() { resp.vram_free_pct } else { -1.0 };
     format!(
-        "{{\"state\":{},\"mode\":{},\"motion_profile\":{},\"effective_motion_profile\":{},\"human_yield_remaining_ms\":{},\"model_id\":{},\"backend_kind\":{},\"vram_free_pct\":{:.2},\"has_pending_approval\":{}}}",
+        "{{\"state\":{},\"mode\":{},\"motion_profile\":{},\"effective_motion_profile\":{},\"human_yield_remaining_ms\":{},\"model_id\":{},\"backend_kind\":{},\"vram_free_pct\":{:.2},\"has_pending_approval\":{},\"ready\":{},\"kv_free_pct\":{:.2},\"psi_10ms_pct\":{:.2},\"decode_tok_s\":{:.2},\"ttft_ms\":{:.3},\"free_slots\":{},\"queued_requests\":{},\"generation_epoch\":{},\"vlm_capable\":{},\"solace_version\":{}}}",
         json_escape_str(resp.state.as_str()),
         json_escape_str(resp.mode.as_str()),
         json_escape_str(resp.motion_profile.wire_id()),
@@ -432,8 +615,18 @@ pub(crate) fn serialize_status_response(resp: &SolaceStatusResponse) -> String {
         resp.human_yield_remaining_ms,
         json_escape_str(&resp.model_id),
         json_escape_str(&resp.backend_kind),
-        resp.vram_free_pct,
+        vram,
         resp.has_pending_approval,
+        resp.ready,
+        kv_free,
+        psi,
+        tps,
+        ttft,
+        resp.free_slots,
+        resp.queued_requests,
+        resp.generation_epoch,
+        resp.vlm_capable,
+        json_escape_str(&resp.solace_version),
     )
 }
 

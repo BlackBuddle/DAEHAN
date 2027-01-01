@@ -118,6 +118,7 @@ impl InferenceBackendPort for RecordingHarnessBackend {
             completion_tokens: 16,
             elapsed_ms: 8.0,
             tokens_per_sec: 2000.0,
+            first_token_logprobs: Vec::new(),
         })
     }
 
@@ -150,6 +151,7 @@ impl InferenceBackendPort for RecordingHarnessBackend {
             completion_tokens: 16,
             elapsed_ms: 8.0,
             tokens_per_sec: 2000.0,
+            first_token_logprobs: Vec::new(),
         })
     }
 

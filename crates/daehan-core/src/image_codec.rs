@@ -4,13 +4,14 @@
 //! - RFC 4648 Base64 encode/decode
 //! - PNG encoder (stored DEFLATE + Adler-32 + IEEE CRC-32) & decoder (5 scanline unfilters,
 //!   RGB8/RGBA8/Grayscale8, non-interlaced, `<= 4096x4096`, decompression-bomb guard)
+//! - Baseline DCT JPEG (`0xFF 0xD8 0xFF` / `data:image/jpeg`) auto-detection & decode dispatch
 //! - 24/32-bit Windows BMP encoder/decoder including `BI_BITFIELDS` R/G/B masks & overlap guards
 
 pub use crate::deflate::MAX_PNG_DECOMPRESSED_BYTES;
 use crate::deflate::{adler32, inflate_zlib};
+pub use crate::jpeg_codec::MAX_CODEC_IMAGE_DIM;
+use crate::jpeg_codec::{decode_jpeg_rgb8, JPEG_SOI_MAGIC};
 
-/// Maximum width or height accepted by the PNG and BMP decoders (`4096x4096`).
-pub const MAX_CODEC_IMAGE_DIM: usize = 4096;
 /// 8-byte PNG file signature (`\x89PNG\r\n\x1a\n`).
 pub const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
@@ -542,6 +543,56 @@ pub fn decode_data_uri_payload(uri: &str) -> Result<Vec<u8>, String> {
         return Err("only ';base64' image data URIs are supported".to_owned());
     }
     decode_base64(payload)
+}
+
+/// Auto-detect image bytes by magic header (`PNG`, `JPEG 0xFF 0xD8 0xFF` / `0xFF 0xD8`, `BMP`, or
+/// `PPM P6/P3`) and decode into `(width, height, rgb24)` (`0` unsafe, `0` external crates).
+pub fn decode_image_auto(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
+    if bytes.len() >= 8 && bytes[0..8] == PNG_SIGNATURE {
+        decode_png_to_rgb24(bytes)
+    } else if (bytes.len() >= 3 && bytes[0..2] == JPEG_SOI_MAGIC && bytes[2] == 0xFF)
+        || (bytes.len() >= 2 && bytes[0..2] == JPEG_SOI_MAGIC)
+    {
+        decode_jpeg_rgb8(bytes)
+    } else if bytes.len() >= 2 && &bytes[0..2] == b"BM" {
+        decode_bmp_to_rgb24(bytes)
+    } else {
+        let img = crate::vision::RgbImage::from_ppm_bytes(bytes)?;
+        Ok((img.width, img.height, img.data))
+    }
+}
+
+/// Compatibility alias for [`decode_image_auto`].
+pub fn decode_image_bytes(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
+    decode_image_auto(bytes)
+}
+
+/// Decode an OpenAI-style `data:image/{png,jpeg,jpg,bmp,x-portable-pixmap};base64,<payload>` URI
+/// natively into `(width, height, rgb24)` (`0` external crates).
+pub fn decode_data_uri_image(uri: &str) -> Result<(usize, usize, Vec<u8>), String> {
+    let trimmed = uri.trim();
+    let rest = trimmed
+        .strip_prefix("data:")
+        .ok_or_else(|| "image_url must start with 'data:' base64 URI".to_owned())?;
+    let (meta, payload) = rest
+        .split_once(',')
+        .ok_or_else(|| "malformed data URI (missing ',' separator)".to_owned())?;
+    let meta_lower = meta.to_ascii_lowercase();
+    if !meta_lower.contains(";base64") {
+        return Err("only ';base64' image data URIs are supported".to_owned());
+    }
+    let mime = meta_lower.split(';').next().unwrap_or("").trim();
+    let raw = decode_base64(payload)?;
+    match mime {
+        "image/png" => decode_png_to_rgb24(&raw),
+        "image/jpeg" | "image/jpg" => decode_jpeg_rgb8(&raw),
+        "image/bmp" | "image/x-ms-bmp" => decode_bmp_to_rgb24(&raw),
+        "image/x-portable-pixmap" | "image/ppm" | "" | "application/octet-stream" => {
+            decode_image_auto(&raw)
+        }
+        other if other.starts_with("image/") => decode_image_auto(&raw),
+        other => Err(format!("unsupported data URI MIME type '{other}'")),
+    }
 }
 
 #[cfg(test)]

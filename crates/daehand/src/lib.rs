@@ -13,13 +13,18 @@ pub mod hippocampus;
 pub mod inference;
 pub mod ipc_ring;
 pub mod lm_head_lora;
+pub mod logprob_capture;
 pub mod ppl_eval;
 pub mod psi;
 pub mod sensory_slots;
 pub mod sentinel;
 pub mod sleep_loop;
 pub mod soak;
+pub mod spec_t_gt_0;
+pub mod spec_width_policy;
 pub mod systemd_contract;
+pub mod turn_helpers;
+pub mod watchdog_progress;
 
 pub use backend::{
     build_tools_system_prompt, format_messages_for_template, DaemonBackendMode, NativeDaehanBackend,
@@ -31,7 +36,8 @@ pub use composable_engine::{
 pub use daemon::{
     load_rgb_image_file, run_resident_daemon, send_control_over_shared_ipc,
     send_large_prompt_over_shared_ipc, send_large_prompt_stream_over_shared_ipc,
-    send_prompt_over_shared_ipc, ResidentDaemonConfig, ResidentDaemonSummary,
+    send_large_prompt_stream_over_shared_ipc_cancellable, send_prompt_over_shared_ipc,
+    ResidentDaemonConfig, ResidentDaemonSummary,
 };
 pub use dual_daemon::{run_dual_daemon_crash_isolation, CrashIsolationReport};
 pub use hippocampus::{
@@ -54,12 +60,17 @@ pub use inference::{
     TurnPhaseTimings,
 };
 pub use ipc_ring::{
-    pack_state_epoch, shared_ipc_ring_byte_len, unpack_state_epoch, validate_production_ring_path,
-    ConsumedMessage, DaemonSlotLease, IpcError, IpcRing, IpcSlotHeader, ReapReport, SharedIpcRing,
-    SlotState, SlotTicket, StreamClientAction, DEFAULT_IPC_RING_PATH, DEFAULT_SHARED_RING_SLOTS,
-    MAX_SLOT_PAYLOAD, SHARED_IPC_RING_MAGIC, SUBMIT_DEADLINE_NS,
+    next_logical_ipc_client_id, pack_state_epoch, shared_ipc_ring_byte_len, unpack_state_epoch,
+    validate_production_ring_path, ConsumedMessage, DaemonSlotLease, IpcError, IpcRing,
+    IpcSlotHeader, ReapReport, SharedIpcRing, SlotState, SlotTicket, StreamClientAction,
+    DEFAULT_IPC_RING_PATH, DEFAULT_SHARED_RING_SLOTS, MAX_SLOT_PAYLOAD, SHARED_IPC_RING_MAGIC,
+    SUBMIT_DEADLINE_NS,
 };
 pub use lm_head_lora::{LmHeadLoraAdapter, LmHeadLoraConfig, DEFAULT_LM_HEAD_LORA_ENV};
+pub use logprob_capture::{
+    build_first_token_logprobs, decode_bounded_token_utf8, pick_constrained_argmax,
+    to_ipc_token_logprobs,
+};
 pub use ppl_eval::{
     compare_models_ppl_kld, eval_model_ppl, eval_model_ppl_with_kv_quant,
     kl_divergence_from_log_probs, ModelPplReport, PplCompareDomainMetrics, PplCompareReport,
@@ -68,7 +79,7 @@ pub use ppl_eval::{
 };
 pub use psi::{
     fg_p99_tail_inflation_ms, parse_proc_pressure, read_live_linux_psi, ElasticHugePagePolicy,
-    PsiControlDecision, PsiSample, PsiScheduler,
+    PsiControlDecision, PsiSample, PsiScheduler, CPU_PSI_SPIN_YIELD_THRESHOLD_PCT,
 };
 pub use sensory_slots::{
     derive_multi_sensory_ring_path, parse_sensory_uri, resolve_sensory_slot_name,
@@ -87,4 +98,18 @@ pub use sleep_loop::{
     ROLLBACK_SLA_MS,
 };
 pub use soak::{run_soak_test, SoakConfig, SoakReport};
+pub use spec_t_gt_0::{
+    can_use_compact_gpu_sampler_path, verify_mtp_t_gt_0_exact,
+    BuiltinDeviceGpuSamplerStats16Provider, CompactGpuSamplerProvider,
+    CompactGpuSamplerStats16, MtpDraftDist, COMPACT_GPU_SAMPLER_STATS_BYTES,
+};
+pub use spec_width_policy::{
+    allow_t_gt_0_mtp_spec, cap_lookup_spec_width, query_lookup_drafts_with_match_len,
+    resolve_spec_gate_cap, update_spec_accept_ema, DEFAULT_INITIAL_SPEC_ACCEPT_EMA,
+};
+pub use daehan_contract::SLOT_OFF_CANCEL_EPOCH;
 pub use systemd_contract::{validate_dual_daemon_oom_priority, SystemdServiceContract};
+pub use turn_helpers::{
+    evaluate_resident_idle_reclaim, TurnExecutionHooks,
+};
+pub use watchdog_progress::{LongOpProgressGuard, ProgressWatchdog, ProgressWatchdogState};

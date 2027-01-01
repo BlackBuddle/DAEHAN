@@ -124,6 +124,14 @@ pub enum ToolChoicePolicy {
     Named(String),
 }
 
+/// Single first-token log-probability entry returned in [`BackendInferResponse::first_token_logprobs`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TokenLogprobEntry {
+    pub token_id: u32,
+    pub token_utf8: String,
+    pub logprob: f32,
+}
+
 /// Pure, transport-agnostic inference request passed to [`InferenceBackendPort::infer`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct BackendInferRequest {
@@ -137,6 +145,8 @@ pub struct BackendInferRequest {
     pub tool_choice: ToolChoicePolicy,
     pub seed: Option<u64>,
     pub enable_thinking: bool,
+    pub top_logprobs: u8,
+    pub allowed_token_ids: Vec<u32>,
 }
 
 impl BackendInferRequest {
@@ -202,6 +212,16 @@ impl BackendInferRequest {
                 ));
             }
         }
+        if self.top_logprobs > 20 {
+            return Err(BackendError::InvalidRequest(
+                "top_logprobs must be <= 20".to_string(),
+            ));
+        }
+        if self.allowed_token_ids.len() > 64 {
+            return Err(BackendError::InvalidRequest(
+                "allowed_token_ids cannot exceed 64 entries".to_string(),
+            ));
+        }
         Ok(())
     }
 }
@@ -239,6 +259,7 @@ pub struct BackendInferResponse {
     pub completion_tokens: u32,
     pub elapsed_ms: f64,
     pub tokens_per_sec: f64,
+    pub first_token_logprobs: Vec<TokenLogprobEntry>,
 }
 
 /// Fail-closed error surface shared across native and external backends.
@@ -360,6 +381,7 @@ mod tests {
                 completion_tokens: 2,
                 elapsed_ms: 10.0,
                 tokens_per_sec: 200.0,
+                first_token_logprobs: Vec::new(),
             })
         }
 
@@ -408,6 +430,8 @@ mod tests {
             tool_choice: ToolChoicePolicy::Auto,
             seed: Some(42),
             enable_thinking: false,
+            top_logprobs: 0,
+            allowed_token_ids: Vec::new(),
         };
         let resp = backend.infer(&valid_req).expect("valid infer");
         assert_eq!(resp.content, "echo:hello");

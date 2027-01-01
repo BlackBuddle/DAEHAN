@@ -92,6 +92,13 @@ BANNED_PROD_HOST_LITERALS = [
     (r"\u{AC00}", re.compile(r"\\u\{AC00\}", re.IGNORECASE)),
 ]
 
+BANNED_PTX_ISA_PATTERNS = [
+    (
+        "invalid PTX atom.{global,shared}.add.s64 (PTX ISA requires .u64 for 64-bit atom.add)",
+        re.compile(r"\batom\.(?:global|shared)\.add\.s64\b"),
+    ),
+]
+
 
 def _check_crate_deps() -> list[str]:
     errs: list[str] = []
@@ -313,6 +320,93 @@ def _check_v34_airgap_and_prod_hygiene() -> list[str]:
     return errs
 
 
+def _strip_rust_comments_preserve_strings(rust_src: str) -> str:
+    """Strip Rust `//` and nested `/* ... */` comments while preserving string literals and newlines."""
+    out: list[str] = []
+    i = 0
+    n = len(rust_src)
+    while i < n:
+        ch = rust_src[i]
+        nxt = rust_src[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and rust_src[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if i + 1 < n and rust_src[i] == "/" and rust_src[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif i + 1 < n and rust_src[i] == "*" and rust_src[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    if rust_src[i] == "\n":
+                        out.append("\n")
+                    i += 1
+            continue
+        if ch == "r" and (i == 0 or not (rust_src[i - 1].isalnum() or rust_src[i - 1] == "_") or (rust_src[i - 1] == "b" and (i == 1 or not (rust_src[i - 2].isalnum() or rust_src[i - 2] == "_")))):
+            j = i + 1
+            while j < n and rust_src[j] == "#":
+                j += 1
+            if j < n and rust_src[j] == '"':
+                hashes = j - (i + 1)
+                closing = '"' + ("#" * hashes)
+                end = rust_src.find(closing, j + 1)
+                if end == -1:
+                    out.append(rust_src[i:])
+                    break
+                end_pos = end + len(closing)
+                out.append(rust_src[i:end_pos])
+                i = end_pos
+                continue
+        if ch == "'" and i + 2 < n:
+            if rust_src[i + 1] != "\\" and rust_src[i + 1] != "'" and rust_src[i + 2] == "'":
+                out.append(rust_src[i : i + 3])
+                i += 3
+                continue
+            if rust_src[i + 1] == "\\":
+                end = rust_src.find("'", i + 2)
+                if end != -1 and end - i <= 12 and "\n" not in rust_src[i:end]:
+                    out.append(rust_src[i : end + 1])
+                    i = end + 1
+                    continue
+        if ch == '"':
+            start = i
+            i += 1
+            while i < n:
+                if rust_src[i] == "\\":
+                    i += 2
+                    continue
+                if rust_src[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            out.append(rust_src[start:i])
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _check_ptx_isa_guards() -> list[str]:
+    errs: list[str] = []
+    gpu_src = ROOT / "crates" / "daehan-cortex-gpu" / "src"
+    if not gpu_src.exists():
+        return errs
+    for rs in sorted(gpu_src.rglob("*.rs")):
+        rel = rs.relative_to(ROOT).as_posix()
+        no_comments = _strip_rust_comments_preserve_strings(rs.read_text(encoding="utf-8"))
+        for lineno, line in enumerate(no_comments.splitlines(), start=1):
+            for label, pat in BANNED_PTX_ISA_PATTERNS:
+                if pat.search(line):
+                    errs.append(f"PTX ISA violation ({label}) in {rel}:{lineno}")
+    return errs
+
+
 def main() -> int:
     errors: list[str] = []
     errors.extend(_check_crate_deps())
@@ -320,6 +414,7 @@ def main() -> int:
     errors.extend(_check_unsafe_boundaries())
     errors.extend(_check_zero_shell_and_leaks())
     errors.extend(_check_v34_airgap_and_prod_hygiene())
+    errors.extend(_check_ptx_isa_guards())
     errors.extend(_check_doc_drift())
     if errors:
         print("ARCHITECTURE CHECK: FAIL")
@@ -328,7 +423,7 @@ def main() -> int:
         return 1
     print(
         "ARCHITECTURE CHECK: PASS "
-        "(7-crate 4-layer DAG, 5/7 forbid unsafe + dual quarantine, 0 DHSLAB01, 0 shell, 0 daehand std::net, 0 prod host/Hangul literals, 0 leaks, 0 doc-drift)"
+        "(7-crate 4-layer DAG, 5/7 forbid unsafe + dual quarantine, 0 DHSLAB01, 0 shell, 0 daehand std::net, 0 prod host/Hangul literals, 0 banned PTX ISA, 0 leaks, 0 doc-drift)"
     )
     return 0
 

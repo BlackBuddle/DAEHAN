@@ -195,9 +195,21 @@ def discover_monitors(sim: bool = False) -> list[MonitorRect]:
     if sim:
         return MonitorRect.reference_dual(sim=True)
 
-    # 1. Wayland / Gdk.Display monitor probe first
+    # 1. Wayland / Gdk.Display monitor probe first (reconcile primary flag via xrandr)
     gdk_mons = _probe_gdk_monitors()
     if gdk_mons:
+        xrandr_mons = _probe_xrandr_monitors()
+        prim = next((m for m in xrandr_mons if m.is_primary), None)
+        if prim is not None:
+            matched = [
+                (m.name == prim.name) or (m.x, m.y, m.width, m.height) == (prim.x, prim.y, prim.width, prim.height)
+                for m in gdk_mons
+            ]
+            if any(matched):
+                gdk_mons = [
+                    MonitorRect(name=m.name, x=m.x, y=m.y, width=m.width, height=m.height, is_primary=is_p)
+                    for m, is_p in zip(gdk_mons, matched)
+                ]
         return gdk_mons
 
     # 2. X11 xrandr probe
@@ -556,9 +568,15 @@ class FrameChangeDetector:
         self._hamming_threshold = max(1, int(hamming_threshold))
         self._mean_luma_delta_threshold = max(0.1, float(mean_luma_delta_threshold))
         self._last_sig: PerceptualFrameSignature | None = None
+        self.last_vlm_uri: str | None = None
+        self.last_vlm_monitor_idx: int | None = None
+        self.last_pw_rects: list[tuple[int, int, int, int]] | None = None
 
     def reset(self) -> None:
         self._last_sig = None
+        self.last_vlm_uri = None
+        self.last_vlm_monitor_idx = None
+        self.last_pw_rects = None
 
     def has_changed(
         self,

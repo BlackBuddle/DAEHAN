@@ -1,0 +1,408 @@
+/* DAEHAN-NAJEON-THEME | DAEHAN-SAEBYEOK-S3: GTK4 / libadwaita 1.5 (Daybreak Light / 갓밝이)
+ * HPE-BrainOS (DAEHAN-SAEBYEOK S3) — Machined Daylight Aluminum x Condensed Sapphire Teal
+ * Spec: DESIGN.md Sections 1, 2 & 4 (WCAG 2.2 AA/AAA, Zero Purple/Magenta)
+ */
+
+/* ── 1. Core libadwaita 1.5 Daybreak Light Elevation Palette ─────────────── */
+@define-color window_bg_color #EBF1F6;
+@define-color window_fg_color #0E1722;
+
+@define-color view_bg_color #F3F7FA;
+@define-color view_fg_color #0E1722;
+
+@define-color headerbar_bg_color #FFFFFF;
+@define-color headerbar_fg_color #0E1722;
+@define-color headerbar_border_color #C7D5E2;
+@define-color headerbar_backdrop_color #EBF1F6;
+@define-color headerbar_shade_color rgba(14, 23, 34, 0.08);
+
+@define-color sidebar_bg_color #F3F7FA;
+@define-color sidebar_fg_color #0E1722;
+@define-color sidebar_backdrop_color #EBF1F6;
+@define-color sidebar_shade_color rgba(14, 23, 34, 0.06);
+
+@define-color secondary_sidebar_bg_color #FFFFFF;
+@define-color secondary_sidebar_fg_color #0E1722;
+@define-color secondary_sidebar_backdrop_color #EBF1F6;
+@define-color secondary_sidebar_shade_color rgba(14, 23, 34, 0.06);
+
+@define-color card_bg_color #FFFFFF;
+@define-color card_fg_color #0E1722;
+@define-color card_shade_color rgba(14, 23, 34, 0.08);
+
+@define-color dialog_bg_color #FFFFFF;
+@define-color dialog_fg_color #0E1722;
+
+@define-color popover_bg_color #FFFFFF;
+@define-color popover_fg_color #0E1722;
+@define-color popover_shade_color rgba(14, 23, 34, 0.12);
+
+@define-color thumbnail_bg_color #F3F7FA;
+@define-color thumbnail_fg_color #0E1722;
+
+@define-color accent_bg_color #0D6B68;
+@define-color accent_fg_color #FFFFFF;
+@define-color accent_color #0D6B68;
+
+@define-color success_bg_color #0F6E52;
+@define-color success_fg_color #FFFFFF;
+@define-color success_color #0F6E52;
+
+@define-color warning_bg_color #8F5310;
+@define-color warning_fg_color #FFFFFF;
+@define-color warning_color #8F5310;
+
+@define-color error_bg_color #B82E26;
+@define-color error_fg_color #FFFFFF;
+@define-color error_color #B82E26;
+
+@define-color destructive_bg_color #B82E26;
+@define-color destructive_fg_color #FFFFFF;
+@define-color destructive_color #B82E26;
+
+@define-color shade_color rgba(14, 23, 34, 0.10);
+@define-color scrollbar_outline_color #C7D5E2;
+
+/* Auxiliary semantic S3 Daybreak Light tokens */
+@define-color daehan_fg_secondary #3D5063;
+@define-color daehan_fg_muted #52667A;
+@define-color daehan_border_hairline #C7D5E2;
+@define-color daehan_border_interactive #637B92;
+@define-color daehan_sunrise #9A4E18;
+@define-color daehan_gold #9A4E18;
+@define-color daehan_stale #52667A;
+
+/* ── 2. Daybreak Porcelain Surfaces & Daylight Specular Rim ──────────────── */
+window,
+.background {
+  background-color: @window_bg_color;
+  color: @window_fg_color;
+}
+
+/* Keep Ubuntu Desktop Icons NG (DING) & Solace click-through overlays transparent */
+window.desktopwindow,
+window.background.desktopwindow,
+window.desktopwindow.background,
+window.solace-overlay,
+window.background.solace-overlay,
+window.solace-overlay.background {
+  background: transparent;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+}
+
+headerbar {
+  background-color: @headerbar_bg_color;
+  color: @headerbar_fg_color;
+  border-bottom: 1px solid rgba(13, 107, 104, 0.24);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85), inset 0 -1px 0 rgba(199, 213, 226, 0.85);
+}
+
+headerbar:backdrop {
+  background-color: @headerbar_backdrop_color;
+  border-bottom-color: @daehan_border_hairline;
+  box-shadow: none;
+}
+
+.boxed-list,
+.card {
+  background-color: @card_bg_color;
+  color: @card_fg_color;
+  border: 1px solid @daehan_border_hairline;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85), 0 1px 2px rgba(14, 23, 34, 0.05);
+}
+
+popover > contents {
+  background-color: @popover_bg_color;
+  color: @popover_fg_color;
+  border: 1px solid @daehan_border_hairline;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.90), 0 10px 28px rgba(14, 23, 34, 0.14);
+}
+
+separator {
+  background-color: @daehan_border_hairline;
+}
+
+.dim-label,
+.subtitle {
+  color: @daehan_fg_secondary;
+}
+
+.caption {
+  color: @daehan_fg_muted;
+}
+
+/* ── 3. Interactive Controls & 5-State Discipline ────────────────────────── */
+button {
+  background-color: #FFFFFF;
+  color: @window_fg_color;
+  border: 1px solid @daehan_border_interactive;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  transition: background-color 120ms ease-out, border-color 120ms ease-out, color 120ms ease-out;
+}
+
+button.flat,
+headerbar button.flat,
+row button.flat {
+  background-color: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+button:hover {
+  border-color: @accent_bg_color;
+  background-color: #DCE6EF;
+}
+
+button:active,
+button:checked {
+  border-color: @accent_bg_color;
+  background-color: rgba(13, 107, 104, 0.14);
+}
+
+button:disabled {
+  background-color: #EBF1F6;
+  border-color: @daehan_border_hairline;
+  color: @daehan_stale;
+  box-shadow: none;
+}
+
+button:focus-visible,
+entry:focus-visible,
+textview:focus-visible,
+checkbutton:focus-visible,
+switch:focus-visible,
+dropdown > button:focus-visible,
+row:focus-visible,
+tab:focus-visible {
+  outline: 2px solid #0D6B68;
+  outline-offset: 2px;
+}
+
+/* Suggested & Destructive CTA Buttons (WCAG AA+ #FFFFFF ink on #0D6B68) */
+button.suggested-action {
+  background-color: #0D6B68;
+  color: #FFFFFF;
+  border-color: #0D6B68;
+  font-weight: 600;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+
+button.suggested-action:hover {
+  background-color: #0A5654;
+  color: #FFFFFF;
+  border-color: #9A4E18;
+}
+
+button.suggested-action:active {
+  background-color: #084745;
+  color: #FFFFFF;
+  border-color: #084745;
+}
+
+button.suggested-action:disabled {
+  background-color: rgba(13, 107, 104, 0.20);
+  color: @daehan_stale;
+  border-color: @daehan_border_hairline;
+}
+
+button.destructive-action {
+  background-color: #B82E26;
+  color: #FFFFFF;
+  border-color: #B82E26;
+  font-weight: 600;
+}
+
+button.destructive-action:hover {
+  background-color: #9E241D;
+  color: #FFFFFF;
+  border-color: #9E241D;
+}
+
+button.destructive-action:active {
+  background-color: #821C16;
+  color: #FFFFFF;
+  border-color: #821C16;
+}
+
+/* Entries & Inputs */
+entry,
+spinbutton {
+  background-color: #FFFFFF;
+  color: @window_fg_color;
+  border: 1px solid @daehan_border_interactive;
+  caret-color: #0D6B68;
+  transition: border-color 120ms ease-out, background-color 120ms ease-out;
+}
+
+entry:hover,
+spinbutton:hover {
+  border-color: #0D6B68;
+  background-color: #FFFFFF;
+}
+
+entry:focus-within,
+spinbutton:focus-within {
+  border-color: #0D6B68;
+  background-color: #FFFFFF;
+  box-shadow: inset 0 0 0 1px rgba(13, 107, 104, 0.32);
+}
+
+entry.error,
+spinbutton.error {
+  border-color: #B82E26;
+}
+
+entry.warning,
+spinbutton.warning {
+  border-color: #8F5310;
+}
+
+entry:disabled,
+spinbutton:disabled {
+  background-color: #EBF1F6;
+  border-color: @daehan_border_hairline;
+  color: @daehan_stale;
+}
+
+entry > text > placeholder {
+  color: @daehan_fg_muted;
+}
+
+/* Checkbuttons, Radios & Switches */
+checkbutton > check {
+  background-color: #FFFFFF;
+  border: 1px solid @daehan_border_interactive;
+  transition: border-color 120ms ease-out, background-color 120ms ease-out;
+}
+
+checkbutton:hover > check {
+  border-color: #0D6B68;
+}
+
+checkbutton > check:checked,
+checkbutton > check:indeterminate {
+  background-color: #0D6B68;
+  border-color: #0D6B68;
+  color: #FFFFFF;
+}
+
+switch {
+  background-color: #DCE6EF;
+  border: 1px solid @daehan_border_interactive;
+  transition: background-color 120ms ease-out, border-color 120ms ease-out;
+}
+
+switch:hover {
+  border-color: #0D6B68;
+}
+
+switch:checked {
+  background-color: #0D6B68;
+  border-color: #0D6B68;
+  color: #FFFFFF;
+}
+
+switch > slider {
+  background-color: #FFFFFF;
+}
+
+switch:checked > slider {
+  background-color: #FFFFFF;
+}
+
+/* ── 4. Progress, Scale & Selection Hairlines ────────────────────────────── */
+progressbar > trough {
+  background-color: #DCE6EF;
+  border: 1px solid @daehan_border_hairline;
+}
+
+progressbar > trough > progress {
+  background-image: linear-gradient(90deg, #0A5654, #0D6B68 76%, #9A4E18);
+  border-radius: 4px;
+}
+
+scale > trough {
+  background-color: #DCE6EF;
+}
+
+scale > trough > highlight {
+  background-image: linear-gradient(90deg, #0A5654, #0D6B68);
+}
+
+scale > trough > slider {
+  background-color: #FFFFFF;
+  border: 1px solid #0D6B68;
+}
+
+row:selected {
+  background-color: rgba(13, 107, 104, 0.12);
+  color: @window_fg_color;
+  box-shadow: inset 3px 0 0 #0D6B68;
+}
+
+row:selected:hover {
+  background-color: rgba(13, 107, 104, 0.18);
+}
+
+tabbar tab:checked,
+notebook > header tab:checked {
+  background-color: #FFFFFF;
+  color: @window_fg_color;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85), inset 0 -2px 0 #0D6B68;
+}
+
+tabbar tab:hover:not(:checked),
+notebook > header tab:hover:not(:checked) {
+  box-shadow: inset 0 -1px 0 rgba(154, 78, 24, 0.58);
+}
+
+selection {
+  background-color: rgba(13, 107, 104, 0.22);
+  color: @window_fg_color;
+}
+
+scrollbar > range > trough > slider {
+  background-color: rgba(61, 80, 99, 0.34);
+}
+
+scrollbar > range > trough > slider:hover {
+  background-color: rgba(13, 107, 104, 0.62);
+}
+
+scrollbar > range > trough > slider:active {
+  background-color: #0D6B68;
+}
+
+tooltip.background {
+  background-color: #FFFFFF;
+  color: @window_fg_color;
+  border: 1px solid @daehan_border_hairline;
+  box-shadow: 0 6px 18px rgba(14, 23, 34, 0.12);
+}
+
+.accent {
+  color: #0D6B68;
+}
+
+.success {
+  color: #0F6E52;
+}
+
+.warning {
+  color: #8F5310;
+}
+
+.error {
+  color: #B82E26;
+}
+
+/* ── 5. Scoped Tabular Figures Only ──────────────────────────────────────── */
+.numeric,
+label.numeric,
+spinbutton > text,
+progressbar > text,
+scale > value {
+  font-feature-settings: "tnum" 1;
+}

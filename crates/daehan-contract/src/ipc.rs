@@ -3,6 +3,7 @@
 //! Cacheline-aligned (`64 B`) epoch-guarded IPC ring slot header (`[B5]`, `[M2]`).
 
 use core::fmt;
+use core::mem::{align_of, offset_of, size_of};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::crypto::{crc32c, crc32c_update};
@@ -55,8 +56,10 @@ pub const LARGE_RESPONSE_FLAG_TAINTED: u8 = 1 << 0;
 pub const LARGE_RESPONSE_FLAG_ERROR: u8 = 1 << 1;
 /// Large response bitflag: trailing `v3.5` [`crate::v35_telemetry::TurnTimingsReport`] + `kv_free_pct` (`DHLR` only).
 pub const LARGE_RESPONSE_FLAG_HAS_V35_TIMINGS: u8 = 1 << 2;
+/// Large response bitflag: trailing `first_token_logprobs` (`DHLR` only, `v3.7` backward-compatible).
+pub const LARGE_RESPONSE_FLAG_HAS_FIRST_LOGPROBS: u8 = 1 << 3;
 /// Valid bitmask for [`IpcLargeResponsePayload`] flags (`flags: u8`).
-pub const LARGE_RESPONSE_VALID_FLAGS_MASK: u8 = 0x07;
+pub const LARGE_RESPONSE_VALID_FLAGS_MASK: u8 = 0x0F;
 
 /// Frame bitflag: tainted payload (`DHFR` only).
 pub const IPC_FRAME_FLAG_TAINTED: u16 = 1 << 0;
@@ -86,8 +89,10 @@ pub const IPC_MAX_SENSORY_SLOT_NAME_BYTES: usize = 64;
 pub const LARGE_PROMPT_FLAG_HAS_SENSORY_SLOTS: u8 = 1 << 4;
 /// Large prompt bitflag: trailing `system_utf8` + `tool_choice_utf8` (`DHLP` only, `v3.6` backward-compatible).
 pub const LARGE_PROMPT_FLAG_HAS_SYSTEM_AND_TOOL_CHOICE: u8 = 1 << 5;
+/// Large prompt bitflag: trailing `top_logprobs` + `allowed_token_ids` (`DHLP` only, `v3.7` backward-compatible).
+pub const LARGE_PROMPT_FLAG_HAS_LOGPROB_OPTS: u8 = 1 << 6;
 /// Valid bitmask for [`IpcLargePromptPayload`] flags (`flags: u8`).
-pub const LARGE_PROMPT_VALID_FLAGS_MASK: u8 = 0x3F;
+pub const LARGE_PROMPT_VALID_FLAGS_MASK: u8 = 0x7F;
 
 const IPC_LARGE_PROMPT_MAGIC: [u8; 4] = *b"DHLP";
 const IPC_LARGE_RESPONSE_MAGIC: [u8; 4] = *b"DHLR";
@@ -120,13 +125,17 @@ pub const IPC_SLOT_QUARANTINED: u8 = 4;
 pub const MAX_SLOT_PAYLOAD: u32 = 65_536;
 /// Fixed cacheline size of [`IpcSlotHeader`].
 pub const IPC_SLOT_HEADER_SIZE: usize = 64;
+/// Reserved 8-byte aligned byte offset (`32..40`) inside each `64 B` shared IPC slot header
+/// carrying the asynchronous `AtomicU64` cancellation epoch (`req_epoch` match aborts prefill/decode).
+pub const SLOT_OFF_CANCEL_EPOCH: usize = 32;
 
 const EPOCH_U48_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 
 /// Cacheline-aligned (`#[repr(C, align(64))]`) lock-free IPC slot descriptor.
 ///
 /// Packs `(epoch_u48 << 16) | (state_u8 << 8) | flags_u8` into a single `AtomicU64`
-/// to prevent ABA races across slot reclamation and client restarts.
+/// to prevent ABA races across slot reclamation and client restarts, while exposing
+/// `cancel_epoch: AtomicU64` at exact byte offset [`SLOT_OFF_CANCEL_EPOCH`] (`32`).
 #[repr(C, align(64))]
 #[derive(Debug)]
 pub struct IpcSlotHeader {
@@ -135,8 +144,14 @@ pub struct IpcSlotHeader {
     pub client_pid: AtomicU32,
     pub payload_len: AtomicU32,
     pub payload_crc32c: AtomicU32,
-    pub _pad: [u8; 36],
+    pub _pad0: [u8; 4],
+    pub cancel_epoch: AtomicU64,
+    pub _pad: [u8; 24],
 }
+
+const _: () = assert!(size_of::<IpcSlotHeader>() == IPC_SLOT_HEADER_SIZE);
+const _: () = assert!(align_of::<IpcSlotHeader>() == 64);
+const _: () = assert!(offset_of!(IpcSlotHeader, cancel_epoch) == SLOT_OFF_CANCEL_EPOCH);
 
 impl Default for IpcSlotHeader {
     fn default() -> Self {
@@ -153,7 +168,9 @@ impl IpcSlotHeader {
             client_pid: AtomicU32::new(0),
             payload_len: AtomicU32::new(0),
             payload_crc32c: AtomicU32::new(0),
-            _pad: [0u8; 36],
+            _pad0: [0u8; 4],
+            cancel_epoch: AtomicU64::new(0),
+            _pad: [0u8; 24],
         }
     }
 
@@ -220,6 +237,24 @@ pub enum IpcPacketError {
     DuplicateFrame { frame_idx: u16 },
     FrameMismatch { reason: &'static str },
     IncompleteFrameSet { received: u16, expected: u16 },
+}
+
+impl From<crate::logprob_wire::LogprobWireError> for IpcPacketError {
+    fn from(err: crate::logprob_wire::LogprobWireError) -> Self {
+        match err {
+            crate::logprob_wire::LogprobWireError::PayloadTooLarge { total_bytes, max_bytes } => {
+                Self::PayloadTooLarge { total_bytes, max_bytes }
+            }
+            crate::logprob_wire::LogprobWireError::Truncated { expected, actual } => {
+                Self::Truncated { expected, actual }
+            }
+            crate::logprob_wire::LogprobWireError::InvalidFlags(f) => Self::InvalidFlags(f),
+            crate::logprob_wire::LogprobWireError::InvalidUtf8 => Self::InvalidUtf8,
+            crate::logprob_wire::LogprobWireError::NonFiniteLogprob => Self::FrameMismatch {
+                reason: "non-finite logprob_f32 in IpcTokenLogprob",
+            },
+        }
+    }
 }
 
 impl fmt::Display for IpcPacketError {
@@ -1435,6 +1470,10 @@ pub struct IpcLargePromptPayload {
     pub system_utf8: String,
     /// Optional tool choice encoding (`""`=`auto`, `"none"`, `"required"`, `"named:<fn>"`).
     pub tool_choice_utf8: String,
+    /// Optional first-token top-k logprobs count (`0..=20`; `0` omits trailer).
+    pub top_logprobs: u8,
+    /// Optional allowed token-ID subspace (`<= 64` entries; empty omits constraint).
+    pub allowed_token_ids: Vec<u32>,
 }
 
 impl IpcLargePromptPayload {
@@ -1509,6 +1548,17 @@ impl IpcLargePromptPayload {
                     max_bytes: IPC_MAX_MESSAGE_BYTES,
                 })?;
         }
+        let has_logprob_opts = self.top_logprobs > 0 || !self.allowed_token_ids.is_empty();
+        if has_logprob_opts {
+            let lp_bytes = crate::logprob_wire::logprob_opts_trailer_bytes(
+                self.top_logprobs,
+                &self.allowed_token_ids,
+            )?;
+            total = total.checked_add(lp_bytes).ok_or(IpcPacketError::PayloadTooLarge {
+                total_bytes: usize::MAX,
+                max_bytes: IPC_MAX_MESSAGE_BYTES,
+            })?;
+        }
         if total > IPC_MAX_MESSAGE_BYTES {
             return Err(IpcPacketError::PayloadTooLarge {
                 total_bytes: total,
@@ -1534,6 +1584,9 @@ impl IpcLargePromptPayload {
         }
         if has_system_and_tool_choice {
             flags |= LARGE_PROMPT_FLAG_HAS_SYSTEM_AND_TOOL_CHOICE;
+        }
+        if has_logprob_opts {
+            flags |= LARGE_PROMPT_FLAG_HAS_LOGPROB_OPTS;
         }
 
         let mut out = Vec::with_capacity(total);
@@ -1570,6 +1623,13 @@ impl IpcLargePromptPayload {
             out.extend_from_slice(self.system_utf8.as_bytes());
             out.extend_from_slice(&(self.tool_choice_utf8.len() as u32).to_le_bytes());
             out.extend_from_slice(self.tool_choice_utf8.as_bytes());
+        }
+        if has_logprob_opts {
+            crate::logprob_wire::encode_logprob_opts_trailer(
+                self.top_logprobs,
+                &self.allowed_token_ids,
+                &mut out,
+            )?;
         }
 
         let crc = crc32c(&out);
@@ -1712,6 +1772,13 @@ impl IpcLargePromptPayload {
                 (String::new(), String::new())
             };
 
+        let (top_logprobs, allowed_token_ids) =
+            if (flags & LARGE_PROMPT_FLAG_HAS_LOGPROB_OPTS) != 0 {
+                crate::logprob_wire::decode_logprob_opts_trailer(src, &mut cursor, body_end, flags)?
+            } else {
+                (0, Vec::new())
+            };
+
         if cursor != body_end {
             return Err(IpcPacketError::TrailingBytes {
                 expected: cursor + PACKET_CRC_BYTES,
@@ -1735,6 +1802,8 @@ impl IpcLargePromptPayload {
             sensory_slots,
             system_utf8,
             tool_choice_utf8,
+            top_logprobs,
+            allowed_token_ids,
         })
     }
 }
@@ -1752,6 +1821,7 @@ pub struct IpcLargeResponsePayload {
     pub tool_calls_json: String,
     pub timings: Option<crate::v35_telemetry::TurnTimingsReport>,
     pub kv_free_pct: f32,
+    pub first_token_logprobs: Vec<crate::logprob_wire::IpcTokenLogprob>,
 }
 
 impl IpcLargeResponsePayload {
@@ -1777,6 +1847,7 @@ impl IpcLargeResponsePayload {
             tool_calls_json: String::new(),
             timings: None,
             kv_free_pct: 0.0,
+            first_token_logprobs: Vec::new(),
         }
     }
 
@@ -1800,12 +1871,19 @@ impl IpcLargeResponsePayload {
         } else {
             0
         };
+        let has_first_logprobs = !self.first_token_logprobs.is_empty();
+        let lp_bytes = if has_first_logprobs {
+            crate::logprob_wire::first_token_logprobs_trailer_bytes(&self.first_token_logprobs)?
+        } else {
+            0
+        };
         let total = Self::FIXED_HEADER_BYTES
             .checked_add(4)
             .and_then(|n| n.checked_add(self.text_utf8.len()))
             .and_then(|n| n.checked_add(4))
             .and_then(|n| n.checked_add(self.tool_calls_json.len()))
             .and_then(|n| n.checked_add(timings_bytes))
+            .and_then(|n| n.checked_add(lp_bytes))
             .and_then(|n| n.checked_add(PACKET_CRC_BYTES))
             .ok_or(IpcPacketError::PayloadTooLarge {
                 total_bytes: usize::MAX,
@@ -1827,6 +1905,9 @@ impl IpcLargeResponsePayload {
         }
         if has_timings {
             flags |= LARGE_RESPONSE_FLAG_HAS_V35_TIMINGS;
+        }
+        if has_first_logprobs {
+            flags |= LARGE_RESPONSE_FLAG_HAS_FIRST_LOGPROBS;
         }
         let mut out = Vec::with_capacity(total);
         out.extend_from_slice(&IPC_LARGE_RESPONSE_MAGIC); // [0..4]
@@ -1854,6 +1935,12 @@ impl IpcLargeResponsePayload {
             out.extend_from_slice(&t.cached_prompt_tokens.to_le_bytes());
             out.extend_from_slice(&t.reasoning_tokens.to_le_bytes());
             out.extend_from_slice(&self.kv_free_pct.to_le_bytes());
+        }
+        if has_first_logprobs {
+            crate::logprob_wire::encode_first_token_logprobs_trailer(
+                &self.first_token_logprobs,
+                &mut out,
+            )?;
         }
 
         let crc = crc32c(&out);
@@ -1949,6 +2036,17 @@ impl IpcLargeResponsePayload {
             (None, 0.0)
         };
 
+        let first_token_logprobs = if (flags & LARGE_RESPONSE_FLAG_HAS_FIRST_LOGPROBS) != 0 {
+            crate::logprob_wire::decode_first_token_logprobs_trailer(
+                src,
+                &mut cursor,
+                body_end,
+                flags,
+            )?
+        } else {
+            Vec::new()
+        };
+
         if cursor != body_end {
             return Err(IpcPacketError::TrailingBytes {
                 expected: cursor.saturating_add(PACKET_CRC_BYTES),
@@ -1967,6 +2065,7 @@ impl IpcLargeResponsePayload {
             tool_calls_json,
             timings,
             kv_free_pct,
+            first_token_logprobs,
         })
     }
 }
@@ -2699,6 +2798,8 @@ mod tests {
             sensory_slots: Vec::new(),
             system_utf8: String::new(),
             tool_choice_utf8: String::new(),
+            top_logprobs: 0,
+            allowed_token_ids: Vec::new(),
         };
         let encoded_prompt = large_prompt.encode_bytes().expect("encode large prompt");
         assert!(encoded_prompt.len() > 12 * 1024);
@@ -2801,6 +2902,7 @@ mod tests {
             tool_calls_json: r#"[{"id":"call_1","name":"status","arguments":"{}"}]"#.to_owned(),
             timings: None,
             kv_free_pct: 0.0,
+            first_token_logprobs: Vec::new(),
         };
         let resp_bytes = large_resp.encode_bytes().expect("encode large resp");
         let dec_resp = IpcLargeResponsePayload::decode_bytes(&resp_bytes).expect("decode large resp");
@@ -2896,6 +2998,8 @@ mod tests {
             sensory_slots: Vec::new(),
             system_utf8: String::new(),
             tool_choice_utf8: String::new(),
+            top_logprobs: 0,
+            allowed_token_ids: Vec::new(),
         };
         assert!(matches!(
             too_many.encode_bytes(),
@@ -3027,6 +3131,7 @@ mod tests {
             tool_calls_json: String::new(),
             timings: None,
             kv_free_pct: 0.0,
+            first_token_logprobs: Vec::new(),
         };
         assert!(!normal_resp.is_error());
         let dec_norm = IpcLargeResponsePayload::decode_bytes(
@@ -3187,6 +3292,8 @@ mod tests {
             sensory_slots: Vec::new(),
             system_utf8: String::new(),
             tool_choice_utf8: String::new(),
+            top_logprobs: 0,
+            allowed_token_ids: Vec::new(),
         };
         let base_wire = base_prompt.encode_bytes().expect("encode base prompt");
         assert_eq!(base_wire[5] & LARGE_PROMPT_FLAG_HAS_SENSORY_SLOTS, 0);
@@ -3310,6 +3417,7 @@ mod tests {
             tool_calls_json: String::new(),
             timings: None,
             kv_free_pct: 0.0,
+            first_token_logprobs: Vec::new(),
         };
         let base_resp_wire = base_resp.encode_bytes().expect("encode base resp");
         assert_eq!(base_resp_wire[5] & LARGE_RESPONSE_FLAG_HAS_V35_TIMINGS, 0);

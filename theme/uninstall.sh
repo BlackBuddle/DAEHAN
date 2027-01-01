@@ -1,20 +1,24 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# DAEHAN-NAJEON-THEME: Idempotent Full Rollback Uninstaller
+# DAEHAN-NAJEON-THEME | DAEHAN-SAEBYEOK-S3: Idempotent Full Rollback Uninstaller
 # Restores prior gsettings/dconf snapshot from ~/.local/state/daehan-najeon/backup.env,
-# restores or removes GTK4/GTK3 CSS, removes user icon/shell/wallpaper assets,
-# and optionally reverts system Plymouth & GDM3 layers with --with-system.
+# restores or removes GTK4/GTK3 dual-mode CSS, removes saebyeok-theme CLI and
+# terminal/icon/shell/wallpaper assets, and optionally reverts system Plymouth & GDM3.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/daehan-najeon"
 BACKUP_ENV="$STATE_DIR/backup.env"
+MODE_FILE="$STATE_DIR/mode"
 
 BG_DEST_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/backgrounds/daehan-najeon"
+BG_PROPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-background-properties"
 ICON_DEST_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/Daehan-Najeon"
 THEME_DEST_DIR="$HOME/.themes/Daehan-Najeon"
 GTK4_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/gtk-4.0"
 GTK3_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/gtk-3.0"
+SWITCHER_BIN="$HOME/.local/bin/saebyeok-theme"
+TERMINAL_DEST_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/daehan-saebyeok"
 
 PLYMOUTH_DEST="/usr/share/plymouth/themes/daehan-najeon"
 PLYMOUTH_BACKUP_DIR="/var/backups/daehan-najeon-plymouth"
@@ -26,7 +30,7 @@ usage() {
   cat <<'EOF'
 Usage: uninstall.sh [OPTIONS]
 
-Reverts the DAEHAN-Najeon desktop theme cleanly and idempotently.
+Reverts the DAEHAN-SAEBYEOK S3 desktop theme cleanly and idempotently.
 
 Options:
   --dry-run      Print every planned restore/removal without modifying the system
@@ -162,7 +166,7 @@ restore_state() {
   fi
 }
 
-# ── Step 2: Restore or Remove GTK4 & GTK3 CSS ────────────────────────────────
+# ── Step 2: Restore or Remove GTK4 & GTK3 Dual-Mode CSS ──────────────────────
 restore_gtk_css_pair() {
   local label="$1"
   local dest_dir="$2"
@@ -178,23 +182,43 @@ restore_gtk_css_pair() {
       mv -f "$backup_path" "$dest_css"
       log_ok "Restored original $label CSS: $dest_css"
     fi
-  elif [[ -f "$dest_css" ]] && grep -q "DAEHAN-NAJEON-THEME" "$dest_css"; then
+  elif [[ -f "$dest_css" ]] && grep -qE "DAEHAN-NAJEON-THEME|DAEHAN-SAEBYEOK-S3" "$dest_css"; then
     if [[ "$DRY_RUN" -eq 1 ]]; then
-      log_plan "Remove DAEHAN-Najeon $dest_css"
+      log_plan "Remove DAEHAN-SAEBYEOK $dest_css"
     else
       rm -f "$dest_css"
-      log_ok "Removed DAEHAN-Najeon $label CSS: $dest_css"
+      log_ok "Removed DAEHAN-SAEBYEOK $label CSS: $dest_css"
     fi
   else
-    log_info "No DAEHAN-Najeon $label CSS to remove at $dest_css"
+    log_info "No DAEHAN-SAEBYEOK $label CSS to remove at $dest_css"
   fi
+
+  local variant
+  for variant in gtk-dark.css gtk-light.css; do
+    local vpath="$dest_dir/$variant"
+    if [[ -f "$vpath" ]] && grep -qE "DAEHAN-NAJEON-THEME|DAEHAN-SAEBYEOK-S3" "$vpath"; then
+      if [[ "$DRY_RUN" -eq 1 ]]; then
+        log_plan "rm -f $vpath"
+      else
+        rm -f "$vpath"
+        log_ok "Removed $vpath"
+      fi
+    fi
+  done
 }
 
-# ── Step 3: Remove User Theme Directories ────────────────────────────────────
+# ── Step 3: Remove User Theme Directories, Switcher & Terminal Assets ────────
 remove_user_assets() {
   local target
-  for target in "$ICON_DEST_DIR" "$THEME_DEST_DIR" "$BG_DEST_DIR"; do
-    if [[ -e "$target" ]]; then
+  for target in \
+    "$ICON_DEST_DIR" \
+    "$THEME_DEST_DIR" \
+    "$BG_DEST_DIR" \
+    "$TERMINAL_DEST_DIR" \
+    "$SWITCHER_BIN" \
+    "$BG_PROPS_DIR/daehan-najeon.xml" \
+    "$BG_PROPS_DIR/daehan-najeon-portrait.xml"; do
+    if [[ -e "$target" || -L "$target" ]]; then
       if [[ "$DRY_RUN" -eq 1 ]]; then
         log_plan "rm -rf $target"
       else
@@ -204,13 +228,17 @@ remove_user_assets() {
     fi
   done
 
-  if [[ -f "$BACKUP_ENV" ]]; then
-    if [[ "$DRY_RUN" -eq 1 ]]; then
-      log_plan "rm -f $BACKUP_ENV"
-    else
-      rm -f "$BACKUP_ENV"
-      rmdir "$STATE_DIR" 2>/dev/null || true
+  for target in "$BACKUP_ENV" "$MODE_FILE"; do
+    if [[ -f "$target" ]]; then
+      if [[ "$DRY_RUN" -eq 1 ]]; then
+        log_plan "rm -f $target"
+      else
+        rm -f "$target"
+      fi
     fi
+  done
+  if [[ "$DRY_RUN" -eq 0 ]]; then
+    rmdir "$STATE_DIR" 2>/dev/null || true
   fi
 }
 
@@ -256,7 +284,7 @@ restore_system_layer() {
     $SUDO update-initramfs -u
     log_ok "Restored Plymouth default boot theme and rebuilt initramfs."
   else
-    log_info "No DAEHAN-Najeon Plymouth installation detected; skipping Plymouth restore."
+    log_info "No DAEHAN-SAEBYEOK Plymouth installation detected; skipping Plymouth restore."
   fi
 
   if [[ -f "$gdm_restore" ]]; then
@@ -267,7 +295,7 @@ restore_system_layer() {
 }
 
 # ── Main Execution Flow ──────────────────────────────────────────────────────
-log_info "DAEHAN-Najeon uninstaller starting (dry-run=$DRY_RUN, with-system=$WITH_SYSTEM)"
+log_info "DAEHAN-SAEBYEOK S3 uninstaller starting (dry-run=$DRY_RUN, with-system=$WITH_SYSTEM)"
 
 restore_state
 restore_gtk_css_pair "GTK4/libadwaita" "$GTK4_DIR" "gtk-4.0.gtk.css.bak"
@@ -281,5 +309,5 @@ fi
 if [[ "$DRY_RUN" -eq 1 ]]; then
   log_ok "Dry-run rollback complete. Zero files or system settings were modified."
 else
-  log_ok "DAEHAN-Najeon theme rollback complete."
+  log_ok "DAEHAN-SAEBYEOK S3 theme rollback complete."
 fi
