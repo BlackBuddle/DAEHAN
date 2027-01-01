@@ -143,7 +143,8 @@ pub use rht_kv::{
     RHT_RUNTIME_FALLBACK_SLOTS, RHT_TRANSFORM_F32_ENTRY_SYMBOL, RHT_TRANSFORM_F32_PTX,
 };
 pub use borrow_vram::{
-    select_coldest_chunk_mask, sort_evicted_by_heat_desc, EvictedHotExpertRef,
+    compute_damped_evict_count, reload_cost_score, select_coldest_chunk_mask,
+    select_coldest_chunks_cost_aware, sort_evicted_by_heat_desc, EvictedHotExpertRef,
     VramLifecycleStateStore, VramLifecycleTransitionReport,
 };
 pub use cuda_graph::{

@@ -62,6 +62,74 @@ pub fn select_coldest_chunk_mask(chunk_heats: &[(u64, usize)], to_evict: usize) 
     mask
 }
 
+/// `GD-Size`-style reload-cost density metric (`(freq*4 + hits) * reload_us * 1 MiB / byte_size`),
+/// computed with overflow-safe `u128` saturating math. Higher scores are more expensive to evict.
+#[inline]
+#[must_use]
+pub const fn reload_cost_score(freq: u16, hits: u32, reload_us: u64, byte_size: u64) -> u64 {
+    let heat = (freq as u128) * 4 + (hits as u128);
+    if heat == 0 || reload_us == 0 {
+        return 0;
+    }
+    let denom = if byte_size == 0 { 1u128 } else { byte_size as u128 };
+    let num = heat
+        .saturating_mul(reload_us as u128)
+        .saturating_mul(1u128 << 20);
+    let q = num / denom;
+    if q > (u64::MAX as u128) {
+        u64::MAX
+    } else {
+        q as u64
+    }
+}
+
+/// Select `to_evict` chunks with the lowest `GD-Size` reload-cost density (`heat_cost / byte_size`)
+/// from `(heat_cost, byte_size, chunk_idx)` tuples, returning an eviction mask of length `chunks.len()`.
+///
+/// Prefers evicting cheap-to-reload large low-heat chunks over expensive-to-reload small hot chunks.
+#[must_use]
+pub fn select_coldest_chunks_cost_aware(
+    chunks: &[(u64, u64, usize)],
+    to_evict: usize,
+) -> Vec<bool> {
+    let n_chunks = chunks.len();
+    let mut mask = vec![false; n_chunks];
+    if to_evict == 0 || n_chunks == 0 {
+        return mask;
+    }
+    let mut sorted = chunks.to_vec();
+    sorted.sort_by(|a, b| {
+        let lhs = (a.0 as u128).saturating_mul(b.1.max(1) as u128);
+        let rhs = (b.0 as u128).saturating_mul(a.1.max(1) as u128);
+        lhs.cmp(&rhs)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    for &(_, _, c_idx) in sorted.iter().take(to_evict.min(n_chunks)) {
+        if c_idx < n_chunks {
+            mask[c_idx] = true;
+        }
+    }
+    mask
+}
+
+/// Convert a signed arbiter `target_delta_chunks` into a bounded, critically damped eviction count.
+///
+/// Returns `0` for non-negative deltas (`Hold` / `Reclaim`), empty residency, or zero `max_step_chunks`.
+#[inline]
+#[must_use]
+pub fn compute_damped_evict_count(
+    target_delta_chunks: i16,
+    current_chunks: usize,
+    max_step_chunks: usize,
+) -> usize {
+    if target_delta_chunks >= 0 || current_chunks == 0 || max_step_chunks == 0 {
+        return 0;
+    }
+    let requested = target_delta_chunks.unsigned_abs() as usize;
+    requested.min(current_chunks).min(max_step_chunks)
+}
+
 /// Sort evicted hot experts descending by heat score (tie-broken deterministically by `(layer, id)`).
 pub fn sort_evicted_by_heat_desc(evicted: &mut [EvictedHotExpertRef]) {
     evicted.sort_by(|a, b| {

@@ -9,6 +9,7 @@
 pub use daehan_contract;
 pub use daehan_contract::WORKSPACE_VERSION;
 
+pub mod arbiter;
 pub mod backend_port;
 pub mod cfg_validator;
 pub mod colipark;
@@ -49,6 +50,12 @@ pub mod tool_call_codec;
 pub mod usage_placement;
 pub mod vision;
 
+pub use arbiter::{
+    parse_arbiter_policy_json, ArbiterActionKind, ArbiterConfig, ArbiterDecision,
+    ArbiterPolicyOverride, ArbiterTelemetryInput, ResourceArbiter, ARBITER_CHUNK_BYTES,
+    ARBITER_CHUNK_MIB, DEFAULT_EXTERNAL_VRAM_TRIGGER_MIB, DEFAULT_HARD_FLOOR_VRAM_FREE_RATIO,
+    DEFAULT_HYSTERESIS_MS, DEFAULT_SOFT_VRAM_FREE_RATIO,
+};
 pub use backend_port::{
     BackendCapabilities, BackendChatMessage, BackendChatRole, BackendError, BackendFinishReason,
     BackendInferRequest, BackendInferResponse, BackendKind, BackendToolCall, BackendToolDef,

@@ -3,8 +3,17 @@
 //! Live `10 ms` brainstem endocrine tick wiring (`mem_psi_pct`, fail-closed `vram_util`,
 //! measured arrival/step/TBW rates) and `IdlePowerFsmTelemetry` state tracker.
 
-use daehan_contract::{EndocrineControlAction, GpuPowerState};
-use daehan_core::{endocrine_controller_step, LyapunovDeficitQueues};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use daehan_contract::{
+    ArbiterShmFrame, EndocrineControlAction, GpuPowerState, ARBITER_SHM_FRAME_SIZE,
+};
+use daehan_core::{
+    endocrine_controller_step, parse_arbiter_policy_json, ArbiterDecision, ArbiterPolicyOverride,
+    ArbiterTelemetryInput, LyapunovDeficitQueues, ResourceArbiter,
+};
 use daehan_cortex_gpu::PowerTransitionReport;
 
 /// Computes live VRAM utilization `1.0 - free_mib / total_mib` clamped to `[0.0, 1.0]`,
@@ -232,6 +241,249 @@ impl IdlePowerFsmTelemetry {
             }
         }
     }
+}
+
+/// Maximum accepted byte size for an optional Tier-3 `arbiter_policy.json` file (`64 KiB`).
+pub const MAX_ARBITER_POLICY_FILE_BYTES: u64 = 64 * 1024;
+
+/// Active inference turn & RT robotics lease guard feeding [`ResourceArbiter`] Tier-1 protection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ArbiterLeaseGuard {
+    pub lease_token: u64,
+    pub active_turn: bool,
+    pub expires_mono_ms: u64,
+    pub ttl_ms: u32,
+    pub user_pinned: bool,
+    pub rt_robot_active: bool,
+}
+
+impl ArbiterLeaseGuard {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            lease_token: 0,
+            active_turn: false,
+            expires_mono_ms: 0,
+            ttl_ms: 0,
+            user_pinned: false,
+            rt_robot_active: false,
+        }
+    }
+
+    /// Construct a guard with an active turn-scoped `LEASE_PINNED` token expiring at `now_mono_ms + ttl_ms`.
+    #[must_use]
+    pub const fn for_turn(token: u64, now_mono_ms: u64, ttl_ms: u32) -> Self {
+        Self {
+            lease_token: token,
+            active_turn: true,
+            expires_mono_ms: now_mono_ms.saturating_add(ttl_ms as u64),
+            ttl_ms,
+            user_pinned: false,
+            rt_robot_active: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_expired(&self, now_mono_ms: u64) -> bool {
+        !self.active_turn || now_mono_ms >= self.expires_mono_ms
+    }
+
+    #[must_use]
+    pub const fn has_active_turn(&self, now_mono_ms: u64) -> bool {
+        !self.is_expired(now_mono_ms)
+    }
+
+    #[must_use]
+    pub const fn is_lease_pinned(&self, now_mono_ms: u64) -> bool {
+        self.has_active_turn(now_mono_ms) || self.user_pinned
+    }
+
+    #[must_use]
+    pub fn remaining_ttl_ms(&self, now_mono_ms: u64) -> u32 {
+        if !self.has_active_turn(now_mono_ms) {
+            return 0;
+        }
+        self.expires_mono_ms
+            .saturating_sub(now_mono_ms)
+            .min(u64::from(u32::MAX)) as u32
+    }
+}
+
+/// Safe `std::fs::OpenOptions` atomic seq-locked 64-byte `DHARB001` SHM publisher (`0` `unsafe`).
+#[derive(Debug)]
+pub struct ArbiterShmWriter {
+    path: PathBuf,
+    file: File,
+    last_even_seq: u64,
+}
+
+impl ArbiterShmWriter {
+    /// Open or create a 64-byte `DHARB001` SHM file at `explicit_path`, or at
+    /// `$XDG_RUNTIME_DIR/daehan/arbiter.shm` when `None`.
+    pub fn open(explicit_path: Option<&Path>) -> Result<Self, String> {
+        let path_buf = match explicit_path {
+            Some(p) => p.to_path_buf(),
+            None => match std::env::var("XDG_RUNTIME_DIR") {
+                Ok(dir) if !dir.is_empty() => PathBuf::from(dir).join("daehan").join("arbiter.shm"),
+                _ => PathBuf::from(".tmp").join("daehan").join("arbiter.shm"),
+            },
+        };
+        if let Some(parent) = path_buf.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("create arbiter shm dir {}: {e}", parent.display()))?;
+            }
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path_buf)
+            .map_err(|e| format!("open arbiter shm {}: {e}", path_buf.display()))?;
+        file.set_len(ARBITER_SHM_FRAME_SIZE as u64)
+            .map_err(|e| format!("size arbiter shm {}: {e}", path_buf.display()))?;
+        Ok(Self {
+            path: path_buf,
+            file,
+            last_even_seq: 0,
+        })
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Publish `frame` using a safe 2-step seq-lock protocol:
+    /// 1) Write odd `seq_write` at offset `16..24` and flush (marks writer active).
+    /// 2) Write complete 64-byte payload with even `seq_write` and fresh CRC32C, then flush.
+    pub fn write_frame(&mut self, frame: &ArbiterShmFrame) -> Result<ArbiterShmFrame, String> {
+        let next_even = self.last_even_seq.wrapping_add(2);
+        let odd_seq = next_even.wrapping_sub(1);
+
+        // Step 1: mark write-in-progress with odd seq_write at byte offset 16..24.
+        self.file
+            .seek(SeekFrom::Start(16))
+            .map_err(|e| format!("seek odd seq_write: {e}"))?;
+        self.file
+            .write_all(&odd_seq.to_le_bytes())
+            .map_err(|e| format!("write odd seq_write: {e}"))?;
+        self.file
+            .flush()
+            .map_err(|e| format!("flush odd seq_write: {e}"))?;
+
+        // Step 2: commit full 64-byte frame with even seq_write and fresh Castagnoli CRC32C.
+        let committed = ArbiterShmFrame::new_with_crc(
+            frame.flags,
+            next_even,
+            frame.causal_scores_q8,
+            frame.vram_target_delta_chunks,
+            frame.cpu_ai_core_pct,
+            frame.power_state,
+            frame.lease_ttl_ms,
+            frame.evicted_bytes_last_tick,
+        );
+        let bytes = committed.to_le_bytes();
+        self.file
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| format!("seek frame start: {e}"))?;
+        self.file
+            .write_all(&bytes)
+            .map_err(|e| format!("write 64B arbiter frame: {e}"))?;
+        self.file
+            .flush()
+            .map_err(|e| format!("flush 64B arbiter frame: {e}"))?;
+        self.last_even_seq = next_even;
+        Ok(committed)
+    }
+}
+
+/// Read an optional Tier-3 `arbiter_policy.json` file and parse it via `daehan-core`.
+pub fn load_arbiter_policy_file(path: &Path) -> Result<ArbiterPolicyOverride, String> {
+    let meta = fs::metadata(path)
+        .map_err(|e| format!("stat arbiter policy {}: {e}", path.display()))?;
+    if meta.len() > MAX_ARBITER_POLICY_FILE_BYTES {
+        return Err(format!(
+            "arbiter policy file {} exceeds {} byte ceiling",
+            path.display(),
+            MAX_ARBITER_POLICY_FILE_BYTES
+        ));
+    }
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("read arbiter policy {}: {e}", path.display()))?;
+    parse_arbiter_policy_json(&raw)
+}
+
+/// Context fields accompanying an endocrine tick when stepping [`ResourceArbiter`].
+#[derive(Debug, Clone, Copy)]
+pub struct ArbiterTickContext {
+    pub now_mono_ms: u64,
+    pub seat0_human_active: bool,
+    pub external_vram_delta_mib: f64,
+    pub thermal_pressure: f64,
+    pub current_resident_chunks: usize,
+    pub current_evicted_chunks: usize,
+    pub power_state: GpuPowerState,
+}
+
+/// Wire [`EndocrineLiveSample`] + [`EndocrineTickOutcome`] + [`ArbiterLeaseGuard`] into
+/// [`ResourceArbiter`], optionally publishing to [`ArbiterShmWriter`] and applying a Tier-3 override.
+pub fn step_arbiter_tick(
+    arbiter: &mut ResourceArbiter,
+    sample: &EndocrineLiveSample,
+    outcome: &EndocrineTickOutcome,
+    lease: &ArbiterLeaseGuard,
+    ctx: &ArbiterTickContext,
+    policy_override: Option<ArbiterPolicyOverride>,
+    shm_writer: Option<&mut ArbiterShmWriter>,
+) -> (ArbiterDecision, ArbiterShmFrame) {
+    if let Some(ov) = policy_override {
+        arbiter.set_policy_override(Some(ov));
+    }
+    let total_evals = sample.delta_hot_evals.saturating_add(sample.delta_cold_evals);
+    let cold_miss_rate = if total_evals > 0 {
+        (sample.delta_cold_evals as f64) / (total_evals as f64)
+    } else {
+        0.0
+    };
+    let tbw_pressure = if sample.tbw_daily_budget_bytes > 0 {
+        ((sample.tbw_bytes_written_today as f64) / (sample.tbw_daily_budget_bytes as f64))
+            .clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dt_ms = (sample.dt_us / 1_000).max(1);
+    let effective_thermal = if outcome.clamped && ctx.thermal_pressure.is_finite() {
+        ctx.thermal_pressure.max(0.75)
+    } else {
+        ctx.thermal_pressure
+    };
+
+    let input = ArbiterTelemetryInput {
+        dt_ms,
+        vram_free_mib: sample.vram_free_mib,
+        vram_total_mib: sample.vram_total_mib,
+        external_vram_delta_mib: ctx.external_vram_delta_mib,
+        cold_miss_rate,
+        thermal_pressure: effective_thermal,
+        tbw_pressure,
+        active_inference_turn: lease.has_active_turn(ctx.now_mono_ms),
+        user_pinned: lease.is_lease_pinned(ctx.now_mono_ms) && lease.user_pinned,
+        rt_robot_active: lease.rt_robot_active,
+        seat0_human_active: ctx.seat0_human_active,
+        lease_ttl_ms: lease.remaining_ttl_ms(ctx.now_mono_ms),
+        current_evicted_chunks: ctx.current_evicted_chunks,
+        current_resident_chunks: ctx.current_resident_chunks,
+        power_state: ctx.power_state.as_code() as u8,
+    };
+    let (decision, mut frame) = arbiter.step_into_shm_frame(&input);
+    if let Some(writer) = shm_writer {
+        if let Ok(committed) = writer.write_frame(&frame) {
+            frame = committed;
+        }
+    }
+    (decision, frame)
 }
 
 #[cfg(test)]

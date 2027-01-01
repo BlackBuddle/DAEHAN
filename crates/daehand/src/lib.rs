@@ -100,8 +100,10 @@ pub use ppl_eval::{
     V34_PPL_DELTA_GATE_PCT,
 };
 pub use endocrine_tick::{
-    compute_vram_util_fail_closed, step_live_endocrine_tick, EndocrineLiveSample,
-    EndocrineTickOutcome, IdlePowerFsmTelemetry,
+    compute_vram_util_fail_closed, load_arbiter_policy_file, step_arbiter_tick,
+    step_live_endocrine_tick, ArbiterLeaseGuard, ArbiterShmWriter, ArbiterTickContext,
+    EndocrineLiveSample, EndocrineTickOutcome, IdlePowerFsmTelemetry,
+    MAX_ARBITER_POLICY_FILE_BYTES,
 };
 pub use psi::{
     compute_psi_delta_pct, fg_p99_tail_inflation_ms, parse_proc_pressure, read_live_linux_psi,
