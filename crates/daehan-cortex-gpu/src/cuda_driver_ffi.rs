@@ -23,6 +23,61 @@ use crate::port::{
     ASYNC_STAGING_RING_SLOTS,
 };
 
+/// `RTX 4070 SUPER` (`AD104`) physical L2 cache size (`36 MiB`, `M13`).
+pub const AD104_L2_TOTAL_BYTES: usize = 36 * 1024 * 1024;
+/// Maximum DeltaNet/KDA recurrent state L2 persistence budget (`24 MiB`, `M13`).
+pub const AD104_L2_MAX_PERSIST_BYTES: usize = 24 * 1024 * 1024;
+/// `CUlimit::CU_LIMIT_PERSISTING_L2_CACHE_SIZE = 0x06`.
+pub const CU_LIMIT_PERSISTING_L2_CACHE_SIZE: i32 = 0x06;
+/// `CUstreamAttrID::CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW = 1`.
+pub const CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW: i32 = 1;
+/// `CUaccessProperty::CU_ACCESS_PROPERTY_NORMAL = 0`.
+pub const CU_ACCESS_PROPERTY_NORMAL: i32 = 0;
+/// `CUaccessProperty::CU_ACCESS_PROPERTY_STREAMING = 1`.
+pub const CU_ACCESS_PROPERTY_STREAMING: i32 = 1;
+/// `CUaccessProperty::CU_ACCESS_PROPERTY_PERSISTING = 2`.
+pub const CU_ACCESS_PROPERTY_PERSISTING: i32 = 2;
+
+/// Opaque RAII handle to an instantiated `CUgraphExec` owned by [`CudaDriverCortex`] (`M18`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CudaGraphHandle(pub u64);
+
+/// Telemetry returned by [`CudaDriverCortex::configure_l2_persisting_window`] (`M13`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct L2PersistenceReport {
+    pub applied: bool,
+    pub requested_limit_bytes: usize,
+    pub applied_limit_bytes: usize,
+    pub window_bytes: usize,
+    pub hit_ratio: f32,
+}
+
+/// Discovered stream priority range and low-priority prefill stream availability (`M19`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamPriorityInfo {
+    pub least_priority: i32,
+    pub greatest_priority: i32,
+    pub low_priority_stream_active: bool,
+}
+
+/// Clamp L2 persistence budget (`<= 24 MiB`), window bytes, and hit ratio (`[0.0, 1.0]`).
+#[inline]
+#[must_use]
+pub fn clamp_l2_persist_window(
+    requested_limit_bytes: usize,
+    window_bytes: usize,
+    hit_ratio: f32,
+) -> (usize, usize, f32) {
+    let limit = requested_limit_bytes.min(AD104_L2_MAX_PERSIST_BYTES);
+    let win = window_bytes.min(AD104_L2_TOTAL_BYTES);
+    let ratio = if hit_ratio.is_finite() {
+        hit_ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (limit, win, ratio)
+}
+
 /// Monotonic per-cortex asynchronous pinned staging ring cursor & in-flight slot tracker (`ENG-08`).
 ///
 /// Shared across trunk `HotGpuModelRuntime` and companion `mtp_gpu` runtimes bound to the same
@@ -198,7 +253,12 @@ mod linux_cuda {
     use daehan_contract::{GpuDeviceCaps, GpuPowerState, PtxKernelJitAttr, DELTANET_FOOTER_MAGIC};
     use daehan_core::{cacheblend_stitching, gpu_sleep_power_fsm_step};
 
-    use super::{AllocatedDeviceBuffer, AsyncStagingRingState, DeviceBufferSlotTable};
+    use super::{
+        clamp_l2_persist_window, AllocatedDeviceBuffer, AsyncStagingRingState, CudaGraphHandle,
+        DeviceBufferSlotTable, L2PersistenceReport, StreamPriorityInfo,
+        CU_ACCESS_PROPERTY_PERSISTING, CU_ACCESS_PROPERTY_STREAMING,
+        CU_LIMIT_PERSISTING_L2_CACHE_SIZE, CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW,
+    };
     use crate::port::{
         validate_builtin_hot_kernel_contract, validate_dp4a_gemv_contract, CacheBlendStitchReport,
         CacheBlendStitchRequest, CortexBackendKind, CortexError, CortexPipelineConfig,
@@ -237,6 +297,8 @@ mod linux_cuda {
     const CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES: c_int = 3;
     const CU_FUNC_ATTRIBUTE_NUM_REGS: c_int = 4;
 
+    const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_int = 1;
+
     type CuResult = c_int;
     type CuDevice = c_int;
     type CuContext = *mut c_void;
@@ -244,7 +306,30 @@ mod linux_cuda {
     type CuEvent = *mut c_void;
     type CuModule = *mut c_void;
     type CuFunction = *mut c_void;
+    type CuGraph = *mut c_void;
+    type CuGraphExec = *mut c_void;
     type CuDevicePtr = u64;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CuAccessPolicyWindow {
+        base_ptr: *mut c_void,
+        num_bytes: usize,
+        hit_ratio: f32,
+        hit_prop: c_int,
+        miss_prop: c_int,
+    }
+
+    #[repr(C)]
+    union CuStreamAttrValue {
+        access_policy_window: CuAccessPolicyWindow,
+        _pad: [u64; 8],
+    }
+
+    struct CapturedCudaGraph {
+        graph: CuGraph,
+        exec: CuGraphExec,
+    }
 
     extern "C" {
         fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
@@ -273,6 +358,27 @@ mod linux_cuda {
     type FnCuMemcpyDtoHAsync =
         unsafe extern "C" fn(*mut c_void, CuDevicePtr, usize, CuStream) -> CuResult;
     type FnCuStreamCreate = unsafe extern "C" fn(*mut CuStream, c_uint) -> CuResult;
+    type FnCuStreamCreateWithPriority =
+        unsafe extern "C" fn(*mut CuStream, c_uint, c_int) -> CuResult;
+    type FnCuCtxGetStreamPriorityRange = unsafe extern "C" fn(*mut c_int, *mut c_int) -> CuResult;
+    type FnCuCtxSetLimit = unsafe extern "C" fn(c_int, usize) -> CuResult;
+    type FnCuStreamSetAttribute =
+        unsafe extern "C" fn(CuStream, c_int, *const CuStreamAttrValue) -> CuResult;
+    type FnCuStreamBeginCapture = unsafe extern "C" fn(CuStream, c_int) -> CuResult;
+    type FnCuStreamEndCapture = unsafe extern "C" fn(CuStream, *mut CuGraph) -> CuResult;
+    type FnCuGraphCreate = unsafe extern "C" fn(*mut CuGraph, c_uint) -> CuResult;
+    type FnCuGraphInstantiateWithFlags =
+        unsafe extern "C" fn(*mut CuGraphExec, CuGraph, u64) -> CuResult;
+    type FnCuGraphInstantiate = unsafe extern "C" fn(
+        *mut CuGraphExec,
+        CuGraph,
+        *mut *mut c_void,
+        *mut c_char,
+        usize,
+    ) -> CuResult;
+    type FnCuGraphLaunch = unsafe extern "C" fn(CuGraphExec, CuStream) -> CuResult;
+    type FnCuGraphExecDestroy = unsafe extern "C" fn(CuGraphExec) -> CuResult;
+    type FnCuGraphDestroy = unsafe extern "C" fn(CuGraph) -> CuResult;
     type FnCuStreamDestroy = unsafe extern "C" fn(CuStream) -> CuResult;
     type FnCuStreamSynchronize = unsafe extern "C" fn(CuStream) -> CuResult;
     type FnCuEventCreate = unsafe extern "C" fn(*mut CuEvent, c_uint) -> CuResult;
@@ -319,6 +425,18 @@ mod linux_cuda {
         cu_memcpy_htod_async: FnCuMemcpyHtoDAsync,
         cu_memcpy_dtoh_async: FnCuMemcpyDtoHAsync,
         cu_stream_create: FnCuStreamCreate,
+        cu_stream_create_with_priority: Option<FnCuStreamCreateWithPriority>,
+        cu_ctx_get_stream_priority_range: Option<FnCuCtxGetStreamPriorityRange>,
+        cu_ctx_set_limit: Option<FnCuCtxSetLimit>,
+        cu_stream_set_attribute: Option<FnCuStreamSetAttribute>,
+        cu_stream_begin_capture: Option<FnCuStreamBeginCapture>,
+        cu_stream_end_capture: Option<FnCuStreamEndCapture>,
+        cu_graph_create: Option<FnCuGraphCreate>,
+        cu_graph_instantiate_with_flags: Option<FnCuGraphInstantiateWithFlags>,
+        cu_graph_instantiate: Option<FnCuGraphInstantiate>,
+        cu_graph_launch: Option<FnCuGraphLaunch>,
+        cu_graph_exec_destroy: Option<FnCuGraphExecDestroy>,
+        cu_graph_destroy: Option<FnCuGraphDestroy>,
         cu_stream_destroy: FnCuStreamDestroy,
         cu_stream_synchronize: FnCuStreamSynchronize,
         cu_event_create: FnCuEventCreate,
@@ -419,6 +537,90 @@ mod linux_cuda {
                     FnCuMemcpyDtoHAsync
                 ),
                 cu_stream_create: sym!(b"cuStreamCreate\0", b"cuStreamCreate\0", FnCuStreamCreate),
+                cu_stream_create_with_priority: resolve_sym(
+                    h,
+                    b"cuStreamCreateWithPriority\0",
+                    b"cuStreamCreateWithPriority\0",
+                )
+                .ok()
+                .map(|p| core::mem::transmute::<*mut c_void, FnCuStreamCreateWithPriority>(p)),
+                cu_ctx_get_stream_priority_range: resolve_sym(
+                    h,
+                    b"cuCtxGetStreamPriorityRange\0",
+                    b"cuCtxGetStreamPriorityRange\0",
+                )
+                .ok()
+                .map(|p| core::mem::transmute::<*mut c_void, FnCuCtxGetStreamPriorityRange>(p)),
+                cu_ctx_set_limit: resolve_sym(
+                    h,
+                    b"cuCtxSetLimit\0",
+                    b"cuCtxSetLimit\0",
+                )
+                .ok()
+                .map(|p| core::mem::transmute::<*mut c_void, FnCuCtxSetLimit>(p)),
+                cu_stream_set_attribute: resolve_sym(
+                    h,
+                    b"cuStreamSetAttribute\0",
+                    b"cuStreamSetAttribute\0",
+                )
+                .ok()
+                .map(|p| core::mem::transmute::<*mut c_void, FnCuStreamSetAttribute>(p)),
+                cu_stream_begin_capture: resolve_sym(
+                    h,
+                    b"cuStreamBeginCapture_v2\0",
+                    b"cuStreamBeginCapture\0",
+                )
+                .ok()
+                .map(|p| core::mem::transmute::<*mut c_void, FnCuStreamBeginCapture>(p)),
+                cu_stream_end_capture: resolve_sym(
+                    h,
+                    b"cuStreamEndCapture\0",
+                    b"cuStreamEndCapture\0",
+                )
+                .ok()
+                .map(|p| core::mem::transmute::<*mut c_void, FnCuStreamEndCapture>(p)),
+                cu_graph_create: resolve_sym(
+                    h,
+                    b"cuGraphCreate\0",
+                    b"cuGraphCreate\0",
+                )
+                .ok()
+                .map(|p| core::mem::transmute::<*mut c_void, FnCuGraphCreate>(p)),
+                cu_graph_instantiate_with_flags: resolve_sym(
+                    h,
+                    b"cuGraphInstantiateWithFlags\0",
+                    b"cuGraphInstantiateWithFlags\0",
+                )
+                .ok()
+                .map(|p| core::mem::transmute::<*mut c_void, FnCuGraphInstantiateWithFlags>(p)),
+                cu_graph_instantiate: resolve_sym(
+                    h,
+                    b"cuGraphInstantiate_v2\0",
+                    b"cuGraphInstantiate\0",
+                )
+                .ok()
+                .map(|p| core::mem::transmute::<*mut c_void, FnCuGraphInstantiate>(p)),
+                cu_graph_launch: resolve_sym(
+                    h,
+                    b"cuGraphLaunch\0",
+                    b"cuGraphLaunch\0",
+                )
+                .ok()
+                .map(|p| core::mem::transmute::<*mut c_void, FnCuGraphLaunch>(p)),
+                cu_graph_exec_destroy: resolve_sym(
+                    h,
+                    b"cuGraphExecDestroy\0",
+                    b"cuGraphExecDestroy\0",
+                )
+                .ok()
+                .map(|p| core::mem::transmute::<*mut c_void, FnCuGraphExecDestroy>(p)),
+                cu_graph_destroy: resolve_sym(
+                    h,
+                    b"cuGraphDestroy\0",
+                    b"cuGraphDestroy\0",
+                )
+                .ok()
+                .map(|p| core::mem::transmute::<*mut c_void, FnCuGraphDestroy>(p)),
                 cu_stream_destroy: sym!(
                     b"cuStreamDestroy_v2\0",
                     b"cuStreamDestroy\0",
@@ -676,6 +878,12 @@ mod linux_cuda {
         ctx: CuContext,
         stream: CuStream,
         stream_dtoh: CuStream,
+        stream_low_prio: CuStream,
+        stream_priority_range: (c_int, c_int),
+        use_low_prio_stream: bool,
+        l2_persist_limit_bytes: usize,
+        next_graph_id: u64,
+        captured_graphs: std::collections::HashMap<u64, CapturedCudaGraph>,
         async_ring: AsyncStagingRingState,
         async_ring_events: [CuEvent; ASYNC_STAGING_RING_SLOTS],
         h_pinned_htod: *mut u8,
@@ -808,6 +1016,9 @@ mod linux_cuda {
 
                 let mut stream: CuStream = ptr::null_mut();
                 let mut stream_dtoh: CuStream = ptr::null_mut();
+                let mut stream_low_prio: CuStream = ptr::null_mut();
+                let mut least_prio: c_int = 0;
+                let mut greatest_prio: c_int = 0;
                 let mut async_ring_events: [CuEvent; ASYNC_STAGING_RING_SLOTS] =
                     [ptr::null_mut(); ASYNC_STAGING_RING_SLOTS];
                 let mut h_in: *mut c_void = ptr::null_mut();
@@ -827,6 +1038,19 @@ mod linux_cuda {
                         "cuStreamCreate(dtoh)",
                         (vt.cu_stream_create)(&mut stream_dtoh, CU_STREAM_NON_BLOCKING),
                     )?;
+                    // M19: Optional lowest-priority non-blocking stream for background prefills.
+                    if let (Some(get_range), Some(create_prio)) = (
+                        vt.cu_ctx_get_stream_priority_range,
+                        vt.cu_stream_create_with_priority,
+                    ) {
+                        if get_range(&mut least_prio, &mut greatest_prio) == 0 {
+                            let _ = create_prio(
+                                &mut stream_low_prio,
+                                CU_STREAM_NON_BLOCKING,
+                                least_prio,
+                            );
+                        }
+                    }
                     for ev in &mut async_ring_events {
                         check_cu(
                             "cuEventCreate(async_ring)",
@@ -887,6 +1111,9 @@ mod linux_cuda {
                     if !h_in.is_null() {
                         let _ = (vt.cu_mem_free_host)(h_in);
                     }
+                    if !stream_low_prio.is_null() {
+                        let _ = (vt.cu_stream_destroy)(stream_low_prio);
+                    }
                     if !stream_dtoh.is_null() {
                         let _ = (vt.cu_stream_destroy)(stream_dtoh);
                     }
@@ -919,6 +1146,12 @@ mod linux_cuda {
                     ctx,
                     stream,
                     stream_dtoh,
+                    stream_low_prio,
+                    stream_priority_range: (least_prio, greatest_prio),
+                    use_low_prio_stream: false,
+                    l2_persist_limit_bytes: 0,
+                    next_graph_id: 1,
+                    captured_graphs: std::collections::HashMap::new(),
                     async_ring: AsyncStagingRingState::new(),
                     async_ring_events,
                     h_pinned_htod: h_in.cast::<u8>(),
@@ -1037,6 +1270,292 @@ mod linux_cuda {
             }
         }
 
+        #[inline]
+        fn active_compute_stream(&self) -> CuStream {
+            if self.use_low_prio_stream && !self.stream_low_prio.is_null() {
+                self.stream_low_prio
+            } else {
+                self.stream
+            }
+        }
+
+        pub fn stream_priority_info(&self) -> StreamPriorityInfo {
+            StreamPriorityInfo {
+                least_priority: self.stream_priority_range.0,
+                greatest_priority: self.stream_priority_range.1,
+                low_priority_stream_active: !self.stream_low_prio.is_null(),
+            }
+        }
+
+        pub fn set_use_low_priority_stream(&mut self, enabled: bool) -> bool {
+            if enabled && !self.stream_low_prio.is_null() {
+                self.use_low_prio_stream = true;
+            } else {
+                self.use_low_prio_stream = false;
+            }
+            self.use_low_prio_stream
+        }
+
+        /// M13: Pin up to `24 MiB` of DeltaNet/KDA recurrent state inside `AD104` `36 MiB` L2.
+        /// Gracefully no-ops (`applied: false`) on older drivers lacking L2 persistence APIs.
+        pub fn configure_l2_persisting_window(
+            &mut self,
+            buffer_id: DeviceBufferId,
+            byte_offset: usize,
+            byte_len: usize,
+            persist_limit_bytes: usize,
+            hit_ratio: f32,
+        ) -> Result<L2PersistenceReport, CortexError> {
+            let (d_ptr, cap) = {
+                let b = self.find_live_buffer(buffer_id)?;
+                (b.d_ptr, b.byte_len)
+            };
+            let end = byte_offset
+                .checked_add(byte_len)
+                .ok_or(CortexError::DeviceBufferOutOfBounds {
+                    buffer_id,
+                    offset: byte_offset,
+                    len: byte_len,
+                    capacity: cap,
+                })?;
+            if end > cap {
+                return Err(CortexError::DeviceBufferOutOfBounds {
+                    buffer_id,
+                    offset: byte_offset,
+                    len: byte_len,
+                    capacity: cap,
+                });
+            }
+            let (clamped_limit, clamped_win, clamped_ratio) =
+                clamp_l2_persist_window(persist_limit_bytes, byte_len, hit_ratio);
+            let (Some(set_limit), Some(set_attr)) =
+                (self.vt.cu_ctx_set_limit, self.vt.cu_stream_set_attribute)
+            else {
+                return Ok(L2PersistenceReport {
+                    applied: false,
+                    requested_limit_bytes: persist_limit_bytes,
+                    applied_limit_bytes: 0,
+                    window_bytes: clamped_win,
+                    hit_ratio: clamped_ratio,
+                });
+            };
+            let base_ptr = (d_ptr + byte_offset as u64) as usize as *mut c_void;
+            unsafe {
+                self.bind_ctx_if_needed()?;
+                if set_limit(CU_LIMIT_PERSISTING_L2_CACHE_SIZE, clamped_limit) != 0 {
+                    return Ok(L2PersistenceReport {
+                        applied: false,
+                        requested_limit_bytes: persist_limit_bytes,
+                        applied_limit_bytes: 0,
+                        window_bytes: clamped_win,
+                        hit_ratio: clamped_ratio,
+                    });
+                }
+                let attr = CuStreamAttrValue {
+                    access_policy_window: CuAccessPolicyWindow {
+                        base_ptr,
+                        num_bytes: clamped_win,
+                        hit_ratio: clamped_ratio,
+                        hit_prop: CU_ACCESS_PROPERTY_PERSISTING,
+                        miss_prop: CU_ACCESS_PROPERTY_STREAMING,
+                    },
+                };
+                if set_attr(
+                    self.active_compute_stream(),
+                    CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW,
+                    &attr,
+                ) != 0
+                {
+                    return Ok(L2PersistenceReport {
+                        applied: false,
+                        requested_limit_bytes: persist_limit_bytes,
+                        applied_limit_bytes: 0,
+                        window_bytes: clamped_win,
+                        hit_ratio: clamped_ratio,
+                    });
+                }
+            }
+            self.l2_persist_limit_bytes = clamped_limit;
+            Ok(L2PersistenceReport {
+                applied: true,
+                requested_limit_bytes: persist_limit_bytes,
+                applied_limit_bytes: clamped_limit,
+                window_bytes: clamped_win,
+                hit_ratio: clamped_ratio,
+            })
+        }
+
+        pub fn reset_l2_persisting_window(&mut self) -> Result<bool, CortexError> {
+            let Some(set_attr) = self.vt.cu_stream_set_attribute else {
+                return Ok(false);
+            };
+            unsafe {
+                self.bind_ctx_if_needed()?;
+                let attr = CuStreamAttrValue {
+                    access_policy_window: CuAccessPolicyWindow {
+                        base_ptr: ptr::null_mut(),
+                        num_bytes: 0,
+                        hit_ratio: 0.0,
+                        hit_prop: CU_ACCESS_PROPERTY_STREAMING,
+                        miss_prop: CU_ACCESS_PROPERTY_STREAMING,
+                    },
+                };
+                let ok = set_attr(
+                    self.active_compute_stream(),
+                    CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW,
+                    &attr,
+                ) == 0;
+                if let Some(set_limit) = self.vt.cu_ctx_set_limit {
+                    let _ = set_limit(CU_LIMIT_PERSISTING_L2_CACHE_SIZE, 0);
+                }
+                self.l2_persist_limit_bytes = 0;
+                Ok(ok)
+            }
+        }
+
+        pub fn graph_api_available(&self) -> bool {
+            self.vt.cu_graph_create.is_some()
+                && (self.vt.cu_graph_instantiate_with_flags.is_some()
+                    || self.vt.cu_graph_instantiate.is_some())
+                && self.vt.cu_graph_launch.is_some()
+                && self.vt.cu_graph_exec_destroy.is_some()
+                && self.vt.cu_graph_destroy.is_some()
+        }
+
+        unsafe fn instantiate_graph_raw(
+            &self,
+            graph: CuGraph,
+        ) -> Result<CuGraphExec, CortexError> {
+            let mut exec: CuGraphExec = ptr::null_mut();
+            if let Some(inst_flags) = self.vt.cu_graph_instantiate_with_flags {
+                check_cu("cuGraphInstantiateWithFlags", inst_flags(&mut exec, graph, 0))?;
+                return Ok(exec);
+            }
+            if let Some(inst_legacy) = self.vt.cu_graph_instantiate {
+                check_cu(
+                    "cuGraphInstantiate",
+                    inst_legacy(&mut exec, graph, ptr::null_mut(), ptr::null_mut(), 0),
+                )?;
+                return Ok(exec);
+            }
+            Err(CortexError::CudaDriverUnavailable(
+                "cuGraphInstantiate missing in libcuda.so.1",
+            ))
+        }
+
+        pub fn begin_stream_capture(&mut self) -> Result<bool, CortexError> {
+            let Some(begin_fn) = self.vt.cu_stream_begin_capture else {
+                return Ok(false);
+            };
+            if !self.graph_api_available() {
+                return Ok(false);
+            }
+            unsafe {
+                self.bind_ctx_if_needed()?;
+                check_cu(
+                    "cuStreamBeginCapture",
+                    begin_fn(self.stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL),
+                )?;
+            }
+            Ok(true)
+        }
+
+        pub fn end_stream_capture_and_instantiate(
+            &mut self,
+        ) -> Result<Option<CudaGraphHandle>, CortexError> {
+            let Some(end_fn) = self.vt.cu_stream_end_capture else {
+                return Ok(None);
+            };
+            if !self.graph_api_available() {
+                return Ok(None);
+            }
+            unsafe {
+                self.bind_ctx_if_needed()?;
+                let mut graph: CuGraph = ptr::null_mut();
+                check_cu("cuStreamEndCapture", end_fn(self.stream, &mut graph))?;
+                let exec = match self.instantiate_graph_raw(graph) {
+                    Ok(e) => e,
+                    Err(err) => {
+                        if let Some(destroy_g) = self.vt.cu_graph_destroy {
+                            let _ = destroy_g(graph);
+                        }
+                        return Err(err);
+                    }
+                };
+                let id = self.next_graph_id;
+                self.next_graph_id = self.next_graph_id.wrapping_add(1).max(1);
+                self.captured_graphs
+                    .insert(id, CapturedCudaGraph { graph, exec });
+                Ok(Some(CudaGraphHandle(id)))
+            }
+        }
+
+        pub fn create_empty_graph_exec(&mut self) -> Result<Option<CudaGraphHandle>, CortexError> {
+            let Some(create_fn) = self.vt.cu_graph_create else {
+                return Ok(None);
+            };
+            if !self.graph_api_available() {
+                return Ok(None);
+            }
+            unsafe {
+                self.bind_ctx_if_needed()?;
+                let mut graph: CuGraph = ptr::null_mut();
+                check_cu("cuGraphCreate", create_fn(&mut graph, 0))?;
+                let exec = match self.instantiate_graph_raw(graph) {
+                    Ok(e) => e,
+                    Err(err) => {
+                        if let Some(destroy_g) = self.vt.cu_graph_destroy {
+                            let _ = destroy_g(graph);
+                        }
+                        return Err(err);
+                    }
+                };
+                let id = self.next_graph_id;
+                self.next_graph_id = self.next_graph_id.wrapping_add(1).max(1);
+                self.captured_graphs
+                    .insert(id, CapturedCudaGraph { graph, exec });
+                Ok(Some(CudaGraphHandle(id)))
+            }
+        }
+
+        pub fn launch_captured_graph(
+            &mut self,
+            handle: CudaGraphHandle,
+        ) -> Result<bool, CortexError> {
+            let Some(launch_fn) = self.vt.cu_graph_launch else {
+                return Ok(false);
+            };
+            let Some(entry) = self.captured_graphs.get(&handle.0) else {
+                return Ok(false);
+            };
+            let exec = entry.exec;
+            let st = self.active_compute_stream();
+            unsafe {
+                self.bind_ctx_if_needed()?;
+                check_cu("cuGraphLaunch", launch_fn(exec, st))?;
+            }
+            Ok(true)
+        }
+
+        pub fn destroy_captured_graph(
+            &mut self,
+            handle: CudaGraphHandle,
+        ) -> Result<bool, CortexError> {
+            let Some(entry) = self.captured_graphs.remove(&handle.0) else {
+                return Ok(false);
+            };
+            unsafe {
+                self.bind_ctx_if_needed()?;
+                if let Some(destroy_exec) = self.vt.cu_graph_exec_destroy {
+                    let _ = destroy_exec(entry.exec);
+                }
+                if let Some(destroy_graph) = self.vt.cu_graph_destroy {
+                    let _ = destroy_graph(entry.graph);
+                }
+            }
+            Ok(true)
+        }
+
         unsafe fn launch_1block_p0_kick(&mut self) -> Result<f64, CortexError> {
             self.bind_ctx_if_needed()?;
             let t0 = Instant::now();
@@ -1081,6 +1600,17 @@ mod linux_cuda {
                 let _ = (self.vt.cu_ctx_set_current)(self.ctx);
                 let _ = (self.vt.cu_stream_synchronize)(self.stream);
                 let _ = (self.vt.cu_stream_synchronize)(self.stream_dtoh);
+                if !self.stream_low_prio.is_null() {
+                    let _ = (self.vt.cu_stream_synchronize)(self.stream_low_prio);
+                }
+                for (_, cg) in self.captured_graphs.drain() {
+                    if let Some(destroy_exec) = self.vt.cu_graph_exec_destroy {
+                        let _ = destroy_exec(cg.exec);
+                    }
+                    if let Some(destroy_graph) = self.vt.cu_graph_destroy {
+                        let _ = destroy_graph(cg.graph);
+                    }
+                }
                 for buf in self.device_buffers.drain_all() {
                     if buf.is_host_mapped {
                         if buf.host_ptr != 0 {
@@ -1118,6 +1648,9 @@ mod linux_cuda {
                 }
                 if !self.h_pinned_htod.is_null() {
                     let _ = (self.vt.cu_mem_free_host)(self.h_pinned_htod.cast());
+                }
+                if !self.stream_low_prio.is_null() {
+                    let _ = (self.vt.cu_stream_destroy)(self.stream_low_prio);
                 }
                 if !self.stream_dtoh.is_null() {
                     let _ = (self.vt.cu_stream_destroy)(self.stream_dtoh);
@@ -1972,7 +2505,7 @@ mod linux_cuda {
                         spec.block_dim[1],
                         spec.block_dim[2],
                         spec.shared_mem_bytes,
-                        self.stream,
+                        self.active_compute_stream(),
                         ptr::null_mut(),
                         extra.as_mut_ptr(),
                     ),
@@ -2004,6 +2537,12 @@ mod linux_cuda {
                     "cuStreamSynchronize(htod_compute)",
                     (self.vt.cu_stream_synchronize)(self.stream),
                 )?;
+                if !self.stream_low_prio.is_null() {
+                    check_cu(
+                        "cuStreamSynchronize(low_prio)",
+                        (self.vt.cu_stream_synchronize)(self.stream_low_prio),
+                    )?;
+                }
                 self.async_ring.mark_all_synced();
                 check_cu(
                     "cuStreamSynchronize(dtoh)",
@@ -2175,6 +2714,160 @@ impl CudaDriverCortex {
             Err(CortexError::CudaDriverUnavailable(
                 "runtime libcuda.so.1 dlopen requires Linux target; falling back to SimHotCortex",
             ))
+        }
+    }
+
+    /// M13: Pin up to `24 MiB` of DeltaNet/KDA recurrent state inside `AD104` `36 MiB` L2.
+    /// Gracefully returns `applied: false` on non-Linux or older CUDA drivers.
+    pub fn configure_l2_persisting_window(
+        &mut self,
+        buffer_id: DeviceBufferId,
+        byte_offset: usize,
+        byte_len: usize,
+        persist_limit_bytes: usize,
+        hit_ratio: f32,
+    ) -> Result<L2PersistenceReport, CortexError> {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.configure_l2_persisting_window(
+                buffer_id,
+                byte_offset,
+                byte_len,
+                persist_limit_bytes,
+                hit_ratio,
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (buffer_id, byte_offset);
+            let (_, clamped_win, clamped_ratio) =
+                clamp_l2_persist_window(persist_limit_bytes, byte_len, hit_ratio);
+            Ok(L2PersistenceReport {
+                applied: false,
+                requested_limit_bytes: persist_limit_bytes,
+                applied_limit_bytes: 0,
+                window_bytes: clamped_win,
+                hit_ratio: clamped_ratio,
+            })
+        }
+    }
+
+    /// M13: Release L2 persisting cache window cleanly (no-op on non-Linux / older drivers).
+    pub fn reset_l2_persisting_window(&mut self) -> Result<bool, CortexError> {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.reset_l2_persisting_window()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(false)
+        }
+    }
+
+    /// M19: Report discovered stream priority range and low-priority prefill stream status.
+    #[must_use]
+    pub fn stream_priority_info(&self) -> StreamPriorityInfo {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.stream_priority_info()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            StreamPriorityInfo {
+                least_priority: 0,
+                greatest_priority: 0,
+                low_priority_stream_active: false,
+            }
+        }
+    }
+
+    /// M19: Route background prefill launches onto the lowest-priority non-blocking stream.
+    pub fn set_use_low_priority_stream(&mut self, enabled: bool) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.set_use_low_priority_stream(enabled)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = enabled;
+            false
+        }
+    }
+
+    /// M18: Returns `true` iff `CUgraph` Driver API symbols are dynamically loaded.
+    #[must_use]
+    pub fn graph_api_available(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.graph_api_available()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    /// M18: Begin thread-local stream capture on the compute stream (no-op -> `Ok(false)` if unavailable).
+    pub fn begin_stream_capture(&mut self) -> Result<bool, CortexError> {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.begin_stream_capture()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(false)
+        }
+    }
+
+    /// M18: End stream capture and instantiate a `CUgraphExec` handle (`Ok(None)` if unavailable).
+    pub fn end_stream_capture_and_instantiate(
+        &mut self,
+    ) -> Result<Option<CudaGraphHandle>, CortexError> {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.end_stream_capture_and_instantiate()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(None)
+        }
+    }
+
+    /// M18: Create and instantiate an empty graph handle via `cuGraphCreate` (`Ok(None)` if unavailable).
+    pub fn create_empty_graph_exec(&mut self) -> Result<Option<CudaGraphHandle>, CortexError> {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.create_empty_graph_exec()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(None)
+        }
+    }
+
+    /// M18: Launch a previously captured `CUgraphExec` on the active compute stream.
+    pub fn launch_captured_graph(&mut self, handle: CudaGraphHandle) -> Result<bool, CortexError> {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.launch_captured_graph(handle)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = handle;
+            Ok(false)
+        }
+    }
+
+    /// M18: Destroy a previously captured `CUgraph` + `CUgraphExec`.
+    pub fn destroy_captured_graph(&mut self, handle: CudaGraphHandle) -> Result<bool, CortexError> {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.destroy_captured_graph(handle)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = handle;
+            Ok(false)
         }
     }
 }
@@ -2621,5 +3314,27 @@ mod tests {
             tbl.reserve_next_id(),
             Err(CortexError::InvalidKernelLaunchConfig)
         ));
+    }
+
+    #[test]
+    fn test_m13_l2_persistence_window_clamp_and_constants() {
+        assert_eq!(CU_LIMIT_PERSISTING_L2_CACHE_SIZE, 0x06);
+        assert_eq!(CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW, 1);
+        assert_eq!(CU_ACCESS_PROPERTY_PERSISTING, 2);
+        assert_eq!(CU_ACCESS_PROPERTY_STREAMING, 1);
+        assert_eq!(AD104_L2_TOTAL_BYTES, 36 * 1024 * 1024);
+        assert_eq!(AD104_L2_MAX_PERSIST_BYTES, 24 * 1024 * 1024);
+
+        // Requesting 32 MiB pins strictly clamps to 24 MiB (`AD104_L2_MAX_PERSIST_BYTES`).
+        let (lim, win, ratio) = clamp_l2_persist_window(32 * 1024 * 1024, 24 * 1024 * 1024, 1.5);
+        assert_eq!(lim, AD104_L2_MAX_PERSIST_BYTES);
+        assert_eq!(win, 24 * 1024 * 1024);
+        assert!((ratio - 1.0).abs() < 1e-6);
+
+        // Non-finite hit ratio clamps safely to 0.0.
+        let (lim2, win2, ratio2) = clamp_l2_persist_window(16 * 1024 * 1024, 64 * 1024 * 1024, f32::NAN);
+        assert_eq!(lim2, 16 * 1024 * 1024);
+        assert_eq!(win2, AD104_L2_TOTAL_BYTES);
+        assert_eq!(ratio2, 0.0);
     }
 }

@@ -13096,6 +13096,56 @@ impl HotGpuModelRuntime {
         cortex.download_device_buffer(self.state_buf, 0, &mut raw)?;
         Ok(raw)
     }
+
+    /// M14: Build a Zero-Weight-DMA [`super::ConcurrentMoeSplitPlan`] partitioning `routed_topk`
+    /// into VRAM-resident GPU experts and exact RAM-only CPU cold misses (`0 B` expert weight DMA).
+    pub fn plan_concurrent_moe_split(
+        &self,
+        layer_idx: usize,
+        routed_topk: &[(u32, f32)],
+        include_shared: bool,
+    ) -> Result<super::ConcurrentMoeSplitPlan, CortexError> {
+        self.ensure_live()?;
+        let num_layers = self.header.num_layers as usize;
+        if layer_idx >= num_layers {
+            return Err(CortexError::LayerOutOfRange {
+                layer_idx,
+                num_layers,
+            });
+        }
+        let shared_present = include_shared && self.has_shared_expert(layer_idx);
+        Ok(super::ConcurrentMoeSplitPlan::partition(
+            layer_idx,
+            self.header.hidden_dim as usize,
+            routed_topk,
+            shared_present,
+            |eid| self.has_hot_expert(layer_idx, eid) || self.has_cached_vq_expert(layer_idx, eid),
+        ))
+    }
+
+    /// M14: Asynchronously enqueue ALL VRAM-resident `top_k` routed experts + optional shared
+    /// expert onto GPU (`Q24.40` accumulator, `0` host sync, `0 B` PCIe expert-weight DMA) while
+    /// returning the exact [`super::ConcurrentMoeSplitPlan`] containing RAM-only `cpu_cold_misses`
+    /// so the CPU evaluates cold misses concurrently via `~4 KB` pinned activation in -> `Q24.40` out.
+    pub fn enqueue_resident_routed_experts_async(
+        &mut self,
+        cortex: &mut dyn HotCortexPort,
+        layer_idx: usize,
+        routed_topk: &[(u32, f32)],
+        include_shared: bool,
+    ) -> Result<super::ConcurrentMoeSplitPlan, CortexError> {
+        let plan = self.plan_concurrent_moe_split(layer_idx, routed_topk, include_shared)?;
+        if !plan.gpu_resident.is_empty() || plan.shared_expert_enqueued {
+            self.enqueue_layer_gpu_experts_2d_q24_40_on_device(
+                cortex,
+                layer_idx,
+                1,
+                &[plan.gpu_resident.as_slice()],
+                plan.shared_expert_enqueued,
+            )?;
+        }
+        Ok(plan)
+    }
 }
 
 fn evict_coldest_chunks_from_vq_cache(
@@ -13230,5 +13280,92 @@ impl<T: HotCortexPort + ?Sized> PagedKvBackingStore for T {
             layer_idx,
             num_layers,
         }
+    }
+}
+
+impl<T: HotCortexPort + ?Sized> super::GraphIndirectionBacking for T {
+    type Error = CortexError;
+
+    fn alloc_graph_indirection_buf(&mut self, byte_len: usize) -> Result<u32, CortexError> {
+        Ok(self.alloc_device_buffer(byte_len)?.0)
+    }
+
+    fn free_graph_indirection_buf(&mut self, raw_buf_id: u32) -> Result<(), CortexError> {
+        self.free_device_buffer(DeviceBufferId(raw_buf_id))
+    }
+
+    fn upload_graph_indirection_sync(
+        &mut self,
+        raw_buf_id: u32,
+        offset: usize,
+        src: &[u8],
+    ) -> Result<(), CortexError> {
+        self.upload_device_buffer(DeviceBufferId(raw_buf_id), offset, src)
+    }
+
+    fn upload_graph_indirection_async(
+        &mut self,
+        raw_buf_id: u32,
+        offset: usize,
+        src: &[u8],
+        ring_slot: usize,
+    ) -> Result<(), CortexError> {
+        self.upload_device_buffer_async(DeviceBufferId(raw_buf_id), offset, src, ring_slot)
+    }
+
+    fn graph_invalid_config_err() -> CortexError {
+        CortexError::InvalidKernelLaunchConfig
+    }
+
+    fn graph_layer_oob_err(layer_idx: usize, num_layers: usize) -> CortexError {
+        CortexError::LayerOutOfRange {
+            layer_idx,
+            num_layers,
+        }
+    }
+}
+
+/// Load Wave 3B `sm_89`/Ampere PTX modules (single-load fused DeltaNet, `.L2::evict_first`
+/// streaming MoE, `C=64` WY chunk, `pack12`, `RHT-64 head_q6`, and opt-in `RHT-128 FP8`).
+pub fn load_w3b_sm89_ptx_modules(
+    cortex: &mut dyn HotCortexPort,
+    trunk_profile: super::TrunkQuantProfile,
+) -> Result<Option<super::RhtFp8KernelDispatch>, CortexError> {
+    cortex.load_module_image(
+        super::BUILTIN_DELTANET_FUSED_SINGLE_LOAD_MODULE_ID,
+        super::DELTANET_FUSED_SINGLE_LOAD_F32_PTX,
+        super::DELTANET_FUSED_SINGLE_LOAD_ENTRY_SYMBOL,
+    )?;
+    let (stream_ptx, _) = super::select_moe_evict_first_ptx(cortex.device_caps());
+    cortex.load_module_image(
+        super::BUILTIN_MOE_WEIGHT_STREAM_EVICT_FIRST_MODULE_ID,
+        stream_ptx,
+        super::MOE_WEIGHT_STREAM_EVICT_FIRST_ENTRY_SYMBOL,
+    )?;
+    cortex.load_module_image(
+        super::BUILTIN_DELTANET_WY_CHUNK_F32_MODULE_ID,
+        super::DELTANET_WY_CHUNK_F32_PTX,
+        super::DELTANET_WY_CHUNK_F32_ENTRY_SYMBOL,
+    )?;
+    cortex.load_module_image(
+        super::BUILTIN_PACK12_MATVEC_F32_MODULE_ID,
+        super::PACK12_MATVEC_F32_PTX,
+        super::PACK12_MATVEC_F32_ENTRY_SYMBOL,
+    )?;
+    cortex.load_module_image(
+        super::BUILTIN_RHT64_HEAD_Q6_MATVEC_F32_MODULE_ID,
+        super::RHT64_HEAD_Q6_MATVEC_F32_PTX,
+        super::RHT64_HEAD_Q6_MATVEC_F32_ENTRY_SYMBOL,
+    )?;
+    if trunk_profile == super::TrunkQuantProfile::OptInRht128Fp8E4m3 {
+        let (dispatch, ptx) = super::select_rht_fp8_ptx_for_device(cortex.device_caps());
+        cortex.load_module_image(
+            super::BUILTIN_RHT128_FP8_TRUNK_MODULE_ID,
+            ptx,
+            super::RHT128_FP8_TRUNK_ENTRY_SYMBOL,
+        )?;
+        Ok(Some(dispatch))
+    } else {
+        Ok(None)
     }
 }

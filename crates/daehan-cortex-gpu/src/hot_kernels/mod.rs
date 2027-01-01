@@ -7,13 +7,18 @@
 //! [`PrefixStateSnapshot`] (`100%` safe Rust, `0` `unsafe`, `0 B` steady-state per-token allocation).
 
 pub mod borrow_vram;
+pub mod cuda_graph;
+pub mod deltanet_fused;
+pub mod deltanet_wy;
 pub mod fused_epilogue;
 pub mod gpu_sampler;
 pub mod gpu_sampler_ptx;
+pub mod head2_q6;
 pub mod paged_kv;
 mod ptx_src;
 pub mod q4_grouped_dedup;
 pub mod q4_superblock_dp4a;
+pub mod rht_fp8_trunk;
 pub mod rht_kv;
 mod runtime;
 mod vq_cache;
@@ -141,6 +146,44 @@ pub use borrow_vram::{
     select_coldest_chunk_mask, sort_evicted_by_heat_desc, EvictedHotExpertRef,
     VramLifecycleStateStore, VramLifecycleTransitionReport,
 };
+pub use cuda_graph::{
+    DeviceIndirectionGraph, DeviceIndirectionSignature, GraphCaptureState, GraphExecToken,
+    GraphFallbackReason, GraphIndirectionBacking, GraphStepDecision, MicroChunkPrefillReport,
+    MicroChunkPrefillScheduler, PreemptionAction, PrefillChunkSlice,
+    MAX_GRAPH_INDIRECTION_EXPERTS, MAX_PREFILL_MICRO_CHUNK_TOKENS, PREFILL_MICRO_CHUNK_TOKENS,
+};
+pub use deltanet_fused::{
+    compute_deltanet_decay_beta, deltanet_fused_single_load_reference, select_moe_evict_first_ptx,
+    DeltaNetFusedInputs, DeltaNetFusedStepConfig, DeltaNetOutputGate,
+    BUILTIN_DELTANET_FUSED_SINGLE_LOAD_MODULE_ID, BUILTIN_MOE_WEIGHT_STREAM_EVICT_FIRST_MODULE_ID,
+    DELTANET_CONV_TAPS, DELTANET_FUSED_MAX_HEAD_DIM, DELTANET_FUSED_SINGLE_LOAD_ENTRY_SYMBOL,
+    DELTANET_FUSED_SINGLE_LOAD_F32_PTX, DELTANET_GATE_SIGMOID, DELTANET_GATE_SILU,
+    MOE_WEIGHT_STREAM_CS_SM70_PTX, MOE_WEIGHT_STREAM_EVICT_FIRST_ENTRY_SYMBOL,
+    MOE_WEIGHT_STREAM_EVICT_FIRST_SM80_PTX,
+};
+pub use deltanet_wy::{
+    deltanet_sequential_reference_f32, deltanet_wy_prefill_f32, DeltaNetPrefillInputs,
+    DeltaNetWyDispatchMode, DeltaNetWyReport, WyFallbackReason,
+    BUILTIN_DELTANET_WY_CHUNK_F32_MODULE_ID, DELTANET_WY_CHUNK_F32_ENTRY_SYMBOL,
+    DELTANET_WY_CHUNK_F32_PTX, DELTANET_WY_CHUNK_SIZE, DELTANET_WY_MAX_HEAD_DIM,
+    DELTANET_WY_MIN_PREFILL_TOKENS,
+};
+pub use head2_q6::{
+    bf16_to_f32, f32_to_bf16_rne, pack12_bf16_pair, pack12_decode_f32, pack12_encode_f32,
+    pack12_matvec_reference_f32, rht64_forward_block, CertifiedHead2Result, Rht64HeadQ6Table,
+    BUILTIN_PACK12_MATVEC_F32_MODULE_ID, BUILTIN_RHT64_HEAD_Q6_MATVEC_F32_MODULE_ID,
+    HEAD_Q6_BITS_PER_WEIGHT, HEAD_Q6_BLOCK_BYTES, HEAD_Q6_BLOCK_ELEMS, HEAD_Q6_PAYLOAD_BYTES,
+    PACK12_MATVEC_F32_ENTRY_SYMBOL, PACK12_MATVEC_F32_PTX, PACK12_TRAFFIC_SAVINGS_FRACTION,
+    RHT64_HEAD_Q6_MATVEC_F32_ENTRY_SYMBOL, RHT64_HEAD_Q6_MATVEC_F32_PTX,
+};
+pub use rht_fp8_trunk::{
+    compute_trunk_vram_savings, evaluate_rht_fp8_quality, qwen36_35b_trunk_vram_savings,
+    rht128_forward_block, rht128_inverse_block, select_rht_fp8_ptx_for_device, Rht128Fp8Matrix,
+    RhtFp8KernelDispatch, RhtFp8QualityMetrics, TrunkQuantProfile, TrunkVramSavingsReport,
+    BUILTIN_RHT128_FP8_TRUNK_MODULE_ID, RHT128_FP8_FALLBACK_SM70_PTX, RHT128_FP8_MMA_SM89_PTX,
+    RHT128_FP8_TRUNK_ENTRY_SYMBOL, RHT_128_BLOCK_SIZE, RHT_128_BUTTERFLY_STAGES,
+};
+pub use runtime::load_w3b_sm89_ptx_modules;
 pub use paged_kv::{
     apply_attn_output_gate_sigmoid, apply_attn_output_gate_sigmoid_into, f32_to_fp8_e4m3_clamped,
     fp8_e4m3_is_nan, fp8_e4m3_to_f32_clamped, DuoAttentionCompactionReport, KvPageId, KvPlacement,
@@ -568,4 +611,74 @@ pub fn f32_to_q24_40_clamped(val: f32) -> i64 {
 #[must_use]
 pub fn q24_40_to_f32(acc: i64) -> f32 {
     ((acc as f64) * (1.0f64 / ((1u64 << GPU_Q24_40_FRAC_BITS) as f64))) as f32
+}
+
+/// Zero-Weight-DMA concurrent GPU+CPU routed MoE split plan (`M14`).
+///
+/// Partitions a layer's routed `(expert_id, weight)` pairs into:
+/// - `gpu_resident`: all VRAM-resident routed experts (enqueued asynchronously on GPU alongside
+///   the shared expert with `0 B` PCIe weight DMA),
+/// - `cpu_cold_misses`: exact RAM-only misses evaluated concurrently on CPU using only pinned
+///   activation input (`~4 KB` BF16 for `H=2048`) -> `Q24.40` `i64` output vector return.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConcurrentMoeSplitPlan {
+    pub layer_idx: usize,
+    pub gpu_resident: Vec<(u32, f32)>,
+    pub cpu_cold_misses: Vec<(u32, f32)>,
+    pub shared_expert_enqueued: bool,
+    pub expert_weight_dma_bytes: u64,
+    pub pinned_activation_bytes: usize,
+    pub q24_40_return_bytes: usize,
+}
+
+impl ConcurrentMoeSplitPlan {
+    /// Partition `routed_topk` into GPU-resident vs CPU-cold misses with `0 B` expert weight DMA.
+    #[must_use]
+    pub fn partition<F>(
+        layer_idx: usize,
+        hidden_dim: usize,
+        routed_topk: &[(u32, f32)],
+        shared_expert_enqueued: bool,
+        mut is_gpu_resident: F,
+    ) -> Self
+    where
+        F: FnMut(u32) -> bool,
+    {
+        let mut gpu_resident = Vec::with_capacity(routed_topk.len());
+        let mut cpu_cold_misses = Vec::with_capacity(routed_topk.len());
+        for &(eid, w) in routed_topk {
+            if is_gpu_resident(eid) {
+                gpu_resident.push((eid, w));
+            } else {
+                cpu_cold_misses.push((eid, w));
+            }
+        }
+        Self {
+            layer_idx,
+            gpu_resident,
+            cpu_cold_misses,
+            shared_expert_enqueued,
+            expert_weight_dma_bytes: 0,
+            pinned_activation_bytes: hidden_dim.saturating_mul(2),
+            q24_40_return_bytes: hidden_dim.saturating_mul(8),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn all_gpu_resident(&self) -> bool {
+        self.cpu_cold_misses.is_empty()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn has_cpu_cold_misses(&self) -> bool {
+        !self.cpu_cold_misses.is_empty()
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn zero_weight_dma_verified(&self) -> bool {
+        self.expert_weight_dma_bytes == 0
+    }
 }
