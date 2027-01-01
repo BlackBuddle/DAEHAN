@@ -45,6 +45,8 @@ use daehan_gate::{
 use crate::backend::{build_tools_system_prompt, DaemonBackendMode};
 use crate::composable_engine::{UnifiedComposableEngine, UnifiedTurnReport};
 use daehan_core::arbiter::{ArbiterConfig, ArbiterPolicyOverride, ResourceArbiter};
+use daehan_core::{FoveaConfig, FoveaTileSelector, SharedKvHub};
+use daehan_cortex_gpu::DmabufZeroCopyImporter;
 use crate::endocrine_tick::{
     load_arbiter_policy_file, step_arbiter_tick, step_live_endocrine_tick, ArbiterLeaseGuard,
     ArbiterShmWriter, ArbiterTickContext, EndocrineLiveSample, IdlePowerFsmTelemetry,
@@ -1246,6 +1248,9 @@ pub fn run_resident_daemon(
     };
     let mut sleep_coord = build_sleep_coordinator_for_slot(&slot, &fallback_dir)?;
     let mut sentinel = SensorySentinel::new(config.l3_bytes);
+    let _fovea_selector = FoveaTileSelector::new(FoveaConfig::default());
+    let _dmabuf_importer = DmabufZeroCopyImporter::new();
+    let _shared_kv_hub = SharedKvHub::new();
     let mut queues = LyapunovDeficitQueues::default();
     let mut resource_arbiter = ResourceArbiter::new(ArbiterConfig::default());
     let arbiter_policy_override: Option<ArbiterPolicyOverride> = config

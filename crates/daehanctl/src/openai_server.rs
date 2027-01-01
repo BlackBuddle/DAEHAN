@@ -1483,7 +1483,6 @@ fn sync_arbiter_snapshot_from_shm(snapshot: &Mutex<OsArbiterSnapshot>) {
 }
 
 /// Full DAEHAN v4.2 HTTP/1.1 handler extending v3.8 with `/v1/os/*` parallel OS bus routes.
-#[allow(clippy::too_many_arguments)]
 pub fn handle_http_connection_v42(
     stream: TcpStream,
     backend: &dyn InferenceBackendPort,
@@ -1521,7 +1520,6 @@ pub fn handle_http_connection_v42(
 /// Full DAEHAN v3.8 HTTP/1.1 handler with always-on Pre-Body shield (`411/421/403/400`),
 /// dual security profiles (`desktop` | `saebyeok`), `dht_`/`sbt_` RBAC + rate limiter,
 /// `/v1/ros2/state`, `models.toml` pin checks, wire aliases, and serialized VLM staging.
-#[allow(clippy::too_many_arguments)]
 pub fn handle_http_connection_v38(
     stream: TcpStream,
     backend: &dyn InferenceBackendPort,
@@ -1555,7 +1553,6 @@ pub fn handle_http_connection_v38(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn handle_http_connection_v38_inner(
     mut stream: TcpStream,
     backend: &dyn InferenceBackendPort,

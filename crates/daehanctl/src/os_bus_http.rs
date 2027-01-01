@@ -18,6 +18,8 @@ use daehan_contract::{
 use daehan_core::{json_escape_str, parse_json, JsonValue};
 use daehan_gate::{GateSocketClient, GuardHarness, OsPortController, ParallelWorkspacePool};
 
+use crate::os_bus_http_v42::{handle_os_bus_v42_route, OsBusV42State};
+
 /// Shared runtime snapshot for `/v1/os/arbiter` (wired to live `daehand` telemetry by coordinator).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OsArbiterSnapshot {
@@ -58,6 +60,7 @@ pub struct OsBusState {
     pub arbiter: Arc<Mutex<OsArbiterSnapshot>>,
     pub gate_agent_sock: Option<PathBuf>,
     pub gate_approve_sock: Option<PathBuf>,
+    pub v42: OsBusV42State,
 }
 
 impl OsBusState {
@@ -80,6 +83,7 @@ impl OsBusState {
             arbiter: Arc::new(Mutex::new(OsArbiterSnapshot::default())),
             gate_agent_sock,
             gate_approve_sock,
+            v42: OsBusV42State::new(),
         }
     }
 
@@ -585,7 +589,10 @@ pub fn handle_os_bus_http_request(
         }
         "/v1/os/guard" => handle_guard(state, method, body),
         "/v1/os/arbiter" => handle_arbiter(state, method, body),
-        _ => err_resp(404, "not_found", "unknown /v1/os route"),
+        other => match handle_os_bus_v42_route(&state.v42, method, other, body) {
+            Some(r) => r,
+            None => err_resp(404, "not_found", "unknown /v1/os route"),
+        },
     };
     Some(resp)
 }

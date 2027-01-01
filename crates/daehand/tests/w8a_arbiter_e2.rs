@@ -462,3 +462,34 @@ fn test_w8a_10_borrow_vram_cost_aware_prefers_evicting_cheap_large_over_expensiv
     assert_eq!(compute_damped_evict_count(-6, 16, 4), 4);
     assert_eq!(compute_damped_evict_count(-6, 2, 4), 2);
 }
+
+#[test]
+fn test_w8a_11_idle_12_34_pct_headroom_and_150mib_chrome_zero_eviction() {
+    let mut arb = ResourceArbiter::new(ArbiterConfig::default());
+    // Exact daehan-4070s steady-state: 1,515 MiB free / 12,282 MiB total (12.34% free >= 12% floor).
+    for _ in 0..40 {
+        let dec = arb.step(&ArbiterTelemetryInput {
+            dt_ms: 10,
+            vram_free_mib: 1_515.0,
+            vram_total_mib: 12_282.0,
+            external_vram_delta_mib: 0.0,
+            current_resident_chunks: 168,
+            ..Default::default()
+        });
+        assert_eq!(dec.vram_target_delta_chunks, 0);
+        assert_eq!(dec.evicted_bytes_last_tick, 0);
+    }
+    // Opening Chrome (+150 MiB <= 256 MiB trigger) while staying >= 12% free must still evict 0 B.
+    for _ in 0..40 {
+        let dec = arb.step(&ArbiterTelemetryInput {
+            dt_ms: 10,
+            vram_free_mib: 1_490.0,
+            vram_total_mib: 12_282.0,
+            external_vram_delta_mib: 150.0,
+            current_resident_chunks: 168,
+            ..Default::default()
+        });
+        assert_eq!(dec.vram_target_delta_chunks, 0);
+        assert_eq!(dec.evicted_bytes_last_tick, 0);
+    }
+}

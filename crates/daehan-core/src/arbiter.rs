@@ -407,9 +407,13 @@ impl ResourceArbiter {
         }
 
         // 4-factor causal scores in [0.0, 1.0].
+        // Gate soft_free_ratio amplification strictly on real measured external demand
+        // (`external_vram_delta_mib > trigger_mib`) so normal 12.3% resident headroom on
+        // 12 GiB GPUs never triggers false idle eviction; `hard_floor_breached` (< 12%)
+        // continues to guard OOM unconditionally.
         let ext_excess = (input.external_vram_delta_mib - trigger_mib).max(0.0);
         let mut s_ext = (ext_excess / 768.0).clamp(0.0, 1.0);
-        if vram_free_ratio < soft_free_ratio {
+        if input.external_vram_delta_mib > trigger_mib && vram_free_ratio < soft_free_ratio {
             let soft_s = ((soft_free_ratio - vram_free_ratio) / soft_free_ratio).clamp(0.0, 1.0);
             if soft_s > s_ext {
                 s_ext = soft_s;
@@ -433,8 +437,7 @@ impl ResourceArbiter {
         ];
 
         // Hysteresis timer update for measured external GPU contention.
-        let ext_contending =
-            input.external_vram_delta_mib > trigger_mib || vram_free_ratio < soft_free_ratio;
+        let ext_contending = input.external_vram_delta_mib > trigger_mib;
         if ext_contending {
             self.sustained_ext_ms = self.sustained_ext_ms.saturating_add(dt_ms);
             self.calm_ms = 0;
