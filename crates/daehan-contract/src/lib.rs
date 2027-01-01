@@ -7,6 +7,7 @@
 
 pub const WORKSPACE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub mod arbiter_shm;
 pub mod arch_spec;
 pub mod crypto;
 pub mod gguf;
@@ -27,6 +28,11 @@ pub mod vision_format;
 pub mod vla_latent;
 pub mod vram_lifecycle;
 
+pub use arbiter_shm::{
+    ArbiterShmFrame, ARBITER_SHM_CRC_OFFSET, ARBITER_SHM_FRAME_ALIGN, ARBITER_SHM_FRAME_SIZE,
+    ARBITER_SHM_MAGIC, ARBITER_SHM_VERSION, FLAG_HARD_FLOOR, FLAG_LEASE_PINNED,
+    FLAG_POLICY_OVERRIDE, FLAG_RT_ROBOT_ACTIVE, FLAG_SEAT0_HUMAN_ACTIVE,
+};
 pub use arch_spec::{
     validate_cold_expert_q4_ffn_slice, ColdExpertQ4FfnHeader, NormKind, Q1TrunkPrecisionPolicy,
     RopeKind, TrunkPrecisionTier, WeightQuantKind, COLD_EXPERT_Q4_FFN_HEADER_SIZE,
