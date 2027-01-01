@@ -6,9 +6,9 @@
   "license_adapters": "Apache-2.0",
   "lineage_id": "HPE-BrainOS/DAEHAN-v3.8-7Crate-DAG",
   "contract_fingerprint_sha256": "11a796e5d52abe66e47b00e9cb0850bb7b8043ab519541b0044b00b0783c601e",
-  "git_head_parent": "0d1f60c75082583bf6056246f150df6efc3e9c4f",
+  "git_head_parent": "98698e05ac9a4af56bada4af0dcc12133417ba07",
   "file_count": 367,
-  "merkle_root_sha256": "d123df8588884f764bea66e1868896ce4d6a0b2dc3ab1f46b110ab7cecc4ec55",
+  "merkle_root_sha256": "4d8718e72875b3da7a6cef1ad9db6ace09b076a64e8f54e263ff02ec89bd5a52",
   "binary_watermarks": {
     "iq4_xs_lut_centroids_i8": [
       -127,
@@ -8060,7 +8060,7 @@
     },
     {
       "path": "crates/daehan-cortex-gpu/src/hot_kernels/q4_superblock_dp4a.rs",
-      "sha256": "9921e3aa084b64b39a624df1d180b8bbc893a76ef5f6741de6c5ac99689599ee",
+      "sha256": "01df13cc165d4b4c865f54801f58a10fa89268afdbdd57431bf540e622879057",
       "loc": 3120,
       "structural_shingles": [
         "0004e6921683642e",
