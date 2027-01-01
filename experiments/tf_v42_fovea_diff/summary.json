@@ -1,0 +1,29 @@
+{
+  "n_seeds": 16,
+  "grid": "20x12 (240 tiles, 4 ViT tokens/tile)",
+  "mean_full_frame_tokens": 47100.0,
+  "mean_naive_diff_tokens": 5913.5,
+  "mean_candidate_f64_tokens": 2383.5,
+  "mean_candidate_u8_tokens": 2383.5,
+  "token_reduction_vs_full_frame_pct": 94.93949044585987,
+  "token_reduction_vs_naive_diff_pct": 59.69392068994674,
+  "unexpected_popup_total": 834,
+  "unexpected_popup_caught": 834,
+  "unexpected_popup_missed_f64": 0,
+  "unexpected_popup_missed_u8": 0,
+  "stress_popup_missed": 0,
+  "unexpected_popup_recall": 1.0,
+  "naive_diff_popup_missed": 0,
+  "total_skipped_static_tiles": 164746,
+  "total_skipped_efference_tiles": 14120,
+  "total_fallback_frames": 32,
+  "invariants_verdict": "PASS",
+  "benchmark": {
+    "baseline_latency_ms": 148.43035833352283,
+    "candidate_latency_ms": 247.23465833691685,
+    "baseline_p99_ms": 191.91419999697246,
+    "candidate_p99_ms": 328.03240000794176,
+    "baseline_mem_kb": 51.375,
+    "candidate_mem_kb": 39.84375
+  }
+}

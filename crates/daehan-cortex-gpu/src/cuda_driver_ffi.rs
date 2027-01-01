@@ -298,6 +298,7 @@ mod linux_cuda {
     const CU_FUNC_ATTRIBUTE_NUM_REGS: c_int = 4;
 
     const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_int = 1;
+    const CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD: c_int = 1;
 
     type CuResult = c_int;
     type CuDevice = c_int;
@@ -308,7 +309,34 @@ mod linux_cuda {
     type CuFunction = *mut c_void;
     type CuGraph = *mut c_void;
     type CuGraphExec = *mut c_void;
+    type CuExternalMemory = *mut c_void;
     type CuDevicePtr = u64;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    union CuExternalMemoryHandleUnion {
+        fd: c_int,
+        _pad: [*const c_void; 2],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CudaExternalMemoryHandleDesc {
+        handle_type: c_int,
+        handle: CuExternalMemoryHandleUnion,
+        size: u64,
+        flags: c_uint,
+        reserved: [c_uint; 16],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CudaExternalMemoryBufferDesc {
+        offset: u64,
+        size: u64,
+        flags: c_uint,
+        reserved: [c_uint; 16],
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -406,6 +434,153 @@ mod linux_cuda {
         *mut *mut c_void,
         *mut *mut c_void,
     ) -> CuResult;
+    type FnCuImportExternalMemory = unsafe extern "C" fn(
+        *mut CuExternalMemory,
+        *const CudaExternalMemoryHandleDesc,
+    ) -> CuResult;
+    type FnCuExternalMemoryGetMappedBuffer = unsafe extern "C" fn(
+        *mut CuDevicePtr,
+        CuExternalMemory,
+        *const CudaExternalMemoryBufferDesc,
+    ) -> CuResult;
+    type FnCuDestroyExternalMemory = unsafe extern "C" fn(CuExternalMemory) -> CuResult;
+
+    /// Standalone RAII dynamic `libcuda.so.1` external-memory symbol bundle so
+    /// [`super::CudaImportedExternalMemory`] remains self-contained and safe on `Drop`.
+    pub(super) struct ExtMemLib {
+        handle: *mut c_void,
+        cu_import_external_memory: FnCuImportExternalMemory,
+        cu_external_memory_get_mapped_buffer: FnCuExternalMemoryGetMappedBuffer,
+        cu_destroy_external_memory: FnCuDestroyExternalMemory,
+        cu_mem_free: FnCuMemFree,
+    }
+
+    // SAFETY: `dlopen` handle and resolved immutable CUDA Driver API function pointers are
+    // process-wide symbols safe to share across threads.
+    unsafe impl Send for ExtMemLib {}
+    unsafe impl Sync for ExtMemLib {}
+
+    impl ExtMemLib {
+        pub(super) fn try_load() -> Option<std::sync::Arc<Self>> {
+            unsafe {
+                let h = dlopen(b"libcuda.so.1\0".as_ptr().cast::<c_char>(), RTLD_LAZY);
+                if h.is_null() {
+                    return None;
+                }
+                let p_import =
+                    resolve_sym(h, b"cuImportExternalMemory\0", b"cuImportExternalMemory\0").ok();
+                let p_map = resolve_sym(
+                    h,
+                    b"cuExternalMemoryGetMappedBuffer\0",
+                    b"cuExternalMemoryGetMappedBuffer\0",
+                )
+                .ok();
+                let p_destroy = resolve_sym(
+                    h,
+                    b"cuDestroyExternalMemory\0",
+                    b"cuDestroyExternalMemory\0",
+                )
+                .ok();
+                let p_free = resolve_sym(h, b"cuMemFree_v2\0", b"cuMemFree\0").ok();
+                let (Some(pi), Some(pm), Some(pd), Some(pf)) =
+                    (p_import, p_map, p_destroy, p_free)
+                else {
+                    let _ = dlclose(h);
+                    return None;
+                };
+                Some(std::sync::Arc::new(Self {
+                    handle: h,
+                    cu_import_external_memory: core::mem::transmute::<
+                        *mut c_void,
+                        FnCuImportExternalMemory,
+                    >(pi),
+                    cu_external_memory_get_mapped_buffer: core::mem::transmute::<
+                        *mut c_void,
+                        FnCuExternalMemoryGetMappedBuffer,
+                    >(pm),
+                    cu_destroy_external_memory: core::mem::transmute::<
+                        *mut c_void,
+                        FnCuDestroyExternalMemory,
+                    >(pd),
+                    cu_mem_free: core::mem::transmute::<*mut c_void, FnCuMemFree>(pf),
+                }))
+            }
+        }
+
+        pub(super) fn import_fd(
+            lib: &std::sync::Arc<Self>,
+            fd: i32,
+            size_bytes: u64,
+            offset_bytes: u64,
+        ) -> Result<super::CudaImportedExternalMemory, String> {
+            let mapped_size = size_bytes
+                .checked_sub(offset_bytes)
+                .filter(|&s| s > 0)
+                .ok_or_else(|| "invalid DMA-BUF offset_bytes (>= size_bytes)".to_string())?;
+            let handle_desc = CudaExternalMemoryHandleDesc {
+                handle_type: CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD,
+                handle: CuExternalMemoryHandleUnion { fd: fd as c_int },
+                size: size_bytes,
+                flags: 0,
+                reserved: [0; 16],
+            };
+            let buf_desc = CudaExternalMemoryBufferDesc {
+                offset: offset_bytes,
+                size: mapped_size,
+                flags: 0,
+                reserved: [0; 16],
+            };
+            unsafe {
+                let mut ext_mem: CuExternalMemory = ptr::null_mut();
+                let rc_imp = (lib.cu_import_external_memory)(&mut ext_mem, &handle_desc);
+                if rc_imp != 0 || ext_mem.is_null() {
+                    return Err(format!(
+                        "cuImportExternalMemory failed (CUresult={rc_imp})"
+                    ));
+                }
+                let mut dev_ptr: CuDevicePtr = 0;
+                let rc_map = (lib.cu_external_memory_get_mapped_buffer)(
+                    &mut dev_ptr,
+                    ext_mem,
+                    &buf_desc,
+                );
+                if rc_map != 0 || dev_ptr == 0 {
+                    let _ = (lib.cu_destroy_external_memory)(ext_mem);
+                    return Err(format!(
+                        "cuExternalMemoryGetMappedBuffer failed (CUresult={rc_map})"
+                    ));
+                }
+                Ok(super::CudaImportedExternalMemory {
+                    lib: std::sync::Arc::clone(lib),
+                    ext_mem,
+                    device_ptr: dev_ptr,
+                    size_bytes,
+                    offset_bytes,
+                    source_fd: fd,
+                })
+            }
+        }
+
+        pub(super) unsafe fn destroy_mapping(&self, ext_mem: CuExternalMemory, device_ptr: u64) {
+            if device_ptr != 0 {
+                let _ = (self.cu_mem_free)(device_ptr);
+            }
+            if !ext_mem.is_null() {
+                let _ = (self.cu_destroy_external_memory)(ext_mem);
+            }
+        }
+    }
+
+    impl Drop for ExtMemLib {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.handle.is_null() {
+                    let _ = dlclose(self.handle);
+                    self.handle = ptr::null_mut();
+                }
+            }
+        }
+    }
 
     #[allow(dead_code)]
     struct CudaDriverVtable {
@@ -453,6 +628,9 @@ mod linux_cuda {
         cu_module_get_function: FnCuModuleGetFunction,
         cu_func_get_attribute: FnCuFuncGetAttribute,
         cu_launch_kernel: FnCuLaunchKernel,
+        cu_import_external_memory: Option<FnCuImportExternalMemory>,
+        cu_external_memory_get_mapped_buffer: Option<FnCuExternalMemoryGetMappedBuffer>,
+        cu_destroy_external_memory: Option<FnCuDestroyExternalMemory>,
     }
 
     unsafe fn resolve_sym(
@@ -683,6 +861,29 @@ mod linux_cuda {
                     FnCuFuncGetAttribute
                 ),
                 cu_launch_kernel: sym!(b"cuLaunchKernel\0", b"cuLaunchKernel\0", FnCuLaunchKernel),
+                cu_import_external_memory: resolve_sym(
+                    h,
+                    b"cuImportExternalMemory\0",
+                    b"cuImportExternalMemory\0",
+                )
+                .ok()
+                .map(|p| core::mem::transmute::<*mut c_void, FnCuImportExternalMemory>(p)),
+                cu_external_memory_get_mapped_buffer: resolve_sym(
+                    h,
+                    b"cuExternalMemoryGetMappedBuffer\0",
+                    b"cuExternalMemoryGetMappedBuffer\0",
+                )
+                .ok()
+                .map(|p| {
+                    core::mem::transmute::<*mut c_void, FnCuExternalMemoryGetMappedBuffer>(p)
+                }),
+                cu_destroy_external_memory: resolve_sym(
+                    h,
+                    b"cuDestroyExternalMemory\0",
+                    b"cuDestroyExternalMemory\0",
+                )
+                .ok()
+                .map(|p| core::mem::transmute::<*mut c_void, FnCuDestroyExternalMemory>(p)),
             })
         }
     }
@@ -1573,6 +1774,41 @@ mod linux_cuda {
                 }
             }
             Ok(true)
+        }
+
+        pub fn supports_dmabuf_external_memory(&self) -> bool {
+            self.vt.cu_import_external_memory.is_some()
+                && self.vt.cu_external_memory_get_mapped_buffer.is_some()
+                && self.vt.cu_destroy_external_memory.is_some()
+        }
+
+        pub fn import_dmabuf_fd(
+            &mut self,
+            fd: i32,
+            size_bytes: u64,
+            offset_bytes: u64,
+        ) -> Result<super::CudaImportedExternalMemory, String> {
+            if fd < 0 {
+                return Err(format!("invalid DMA-BUF fd ({fd} < 0)"));
+            }
+            if size_bytes == 0 {
+                return Err("invalid DMA-BUF size_bytes (0)".to_string());
+            }
+            if offset_bytes >= size_bytes {
+                return Err(format!(
+                    "invalid DMA-BUF offset_bytes ({offset_bytes}) >= size_bytes ({size_bytes})"
+                ));
+            }
+            if !self.supports_dmabuf_external_memory() {
+                return Err("CUDA external memory symbols unavailable in libcuda.so.1".to_string());
+            }
+            unsafe {
+                self.bind_ctx_if_needed()
+                    .map_err(|e| format!("failed to bind CUDA context for DMA-BUF import: {e}"))?;
+            }
+            let lib = ExtMemLib::try_load()
+                .ok_or_else(|| "CUDA external memory symbols unavailable in libcuda.so.1".to_string())?;
+            ExtMemLib::import_fd(&lib, fd, size_bytes, offset_bytes)
         }
 
         unsafe fn launch_1block_p0_kick(&mut self) -> Result<f64, CortexError> {
@@ -2771,6 +3007,161 @@ mod linux_cuda {
     }
 }
 
+/// RAII handle to an imported CUDA external memory mapping (`cuImportExternalMemory` +
+/// `cuExternalMemoryGetMappedBuffer`). Automatically releases device mapping and calls
+/// `cuDestroyExternalMemory` on `Drop`.
+pub struct CudaImportedExternalMemory {
+    #[cfg(target_os = "linux")]
+    lib: std::sync::Arc<linux_cuda::ExtMemLib>,
+    #[cfg(target_os = "linux")]
+    ext_mem: *mut core::ffi::c_void,
+    device_ptr: u64,
+    size_bytes: u64,
+    offset_bytes: u64,
+    source_fd: i32,
+}
+
+#[cfg(target_os = "linux")]
+// SAFETY: Owns the unique external memory handle and mapped `CUdeviceptr`; freed once on `Drop`.
+unsafe impl Send for CudaImportedExternalMemory {}
+
+impl core::fmt::Debug for CudaImportedExternalMemory {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CudaImportedExternalMemory")
+            .field("device_ptr", &self.device_ptr)
+            .field("size_bytes", &self.size_bytes)
+            .field("offset_bytes", &self.offset_bytes)
+            .field("source_fd", &self.source_fd)
+            .finish()
+    }
+}
+
+impl CudaImportedExternalMemory {
+    #[inline]
+    #[must_use]
+    pub const fn device_ptr(&self) -> u64 {
+        self.device_ptr
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn size_bytes(&self) -> u64 {
+        self.size_bytes
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn offset_bytes(&self) -> u64 {
+        self.offset_bytes
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn source_fd(&self) -> i32 {
+        self.source_fd
+    }
+}
+
+impl Drop for CudaImportedExternalMemory {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        unsafe {
+            self.lib.destroy_mapping(self.ext_mem, self.device_ptr);
+            self.ext_mem = core::ptr::null_mut();
+            self.device_ptr = 0;
+        }
+    }
+}
+
+/// Safe dynamic CUDA Driver API facade for optional DMA-BUF external memory import.
+///
+/// Dynamically probes `libcuda.so.1` via `dlopen`/`dlsym` on Linux and degrades gracefully to
+/// `supports_dmabuf_external_memory() == false` on Windows or driverless hosts.
+pub struct CudaDriverApi {
+    #[cfg(target_os = "linux")]
+    ext_mem: Option<std::sync::Arc<linux_cuda::ExtMemLib>>,
+    #[cfg(not(target_os = "linux"))]
+    _non_linux: (),
+}
+
+impl CudaDriverApi {
+    /// Dynamically probe `libcuda.so.1` for `cuImportExternalMemory`,
+    /// `cuExternalMemoryGetMappedBuffer`, and `cuDestroyExternalMemory`.
+    #[must_use]
+    pub fn probe_runtime() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self {
+                ext_mem: linux_cuda::ExtMemLib::try_load(),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self { _non_linux: () }
+        }
+    }
+
+    /// Construct an explicitly unavailable handle (for deterministic fallback testing).
+    #[must_use]
+    pub const fn unavailable() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self { ext_mem: None }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self { _non_linux: () }
+        }
+    }
+
+    /// Returns `true` iff all 3 CUDA external memory Driver API symbols were resolved.
+    #[must_use]
+    pub fn supports_dmabuf_external_memory(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.ext_mem.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    /// Import a Linux DMA-BUF / opaque FD into CUDA device address space.
+    ///
+    /// Fails closed with a descriptive error if `fd < 0`, `size_bytes == 0`,
+    /// `offset_bytes >= size_bytes`, or CUDA external memory symbols are unavailable.
+    pub fn import_dmabuf_fd(
+        &self,
+        fd: i32,
+        size_bytes: u64,
+        offset_bytes: u64,
+    ) -> Result<CudaImportedExternalMemory, String> {
+        if fd < 0 {
+            return Err(format!("invalid DMA-BUF fd ({fd} < 0)"));
+        }
+        if size_bytes == 0 {
+            return Err("invalid DMA-BUF size_bytes (0)".to_string());
+        }
+        if offset_bytes >= size_bytes {
+            return Err(format!(
+                "invalid DMA-BUF offset_bytes ({offset_bytes}) >= size_bytes ({size_bytes})"
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let Some(ref lib) = self.ext_mem else {
+                return Err("CUDA external memory symbols unavailable on this host".to_string());
+            };
+            linux_cuda::ExtMemLib::import_fd(lib, fd, size_bytes, offset_bytes)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err("CUDA external memory symbols unavailable on non-Linux host".to_string())
+        }
+    }
+}
+
 /// Cross-platform runtime `libcuda.so.1` Driver API adapter.
 ///
 /// On Linux with NVIDIA Driver loaded, binds `libcuda.so.1` dynamically via `dlopen`/`dlsym`
@@ -2995,6 +3386,48 @@ impl CudaDriverCortex {
         {
             let _ = handle;
             Ok(false)
+        }
+    }
+
+    /// W8-2A: Returns `true` iff `cuImportExternalMemory`, `cuExternalMemoryGetMappedBuffer`, and
+    /// `cuDestroyExternalMemory` were dynamically resolved from `libcuda.so.1`.
+    #[must_use]
+    pub fn supports_dmabuf_external_memory(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.supports_dmabuf_external_memory()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    /// W8-2A: Safely import a DMA-BUF file descriptor under this cortex's CUDA context.
+    pub fn import_dmabuf_fd(
+        &mut self,
+        fd: i32,
+        size_bytes: u64,
+        offset_bytes: u64,
+    ) -> Result<CudaImportedExternalMemory, String> {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.import_dmabuf_fd(fd, size_bytes, offset_bytes)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if fd < 0 {
+                return Err(format!("invalid DMA-BUF fd ({fd} < 0)"));
+            }
+            if size_bytes == 0 {
+                return Err("invalid DMA-BUF size_bytes (0)".to_string());
+            }
+            if offset_bytes >= size_bytes {
+                return Err(format!(
+                    "invalid DMA-BUF offset_bytes ({offset_bytes}) >= size_bytes ({size_bytes})"
+                ));
+            }
+            Err("CUDA external memory symbols unavailable on non-Linux host".to_string())
         }
     }
 }
@@ -3494,5 +3927,15 @@ mod tests {
         assert_eq!(lim2, 16 * 1024 * 1024);
         assert_eq!(win2, AD104_L2_TOTAL_BYTES);
         assert_eq!(ratio2, 0.0);
+    }
+
+    #[test]
+    fn test_w8c_cuda_driver_api_dmabuf_fail_closed() {
+        let api = CudaDriverApi::unavailable();
+        assert!(!api.supports_dmabuf_external_memory());
+        assert!(api.import_dmabuf_fd(-1, 4096, 0).is_err());
+        assert!(api.import_dmabuf_fd(5, 0, 0).is_err());
+        assert!(api.import_dmabuf_fd(5, 4096, 4096).is_err());
+        assert!(api.import_dmabuf_fd(5, 4096, 0).is_err());
     }
 }

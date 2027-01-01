@@ -16,6 +16,7 @@ pub use daehan_core::WORKSPACE_VERSION;
 
 pub mod composable_kernels;
 pub mod cuda_driver_ffi;
+pub mod dmabuf_import;
 pub mod hot_kernels;
 pub mod port;
 pub mod sim;
@@ -59,7 +60,12 @@ pub use composable_kernels::{
     PLE_GATE_VFLAT_F32_ENTRY_SYMBOL, PLE_GATE_VFLAT_F32_PTX, QSA_INDEXER_TOPK_F32_ENTRY_SYMBOL,
     QSA_INDEXER_TOPK_F32_PTX, ZERO_F32_ENTRY_SYMBOL, ZERO_F32_PTX,
 };
-pub use cuda_driver_ffi::CudaDriverCortex;
+pub use cuda_driver_ffi::{CudaDriverApi, CudaDriverCortex, CudaImportedExternalMemory};
+pub use dmabuf_import::{
+    DmabufFrameDesc, DmabufImportError, DmabufImportMode, DmabufImportTelemetry,
+    DmabufImportedFrame, DmabufZeroCopyImporter, DRM_FORMAT_ARGB8888, DRM_FORMAT_NV12,
+    DRM_FORMAT_XRGB8888, MAX_DMABUF_FRAME_DIM,
+};
 pub use hot_kernels::{
     apply_attn_output_gate_sigmoid, apply_attn_output_gate_sigmoid_into,
     apply_token_penalties_f32, borrow_vram, build_gated_deltanet_step_sigmoid_ptx,
