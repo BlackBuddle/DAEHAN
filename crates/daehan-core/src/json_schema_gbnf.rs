@@ -168,7 +168,7 @@ pub fn compile_response_format_to_gbnf_source(
     match spec {
         ResponseFormatSpec::Text => Ok(None),
         ResponseFormatSpec::JsonObject => Ok(Some(format!(
-            "root ::= ws json-object ws\n{}",
+            "root ::= ws json-object (\"\\n\")?\n{}",
             BASE_JSON_GRAMMAR_RULES
         ))),
         ResponseFormatSpec::JsonSchema { schema_json, .. } => {
@@ -228,7 +228,7 @@ pub fn compile_json_schema_to_gbnf_source(
     let mut compiler = SchemaCompiler::new(schema);
     let root_expr = compiler.compile_node(schema, 0)?;
     let mut out = String::new();
-    out.push_str(&format!("root ::= ws {root_expr} ws\n"));
+    out.push_str(&format!("root ::= ws {root_expr} (\"\\n\")?\n"));
     for (name, body) in &compiler.rules {
         out.push_str(name);
         out.push_str(" ::= ");
@@ -694,24 +694,17 @@ mod tests {
         assert_eq!(rf_text, ResponseFormatSpec::Text);
         assert!(compile_response_format_to_gbnf(&rf_text).unwrap().is_none());
 
-        // json_object
-        let rf_obj =
-            parse_response_format_value(&parse_json(r#"{"type":"json_object"}"#).unwrap())
-                .expect("json_object");
+        // json_object & Raw GBNF
+        let rf_obj = parse_response_format_value(&parse_json(r#"{"type":"json_object"}"#).unwrap()).unwrap();
         let g_obj = compile_response_format_to_gbnf(&rf_obj).unwrap().unwrap();
         let mut pda = g_obj.start_pda();
-        assert!(pda.feed_bytes(b" { \"a\" : [ 1 , true , null ] } "));
-        assert!(pda.can_terminate());
-
-        // Raw GBNF
+        assert!(pda.feed_bytes(b" { \"a\" : [ 1 , true , null ] }\n") && pda.can_terminate());
         let rf_gbnf = parse_response_format_value(
             &parse_json(r#"{"type":"gbnf","gbnf":"root ::= \"YES\" | \"NO\""}"#).unwrap(),
-        )
-        .expect("gbnf");
+        ).unwrap();
         let g_raw = compile_response_format_to_gbnf(&rf_gbnf).unwrap().unwrap();
         let mut p_raw = g_raw.start_pda();
-        assert!(p_raw.feed_bytes(b"YES"));
-        assert!(p_raw.can_terminate());
+        assert!(p_raw.feed_bytes(b"YES") && p_raw.can_terminate());
 
         // Nesting > 32 must be rejected fail-closed.
         let mut deep = String::new();
@@ -733,5 +726,21 @@ mod tests {
         assert!(compile_json_schema_to_gbnf(&inv).is_err());
         let over = parse_json(r#"{"type":"array","maxItems":20,"items":{"type":"integer"}}"#).unwrap();
         assert!(compile_json_schema_to_gbnf(&over).is_err());
+    }
+
+    #[test]
+    fn test_gbnf_trailing_whitespace_capped_to_single_newline() {
+        let schema = parse_json(r#"{"type":"object","properties":{"status":{"type":"string"},"count":{"type":"integer"}},"required":["status","count"]}"#).unwrap();
+        for grammar in [
+            compile_json_schema_to_gbnf(&schema).unwrap(),
+            compile_response_format_to_gbnf(&ResponseFormatSpec::JsonObject).unwrap().unwrap(),
+        ] {
+            for ok in [r#"{"status":"ok","count":3}"#, "{\"status\":\"ok\",\"count\":3}\n"] {
+                let mut p = grammar.start_pda();
+                assert!(p.feed_bytes(ok.as_bytes()) && p.can_terminate(), "must accept {ok:?}");
+            }
+            let mut p_bad = grammar.start_pda();
+            assert!(!p_bad.feed_bytes(b"{\"status\":\"ok\",\"count\":3}\n\n\t"));
+        }
     }
 }

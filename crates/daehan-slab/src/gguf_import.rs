@@ -1321,6 +1321,37 @@ fn dequantize_gguf_row_to_f32(
     Ok(())
 }
 
+/// Returns `true` for GGUF architecture families whose `attn_q`/`attn_k` rows are stored in
+/// `ggml` interleaved (`NORM`) RoPE order rather than split-half (`NEOX`) order.
+#[must_use]
+pub const fn gguf_uses_interleaved_rope(arch: GgufArchFamily) -> bool {
+    matches!(arch, GgufArchFamily::Llama | GgufArchFamily::Mistral)
+}
+
+/// Maps a destination `NEOX` (split-half) row index back to its source `NORM` (interleaved
+/// even/odd) row index inside a GGUF `attn_q`/`attn_k` projection matrix.
+/// Unrotated tail dimensions (`offset >= rotary_dim`) are left unchanged.
+#[must_use]
+pub const fn gguf_norm_to_neox_src_row(
+    dst_row: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+) -> usize {
+    if head_dim == 0 {
+        return dst_row;
+    }
+    let head_base = (dst_row / head_dim) * head_dim;
+    let offset = dst_row % head_dim;
+    let half = rotary_dim / 2;
+    if offset < half {
+        head_base + 2 * offset
+    } else if offset < rotary_dim {
+        head_base + 2 * (offset - half) + 1
+    } else {
+        dst_row
+    }
+}
+
 /// Bounded streaming `DHHOT002` v3 `W4` file writer used by `--mode native` GGUF transcode.
 struct NativeHotV3W4Writer {
     file: BufWriter<File>,
@@ -1404,7 +1435,8 @@ impl NativeHotV3W4Writer {
 
     /// Stream a 2D GGUF weight tensor `[cols=dims[0], rows=dims[1]]` in bounded row chunks
     /// (`<= stream_budget_bytes`) into `HotTensorDtypeV3::Iq4Xs` / `Q4K` (or `I8RowScale` when
-    /// `force_i8` or `cols % 256 != 0`).
+    /// `force_i8` or `cols % 256 != 0`). When `rope_deinterleave` is `Some((head_dim, rotary_dim))`,
+    /// rows are un-permuted from GGUF interleaved (`NORM`) RoPE order into `NEOX` split-half order.
     #[allow(clippy::too_many_arguments)]
     fn stream_matrix_from_gguf(
         &mut self,
@@ -1416,6 +1448,7 @@ impl NativeHotV3W4Writer {
         target_quant: WeightQuantKind,
         force_i8: bool,
         stream_budget_bytes: usize,
+        rope_deinterleave: Option<(usize, usize)>,
     ) -> Result<(), GgufImportError> {
         if t.dimensions.len() != 2 {
             return Err(GgufImportError::Transcode(format!(
@@ -1425,6 +1458,14 @@ impl NativeHotV3W4Writer {
         }
         let cols = t.dimensions[0] as usize;
         let rows = t.dimensions[1] as usize;
+        if let Some((hd, rd)) = rope_deinterleave {
+            if hd == 0 || rd > hd || rd % 2 != 0 || rows % hd != 0 {
+                return Err(GgufImportError::Transcode(format!(
+                    "invalid RoPE de-interleave geometry for '{}': rows={rows}, head_dim={hd}, rotary_dim={rd}",
+                    t.name
+                )));
+            }
+        }
         let use_w4 = !force_i8 && cols % Q4_SUPERBLOCK_WEIGHTS == 0 && target_quant.is_unified_4bit();
         let (src_be, src_bb) = t.ggml_type.block_geometry();
         let src_row_bytes = ((cols as u64) / src_be * src_bb) as usize;
@@ -1444,10 +1485,25 @@ impl NativeHotV3W4Writer {
                 || (t.ggml_type == GgmlType::Q4K && target_quant == WeightQuantKind::Q4K);
             if direct_copy {
                 let total_bytes = rows * dst_row_bytes;
-                let crc = compute_hot_tensor_payload_crc32c(&raw[..total_bytes], &[]);
-                self.file
-                    .write_all(&raw[..total_bytes])
-                    .map_err(|e| GgufImportError::Io(format!("write direct W4 tensor: {e}")))?;
+                let crc = if let Some((hd, rd)) = rope_deinterleave {
+                    let mut c = 0u32;
+                    for dst_row_idx in 0..rows {
+                        let src_row_idx = gguf_norm_to_neox_src_row(dst_row_idx, hd, rd);
+                        let src_slice =
+                            &raw[src_row_idx * dst_row_bytes..(src_row_idx + 1) * dst_row_bytes];
+                        c = crc32c_update(c, src_slice);
+                        self.file.write_all(src_slice).map_err(|e| {
+                            GgufImportError::Io(format!("write direct W4 tensor: {e}"))
+                        })?;
+                    }
+                    c
+                } else {
+                    let c = compute_hot_tensor_payload_crc32c(&raw[..total_bytes], &[]);
+                    self.file
+                        .write_all(&raw[..total_bytes])
+                        .map_err(|e| GgufImportError::Io(format!("write direct W4 tensor: {e}")))?;
+                    c
+                };
                 self.cursor += total_bytes as u64;
                 self.descriptors.push(HotTensorDescriptor::new_v3_w4(
                     layer_idx,
@@ -1478,7 +1534,12 @@ impl NativeHotV3W4Writer {
             while r_pos < rows {
                 let take = (rows - r_pos).min(chunk_rows);
                 for r in 0..take {
-                    let src_r = &raw[(r_pos + r) * src_row_bytes..(r_pos + r + 1) * src_row_bytes];
+                    let dst_row_idx = r_pos + r;
+                    let src_row_idx = match rope_deinterleave {
+                        Some((hd, rd)) => gguf_norm_to_neox_src_row(dst_row_idx, hd, rd),
+                        None => dst_row_idx,
+                    };
+                    let src_r = &raw[src_row_idx * src_row_bytes..(src_row_idx + 1) * src_row_bytes];
                     dequantize_gguf_row_to_f32(
                         t.ggml_type,
                         src_r,
@@ -1534,7 +1595,12 @@ impl NativeHotV3W4Writer {
             while r_pos < rows {
                 let take = (rows - r_pos).min(chunk_rows);
                 for r in 0..take {
-                    let src_r = &raw[(r_pos + r) * src_row_bytes..(r_pos + r + 1) * src_row_bytes];
+                    let dst_row_idx = r_pos + r;
+                    let src_row_idx = match rope_deinterleave {
+                        Some((hd, rd)) => gguf_norm_to_neox_src_row(dst_row_idx, hd, rd),
+                        None => dst_row_idx,
+                    };
+                    let src_r = &raw[src_row_idx * src_row_bytes..(src_row_idx + 1) * src_row_bytes];
                     dequantize_gguf_row_to_f32(t.ggml_type, src_r, cols, &mut f32_row)?;
                     let s = quantize_row_symmetric_i8(&f32_row, &mut i8_row);
                     for c in 0..cols {
@@ -1913,6 +1979,7 @@ pub fn import_gguf_model(
                         opts.target_quant,
                         false,
                         stream_budget,
+                        None,
                     )?;
                 }
 
@@ -1961,6 +2028,7 @@ pub fn import_gguf_model(
                                         opts.target_quant,
                                         false,
                                         stream_budget,
+                                        None,
                                     )?;
                                 }
                             }
@@ -1977,6 +2045,7 @@ pub fn import_gguf_model(
                                 opts.target_quant,
                                 false,
                                 stream_budget,
+                                None,
                             )?;
                         }
                     } else {
@@ -1986,8 +2055,19 @@ pub fn import_gguf_model(
                             ("attn_v.weight", HotTensorRole::GqaVProj),
                             ("attn_output.weight", HotTensorRole::GqaOProj),
                         ];
+                        let use_interleaved_rope =
+                            gguf_uses_interleaved_rope(parsed.summary.arch_family);
                         for (suffix, role) in gqa_pairs {
                             if let Some((t, raw)) = model.tensor_bytes(&format!("{p}.{suffix}")) {
+                                let rope_deinterleave = if use_interleaved_rope
+                                    && matches!(
+                                        role,
+                                        HotTensorRole::GqaQProj | HotTensorRole::GqaKProj
+                                    ) {
+                                    Some((usize::from(head_dim), usize::from(rotary_dim)))
+                                } else {
+                                    None
+                                };
                                 writer.stream_matrix_from_gguf(
                                     l,
                                     HotTensorRoleV3::Base(role).as_u16(),
@@ -1997,6 +2077,7 @@ pub fn import_gguf_model(
                                     opts.target_quant,
                                     false,
                                     stream_budget,
+                                    rope_deinterleave,
                                 )?;
                             }
                         }
@@ -2038,6 +2119,7 @@ pub fn import_gguf_model(
                                 opts.target_quant,
                                 true, // router gate stays high-precision I8RowScale
                                 stream_budget,
+                                None,
                             )?;
                         }
                         let (layer_exps, exp_peak) = transcode_gguf_moe_layer_experts_q4(
@@ -2117,6 +2199,7 @@ pub fn import_gguf_model(
                                     opts.target_quant,
                                     false,
                                     stream_budget,
+                                    None,
                                 )?;
                             }
                         }
@@ -3434,6 +3517,192 @@ mod tests {
         assert_eq!(ds_rep.summary.arch_spec.layer_attention[0], AttentionKind::Mla);
         assert!(ds_rep.hot_file_bytes.unwrap() > 0);
         assert!(ds_rep.slab_file_bytes.unwrap() > 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_gguf_rope_deinterleave_bijection_partial_tail_and_all_write_branches() {
+        // 1. Architecture classification: only Llama and Mistral use interleaved NORM RoPE in GGUF.
+        assert!(gguf_uses_interleaved_rope(GgufArchFamily::Llama));
+        assert!(gguf_uses_interleaved_rope(GgufArchFamily::Mistral));
+        for neox_arch in [
+            GgufArchFamily::Qwen2,
+            GgufArchFamily::Qwen2Moe,
+            GgufArchFamily::Qwen3,
+            GgufArchFamily::Qwen3Moe,
+            GgufArchFamily::Qwen4Moe,
+            GgufArchFamily::Gemma2,
+            GgufArchFamily::Gemma3,
+            GgufArchFamily::DeepSeek2,
+            GgufArchFamily::Phi3,
+        ] {
+            assert!(!gguf_uses_interleaved_rope(neox_arch), "{neox_arch:?} must stay NeoX");
+        }
+
+        // 2. Interleaved [r0, r2, r1, r3] -> NeoX [r0, r1, r2, r3] across 2 heads.
+        let interleaved = ["r0", "r2", "r1", "r3", "h1_r0", "h1_r2", "h1_r1", "h1_r3"];
+        let neox: Vec<&str> = (0..8)
+            .map(|dst| interleaved[gguf_norm_to_neox_src_row(dst, 4, 4)])
+            .collect();
+        assert_eq!(neox, vec!["r0", "r1", "r2", "r3", "h1_r0", "h1_r1", "h1_r2", "h1_r3"]);
+
+        // 3. Partial RoPE tail (head_dim=6, rotary_dim=4): unrotated tail dims 4,5 & 10,11 unchanged.
+        let partial_in = [0, 2, 1, 3, 4, 5, 6, 8, 7, 9, 10, 11];
+        let partial_out: Vec<usize> = (0..12)
+            .map(|dst| partial_in[gguf_norm_to_neox_src_row(dst, 6, 4)])
+            .collect();
+        assert_eq!(partial_out, (0..12).collect::<Vec<_>>());
+
+        // 4. Bijection check across realistic head_dim/rotary_dim geometries (including head_dim=0 guard).
+        assert_eq!(gguf_norm_to_neox_src_row(7, 0, 0), 7);
+        for (rows, hd, rd) in [(256, 64, 64), (192, 64, 32), (128, 32, 16)] {
+            let mut seen = vec![false; rows];
+            for dst in 0..rows {
+                let src = gguf_norm_to_neox_src_row(dst, hd, rd);
+                assert!(src < rows && !seen[src], "duplicate or OOB src={src}");
+                seen[src] = true;
+            }
+            assert!(seen.into_iter().all(|v| v));
+        }
+
+        // 5. Exercise all 3 NativeHotV3W4Writer::stream_matrix_from_gguf branches + fail-closed checks.
+        let dir = temp_dir("rope_deinterleave_branches");
+        let cols = 256usize;
+        let rows = 8usize;
+        let hd = 4usize;
+        let rd = 4usize;
+
+        // Build row-tagged F32 matrix where source row i has value (i as f32 + 1.0) in col 0.
+        let mut f32_raw = vec![0u8; rows * cols * 4];
+        for r in 0..rows {
+            let v = (r as f32 + 1.0).to_le_bytes();
+            f32_raw[r * cols * 4..r * cols * 4 + 4].copy_from_slice(&v);
+        }
+        let f32_t = GgufTensorSummary {
+            name: "blk.0.attn_q.weight".to_owned(),
+            dimensions: vec![cols as u64, rows as u64],
+            ggml_type: GgmlType::F32,
+            rel_offset: 0,
+            byte_len: f32_raw.len() as u64,
+        };
+
+        // Quantize the exact same matrix to IQ4_XS for branch 1 (direct_copy).
+        let row_b = q4_packed_row_bytes(cols, WeightQuantKind::Iq4Xs).unwrap();
+        let mut f32_vals = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            f32_vals[r * cols] = r as f32 + 1.0;
+        }
+        let mut iq4_raw = vec![0u8; rows * row_b];
+        q4_quantize_rows_into(&f32_vals, rows, cols, WeightQuantKind::Iq4Xs, &mut iq4_raw).unwrap();
+        let iq4_t = GgufTensorSummary {
+            name: "blk.0.attn_k.weight".to_owned(),
+            dimensions: vec![cols as u64, rows as u64],
+            ggml_type: GgmlType::Iq4Xs,
+            rel_offset: 0,
+            byte_len: iq4_raw.len() as u64,
+        };
+
+        let hot_path = dir.join("rope_branches.daehan-hot");
+        let mut writer = NativeHotV3W4Writer::create(&hot_path, 8).unwrap();
+        // Fail-closed geometry rejections before indexing:
+        for bad in [(0, 4), (4, 6), (4, 3), (6, 4)] {
+            assert!(writer
+                .stream_matrix_from_gguf(
+                    0,
+                    HotTensorRoleV3::Base(HotTensorRole::GqaQProj).as_u16(),
+                    0,
+                    &f32_t,
+                    &f32_raw,
+                    WeightQuantKind::Iq4Xs,
+                    false,
+                    1024 * 1024,
+                    Some(bad),
+                )
+                .is_err());
+        }
+        // Branch 1: direct_copy (IQ4_XS -> IQ4_XS)
+        writer
+            .stream_matrix_from_gguf(
+                0,
+                HotTensorRoleV3::Base(HotTensorRole::GqaKProj).as_u16(),
+                0,
+                &iq4_t,
+                &iq4_raw,
+                WeightQuantKind::Iq4Xs,
+                false,
+                1024 * 1024,
+                Some((hd, rd)),
+            )
+            .unwrap();
+        // Branch 2: chunked W4 transcode (F32 -> IQ4_XS)
+        writer
+            .stream_matrix_from_gguf(
+                0,
+                HotTensorRoleV3::Base(HotTensorRole::GqaQProj).as_u16(),
+                0,
+                &f32_t,
+                &f32_raw,
+                WeightQuantKind::Iq4Xs,
+                false,
+                1024 * 1024,
+                Some((hd, rd)),
+            )
+            .unwrap();
+        // Branch 3: I8RowScale (force_i8 = true)
+        writer
+            .stream_matrix_from_gguf(
+                1,
+                HotTensorRoleV3::Base(HotTensorRole::GqaQProj).as_u16(),
+                0,
+                &f32_t,
+                &f32_raw,
+                WeightQuantKind::Iq4Xs,
+                true,
+                1024 * 1024,
+                Some((hd, rd)),
+            )
+            .unwrap();
+
+        let descs = writer.descriptors.clone();
+        let hdr = HotWeightsHeader::new(
+            260, 2, 1, 256, 256, 2, 2, 4, 4, 0, 0, 0, 0, 0, 0, 10_000.0, 1, 0,
+        )
+        .with_abi_version_v3();
+        writer.finish(hdr).unwrap();
+
+        let file_bytes = fs::read(&hot_path).unwrap();
+        // Verify CRC and exact row order [0, 2, 1, 3, 4, 6, 5, 7] for all 3 branches!
+        let expected_src = [0usize, 2, 1, 3, 4, 6, 5, 7];
+
+        // Branch 1 (direct_copy): exact byte match per row + CRC check.
+        let d0 = &descs[0];
+        let s0 = &file_bytes[d0.data_offset as usize..(d0.data_offset + d0.data_len) as usize];
+        assert_eq!(compute_hot_tensor_payload_crc32c(s0, &[]), d0.payload_crc32c);
+        for (dst_r, &src_r) in expected_src.iter().enumerate() {
+            assert_eq!(
+                &s0[dst_r * row_b..(dst_r + 1) * row_b],
+                &iq4_raw[src_r * row_b..(src_r + 1) * row_b]
+            );
+        }
+
+        // Branch 2 (chunked W4 transcode): identical de-interleaved payload as Branch 1.
+        let d1 = &descs[1];
+        let s1 = &file_bytes[d1.data_offset as usize..(d1.data_offset + d1.data_len) as usize];
+        assert_eq!(compute_hot_tensor_payload_crc32c(s1, &[]), d1.payload_crc32c);
+        assert_eq!(s1, s0);
+
+        // Branch 3 (I8RowScale): dequantized col 0 matches (src_r + 1.0) in NeoX order + CRC check.
+        let d2 = &descs[2];
+        let q2 = &file_bytes[d2.data_offset as usize..(d2.data_offset + d2.data_len) as usize];
+        let sc2 =
+            &file_bytes[d2.scale_offset as usize..(d2.scale_offset + d2.scale_len) as usize];
+        assert_eq!(compute_hot_tensor_payload_crc32c(q2, sc2), d2.payload_crc32c);
+        for (dst_r, &src_r) in expected_src.iter().enumerate() {
+            let scale = f32::from_le_bytes(sc2[dst_r * 4..dst_r * 4 + 4].try_into().unwrap());
+            let val = f32::from(q2[dst_r * cols] as i8) * scale;
+            assert!((val - (src_r as f32 + 1.0)).abs() < 0.1, "dst_r={dst_r} val={val}");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
