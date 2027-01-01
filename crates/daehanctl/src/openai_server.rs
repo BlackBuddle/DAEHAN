@@ -17,8 +17,10 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use daehan_contract::{
-    IpcControlOp, IpcControlPacket, IpcLargePromptPayload, KvQuantMode, OpenAiErrorCode,
-    ProviderKind, ProviderOrigin, TaintLevel, TurnTimingsReport, IPC_FINISH_REASON_ERROR,
+    ArbiterShmFrame, GuardMode, GuardProfile, IpcControlOp, IpcControlPacket,
+    IpcLargePromptPayload, KvQuantMode, OpenAiErrorCode, ProviderKind, ProviderOrigin, TaintLevel,
+    TurnTimingsReport, ARBITER_SHM_FRAME_SIZE, FLAG_HARD_FLOOR, FLAG_LEASE_PINNED,
+    FLAG_POLICY_OVERRIDE, FLAG_RT_ROBOT_ACTIVE, FLAG_SEAT0_HUMAN_ACTIVE, IPC_FINISH_REASON_ERROR,
     IPC_MAX_GBNF_GRAMMAR_BYTES,
 };
 use daehan_core::{
@@ -98,6 +100,7 @@ use crate::http_gateway_util::{
     map_backend_err_status, unix_epoch_secs, validate_gateway_infer_request, write_http_json,
     write_http_json_with_origin, ParsedHttpHead,
 };
+use crate::os_bus_http::{handle_os_bus_http_request, OsArbiterSnapshot, OsBusState};
 use crate::providers::local_companion::{LocalCompanionClient, LocalCompanionConfig};
 use crate::providers::{CascadeDispatchError, CascadeRouter, HEADER_APPROVAL_TOKEN};
 use crate::systemone_http::{
@@ -146,6 +149,12 @@ pub struct OpenAiServerConfig {
     pub health_hmac_key_file: Option<PathBuf>,
     /// Optional per-token sliding-window request rate limit (requests per 60 s window).
     pub rate_limit_per_min: Option<usize>,
+    /// Optional explicit `GuardMode` (`Off | Audit | Enforce`); defaults to `Audit` (`Desktop`) or `Enforce` (`Saebyeok`).
+    pub guard_mode: Option<GuardMode>,
+    /// Optional path to Tier-3 `arbiter_policy.json` override file.
+    pub arbiter_policy_path: Option<PathBuf>,
+    /// Optional `--pin` flag to start with `LEASE_PINNED` user protection enabled in arbiter snapshot.
+    pub arbiter_pinned: bool,
 }
 
 impl Default for OpenAiServerConfig {
@@ -176,6 +185,9 @@ impl Default for OpenAiServerConfig {
             allowed_hosts: Vec::new(),
             health_hmac_key_file: None,
             rate_limit_per_min: None,
+            guard_mode: None,
+            arbiter_policy_path: None,
+            arbiter_pinned: false,
         }
     }
 }
@@ -1242,6 +1254,7 @@ struct ServerState {
     admission: Arc<GatewayAdmissionControl>,
     queue_timeout: Duration,
     security: Arc<SaebyeokGatewaySecurity>,
+    os_bus: Arc<OsBusState>,
 }
 
 struct WorkerSlotGuard {
@@ -1441,10 +1454,109 @@ pub fn handle_http_connection_v36(
     )
 }
 
+fn sync_arbiter_snapshot_from_shm(snapshot: &Mutex<OsArbiterSnapshot>) {
+    let shm_path = match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir).join("daehan").join("arbiter.shm"),
+        _ => PathBuf::from(".tmp").join("daehan").join("arbiter.shm"),
+    };
+    let Ok(bytes) = std::fs::read(&shm_path) else {
+        return;
+    };
+    if bytes.len() != ARBITER_SHM_FRAME_SIZE {
+        return;
+    }
+    let mut raw = [0u8; ARBITER_SHM_FRAME_SIZE];
+    raw.copy_from_slice(&bytes);
+    let Ok(frame) = ArbiterShmFrame::from_le_bytes(&raw) else {
+        return;
+    };
+    let mut guard = snapshot.lock().unwrap_or_else(|e| e.into_inner());
+    guard.lease_pinned = (frame.flags & FLAG_LEASE_PINNED) != 0;
+    guard.lease_ttl_ms = frame.lease_ttl_ms;
+    guard.seat0_human_active = (frame.flags & FLAG_SEAT0_HUMAN_ACTIVE) != 0;
+    guard.rt_robot_active = (frame.flags & FLAG_RT_ROBOT_ACTIVE) != 0;
+    guard.hard_floor_active = (frame.flags & FLAG_HARD_FLOOR) != 0;
+    guard.policy_override_active = (frame.flags & FLAG_POLICY_OVERRIDE) != 0;
+    guard.cpu_ai_core_pct = frame.cpu_ai_core_pct;
+    guard.vram_target_delta_chunks = frame.vram_target_delta_chunks;
+    guard.evicted_bytes_last_tick = frame.evicted_bytes_last_tick;
+}
+
+/// Full DAEHAN v4.2 HTTP/1.1 handler extending v3.8 with `/v1/os/*` parallel OS bus routes.
+#[allow(clippy::too_many_arguments)]
+pub fn handle_http_connection_v42(
+    stream: TcpStream,
+    backend: &dyn InferenceBackendPort,
+    native_backend: Option<&NativeDaehanBackend>,
+    ipc_backend: Option<&IpcRingOpenAiBackend>,
+    sensory_ring_path: Option<&Path>,
+    default_model_id: &RwLock<String>,
+    req_counter: &AtomicU64,
+    shutdown_flag: &AtomicBool,
+    solace: &SolaceBridgeState,
+    router: &CascadeRouter,
+    admission: &GatewayAdmissionControl,
+    queue_timeout: Duration,
+    security: &SaebyeokGatewaySecurity,
+    os_bus: &OsBusState,
+) -> Result<(), String> {
+    handle_http_connection_v38_inner(
+        stream,
+        backend,
+        native_backend,
+        ipc_backend,
+        sensory_ring_path,
+        default_model_id,
+        req_counter,
+        shutdown_flag,
+        solace,
+        router,
+        admission,
+        queue_timeout,
+        security,
+        Some(os_bus),
+    )
+}
+
 /// Full DAEHAN v3.8 HTTP/1.1 handler with always-on Pre-Body shield (`411/421/403/400`),
 /// dual security profiles (`desktop` | `saebyeok`), `dht_`/`sbt_` RBAC + rate limiter,
 /// `/v1/ros2/state`, `models.toml` pin checks, wire aliases, and serialized VLM staging.
+#[allow(clippy::too_many_arguments)]
 pub fn handle_http_connection_v38(
+    stream: TcpStream,
+    backend: &dyn InferenceBackendPort,
+    native_backend: Option<&NativeDaehanBackend>,
+    ipc_backend: Option<&IpcRingOpenAiBackend>,
+    sensory_ring_path: Option<&Path>,
+    default_model_id: &RwLock<String>,
+    req_counter: &AtomicU64,
+    shutdown_flag: &AtomicBool,
+    solace: &SolaceBridgeState,
+    router: &CascadeRouter,
+    admission: &GatewayAdmissionControl,
+    queue_timeout: Duration,
+    security: &SaebyeokGatewaySecurity,
+) -> Result<(), String> {
+    handle_http_connection_v38_inner(
+        stream,
+        backend,
+        native_backend,
+        ipc_backend,
+        sensory_ring_path,
+        default_model_id,
+        req_counter,
+        shutdown_flag,
+        solace,
+        router,
+        admission,
+        queue_timeout,
+        security,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_http_connection_v38_inner(
     mut stream: TcpStream,
     backend: &dyn InferenceBackendPort,
     native_backend: Option<&NativeDaehanBackend>,
@@ -1458,6 +1570,7 @@ pub fn handle_http_connection_v38(
     admission: &GatewayAdmissionControl,
     queue_timeout: Duration,
     security: &SaebyeokGatewaySecurity,
+    os_bus: Option<&OsBusState>,
 ) -> Result<(), String> {
     let res = (|| -> Result<(), String> {
     let peer_addr = stream.peer_addr().ok();
@@ -1750,6 +1863,24 @@ pub fn handle_http_connection_v38(
             return Ok(());
         }
     };
+
+    if path.starts_with("/v1/os/") {
+        if let Some(bus) = os_bus {
+            if method == "GET" && path == "/v1/os/arbiter" {
+                sync_arbiter_snapshot_from_shm(&bus.arbiter);
+            }
+            let full_path = match env_head.raw_query.as_deref() {
+                Some(q) if !q.is_empty() => format!("{path}?{q}"),
+                _ => path.to_owned(),
+            };
+            if let Some((code, json_body)) =
+                handle_os_bus_http_request(bus, method, &full_path, &body_str)
+            {
+                let _ = write_http_json(&mut stream, code, http_status_text(code), &json_body);
+                return Ok(());
+            }
+        }
+    }
 
     if path.starts_with("/v1/solace/") {
         let kv_free_pct = if let Some(nb) = native_backend {
@@ -2992,6 +3123,25 @@ pub fn run_openai_server(
         cfg.max_infer_slots.max(1),
         cfg.kv_quant_mode,
     ));
+    let guard_profile = if security.profile.is_saebyeok() {
+        GuardProfile::Saebyeok
+    } else {
+        GuardProfile::Desktop
+    };
+    let effective_guard_mode = if security.profile.is_saebyeok() {
+        cfg.guard_mode.unwrap_or(GuardMode::Enforce)
+    } else {
+        cfg.guard_mode.unwrap_or_else(|| GuardMode::default_for_profile(guard_profile))
+    };
+    let os_bus = Arc::new(OsBusState::new(guard_profile, effective_guard_mode));
+    {
+        let mut arb = os_bus.arbiter.lock().unwrap_or_else(|e| e.into_inner());
+        arb.lease_pinned = cfg.arbiter_pinned;
+        arb.policy_override_active = cfg.arbiter_policy_path.is_some();
+        if cfg.arbiter_pinned {
+            arb.pin_reason = "cli --pin".to_owned();
+        }
+    }
     let state = Arc::new(ServerState {
         backend,
         native_backend,
@@ -3010,6 +3160,7 @@ pub fn run_openai_server(
         admission,
         queue_timeout: Duration::from_secs(cfg.queue_timeout_secs),
         security,
+        os_bus,
     });
 
     let mut served = 0u64;
@@ -3041,7 +3192,7 @@ pub fn run_openai_server(
                         let _guard = WorkerSlotGuard {
                             counter: Arc::clone(&st),
                         };
-                        if let Err(err) = handle_http_connection_v38(
+                        if let Err(err) = handle_http_connection_v42(
                             stream,
                             st.backend.as_ref(),
                             st.native_backend.as_deref(),
@@ -3055,6 +3206,7 @@ pub fn run_openai_server(
                             st.admission.as_ref(),
                             st.queue_timeout,
                             st.security.as_ref(),
+                            st.os_bus.as_ref(),
                         ) {
                             eprintln!("daehanctl serve-openai connection error: {err}");
                         }
@@ -3292,6 +3444,7 @@ mod tests {
             admission: Arc::new(GatewayAdmissionControl::new(1, KvQuantMode::RhtInt8)),
             queue_timeout: Duration::from_secs(DEFAULT_QUEUE_TIMEOUT_SECS),
             security: Arc::new(SaebyeokGatewaySecurity::desktop_default()),
+            os_bus: Arc::new(OsBusState::desktop_default()),
         });
 
         // Accept 2 concurrent connections: (1) slow streaming completion, (2) concurrent /v1/models

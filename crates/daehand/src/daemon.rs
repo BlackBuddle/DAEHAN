@@ -44,8 +44,10 @@ use daehan_gate::{
 
 use crate::backend::{build_tools_system_prompt, DaemonBackendMode};
 use crate::composable_engine::{UnifiedComposableEngine, UnifiedTurnReport};
+use daehan_core::arbiter::{ArbiterConfig, ArbiterPolicyOverride, ResourceArbiter};
 use crate::endocrine_tick::{
-    step_live_endocrine_tick, EndocrineLiveSample, IdlePowerFsmTelemetry,
+    load_arbiter_policy_file, step_arbiter_tick, step_live_endocrine_tick, ArbiterLeaseGuard,
+    ArbiterShmWriter, ArbiterTickContext, EndocrineLiveSample, IdlePowerFsmTelemetry,
 };
 use crate::hippocampus::MAX_DAILY_NVME_WRITE_BYTES;
 use crate::inference::{
@@ -92,6 +94,12 @@ pub struct ResidentDaemonConfig {
     pub lm_head_lora_path: Option<PathBuf>,
     /// Active GQA/QSA KV cache storage mode (`rht_int8` default or `f32` opt-out).
     pub kv_quant_mode: KvQuantMode,
+    /// Optional path to Tier-3 `arbiter_policy.json` override file (zero hardcoded app names).
+    pub arbiter_policy_path: Option<PathBuf>,
+    /// Optional explicit path for the 64-byte `DHARB001` SHM frame (`$XDG_RUNTIME_DIR/daehan/arbiter.shm` default).
+    pub arbiter_shm_path: Option<PathBuf>,
+    /// Pin AI workload resources via Tier-1 `LEASE_PINNED` protection (`--pin`).
+    pub arbiter_pinned: bool,
 }
 
 impl Default for ResidentDaemonConfig {
@@ -114,6 +122,9 @@ impl Default for ResidentDaemonConfig {
             idle_reclaim_secs: 180,
             lm_head_lora_path: None,
             kv_quant_mode: KvQuantMode::RhtInt8,
+            arbiter_policy_path: None,
+            arbiter_shm_path: None,
+            arbiter_pinned: false,
         }
     }
 }
@@ -1236,6 +1247,31 @@ pub fn run_resident_daemon(
     let mut sleep_coord = build_sleep_coordinator_for_slot(&slot, &fallback_dir)?;
     let mut sentinel = SensorySentinel::new(config.l3_bytes);
     let mut queues = LyapunovDeficitQueues::default();
+    let mut resource_arbiter = ResourceArbiter::new(ArbiterConfig::default());
+    let arbiter_policy_override: Option<ArbiterPolicyOverride> = config
+        .arbiter_policy_path
+        .as_deref()
+        .and_then(|p| match load_arbiter_policy_file(p) {
+            Ok(ov) => Some(ov),
+            Err(err) => {
+                eprintln!("daehand warn: failed to load arbiter policy '{}': {err}", p.display());
+                None
+            }
+        });
+    if arbiter_policy_override.is_some() {
+        resource_arbiter.set_policy_override(arbiter_policy_override);
+    }
+    let mut arbiter_shm_writer = match ArbiterShmWriter::open(config.arbiter_shm_path.as_deref()) {
+        Ok(w) => Some(w),
+        Err(err) => {
+            eprintln!("daehand warn: arbiter shm writer unavailable: {err}");
+            None
+        }
+    };
+    let mut arbiter_lease = ArbiterLeaseGuard::new();
+    arbiter_lease.user_pinned = config.arbiter_pinned;
+    let mut prev_vram_free_mib = 0.0f64;
+    let mut last_arbiter_evicted_chunks = 0usize;
     let reclaim_policy = BackgroundReclaimPolicy {
         idle_reclaim_after_secs: config.idle_reclaim_secs as f64,
         ..BackgroundReclaimPolicy::default()
@@ -1351,6 +1387,59 @@ pub fn run_resident_daemon(
             last_endocrine_clamped = tick_out.clamped;
             let action = tick_out.action;
             let tau_ret = action.tau_ret.clamp(0.05, 0.95);
+
+            // Step v4.2 3-tier causal ResourceArbiter and publish 64-byte DHARB001 SHM frame.
+            let external_vram_delta_mib = if gpu_loaded && prev_vram_free_mib > 0.0 {
+                (prev_vram_free_mib - vram_free_mib).max(0.0)
+            } else {
+                0.0
+            };
+            prev_vram_free_mib = vram_free_mib;
+            let now_mono_ms = now.duration_since(start_time).as_millis() as u64;
+            let active_turn_recently = now.duration_since(last_activity).as_millis() < 250;
+            arbiter_lease.active_turn = active_turn_recently;
+            if active_turn_recently {
+                arbiter_lease.expires_mono_ms = now_mono_ms.saturating_add(1_000);
+                arbiter_lease.ttl_ms = 1_000;
+            } else {
+                arbiter_lease.ttl_ms = 0;
+            }
+            let (arb_dec, _arb_frame) = step_arbiter_tick(
+                &mut resource_arbiter,
+                &EndocrineLiveSample {
+                    cpu_psi_pct,
+                    mem_psi_pct,
+                    vram_free_mib,
+                    vram_total_mib,
+                    gpu_loaded,
+                    mem_available_mib,
+                    mem_total_mib,
+                    dt_us,
+                    delta_requests,
+                    delta_hot_evals,
+                    delta_cold_evals,
+                    tbw_bytes_written_delta,
+                    tbw_bytes_written_today: cur_tbw_bytes,
+                    tbw_daily_budget_bytes: MAX_DAILY_NVME_WRITE_BYTES,
+                },
+                &tick_out,
+                &arbiter_lease,
+                &ArbiterTickContext {
+                    now_mono_ms,
+                    seat0_human_active: false,
+                    external_vram_delta_mib,
+                    thermal_pressure: (cpu_psi_pct / 100.0).clamp(0.0, 1.0),
+                    current_resident_chunks: 0,
+                    current_evicted_chunks: last_arbiter_evicted_chunks,
+                    power_state: power_fsm_telemetry.current_state,
+                },
+                arbiter_policy_override,
+                arbiter_shm_writer.as_mut(),
+            );
+            if arb_dec.vram_target_delta_chunks < 0 {
+                last_arbiter_evicted_chunks = last_arbiter_evicted_chunks
+                    .saturating_add(arb_dec.vram_target_delta_chunks.unsigned_abs() as usize);
+            }
 
             let idle_sec = now.duration_since(last_activity).as_secs_f64();
             if idle_sec >= 0.05 {

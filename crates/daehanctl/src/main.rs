@@ -127,7 +127,7 @@ fn print_usage() {
            daehanctl convert-checkpoint [--safetensors-dir <DIR> | --emit-fixture-4l <DIR>] --out-dir <DIR> [--hot-ratio <FLOAT>] [--weight-quant iq4_xs|q4_k|i8] [--trunk-quant iq4_xs|q4_k|i8|mixed_q4k]\n  \
            daehanctl convert-vision [--safetensors-dir <DIR> | --emit-fixture-vis <DIR>] --out-dir <DIR>\n  \
            daehanctl import --input <HF_DIR|GGUF_FILE> --output <OUT_DIR> [--mode mmap|native] [--hot-ratio <FLOAT>] [--ple-quant nf4|i8] [--weight-quant iq4_xs|q4_k|i8] [--trunk-quant iq4_xs|q4_k|i8|mixed_q4k] [--virtual-moe-experts <K>] [--virtual-moe-topk <M>] [--reuse-slab-ple-from <DIR>] [--emit-fixture-dense-llama <DIR> | --emit-fixture-dense-gemma <DIR> | --emit-fixture-qwen4 <DIR>]\n  \
-           daehanctl serve-openai [--bind 127.0.0.1:8088] [--profile desktop|saebyeok] [--token-store <PATH>] [--models-pin <PATH>] [--ros2-state-file <PATH>] [--allow-host <HOST>] [--health-hmac-key-file <PATH>] [--model-dir <DIR> | --ipc-ring <PATH> | --backend openai --openai-endpoint <URL> --openai-model <NAME>] [--gate-sock <PATH>] [--hmac-key-file <PATH>] [--sim] [--max-seq-len <N>] [--max-requests <N>] [--kv-quant rht_int8|f32] [--queue-timeout <SECS>]\n  \
+           daehanctl serve-openai [--bind 127.0.0.1:8088] [--profile desktop|saebyeok] [--guard-mode off|audit|enforce] [--arbiter-policy <PATH>] [--pin] [--token-store <PATH>] [--models-pin <PATH>] [--ros2-state-file <PATH>] [--allow-host <HOST>] [--health-hmac-key-file <PATH>] [--model-dir <DIR> | --ipc-ring <PATH> | --backend openai --openai-endpoint <URL> --openai-model <NAME>] [--gate-sock <PATH>] [--hmac-key-file <PATH>] [--sim] [--max-seq-len <N>] [--max-requests <N>] [--kv-quant rht_int8|f32] [--queue-timeout <SECS>]\n  \
            daehanctl mcp-serve [--bridge-url http://127.0.0.1:8080] [--profile desktop|saebyeok] [--token-file <0600 PATH>]\n  \
            daehanctl acp [--endpoint http://127.0.0.1:8080] [--token-file <0600 PATH>] [--model daehan-saebyeok]\n  \
            daehanctl connect <antigravity|claude-code|codex|all> [--dry-run | --apply] [--endpoint http://127.0.0.1:8080] [--model qwen4-35b-a3b] [--daehanctl-bin <PATH>] [--ssh-host <HOST>] [--home-dir <DIR>]\n  \
@@ -3076,6 +3076,26 @@ fn cmd_serve_openai(args: &[String]) -> Result<(), String> {
                     v.parse::<usize>()
                         .map_err(|e| format!("invalid --rate-limit-rpm '{v}': {e}"))?,
                 );
+            }
+            "--guard-mode" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--guard-mode requires 'off', 'audit', or 'enforce'")?;
+                cfg.guard_mode = Some(
+                    daehan_contract::GuardMode::parse_str(v)
+                        .ok_or_else(|| format!("invalid --guard-mode '{v}': expected off|audit|enforce"))?,
+                );
+            }
+            "--arbiter-policy" => {
+                i += 1;
+                cfg.arbiter_policy_path = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or("--arbiter-policy requires a JSON file path")?,
+                ));
+            }
+            "--pin" => {
+                cfg.arbiter_pinned = true;
             }
             other => return Err(format!("unknown serve-openai option '{other}'")),
         }
