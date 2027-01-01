@@ -1248,9 +1248,15 @@ pub fn run_resident_daemon(
     };
     let mut sleep_coord = build_sleep_coordinator_for_slot(&slot, &fallback_dir)?;
     let mut sentinel = SensorySentinel::new(config.l3_bytes);
-    let _fovea_selector = FoveaTileSelector::new(FoveaConfig::default());
-    let _dmabuf_importer = DmabufZeroCopyImporter::new();
-    let _shared_kv_hub = SharedKvHub::new();
+    let fovea_selector = FoveaTileSelector::new(FoveaConfig::default());
+    let dmabuf_importer = DmabufZeroCopyImporter::new();
+    let mut shared_kv_hub = SharedKvHub::new();
+    let _ = shared_kv_hub.register_client("daehand-resident");
+    let v42_telemetry_path = match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir).join("daehan").join("v42_telemetry.json"),
+        _ => PathBuf::from(".tmp").join("daehan").join("v42_telemetry.json"),
+    };
+    let mut v42_telemetry_published = false;
     let mut queues = LyapunovDeficitQueues::default();
     let mut resource_arbiter = ResourceArbiter::new(ArbiterConfig::default());
     let arbiter_policy_override: Option<ArbiterPolicyOverride> = config
@@ -1460,8 +1466,28 @@ pub fn run_resident_daemon(
                 4,
             );
             if damped_evict > 0 {
+                if let DaemonRuntimeSlot::Loaded { ref mut engine, .. } = slot {
+                    if let Some(hetero) = engine.as_heterogeneous_mut() {
+                        let _ = hetero.reclaim_memory_now();
+                    }
+                }
                 last_arbiter_evicted_chunks =
                     last_arbiter_evicted_chunks.saturating_add(damped_evict);
+            }
+            if !v42_telemetry_published || delta_requests > 0 {
+                v42_telemetry_published = true;
+                let kv_tel = shared_kv_hub.telemetry();
+                let fovea_cfg = fovea_selector.config();
+                let payload = format!(
+                    "{{\"fovea_tile_size\":{},\"fovea_savings_pct\":0.0,\"dmabuf_cuda_supported\":{},\"kv_hub_clients\":{},\"tier3_requests_submitted\":0,\"tier3_cache_hits\":0}}",
+                    fovea_cfg.tile_size,
+                    dmabuf_importer.supports_zero_copy(),
+                    kv_tel.registered_clients,
+                );
+                if let Some(parent) = v42_telemetry_path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = fs::write(&v42_telemetry_path, payload);
             }
 
             let idle_sec = now.duration_since(last_activity).as_secs_f64();

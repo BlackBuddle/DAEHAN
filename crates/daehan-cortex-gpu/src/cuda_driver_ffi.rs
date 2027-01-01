@@ -513,13 +513,21 @@ mod linux_cuda {
             size_bytes: u64,
             offset_bytes: u64,
         ) -> Result<super::CudaImportedExternalMemory, String> {
+            extern "C" {
+                fn dup(oldfd: c_int) -> c_int;
+                fn close(fd: c_int) -> c_int;
+            }
             let mapped_size = size_bytes
                 .checked_sub(offset_bytes)
                 .filter(|&s| s > 0)
                 .ok_or_else(|| "invalid DMA-BUF offset_bytes (>= size_bytes)".to_string())?;
+            let dup_fd = unsafe { dup(fd as c_int) };
+            if dup_fd < 0 {
+                return Err(format!("dup(fd={fd}) failed before cuImportExternalMemory"));
+            }
             let handle_desc = CudaExternalMemoryHandleDesc {
                 handle_type: CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD,
-                handle: CuExternalMemoryHandleUnion { fd: fd as c_int },
+                handle: CuExternalMemoryHandleUnion { fd: dup_fd },
                 size: size_bytes,
                 flags: 0,
                 reserved: [0; 16],
@@ -534,6 +542,7 @@ mod linux_cuda {
                 let mut ext_mem: CuExternalMemory = ptr::null_mut();
                 let rc_imp = (lib.cu_import_external_memory)(&mut ext_mem, &handle_desc);
                 if rc_imp != 0 || ext_mem.is_null() {
+                    let _ = close(dup_fd);
                     return Err(format!(
                         "cuImportExternalMemory failed (CUresult={rc_imp})"
                     ));

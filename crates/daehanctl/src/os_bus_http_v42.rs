@@ -175,6 +175,28 @@ fn handle_kv_hub_branch(state: &OsBusV42State, method: &str, body: &str) -> (u16
                 Err(e) => err_resp(422, "fork_failed", e),
             }
         }
+        "append" => {
+            let Some(branch_id) = val.get("branch_id").and_then(JsonValue::as_u64) else {
+                return err_resp(422, "missing_branch_id", "'branch_id' required");
+            };
+            let Some(toks_val) = val.get("tokens") else {
+                return err_resp(422, "missing_tokens", "'tokens' array required");
+            };
+            let tokens = match parse_u32_vec(toks_val) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            match hub.append_branch_block(branch_id, &tokens) {
+                Ok(key) => (
+                    200,
+                    format!(
+                        "{{\"branch_id\":{branch_id},\"block_hi\":{},\"block_lo\":{}}}",
+                        key.0, key.1,
+                    ),
+                ),
+                Err(e) => err_resp(422, "append_failed", e),
+            }
+        }
         "commit" => {
             let Some(winner_id) = val.get("winner_branch_id").and_then(JsonValue::as_u64) else {
                 return err_resp(422, "missing_winner", "'winner_branch_id' required");
@@ -195,8 +217,17 @@ fn handle_kv_hub_branch(state: &OsBusV42State, method: &str, body: &str) -> (u16
                 Err(e) => err_resp(422, "commit_failed", e),
             }
         }
-        _ => err_resp(422, "invalid_action", "expected action 'attach', 'fork', or 'commit'"),
+        _ => err_resp(422, "invalid_action", "expected action 'attach', 'fork', 'append', or 'commit'"),
     }
+}
+
+fn read_daemon_v42_telemetry_json() -> Option<JsonValue> {
+    let p = match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(dir) if !dir.is_empty() => std::path::PathBuf::from(dir).join("daehan").join("v42_telemetry.json"),
+        _ => std::path::PathBuf::from(".tmp").join("daehan").join("v42_telemetry.json"),
+    };
+    let raw = std::fs::read_to_string(p).ok()?;
+    parse_json(&raw).ok()
 }
 
 fn handle_vision_fovea(state: &OsBusV42State, method: &str) -> (u16, String) {
@@ -207,7 +238,21 @@ fn handle_vision_fovea(state: &OsBusV42State, method: &str) -> (u16, String) {
     let cfg = sel.config();
     let imp = state.dmabuf_importer.lock().unwrap_or_else(|e| e.into_inner());
     let tel = imp.telemetry();
-    let last_savings = *state.last_fovea_savings_pct.lock().unwrap_or_else(|e| e.into_inner());
+    let live = read_daemon_v42_telemetry_json();
+    let last_savings = live
+        .as_ref()
+        .and_then(|j| j.get("fovea_savings_pct"))
+        .and_then(JsonValue::as_f64)
+        .map(|v| v as f32)
+        .unwrap_or_else(|| *state.last_fovea_savings_pct.lock().unwrap_or_else(|e| e.into_inner()));
+    let dmabuf_supported = live
+        .as_ref()
+        .and_then(|j| j.get("dmabuf_cuda_supported"))
+        .and_then(|v| match v {
+            JsonValue::Bool(b) => Some(*b),
+            _ => None,
+        })
+        .unwrap_or_else(|| imp.supports_zero_copy());
     let last_err = match tel.last_error.as_deref() {
         Some(e) => json_escape_str(e),
         None => "null".to_owned(),
@@ -221,7 +266,7 @@ fn handle_vision_fovea(state: &OsBusV42State, method: &str) -> (u16, String) {
             cfg.high_motion_fallback_ratio,
             cfg.max_tiles,
             last_savings,
-            imp.supports_zero_copy(),
+            dmabuf_supported,
             tel.imports_attempted,
             tel.zero_copy_succeeded,
             tel.fallback_count,
@@ -235,14 +280,25 @@ fn handle_tier3(state: &OsBusV42State, method: &str) -> (u16, String) {
         return err_resp(405, "method_not_allowed", "expected GET");
     }
     let tel = state.tier3_telemetry.lock().unwrap_or_else(|e| e.into_inner());
+    let live = read_daemon_v42_telemetry_json();
     let partlabel_present = Path::new(RAW_HIPPOCAMPUS_PARTLABEL_PATH).exists();
+    let live_requests = live
+        .as_ref()
+        .and_then(|j| j.get("tier3_requests_submitted"))
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(tel.requests_submitted);
+    let live_hits = live
+        .as_ref()
+        .and_then(|j| j.get("tier3_cache_hits"))
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(tel.cache_hits);
     (
         200,
         format!(
             "{{\"raw_partlabel_present\":{},\"lookahead_layers\":3,\"requests_submitted\":{},\"cache_hits\":{},\"cache_misses\":{},\"sync_fallbacks\":{},\"crc_failures\":{},\"bytes_prefetched\":{},\"last_prefetch_us\":{}}}",
             partlabel_present,
-            tel.requests_submitted,
-            tel.cache_hits,
+            live_requests,
+            live_hits,
             tel.cache_misses,
             tel.sync_fallbacks,
             tel.crc_failures,

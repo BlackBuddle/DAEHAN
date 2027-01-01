@@ -501,6 +501,11 @@ impl NvmeRadixSpilloverStore {
         tbw_guard: &mut DailyTbwBudgetGuard,
     ) -> Result<SpillWriteOutcome, RadixStoreError> {
         let tainted = params.taint != TaintLevel::Clean;
+        let _ = self.shared_kv_hub.register_client(params.session_id);
+        if !snap.token_ids.is_empty() {
+            let token_chunks: Vec<&[u32]> = snap.token_ids.chunks(256).collect();
+            let _ = self.shared_kv_hub.attach_prefix(params.session_id, &token_chunks);
+        }
         let mut ancestors = Vec::new();
         for (&sid, m) in &self.slots {
             if m.session_id != params.session_id

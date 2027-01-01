@@ -185,7 +185,14 @@ impl DmabufZeroCopyImporter {
                 height: desc.height,
             });
         }
-        if desc.stride_bytes < desc.width {
+        let min_stride = match desc.fourcc {
+            DRM_FORMAT_XRGB8888 | DRM_FORMAT_ARGB8888 => desc
+                .width
+                .checked_mul(4)
+                .ok_or(DmabufImportError::SizeOverflow)?,
+            _ => desc.width,
+        };
+        if desc.stride_bytes < min_stride {
             return Err(DmabufImportError::StrideTooSmall {
                 stride_bytes: desc.stride_bytes,
                 width: desc.width,
@@ -194,9 +201,20 @@ impl DmabufZeroCopyImporter {
         if desc.size_bytes == 0 {
             return Err(DmabufImportError::ZeroSize);
         }
-        let required_plane_bytes = u64::from(desc.stride_bytes)
+        let luma_plane_bytes = u64::from(desc.stride_bytes)
             .checked_mul(u64::from(desc.height))
             .ok_or(DmabufImportError::SizeOverflow)?;
+        let required_plane_bytes = if desc.fourcc == DRM_FORMAT_NV12 {
+            let uv_rows = (u64::from(desc.height) + 1) / 2;
+            let uv_bytes = u64::from(desc.stride_bytes)
+                .checked_mul(uv_rows)
+                .ok_or(DmabufImportError::SizeOverflow)?;
+            luma_plane_bytes
+                .checked_add(uv_bytes)
+                .ok_or(DmabufImportError::SizeOverflow)?
+        } else {
+            luma_plane_bytes
+        };
         let required_total = desc
             .offset_bytes
             .checked_add(required_plane_bytes)
