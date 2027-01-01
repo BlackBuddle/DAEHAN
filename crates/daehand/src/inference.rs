@@ -74,7 +74,7 @@ use daehan_gate::{parse_safe_exec_request, ActionPacket, ActionTier, TaintTag};
 use daehan_slab::{
     is_cold_expert_q4_ffn_slice, ColdExpertWorkerPool, ColdI8ExpertMmapStore, EpochSlabStore,
     EpochSleepBankStore, LoadedSleepGeneration, LoadedSuperSlabGeneration, PleDirectStore,
-    SimdLutBackend, SleepBankAbFile, SleepGenerationSlot, Vq165LutDispatcher,
+    SimdLutBackend, SleepBankAbFile, SleepGenerationSlot, Tier3NvmePrefetcher, Vq165LutDispatcher,
     DEFAULT_MTP_HOT_FILENAME, DEFAULT_MTP_SLAB_FILENAME, DEFAULT_PLE_FILENAME,
     DEFAULT_SLEEP_BANK_FILENAME,
 };
@@ -1096,6 +1096,7 @@ pub struct HeterogeneousInferenceEngine {
     vision_path: Option<PathBuf>,
     vision_file_bytes: u64,
     slab_store: Arc<EpochSlabStore>,
+    tier3_prefetcher: Option<Tier3NvmePrefetcher>,
     i8_hot_store: Option<Arc<ColdI8ExpertMmapStore>>,
     cold_pool: Arc<ColdExpertWorkerPool>,
     sleep_store: EpochSleepBankStore,
@@ -2009,6 +2010,7 @@ impl HeterogeneousInferenceEngine {
             vision_path,
             vision_file_bytes,
             slab_store,
+            tier3_prefetcher: None,
             i8_hot_store,
             cold_pool,
             sleep_store,
@@ -3249,6 +3251,33 @@ impl HeterogeneousInferenceEngine {
         Ok(())
     }
 
+    /// Borrow the active NVMe radix spillover store (including `SharedKvHub` and `HierarchicalHippocampusIndex`).
+    #[must_use]
+    pub fn radix_spill_store(&self) -> Option<&NvmeRadixSpilloverStore> {
+        self.radix_spill_store.as_ref()
+    }
+
+    /// Mutably borrow the active NVMe radix spillover store.
+    pub fn radix_spill_store_mut(&mut self) -> Option<&mut NvmeRadixSpilloverStore> {
+        self.radix_spill_store.as_mut()
+    }
+
+    /// Attach or clear an optional Tier-3 NVMe lookahead prefetcher (`None` = zero-cost fast path).
+    pub fn set_tier3_prefetcher(&mut self, prefetcher: Option<Tier3NvmePrefetcher>) {
+        self.tier3_prefetcher = prefetcher;
+    }
+
+    /// Borrow the optional Tier-3 NVMe lookahead prefetcher (`None` by default).
+    #[must_use]
+    pub fn tier3_prefetcher(&self) -> Option<&Tier3NvmePrefetcher> {
+        self.tier3_prefetcher.as_ref()
+    }
+
+    /// Mutably borrow the optional Tier-3 NVMe lookahead prefetcher.
+    pub fn tier3_prefetcher_mut(&mut self) -> Option<&mut Tier3NvmePrefetcher> {
+        self.tier3_prefetcher.as_mut()
+    }
+
     /// Persist the deepest `pinned_immutable_root` checkpoint to `<dir>/.dh_root.bin` (`M24`).
     pub fn save_pinned_root_to_dir(
         &mut self,
@@ -4395,6 +4424,13 @@ impl HeterogeneousInferenceEngine {
         let ple_sp_copy = self.ple_seg_pos;
 
         for l in 0..num_layers {
+            if let Some(ref prefetcher) = self.tier3_prefetcher {
+                let hints = self
+                    .last_layer_cold_experts
+                    .get(l + 1)
+                    .map_or(&[][..], Vec::as_slice);
+                let _ = prefetcher.prefetch_ahead(l, hints);
+            }
             if self.gpu.ple_layer_idx() == Some(l) {
                 if self.ple_worker.is_some() {
                     if !overlap_ple_l0 {

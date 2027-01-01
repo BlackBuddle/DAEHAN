@@ -25,6 +25,7 @@ pub mod fp8_stream;
 pub mod gguf_import;
 pub mod gsq_iq;
 pub mod nocow_arena;
+pub mod nvme_tier3_prefetch;
 pub mod ple_store;
 pub mod residency_guard;
 pub mod reuse_artifacts;
@@ -106,6 +107,12 @@ pub use nocow_arena::{
     SharedDailyTbwBudgetGuard, TieredHippocampusArena, DEFAULT_HIPPOCAMPUS_PARTLABEL,
     DEFAULT_NOCOW_ARENA_CAPACITY_BYTES, DEFAULT_NOCOW_ARENA_FILENAME, DEFAULT_VOLATILE_RAM_SLOTS,
     MAX_DAILY_NVME_WRITE_BYTES,
+};
+pub use nvme_tier3_prefetch::{
+    accumulate_q24_40_le_f32_bytes, accumulate_q24_40_slice, Tier3NvmePrefetcher,
+    Tier3PrefetchConfig, Tier3PrefetchError, Tier3PrefetchTelemetry, Tier3SlabExtent,
+    DEFAULT_TIER3_LOOKAHEAD_LAYERS, DEFAULT_TIER3_MAX_CACHED_EXTENTS, TIER3_EXTENT_ALIGN_BYTES,
+    TIER3_TEST_EXTENT_ALIGN_BYTES,
 };
 pub use ple_store::{
     write_dhple001_file, write_dhple001_file_generic, PleDirectStore, PleLookupStats,

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use daehan_contract::{crc32c, KvQuantMode, ProviderOrigin, TaintLevel};
 use daehan_core::hybrid_radix::{compute_prefix_hash64, should_promote_disk_entry};
+use daehan_core::shared_kv_hub::{HierarchicalHippocampusIndex, SharedKvHub};
 use daehan_cortex_gpu::{MtpPrefixCompanion, PrefixStateSnapshot};
 
 use crate::hippocampus::{authorize_radix_spillover_write, DailyTbwBudgetGuard, StagingFlushError};
@@ -464,12 +465,20 @@ pub struct NvmeRadixSpilloverStore {
     root_dir: PathBuf,
     next_slot_id: u64,
     slots: BTreeMap<u64, SpillSlotMeta>,
+    shared_kv_hub: SharedKvHub,
+    hippocampus_index: HierarchicalHippocampusIndex,
 }
 
 impl NvmeRadixSpilloverStore {
     pub fn open(root_dir: PathBuf) -> Result<Self, RadixStoreError> {
         fs::create_dir_all(&root_dir).map_err(|e| RadixStoreError::Io(e.to_string()))?;
-        Ok(Self { root_dir, next_slot_id: 1, slots: BTreeMap::new() })
+        Ok(Self {
+            root_dir,
+            next_slot_id: 1,
+            slots: BTreeMap::new(),
+            shared_kv_hub: SharedKvHub::new(),
+            hippocampus_index: HierarchicalHippocampusIndex::new(),
+        })
     }
 
     #[must_use]
@@ -478,6 +487,12 @@ impl NvmeRadixSpilloverStore {
     pub fn active_slot_count(&self) -> usize { self.slots.len() }
     #[must_use]
     pub fn total_disk_bytes(&self) -> u64 { self.slots.values().map(|s| s.bytes_on_disk).sum() }
+    #[must_use]
+    pub const fn shared_kv_hub(&self) -> &SharedKvHub { &self.shared_kv_hub }
+    pub fn shared_kv_hub_mut(&mut self) -> &mut SharedKvHub { &mut self.shared_kv_hub }
+    #[must_use]
+    pub const fn hippocampus_index(&self) -> &HierarchicalHippocampusIndex { &self.hippocampus_index }
+    pub fn hippocampus_index_mut(&mut self) -> &mut HierarchicalHippocampusIndex { &mut self.hippocampus_index }
 
     pub fn spill_snapshot(
         &mut self,
