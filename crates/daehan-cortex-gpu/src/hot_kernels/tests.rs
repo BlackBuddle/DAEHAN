@@ -7640,3 +7640,148 @@ fn q4_grouped_batch_packed_2dma_and_gt40_fallback_zero_ulp_q24_40_parity() {
     rt.release(&mut cortex).unwrap();
     assert_eq!(cortex.allocated_device_bytes(), 0);
 }
+
+#[test]
+fn test_m14_zero_weight_dma_concurrent_gpu_cpu_routed_moe_split() {
+    let cfg = ReferenceModelConfig {
+        vocab_size: 32,
+        num_layers: 1,
+        deltanet_stride: 4,
+        hidden_dim: 64,
+        intermediate_dim: 64,
+        num_heads: 4,
+        num_kv_heads: 2,
+        head_dim: 16,
+        rotary_dim: 16,
+        delta_num_k_heads: 2,
+        delta_num_v_heads: 4,
+        delta_head_dim: 16,
+        conv_kernel_dim: 4,
+        experts_per_layer: 8,
+        active_top_k: 4,
+        rope_theta: 10_000.0,
+        rms_eps: 1e-6,
+    };
+    let model = ReferenceModelWeights4L::new_synthetic(cfg, 77);
+    // Keep only 2 hot experts resident in GPU VRAM (experts 0, 1); experts 2..8 are RAM-only cold misses.
+    let hot_img = build_hot_image_with_hot_expert_cap(&model, true, false, 2);
+    let mut cortex = SimHotCortex::new(1).expect("SimHotCortex::new");
+    let mut rt = HotGpuModelRuntime::load_from_bytes(&mut cortex, &hot_img, 16)
+        .expect("load HotGpuModelRuntime");
+
+    // Seed hidden state and run layer attention + router pre-pass
+    let hidden = vec![0.1f32; cfg.hidden_dim];
+    rt.begin_token_on_device(&mut cortex, &hidden, [0, 0, 0])
+        .expect("begin token");
+    let mut post_norm = vec![0.0f32; cfg.hidden_dim];
+    let mut router_logits = vec![0.0f32; cfg.experts_per_layer];
+    rt.run_layer_attn_and_router_on_device(
+        &mut cortex,
+        0,
+        0,
+        &mut post_norm,
+        &mut router_logits,
+    )
+    .expect("attn + router");
+
+    // Mix of 2 VRAM-resident experts (0, 1) and 2 RAM-only cold misses (5, 7)
+    let routed_topk = [(0u32, 0.35f32), (5, 0.25), (1, 0.20), (7, 0.20)];
+    let vram_before = cortex.allocated_device_bytes();
+    let plan = rt
+        .enqueue_resident_routed_experts_async(&mut cortex, 0, &routed_topk, true)
+        .expect("M14 async GPU resident enqueue");
+    let vram_after = cortex.allocated_device_bytes();
+
+    // 0 B weight allocation / 0 B PCIe expert-weight DMA during steady decode!
+    assert_eq!(vram_before, vram_after);
+    assert!(plan.zero_weight_dma_verified());
+    assert_eq!(plan.expert_weight_dma_bytes, 0);
+    assert_eq!(plan.pinned_activation_bytes, cfg.hidden_dim * 2);
+    assert_eq!(plan.q24_40_return_bytes, cfg.hidden_dim * 8);
+    assert_eq!(plan.gpu_resident, vec![(0, 0.35), (1, 0.20)]);
+    assert_eq!(plan.cpu_cold_misses, vec![(5, 0.25), (7, 0.20)]);
+    assert!(plan.has_cpu_cold_misses());
+    assert!(!plan.all_gpu_resident());
+    assert_eq!(plan.shared_expert_enqueued, rt.has_shared_expert(0));
+
+    // All-resident case reports zero CPU misses (100% GPU fast-path)
+    let all_gpu = rt
+        .plan_concurrent_moe_split(0, &[(0, 0.6), (1, 0.4)], true)
+        .expect("all gpu plan");
+    assert!(all_gpu.all_gpu_resident());
+    assert!(all_gpu.cpu_cold_misses.is_empty());
+
+    rt.release(&mut cortex).unwrap();
+    assert_eq!(cortex.allocated_device_bytes(), 0);
+}
+
+#[test]
+fn test_w3b_all_sm89_ptx_modules_zero_spill_regs_and_device_indirection_graph_on_sim() {
+    use crate::port::estimate_ptx_jit_attr;
+
+    let mut sim = SimHotCortex::new(4).expect("SimHotCortex");
+    sim.wake_p0_if_needed().expect("wake");
+
+    // Default I8RowScaleZeroDrift MUST NOT load opt-in RHT-128 FP8 module.
+    assert_eq!(
+        load_w3b_sm89_ptx_modules(&mut sim, TrunkQuantProfile::I8RowScaleZeroDrift)
+            .expect("load base W3B PTX"),
+        None
+    );
+    // Opt-in loads hardware-gated RHT-128 FP8 module cleanly.
+    let fp8_disp = load_w3b_sm89_ptx_modules(&mut sim, TrunkQuantProfile::OptInRht128Fp8E4m3)
+        .expect("load opt-in RHT-128 FP8");
+    assert!(fp8_disp.is_some());
+
+    let audit = sim
+        .audit_hot_kernels_zero_spill()
+        .expect("all W3B PTX modules pass 0 B spill & <= 128 regs");
+    for expected_id in [
+        BUILTIN_DELTANET_FUSED_SINGLE_LOAD_MODULE_ID,
+        BUILTIN_MOE_WEIGHT_STREAM_EVICT_FIRST_MODULE_ID,
+        BUILTIN_DELTANET_WY_CHUNK_F32_MODULE_ID,
+        BUILTIN_PACK12_MATVEC_F32_MODULE_ID,
+        BUILTIN_RHT64_HEAD_Q6_MATVEC_F32_MODULE_ID,
+        BUILTIN_RHT128_FP8_TRUNK_MODULE_ID,
+    ] {
+        assert!(
+            audit.iter().any(|a| a.module_name == expected_id),
+            "missing audited W3B module {expected_id}"
+        );
+    }
+
+    // Explicitly audit EVERY PTX template (including sm_70 fallbacks & sm_89 MMA)
+    for (id, ptx) in [
+        ("fused", DELTANET_FUSED_SINGLE_LOAD_F32_PTX),
+        ("evict_sm80", MOE_WEIGHT_STREAM_EVICT_FIRST_SM80_PTX),
+        ("evict_sm70", MOE_WEIGHT_STREAM_CS_SM70_PTX),
+        ("wy_c64", DELTANET_WY_CHUNK_F32_PTX),
+        ("pack12", PACK12_MATVEC_F32_PTX),
+        ("head_q6", RHT64_HEAD_Q6_MATVEC_F32_PTX),
+        ("rht_fp8_sm89", RHT128_FP8_MMA_SM89_PTX),
+        ("rht_fp8_sm70", RHT128_FP8_FALLBACK_SM70_PTX),
+    ] {
+        let attr = estimate_ptx_jit_attr(id, ptx, 1024);
+        assert_eq!(attr.local_size_bytes, 0, "{id} must have 0 B local spill");
+        assert!(attr.num_regs <= 128, "{id} num_regs={} > 128", attr.num_regs);
+    }
+
+    // Exercise DeviceIndirectionGraph directly against SimHotCortex via GraphIndirectionBacking!
+    let mut graph = DeviceIndirectionGraph::new();
+    graph
+        .allocate_indirection_buffers(&mut sim, 4, 8)
+        .expect("alloc on SimHotCortex");
+    assert!(graph
+        .update_device_indirection(&mut sim, 0, &[1, 2, 3, 4], false)
+        .expect("stage ids"));
+    let mut cnt_raw = [0u8; 4];
+    sim.download_device_buffer(
+        crate::port::DeviceBufferId(graph.d_gpu_expert_count_raw().unwrap()),
+        0,
+        &mut cnt_raw,
+    )
+    .expect("read back count");
+    assert_eq!(u32::from_le_bytes(cnt_raw), 4);
+    graph.release(&mut sim).expect("release");
+    assert_eq!(sim.allocated_device_bytes(), 0);
+}
