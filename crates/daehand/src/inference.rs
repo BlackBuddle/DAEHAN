@@ -46,7 +46,8 @@ use daehan_core::{
     quantize_row_symmetric_i8, round_robin_start_layer, safe_utf8_slice,
     sample_logits_extended_f32, sample_token_f32, sample_token_top_p_f32,
     speculation::{
-        sam_peak_prob_allows_draft, softmax_probs_top_p_f64, DEFAULT_SAM_T_GT_0_MIN_PEAK_PROB,
+        sam_peak_prob_allows_draft, softmax_probs_top_p_f64, ConfidenceSpecGate,
+        SpeculativeMissGate, DEFAULT_MTP_DEPTH_DECAY_GAMMA, DEFAULT_SAM_T_GT_0_MIN_PEAK_PROB,
     },
     static_hot_experts_dynamic, wtinylfu_should_admit, BackgroundReclaimPolicy,
     CausalOnlineRidgeGate, CausalSuffixAutomatonDrafter, CheckpointIdentity, ElasticVramPlanInput,
@@ -95,8 +96,9 @@ use crate::spec_t_gt_0::{
     BuiltinDeviceGpuSamplerStats16Provider, CompactGpuSamplerProvider, MtpDraftDist,
 };
 use crate::spec_width_policy::{
-    allow_t_gt_0_mtp_spec, query_lookup_drafts_with_match_len, resolve_spec_gate_cap,
-    update_spec_accept_ema, DEFAULT_INITIAL_SPEC_ACCEPT_EMA,
+    allow_t_gt_0_mtp_spec, apply_slab_miss_gate_to_width,
+    query_lookup_drafts_decoupled_with_gates, resolve_spec_gate_cap, update_spec_accept_ema,
+    DEFAULT_INITIAL_SPEC_ACCEPT_EMA,
 };
 pub use crate::turn_helpers::{
     evaluate_resident_idle_reclaim, IncrementalUtf8StreamDecoder, TurnExecutionHooks,
@@ -1130,6 +1132,8 @@ pub struct HeterogeneousInferenceEngine {
     sam: CausalSuffixAutomatonDrafter,
     ridge_gate: CausalOnlineRidgeGate,
     online_spec_gate: OnlineCostRatioSpecGate,
+    slab_miss_gate: SpeculativeMissGate,
+    confidence_spec_gate: ConfidenceSpecGate,
     prompt_lookup_ring: PromptLookupRing,
     gpu_sampler: Option<GpuParallelSampler>,
     pending_extended_sampling: Option<ExtendedSamplingParams>,
@@ -1154,6 +1158,11 @@ pub struct HeterogeneousInferenceEngine {
     usage_stats_path: Option<PathBuf>,
     active_conv_id: u64,
     state_dirty: bool,
+    handoff_tainted: bool,
+    last_turn_tainted: bool,
+    imported_handoff_tokens: Option<Vec<u32>>,
+    committed_kv_tokens: Vec<u32>,
+    last_committed_src_m: usize,
     thinking_budget: ThinkingBudgetScheduler,
     uncertainty_top_k: UncertaintyTopKController,
     compact_sampler_provider: Option<Box<dyn CompactGpuSamplerProvider>>,
@@ -2001,6 +2010,7 @@ impl HeterogeneousInferenceEngine {
                 .is_some_and(|s| s.virtual_moe_enabled)
         };
 
+        let max_seq_cap = gpu.max_seq_len();
         let mut engine = Self {
             tokenizer,
             cortex,
@@ -2044,6 +2054,8 @@ impl HeterogeneousInferenceEngine {
             online_spec_gate: OnlineCostRatioSpecGate::with_max_batch_m(
                 if slab_q4_quant.is_some() { MAX_BATCH_M } else { 4 },
             ),
+            slab_miss_gate: SpeculativeMissGate::new(),
+            confidence_spec_gate: ConfidenceSpecGate::new(),
             prompt_lookup_ring: PromptLookupRing::new(),
             gpu_sampler,
             pending_extended_sampling: None,
@@ -2070,6 +2082,11 @@ impl HeterogeneousInferenceEngine {
             usage_stats_path,
             active_conv_id: 1,
             state_dirty: false,
+            handoff_tainted: false,
+            last_turn_tainted: false,
+            imported_handoff_tokens: None,
+            committed_kv_tokens: Vec::with_capacity(max_seq_cap),
+            last_committed_src_m: 0,
             thinking_budget: ThinkingBudgetScheduler::default(),
             uncertainty_top_k: UncertaintyTopKController::for_base_top_k(hdr.active_top_k as usize),
             compact_sampler_provider,
@@ -2294,14 +2311,34 @@ impl HeterogeneousInferenceEngine {
         self.speculative_enabled
     }
 
-    /// Active GQA/QSA KV cache quantization mode (`KvQuantMode::RhtInt8` or `KvQuantMode::F32`).
+    /// Active GQA/QSA KV cache quantization mode (`RhtInt8`, `F32`, or `BiphasicQ2/Q3/Q4`).
     #[must_use]
     pub const fn kv_quant_mode(&self) -> KvQuantMode {
         self.gpu.kv_quant_mode()
     }
 
-    /// Switch active KV cache quantization mode cleanly and invalidate incompatible prefix cache entries.
+    /// Model header CRC32C fingerprint used to guard cross-model prefix/handoff restoration.
+    #[must_use]
+    pub fn model_fingerprint_crc32c(&self) -> u32 {
+        self.gpu.model_fingerprint_crc32c()
+    }
+
+    /// True iff the active engine session carries monotonic untrusted/tainted provenance (`Clause 20`).
+    #[must_use]
+    pub const fn is_handoff_tainted(&self) -> bool {
+        self.handoff_tainted || self.last_turn_tainted
+    }
+
+    /// Switch active KV cache quantization mode cleanly (`RhtInt8`, `F32`, `BiphasicQ2/Q3/Q4`)
+    /// and invalidate incompatible prefix cache entries.
     pub fn set_kv_quant_mode(&mut self, mode: KvQuantMode) -> Result<(), String> {
+        match mode {
+            KvQuantMode::RhtInt8
+            | KvQuantMode::F32
+            | KvQuantMode::BiphasicQ2
+            | KvQuantMode::BiphasicQ3
+            | KvQuantMode::BiphasicQ4 => {}
+        }
         self.gpu
             .set_kv_quant_mode(&mut *self.cortex, mode)
             .map_err(|e| format!("HotGpuModelRuntime::set_kv_quant_mode({mode:?}) failed: {e}"))?;
@@ -2314,6 +2351,12 @@ impl HeterogeneousInferenceEngine {
         self.last_main_turn_checkpoint = None;
         self.last_prefix_match_tier = None;
         self.cached_multimodal_prefix = None;
+        self.confidence_spec_gate = ConfidenceSpecGate::new();
+        self.handoff_tainted = false;
+        self.last_turn_tainted = false;
+        self.imported_handoff_tokens = None;
+        self.committed_kv_tokens.clear();
+        self.last_committed_src_m = 0;
         self.pos = 0;
         self.mtp_pos = 0;
         self.mrope_next_pos = 0;
@@ -2360,6 +2403,135 @@ impl HeterogeneousInferenceEngine {
     #[must_use]
     pub const fn prompt_lookup_ring(&self) -> &PromptLookupRing {
         &self.prompt_lookup_ring
+    }
+
+    /// Borrow the rolling VRAM slab-miss speculation gate (`< 0.78 => M <= 2`, `< 0.60 => M = 1`).
+    #[must_use]
+    pub const fn slab_miss_gate(&self) -> &SpeculativeMissGate {
+        &self.slab_miss_gate
+    }
+
+    /// Borrow the 10-bin confidence-calibrated speculation width scheduler (`M26`).
+    #[must_use]
+    pub const fn confidence_spec_gate(&self) -> &ConfidenceSpecGate {
+        &self.confidence_spec_gate
+    }
+
+    /// Export the most recent main-turn [`PrefixStateSnapshot`] for portable R3 handoff (`&self`).
+    #[must_use]
+    pub fn export_prefix_snapshot_for_handoff(&self) -> Option<PrefixStateSnapshot> {
+        self.last_main_turn_checkpoint
+            .as_ref()
+            .map(|cp| cp.snapshot.clone())
+    }
+
+    /// Capture the live GPU KV/DeltaNet/PLE/MTP [`PrefixStateSnapshot`] at `self.pos` when active,
+    /// falling back to [`Self::export_prefix_snapshot_for_handoff`] when idle.
+    pub fn export_live_prefix_snapshot_for_handoff(&mut self) -> Result<PrefixStateSnapshot, String> {
+        if self.pos > 0 && self.committed_kv_tokens.len() == self.pos {
+            let tokens = self.committed_kv_tokens.clone();
+            let src_m = self.last_committed_src_m.min(MAX_BATCH_M - 1);
+            return self.build_prefix_snapshot_with_mtp(&tokens, src_m);
+        }
+        self.export_prefix_snapshot_for_handoff()
+            .ok_or_else(|| "no live or cached prefix state available for handoff export".to_owned())
+    }
+
+    /// Import a verified [`PrefixStateSnapshot`] for `0`-prefill / suffix-only continuation (R3),
+    /// switching `kv_quant_mode` if needed, restoring GPU KV/DeltaNet/PLE/MTP, seeding BOTH
+    /// `self.sam` and `self.prompt_lookup_ring`, inserting into `radix_cache`, and propagating
+    /// `tainted` monotonically (`Clause 20`).
+    pub fn import_prefix_snapshot_for_handoff(
+        &mut self,
+        snap: PrefixStateSnapshot,
+        tainted: bool,
+    ) -> Result<(), String> {
+        if snap.token_ids.is_empty()
+            || snap.seq_len != snap.token_ids.len()
+            || snap.seq_len > self.gpu.max_seq_len()
+        {
+            return Err("handoff snapshot has invalid seq_len or empty token_ids".to_owned());
+        }
+        if !snap.verify_crc32c() {
+            return Err("handoff snapshot failed CRC32C integrity check".to_owned());
+        }
+        if snap.model_fingerprint_crc32c != self.gpu.model_fingerprint_crc32c() {
+            return Err(format!(
+                "handoff snapshot model_fingerprint_crc32c mismatch: expected {:#010x}, got {:#010x}",
+                self.gpu.model_fingerprint_crc32c(),
+                snap.model_fingerprint_crc32c
+            ));
+        }
+        let h_dim = self.gpu.header().hidden_dim as usize;
+        let h_bytes = h_dim.saturating_mul(4);
+        let hc_flat_bytes = (DEFAULT_HC4_COUNT as usize).saturating_mul(h_bytes);
+        let lh_len = snap.last_hidden_bytes.len();
+        if lh_len != 0 && lh_len != h_bytes && lh_len != hc_flat_bytes {
+            return Err(format!(
+                "handoff snapshot last_hidden_bytes len {lh_len} invalid for hidden_dim {h_dim}"
+            ));
+        }
+
+        let effective_tainted = self.handoff_tainted || self.last_turn_tainted || tainted;
+        if snap.kv_quant_mode != self.gpu.kv_quant_mode() {
+            self.set_kv_quant_mode(snap.kv_quant_mode)?;
+        }
+        self.reset_turn_state()?;
+        self.prompt_lookup_ring.reset();
+
+        let prompt_ids = snap.token_ids.clone();
+        let lcp = snap.seq_len;
+        if !self.restore_snapshot_to_runtime(&snap, &prompt_ids, lcp, false, true)? {
+            return Err("restore_snapshot_to_runtime rejected handoff snapshot".to_owned());
+        }
+        if !snap.last_hidden_bytes.is_empty() {
+            self.gpu
+                .run_final_lm_head_on_device(&mut *self.cortex, &mut self.logits)
+                .map_err(|e| format!("handoff run_final_lm_head_on_device failed: {e}"))?;
+            if self.lm_head_lora.is_some() && !self.gpu.has_gpu_lm_head_lora() {
+                self.apply_lm_head_lora_for_current_m0()?;
+            }
+        }
+
+        self.handoff_tainted = effective_tainted;
+        self.last_turn_tainted = effective_tainted;
+        self.imported_handoff_tokens = if !snap.last_hidden_bytes.is_empty() {
+            Some(prompt_ids.clone())
+        } else {
+            None
+        };
+
+        let est_bytes = snap.last_hidden_bytes.len()
+            + snap
+                .gqa_kv_layers
+                .iter()
+                .map(|(_, k, v)| k.len() + v.len())
+                .sum::<usize>()
+            + snap
+                .deltanet_layers
+                .iter()
+                .map(|(_, c, s)| c.len() + s.len())
+                .sum::<usize>();
+        self.last_main_turn_checkpoint = Some(ActiveMainTurnCheckpoint {
+            tainted: effective_tainted,
+            last_batch_len: 1,
+            tokens: prompt_ids.clone(),
+            snapshot: snap.clone(),
+        });
+        let opts = RadixInsertOptions {
+            model_fingerprint_crc32c: snap.model_fingerprint_crc32c,
+            tainted: effective_tainted,
+            last_batch_len: 1,
+            pinned_immutable_root: false,
+            is_pre_answer: false,
+            tool_args_json: None,
+            session_id: Some("handoff-import".to_owned()),
+            state_bytes: est_bytes,
+        };
+        let (_, evicted) = self.radix_cache.insert(&prompt_ids, snap, opts);
+        self.spill_evicted_entries_to_nvme(evicted);
+        self.last_prefix_match_tier = Some(RadixMatchTier::Tier2ExactPrefix);
+        Ok(())
     }
 
     /// Enable or disable Clause 10 adaptive `M = 1..4` speculative verification (default `true`).
@@ -3200,6 +3372,9 @@ impl HeterogeneousInferenceEngine {
         self.last_prefix_match_tier = None;
         self.cached_vision_embed = None;
         self.cached_multimodal_prefix = None;
+        self.handoff_tainted = false;
+        self.last_turn_tainted = false;
+        self.imported_handoff_tokens = None;
     }
 
     /// Number of currently cached multi-turn [`PrefixStateSnapshot`] entries in the 5-Tier Radix Trie.
@@ -3392,6 +3567,7 @@ impl HeterogeneousInferenceEngine {
                     .resize_vq_expert_cache_chunks(&mut *self.cortex, 0)
                     .map_err(|e| format!("background resize_vq_expert_cache_chunks(0) failed: {e}"))?;
                 self.h_gpu_ema = 0.50;
+                self.slab_miss_gate.observe_ratio(0.50);
             }
             if let Some(mtp) = self.mtp_gpu.as_mut() {
                 if mtp.vq_cache_active_chunks() > 0 {
@@ -3923,6 +4099,8 @@ impl HeterogeneousInferenceEngine {
         self.last_routing_dispersion = 0.0;
         self.last_final_post_norm.fill(0.0);
         self.turn_post_norm_count = 0;
+        self.committed_kv_tokens.clear();
+        self.last_committed_src_m = 0;
         self.sam.clear();
         self.ridge_gate.consec_zero_accept = 0;
         self.sensory_ring.reset_episode_reflection();
@@ -4074,6 +4252,9 @@ impl HeterogeneousInferenceEngine {
                 self.commit_final_layer_telemetry(batch_len, &out.sleep_hits_per_tok);
                 self.last_routing_dispersion = out.mean_dispersions[batch_len - 1];
                 self.pos += batch_len;
+                self.committed_kv_tokens
+                    .extend_from_slice(&tokens[idx..idx + batch_len]);
+                self.last_committed_src_m = batch_len.saturating_sub(1);
                 self.mrope_next_pos = self.mrope_next_pos.saturating_add(batch_len as u32);
                 idx += batch_len;
                 last_batch_len = batch_len;
@@ -4254,6 +4435,8 @@ impl HeterogeneousInferenceEngine {
         self.commit_final_layer_telemetry(1, &out.sleep_hits_per_tok);
         self.last_routing_dispersion = out.mean_dispersions[0];
         self.pos += 1;
+        self.committed_kv_tokens.push(token_id);
+        self.last_committed_src_m = 0;
         let max_axis = pos_thw[0].max(pos_thw[1]).max(pos_thw[2]);
         if max_axis >= self.mrope_next_pos {
             self.mrope_next_pos = max_axis.saturating_add(1);
@@ -4861,6 +5044,7 @@ impl HeterogeneousInferenceEngine {
         if step_total_delta > 0 {
             let step_hit = (step_hot_delta as f32) / (step_total_delta as f32);
             self.h_gpu_ema = (0.75 * self.h_gpu_ema + 0.25 * step_hit).clamp(0.0, 1.0);
+            self.slab_miss_gate.observe_ratio(f64::from(step_hit));
         }
         let mut mean_dispersions = [0.0f32; MAX_BATCH_M];
         if num_layers > 0 {
@@ -5206,7 +5390,14 @@ impl HeterogeneousInferenceEngine {
                 .map_err(|e| format!("download_hc_streams_row_f32 failed: {e}"))?;
             hc_buf
         } else {
-            Vec::new()
+            let need = src_m + 1;
+            let mut h_vecs = vec![vec![0.0f32; h_dim]; need];
+            let mut h_refs: Vec<&mut [f32]> =
+                h_vecs.iter_mut().map(Vec::as_mut_slice).collect();
+            self.gpu
+                .download_hidden_batch_on_device(&mut *self.cortex, need, &mut h_refs)
+                .map_err(|e| format!("download_hidden_batch_on_device failed: {e}"))?;
+            h_vecs.swap_remove(src_m)
         };
 
         let mut snap = self
@@ -5373,6 +5564,12 @@ impl HeterogeneousInferenceEngine {
                     } else if lcp >= 2 && comp.mtp_seq_pos == lcp - 1 && has_hc_hidden {
                         if let Some(ref ms) = comp.mtp_snapshot {
                             if let Some(mtp_gpu) = self.mtp_gpu.as_mut() {
+                                if ms.kv_quant_mode != mtp_gpu.kv_quant_mode() {
+                                    let _ = mtp_gpu.set_kv_quant_mode(
+                                        &mut *self.cortex,
+                                        ms.kv_quant_mode,
+                                    );
+                                }
                                 if mtp_gpu.restore_prefix_state(&mut *self.cortex, ms).is_ok() {
                                     self.mtp_pos = comp.mtp_seq_pos;
                                     mtp_ok = true;
@@ -5384,6 +5581,12 @@ impl HeterogeneousInferenceEngine {
                 {
                     if let Some(ref ms) = comp.mtp_snapshot {
                         if let Some(mtp_gpu) = self.mtp_gpu.as_mut() {
+                            if ms.kv_quant_mode != mtp_gpu.kv_quant_mode() {
+                                let _ = mtp_gpu.set_kv_quant_mode(
+                                    &mut *self.cortex,
+                                    ms.kv_quant_mode,
+                                );
+                            }
                             if mtp_gpu.restore_prefix_state(&mut *self.cortex, ms).is_ok()
                                 && mtp_gpu
                                     .truncate_to_pos(&mut *self.cortex, lcp, comp.mtp_seq_pos)
@@ -5409,6 +5612,12 @@ impl HeterogeneousInferenceEngine {
         for &tid in &prompt_ids[..lcp] {
             self.sam.insert_token(tid);
         }
+        if self.prompt_lookup_ring.is_empty() {
+            self.prompt_lookup_ring.ingest_slice(&prompt_ids[..lcp]);
+        }
+        self.committed_kv_tokens.clear();
+        self.committed_kv_tokens.extend_from_slice(&prompt_ids[..lcp]);
+        self.last_committed_src_m = 0;
         self.pos = lcp;
         self.mrope_next_pos = lcp as u32;
         self.state_dirty = lcp > 0;
@@ -5588,6 +5797,9 @@ impl HeterogeneousInferenceEngine {
                 self.commit_final_layer_telemetry(batch_len, &out.sleep_hits_per_tok);
                 self.last_routing_dispersion = out.mean_dispersions[batch_len - 1];
                 self.pos += batch_len;
+                self.committed_kv_tokens
+                    .extend_from_slice(&tokens[idx..idx + batch_len]);
+                self.last_committed_src_m = batch_len.saturating_sub(1);
                 self.mrope_next_pos = self.mrope_next_pos.saturating_add(batch_len as u32);
                 *prefill_step += batch_len;
                 idx += batch_len;
@@ -5716,6 +5928,9 @@ impl HeterogeneousInferenceEngine {
         }
         let _spin_guard = cold_pool_ref.enter_active_turn();
         self.reset_turn_state()?;
+        let tainted = tainted || self.handoff_tainted;
+        self.last_turn_tainted = tainted;
+        let imported_exact_tokens = self.imported_handoff_tokens.take();
         self.thinking_budget.reset(opts.enable_thinking);
         // Lazy `27L ViT` release on text-only turns (`0 B` VRAM leak, reclaims ~436 MiB).
         if images.is_empty() {
@@ -6052,7 +6267,14 @@ impl HeterogeneousInferenceEngine {
             }
 
             if restored == 0 {
-                restored = self.try_restore_prefix_cache(prefill_prefix_ids, tainted)?;
+                let allow_handoff_full_exact =
+                    imported_exact_tokens.as_deref() == Some(prefill_prefix_ids);
+                restored = if allow_handoff_full_exact {
+                    self.try_restore_prefix_cache_exact(prefill_prefix_ids, tainted)?
+                        .0
+                } else {
+                    self.try_restore_prefix_cache(prefill_prefix_ids, tainted)?
+                };
             }
             prefix_cache_hit_tokens = restored;
             prefill_step = restored;
@@ -6121,21 +6343,30 @@ impl HeterogeneousInferenceEngine {
                 }
                 cursor = cp;
             }
-            let (_, prefill_cancelled) = self.prefill_text_slice(
-                &prefill_prefix_ids[cursor..],
-                &mut prefill_step,
-                total_prefill_tokens,
-                &hooks,
-            )?;
-            if prefill_cancelled {
-                let _ = self.reset_turn_state();
-                return Ok(early_cancelled_report(
-                    self,
-                    text_prompt_tokens,
-                    vision_tokens_injected,
-                    t_prefill.elapsed().as_secs_f64() * 1000.0,
-                    prefix_cache_hit_tokens,
-                ));
+            if cursor == prefill_prefix_ids.len() {
+                self.gpu
+                    .run_final_lm_head_on_device(&mut *self.cortex, &mut self.logits)
+                    .map_err(|e| format!("0-prefill run_final_lm_head_on_device failed: {e}"))?;
+                if self.lm_head_lora.is_some() && !self.gpu.has_gpu_lm_head_lora() {
+                    self.apply_lm_head_lora_for_current_m0()?;
+                }
+            } else {
+                let (_, prefill_cancelled) = self.prefill_text_slice(
+                    &prefill_prefix_ids[cursor..],
+                    &mut prefill_step,
+                    total_prefill_tokens,
+                    &hooks,
+                )?;
+                if prefill_cancelled {
+                    let _ = self.reset_turn_state();
+                    return Ok(early_cancelled_report(
+                        self,
+                        text_prompt_tokens,
+                        vision_tokens_injected,
+                        t_prefill.elapsed().as_secs_f64() * 1000.0,
+                        prefix_cache_hit_tokens,
+                    ));
+                }
             }
         } else {
             let safe_image_pad_id = if (vis_image_pad_id as usize) < vocab_size {
@@ -6623,28 +6854,45 @@ impl HeterogeneousInferenceEngine {
                                 .min(pos_avail)
                                 .min(self.runtime_max_spec_width());
 
-                            // B0 + Cycle 2 + v3.7: Query 0-ms SAM/PromptLookup first with adaptive
-                            // match-length & h_gpu_ema width cap (`M=4/8/12`), keeping 1L MTP capped at M<=4.
+                            // B0 + Cycle 2 + v3.7 + v4.0: Query 0-ms SAM/PromptLookup under
+                            // SpeculativeMissGate + ConfidenceSpecGate (`M=4/8/12`), keeping 1L MTP capped at M<=4.
                             let allow_spec_here = self.speculative_enabled
                                 && gbnf_masker.is_none()
                                 && next_step_top_k.is_none()
                                 && !self.vram_pressure
                                 && max_batch_here >= 2;
-                            let (raw_drafts, lookup_match_len) = query_lookup_drafts_with_match_len(
+                            let lookup_prop = query_lookup_drafts_decoupled_with_gates(
                                 &self.sam,
                                 &self.prompt_lookup_ring,
+                                &self.slab_miss_gate,
+                                &self.confidence_spec_gate,
                                 allow_spec_here,
-                                max_batch_here,
-                                &mut draft_buf,
-                            );
-                            let gate_cap_here = resolve_spec_gate_cap(
+                                allow_spec_here,
                                 allow_spec_here,
                                 self.runtime_max_spec_width(),
                                 max_batch_here,
+                                f64::from(self.h_gpu_ema),
+                            );
+                            let raw_drafts = lookup_prop.len;
+                            let lookup_match_len = lookup_prop.matched_ngram_len;
+                            let mut draft_probs = [0.0f64; MAX_BATCH_M - 1];
+                            if raw_drafts > 0 {
+                                draft_buf[..raw_drafts].copy_from_slice(lookup_prop.as_slice());
+                                draft_probs[..raw_drafts].copy_from_slice(lookup_prop.probs_slice());
+                            }
+                            let miss_cap =
+                                apply_slab_miss_gate_to_width(max_batch_here, &self.slab_miss_gate);
+                            let mtp_allowed_here = self.mtp_enabled
+                                && self.mtp_gpu.is_some()
+                                && !self.confidence_spec_gate.needs_t1_probe();
+                            let gate_cap_here = resolve_spec_gate_cap(
+                                allow_spec_here,
+                                self.runtime_max_spec_width(),
+                                miss_cap,
                                 raw_drafts,
                                 lookup_match_len,
                                 f64::from(self.h_gpu_ema),
-                                self.mtp_enabled && self.mtp_gpu.is_some(),
+                                mtp_allowed_here,
                             );
                             let ema_bucket = self
                                 .online_spec_gate
@@ -6667,7 +6915,7 @@ impl HeterogeneousInferenceEngine {
                             {
                                 if avail_drafts >= 1 {
                                     (avail_drafts + 1).min(ema_cap)
-                                } else if self.mtp_enabled && self.mtp_gpu.is_some() {
+                                } else if mtp_allowed_here {
                                     let ple_tot = self.ple_hits + self.ple_misses;
                                     let ple_hit_rate = if ple_tot > 0 {
                                         (self.ple_hits as f64) / (ple_tot as f64)
@@ -6685,6 +6933,12 @@ impl HeterogeneousInferenceEngine {
                                     if got >= 1 {
                                         used_mtp = true;
                                         mtp_written_count = got;
+                                        let base_p = f64::from(cur_top1_prob).clamp(0.45, 0.95);
+                                        let mut decay = 1.0f64;
+                                        for slot in draft_probs.iter_mut().take(got) {
+                                            *slot = (base_p * decay).clamp(0.05, 0.96);
+                                            decay *= f64::from(DEFAULT_MTP_DEPTH_DECAY_GAMMA);
+                                        }
                                         mtp_feats_opt = Some([
                                             1.0,
                                             mtp_conf,
@@ -6873,6 +7127,10 @@ impl HeterogeneousInferenceEngine {
                             last_committed_m = accepted_tau.saturating_sub(1);
                             self.commit_final_layer_telemetry(accepted_tau, &out.sleep_hits_per_tok);
                             self.pos += accepted_tau;
+                            self.committed_kv_tokens.push(cur_tok);
+                            self.committed_kv_tokens
+                                .extend_from_slice(&draft_buf[..accepted_tau.saturating_sub(1)]);
+                            self.last_committed_src_m = last_committed_m;
                             self.mrope_next_pos =
                                 self.mrope_next_pos.saturating_add(accepted_tau as u32);
                             next_step_top_k = final_next_top_k;
@@ -6958,10 +7216,17 @@ impl HeterogeneousInferenceEngine {
                                 SpecWidthBucket::M8 => self.turn_spec_steps_m8 += 1,
                                 SpecWidthBucket::M12 => self.turn_spec_steps_m12 += 1,
                             }
+                            let round_ms = round_t0.elapsed().as_secs_f64() * 1000.0;
+                            self.confidence_spec_gate.observe_forward(
+                                &draft_probs[..m_width.saturating_sub(1)],
+                                accepted_tau.saturating_sub(1),
+                                m_width,
+                                round_ms,
+                            );
                             self.online_spec_gate.observe(
                                 obs_bucket,
                                 accepted_tau,
-                                round_t0.elapsed().as_secs_f64() * 1000.0,
+                                round_ms,
                             );
                             if generated_ids.len() > gen_before_round {
                                 self.prompt_lookup_ring
@@ -6974,7 +7239,7 @@ impl HeterogeneousInferenceEngine {
                         }
                     } else {
                         // C3 / U2-3 / v3.7: Exact `T > 0` Leviathan-Chen speculative sampling with
-                        // `1L MTP` draft chain + peak-prob-gated `0-MiB` SAM + `PromptLookup`,
+                        // `1L MTP` draft chain + peak-prob-gated `0-MiB` SAM + decoupled `PromptLookup`,
                         // `Dual-Slot DeltaNet` rollback, exact `(p-q)_+ / Z` residual resampling,
                         // and zero-`FullLogits`-copy compact `16 B` GPU sampler path on `M = 1`!
                         let _ = self.sync_elastic_vq_cache_vram(4)?;
@@ -7010,15 +7275,34 @@ impl HeterogeneousInferenceEngine {
                                     temperature,
                                     DEFAULT_SAM_T_GT_0_MIN_PEAK_PROB,
                                 );
-                            let (raw_drafts, lookup_match_len) = query_lookup_drafts_with_match_len(
+                            // Decouple CPU PromptLookupRing fallback from `sam_allowed` so it acts
+                            // as a 0-VRAM auxiliary drafter when SAM or 1L MTP is gated off or empty;
+                            // `T > 0` verification still uses exact `MtpDraftDist::PointMass` (`q = 1.0`).
+                            let prompt_lookup_allowed = allow_spec_here;
+                            let lookup_prop = query_lookup_drafts_decoupled_with_gates(
                                 &self.sam,
                                 &self.prompt_lookup_ring,
+                                &self.slab_miss_gate,
+                                &self.confidence_spec_gate,
+                                allow_spec_here,
                                 sam_allowed,
+                                prompt_lookup_allowed,
+                                self.runtime_max_spec_width(),
                                 max_batch_here,
-                                &mut draft_buf,
+                                f64::from(self.h_gpu_ema),
                             );
+                            let raw_drafts = lookup_prop.len;
+                            let lookup_match_len = lookup_prop.matched_ngram_len;
+                            let mut draft_probs = [0.0f64; MAX_BATCH_M - 1];
+                            if raw_drafts > 0 {
+                                draft_buf[..raw_drafts].copy_from_slice(lookup_prop.as_slice());
+                                draft_probs[..raw_drafts].copy_from_slice(lookup_prop.probs_slice());
+                            }
+                            let miss_cap =
+                                apply_slab_miss_gate_to_width(max_batch_here, &self.slab_miss_gate);
                             let mtp_t_gt_0_allowed = self.mtp_enabled
                                 && self.mtp_gpu.is_some()
+                                && !self.confidence_spec_gate.needs_t1_probe()
                                 && allow_t_gt_0_mtp_spec(
                                     temperature,
                                     cur_top1_prob,
@@ -7028,7 +7312,7 @@ impl HeterogeneousInferenceEngine {
                             let gate_cap_here = resolve_spec_gate_cap(
                                 allow_spec_here,
                                 self.runtime_max_spec_width(),
-                                max_batch_here,
+                                miss_cap,
                                 raw_drafts,
                                 lookup_match_len,
                                 f64::from(self.h_gpu_ema),
@@ -7072,6 +7356,12 @@ impl HeterogeneousInferenceEngine {
                                     if got >= 1 {
                                         used_mtp = true;
                                         mtp_written_count = got;
+                                        let base_p = f64::from(cur_top1_prob).clamp(0.45, 0.95);
+                                        let mut decay = 1.0f64;
+                                        for slot in draft_probs.iter_mut().take(got) {
+                                            *slot = (base_p * decay).clamp(0.05, 0.96);
+                                            decay *= f64::from(DEFAULT_MTP_DEPTH_DECAY_GAMMA);
+                                        }
                                         mtp_feats_opt = Some([
                                             1.0,
                                             mtp_conf,
@@ -7321,6 +7611,7 @@ impl HeterogeneousInferenceEngine {
                                     masker.advance_token(next_tok)?;
                                 }
 
+                                self.confidence_spec_gate.observe_forward(&[], 0, 1, step_ms);
                                 self.online_spec_gate.observe(
                                     SpecWidthBucket::M1,
                                     1,
@@ -7529,6 +7820,10 @@ impl HeterogeneousInferenceEngine {
                                 last_committed_m = accepted_tau.saturating_sub(1);
                                 self.commit_final_layer_telemetry(accepted_tau, &out.sleep_hits_per_tok);
                                 self.pos += accepted_tau;
+                                self.committed_kv_tokens.push(cur_tok);
+                                self.committed_kv_tokens
+                                    .extend_from_slice(&draft_buf[..accepted_tau.saturating_sub(1)]);
+                                self.last_committed_src_m = last_committed_m;
                                 self.mrope_next_pos =
                                     self.mrope_next_pos.saturating_add(accepted_tau as u32);
                                 next_step_top_k = final_next_top_k;
@@ -7602,10 +7897,17 @@ impl HeterogeneousInferenceEngine {
                                     SpecWidthBucket::M8 => self.turn_spec_steps_m8 += 1,
                                     SpecWidthBucket::M12 => self.turn_spec_steps_m12 += 1,
                                 }
+                                let round_ms = round_t0.elapsed().as_secs_f64() * 1000.0;
+                                self.confidence_spec_gate.observe_forward(
+                                    &draft_probs[..m_width.saturating_sub(1)],
+                                    acc_drafts,
+                                    m_width,
+                                    round_ms,
+                                );
                                 self.online_spec_gate.observe(
                                     obs_bucket,
                                     accepted_tau,
-                                    round_t0.elapsed().as_secs_f64() * 1000.0,
+                                    round_ms,
                                 );
                                 if generated_ids.len() > gen_before_round {
                                     let newly_gen = &generated_ids[gen_before_round..];
@@ -7899,6 +8201,9 @@ impl HeterogeneousInferenceEngine {
             self.commit_final_layer_telemetry(batch_len, &out.sleep_hits_per_tok);
             self.last_routing_dispersion = out.mean_dispersions[batch_len - 1];
             self.pos += batch_len;
+            self.committed_kv_tokens
+                .extend(core::iter::repeat_n(safe_image_pad_id, batch_len));
+            self.last_committed_src_m = batch_len.saturating_sub(1);
             *prefill_step += batch_len;
             idx += batch_len;
             last_batch_len = batch_len;

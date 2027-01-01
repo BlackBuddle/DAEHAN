@@ -311,7 +311,7 @@ pub fn eval_model_ppl(
     )
 }
 
-/// Evaluate teacher-forced multi-domain `PPL` using an explicit [`KvQuantMode`] (`rht_int8` | `f32`).
+/// Evaluate teacher-forced multi-domain `PPL` using an explicit [`KvQuantMode`].
 pub fn eval_model_ppl_with_kv_quant(
     model_dir: &Path,
     prefer_sim: bool,
@@ -383,7 +383,7 @@ pub fn compare_models_ppl_kld(
     )
 }
 
-/// Compare baseline vs candidate DAEHAN models using an explicit [`KvQuantMode`] (`rht_int8` | `f32`).
+/// Compare baseline vs candidate DAEHAN models using an explicit [`KvQuantMode`].
 pub fn compare_models_ppl_kld_with_kv_quant(
     baseline_dir: &Path,
     candidate_dir: &Path,

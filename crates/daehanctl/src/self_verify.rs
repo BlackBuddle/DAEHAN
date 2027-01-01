@@ -173,7 +173,7 @@ pub fn cmd_self_verify(args: &[String]) -> Result<(), String> {
                 i += 1;
                 let v = args
                     .get(i)
-                    .ok_or("--kv-quant requires 'rht_int8' or 'f32'")?;
+                    .ok_or("--kv-quant requires 'rht_int8', 'f32', 'biphasic_q2', 'biphasic_q3', or 'biphasic_q4'")?;
                 kv_quant_mode = KvQuantMode::parse_str(v)?;
                 i += 1;
             }
@@ -256,6 +256,16 @@ pub fn cmd_self_verify(args: &[String]) -> Result<(), String> {
         }
     }
     let ptx_audited_count = ptx_audit_attrs.len();
+    for required_mod in [
+        daehan_cortex_gpu::hot_kernels::BUILTIN_GQA_ATTN_SPLIT_KV_LOWBIT_LSE_F32_MODULE_ID,
+        daehan_cortex_gpu::hot_kernels::BUILTIN_SPLIT_KV_LSE_MERGE_F32_MODULE_ID,
+    ] {
+        if !ptx_audit_attrs.iter().any(|a| a.module_name == required_mod) {
+            return Err(format!(
+                "Clause 21 PTX audit missing required biphasic module '{required_mod}'"
+            ));
+        }
+    }
 
     let mut out_pipeline = vec![0u8; DEFAULT_PIPELINE_LAYERS * LAYER_ACTIVATION_DMA_BYTES];
     for _ in 0..50 {

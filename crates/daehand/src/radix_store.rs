@@ -8,8 +8,22 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use daehan_contract::{crc32c, KvQuantMode, ProviderOrigin, TaintLevel};
+use daehan_contract::handoff_format::{
+    assemble_handoff_packet, build_deltanet_footer, decode_handoff_kv_quant_mode,
+    validate_handoff_packet_envelope, verify_deltanet_layers_against_footers, HandoffFormatError,
+    HandoffHeader, HANDOFF_FLAG_BIPHASIC_KV, HANDOFF_FLAG_HAS_MTP, HANDOFF_FLAG_HAS_PLE,
+    HANDOFF_FLAG_HAS_QSA, HANDOFF_FLAG_TAINTED, HANDOFF_HEADER_BYTES,
+    HANDOFF_MAX_DELTANET_LAYERS, HANDOFF_MAX_PAYLOAD_BYTES,
+};
+use daehan_contract::{
+    crc32c, to_hex_lower, DeltaNetFooterSummary, KvQuantMode, ProviderOrigin, TaintLevel,
+    DELTANET_FOOTER_SIZE,
+};
+use daehan_core::colipark::{
+    compute_handoff_token_prefix_hash, verify_handoff_envelope_meta, HandoffEnvelopeMeta,
+};
 use daehan_core::hybrid_radix::{compute_prefix_hash64, should_promote_disk_entry};
+use daehan_cortex_gpu::hot_kernels::BiphasicPagedLayerSnapshot;
 use daehan_cortex_gpu::{MtpPrefixCompanion, PrefixStateSnapshot};
 
 use crate::hippocampus::{authorize_radix_spillover_write, DailyTbwBudgetGuard, StagingFlushError};
@@ -34,6 +48,8 @@ pub enum RadixStoreError {
     CodecCorrupt(String),
     SnapshotVerificationFailed,
     HippocampusGate(StagingFlushError),
+    HandoffFormat(HandoffFormatError),
+    ConfinedPathRejected(String),
 }
 
 impl core::fmt::Display for RadixStoreError {
@@ -155,9 +171,7 @@ impl SessionPeekHeader {
 }
 
 const fn decode_kv_quant_mode(raw: u8) -> Option<KvQuantMode> {
-    if raw == KvQuantMode::RhtInt8 as u8 { Some(KvQuantMode::RhtInt8) }
-    else if raw == KvQuantMode::F32 as u8 { Some(KvQuantMode::F32) }
-    else { None }
+    decode_handoff_kv_quant_mode(raw)
 }
 
 /// Validate compatibility by reading ONLY the first `1 KB` (`1024 B`) before restoring (`M24`).
@@ -204,6 +218,22 @@ fn push_layer_pairs(out: &mut Vec<u8>, layers: &[(u16, Vec<u8>, Vec<u8>)]) {
     }
 }
 
+fn push_biphasic_layers(out: &mut Vec<u8>, layers: &[BiphasicPagedLayerSnapshot]) {
+    out.extend_from_slice(&(layers.len() as u64).to_le_bytes());
+    for bl in layers {
+        out.extend_from_slice(&bl.layer_idx.to_le_bytes());
+        push_bytes(out, &bl.page_dtypes);
+        out.extend_from_slice(&(bl.page_valid_tokens.len() as u64).to_le_bytes());
+        for &vt in &bl.page_valid_tokens {
+            out.extend_from_slice(&vt.to_le_bytes());
+        }
+        out.extend_from_slice(&(bl.page_payloads.len() as u64).to_le_bytes());
+        for payload in &bl.page_payloads {
+            push_bytes(out, payload);
+        }
+    }
+}
+
 struct BinCursor<'a> { data: &'a [u8], pos: usize }
 impl<'a> BinCursor<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8], RadixStoreError> {
@@ -228,6 +258,30 @@ impl<'a> BinCursor<'a> {
         for _ in 0..n { out.push((self.u16()?, self.bytes()?, self.bytes()?)); }
         Ok(out)
     }
+    fn biphasic_layers(&mut self) -> Result<Vec<BiphasicPagedLayerSnapshot>, RadixStoreError> {
+        let n = usize::try_from(self.u64()?).map_err(|_| RadixStoreError::CodecCorrupt("biphasic_layers".to_owned()))?;
+        if n > 4096 { return Err(RadixStoreError::CodecCorrupt("biphasic_layers>4096".to_owned())); }
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            let layer_idx = self.u16()?;
+            let page_dtypes = self.bytes()?;
+            let vt_len = usize::try_from(self.u64()?).map_err(|_| RadixStoreError::CodecCorrupt("vt_len".to_owned()))?;
+            if vt_len > 65_536 { return Err(RadixStoreError::CodecCorrupt("vt_len>65536".to_owned())); }
+            let mut page_valid_tokens = Vec::with_capacity(vt_len);
+            for _ in 0..vt_len { page_valid_tokens.push(self.u16()?); }
+            let p_len = usize::try_from(self.u64()?).map_err(|_| RadixStoreError::CodecCorrupt("p_len".to_owned()))?;
+            if p_len > 65_536 { return Err(RadixStoreError::CodecCorrupt("p_len>65536".to_owned())); }
+            let mut page_payloads = Vec::with_capacity(p_len);
+            for _ in 0..p_len { page_payloads.push(self.bytes()?); }
+            out.push(BiphasicPagedLayerSnapshot {
+                layer_idx,
+                page_dtypes,
+                page_valid_tokens,
+                page_payloads,
+            });
+        }
+        Ok(out)
+    }
 }
 
 pub fn encode_prefix_snapshot(snap: &PrefixStateSnapshot) -> Result<Vec<u8>, RadixStoreError> {
@@ -247,6 +301,7 @@ fn encode_snap_into(snap: &PrefixStateSnapshot, out: &mut Vec<u8>, depth: u8) ->
     push_layer_pairs(out, &snap.gqa_kv_layers);
     push_layer_pairs(out, &snap.gqa_kv_scales);
     push_layer_pairs(out, &snap.gqa_kv_fallback);
+    push_biphasic_layers(out, &snap.biphasic_kv_layers);
     push_layer_pairs(out, &snap.deltanet_layers);
     push_bytes(out, &snap.ple_conv_state);
     push_bytes(out, &snap.qsa_k_blocks);
@@ -310,8 +365,10 @@ fn decode_snap_from(cur: &mut BinCursor<'_>, depth: u8) -> Result<PrefixStateSna
     for _ in 0..tok_len { token_ids.push(cur.u32()?); }
     let kv_quant_mode = decode_kv_quant_mode(cur.u8()?)
         .ok_or_else(|| RadixStoreError::CodecCorrupt("kv_mode".to_owned()))?;
-    let (gqa_kv_layers, gqa_kv_scales, gqa_kv_fallback, deltanet_layers) =
-        (cur.pairs()?, cur.pairs()?, cur.pairs()?, cur.pairs()?);
+    let (gqa_kv_layers, gqa_kv_scales, gqa_kv_fallback) =
+        (cur.pairs()?, cur.pairs()?, cur.pairs()?);
+    let biphasic_kv_layers = cur.biphasic_layers()?;
+    let deltanet_layers = cur.pairs()?;
     let (ple_conv_state, qsa_k_blocks, last_hidden_bytes) = (cur.bytes()?, cur.bytes()?, cur.bytes()?);
     let mtp_seq_pos = usize::try_from(cur.u64()?).map_err(|_| RadixStoreError::CodecCorrupt("mtp_pos".to_owned()))?;
     let mtp_companion = match cur.u8()? {
@@ -322,8 +379,8 @@ fn decode_snap_from(cur: &mut BinCursor<'_>, depth: u8) -> Result<PrefixStateSna
     let snapshot_crc32c = cur.u32()?;
     Ok(PrefixStateSnapshot {
         model_fingerprint_crc32c, token_ids, seq_len, kv_quant_mode, gqa_kv_layers, gqa_kv_scales,
-        gqa_kv_fallback, deltanet_layers, ple_conv_state, qsa_k_blocks, last_hidden_bytes,
-        mtp_seq_pos, mtp_companion, snapshot_crc32c,
+        gqa_kv_fallback, biphasic_kv_layers, deltanet_layers, ple_conv_state, qsa_k_blocks,
+        last_hidden_bytes, mtp_seq_pos, mtp_companion, snapshot_crc32c,
     })
 }
 
@@ -547,6 +604,314 @@ impl NvmeRadixSpilloverStore {
     }
 }
 
+/// Options controlling `DHHAND01` portable state handoff serialization.
+#[derive(Debug, Clone, Default)]
+pub struct HandoffExportOptions {
+    pub tainted: bool,
+    pub source_session_hash: u64,
+    pub created_unix_secs: u64,
+    pub boundary_deviations_q16: Vec<u32>,
+}
+
+/// Fully SHA-256 and `DeltaNetFooterSummary`-verified `DHHAND01` handoff packet.
+#[derive(Debug, Clone)]
+pub struct DecodedHandoffPacket {
+    pub header: HandoffHeader,
+    pub deltanet_footers: Vec<DeltaNetFooterSummary>,
+    pub snapshot: PrefixStateSnapshot,
+    pub envelope_meta: HandoffEnvelopeMeta,
+}
+
+/// Summary metadata returned after exporting or inspecting a `DHHAND01` handoff file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandoffFileSummary {
+    pub path: PathBuf,
+    pub seq_len: usize,
+    pub model_fingerprint_crc32c: u32,
+    pub kv_quant_mode: KvQuantMode,
+    pub cold_kv_bits: u8,
+    pub gqa_layer_count: u32,
+    pub deltanet_layer_count: u32,
+    pub tainted: bool,
+    pub bytes_written: u64,
+    pub payload_sha256_hex: String,
+    pub deltanet_digest_sha256_hex: String,
+}
+
+/// Validate a handoff file path against traversal (`..`), NUL bytes, special OS pseudo-FS
+/// prefixes, and optional `allowed_root` symlink confinement.
+pub fn validate_confined_handoff_path(
+    raw: &Path,
+    allowed_root: Option<&Path>,
+) -> Result<PathBuf, RadixStoreError> {
+    let raw_str = raw.to_str().ok_or_else(|| {
+        RadixStoreError::ConfinedPathRejected("handoff path must be valid UTF-8".to_owned())
+    })?;
+    let trimmed = raw_str.trim();
+    if trimmed.is_empty() {
+        return Err(RadixStoreError::ConfinedPathRejected(
+            "handoff path must not be empty".to_owned(),
+        ));
+    }
+    if trimmed.bytes().any(|b| b == 0) {
+        return Err(RadixStoreError::ConfinedPathRejected(
+            "handoff path contains forbidden NUL byte".to_owned(),
+        ));
+    }
+    let clean = Path::new(trimmed);
+    for comp in clean.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err(RadixStoreError::ConfinedPathRejected(
+                "handoff path traversal '..' is forbidden".to_owned(),
+            ));
+        }
+    }
+    if trimmed == "/proc"
+        || trimmed.starts_with("/proc/")
+        || trimmed == "/sys"
+        || trimmed.starts_with("/sys/")
+        || trimmed == "/dev"
+        || trimmed.starts_with("/dev/")
+    {
+        return Err(RadixStoreError::ConfinedPathRejected(
+            "special OS device/proc/sys paths are forbidden for handoff".to_owned(),
+        ));
+    }
+
+    if let Some(root) = allowed_root {
+        let canon_root = fs::canonicalize(root).map_err(|e| {
+            RadixStoreError::ConfinedPathRejected(format!("allowed_root canonicalize failed: {e}"))
+        })?;
+        let candidate = if clean.is_absolute() {
+            clean.to_path_buf()
+        } else {
+            canon_root.join(clean)
+        };
+        let parent = candidate.parent().ok_or_else(|| {
+            RadixStoreError::ConfinedPathRejected("handoff path missing parent directory".to_owned())
+        })?;
+        let file_name = candidate.file_name().ok_or_else(|| {
+            RadixStoreError::ConfinedPathRejected("handoff path missing file name".to_owned())
+        })?;
+        let canon_target = if candidate.exists() {
+            fs::canonicalize(&candidate).map_err(|e| {
+                RadixStoreError::ConfinedPathRejected(format!("handoff target canonicalize failed: {e}"))
+            })?
+        } else {
+            let canon_parent = fs::canonicalize(parent).map_err(|e| {
+                RadixStoreError::ConfinedPathRejected(format!("handoff parent canonicalize failed: {e}"))
+            })?;
+            canon_parent.join(file_name)
+        };
+        if !canon_target.starts_with(&canon_root) {
+            return Err(RadixStoreError::ConfinedPathRejected(
+                "handoff path escapes confined workspace root".to_owned(),
+            ));
+        }
+        return Ok(canon_target);
+    }
+
+    Ok(clean.to_path_buf())
+}
+
+/// Encode a [`PrefixStateSnapshot`] (KV + biphasic pages + `30L` DeltaNet + PLE/QSA/MTP) into
+/// a SHA-256 and `DeltaNetFooterSummary`-sealed `DHHAND01` wire packet.
+pub fn encode_handoff_packet(
+    snap: &PrefixStateSnapshot,
+    opts: &HandoffExportOptions,
+) -> Result<(HandoffHeader, Vec<u8>), RadixStoreError> {
+    if snap.seq_len == 0 || snap.seq_len != snap.token_ids.len() {
+        return Err(RadixStoreError::SnapshotVerificationFailed);
+    }
+    let payload = encode_prefix_snapshot(snap)?;
+    let mut flags = 0u32;
+    if opts.tainted {
+        flags |= HANDOFF_FLAG_TAINTED;
+    }
+    if snap.mtp_companion.is_some() || snap.mtp_seq_pos > 0 {
+        flags |= HANDOFF_FLAG_HAS_MTP;
+    }
+    if !snap.ple_conv_state.is_empty() {
+        flags |= HANDOFF_FLAG_HAS_PLE;
+    }
+    if !snap.qsa_k_blocks.is_empty() {
+        flags |= HANDOFF_FLAG_HAS_QSA;
+    }
+    if snap.kv_quant_mode.is_biphasic() || !snap.biphasic_kv_layers.is_empty() {
+        flags |= HANDOFF_FLAG_BIPHASIC_KV;
+    }
+
+    let mut footers = Vec::with_capacity(snap.deltanet_layers.len());
+    for (idx, (layer_idx, conv_bytes, state_bytes)) in snap.deltanet_layers.iter().enumerate() {
+        let boundary_dev = opts.boundary_deviations_q16.get(idx).copied().unwrap_or(0);
+        footers.push(build_deltanet_footer(
+            snap.seq_len as u64,
+            u32::from(*layer_idx),
+            true,
+            conv_bytes,
+            state_bytes,
+            boundary_dev,
+        ));
+    }
+    let gqa_layers = u32::try_from(snap.gqa_kv_layers.len())
+        .map_err(|_| RadixStoreError::InvalidHeaderField("gqa_layer_count"))?;
+    assemble_handoff_packet(
+        flags,
+        snap.model_fingerprint_crc32c,
+        snap.kv_quant_mode,
+        snap.seq_len as u64,
+        gqa_layers,
+        &footers,
+        &payload,
+        opts.source_session_hash,
+        opts.created_unix_secs,
+    )
+    .map_err(RadixStoreError::HandoffFormat)
+}
+
+/// Fail-closed decode and SHA-256 verification of a `DHHAND01` wire packet BEFORE returning state.
+pub fn decode_handoff_packet(
+    packet: &[u8],
+    expected_fp: Option<u32>,
+    pinned_kv: Option<KvQuantMode>,
+) -> Result<DecodedHandoffPacket, RadixStoreError> {
+    let (header, deltanet_footers, payload) =
+        validate_handoff_packet_envelope(packet, expected_fp)
+            .map_err(RadixStoreError::HandoffFormat)?;
+    let hdr_kv = header
+        .kv_quant_mode_enum()
+        .ok_or(RadixStoreError::InvalidHeaderField("kv_quant_mode"))?;
+    if let Some(pinned) = pinned_kv {
+        if hdr_kv != pinned {
+            return Err(RadixStoreError::KvQuantModeMismatch {
+                expected: pinned as u8,
+                actual: header.kv_quant_mode,
+            });
+        }
+    }
+
+    let snapshot = decode_prefix_snapshot(payload)?;
+    if snapshot.model_fingerprint_crc32c != header.model_fingerprint_crc32c {
+        return Err(RadixStoreError::FingerprintMismatch {
+            expected: header.model_fingerprint_crc32c,
+            actual: snapshot.model_fingerprint_crc32c,
+        });
+    }
+    if snapshot.seq_len as u64 != header.seq_len {
+        return Err(RadixStoreError::InvalidHeaderField("seq_len_mismatch"));
+    }
+    if snapshot.kv_quant_mode as u8 != header.kv_quant_mode {
+        return Err(RadixStoreError::KvQuantModeMismatch {
+            expected: header.kv_quant_mode,
+            actual: snapshot.kv_quant_mode as u8,
+        });
+    }
+    if snapshot.gqa_kv_layers.len() != header.gqa_layer_count as usize {
+        return Err(RadixStoreError::InvalidHeaderField("gqa_layer_count_mismatch"));
+    }
+
+    verify_deltanet_layers_against_footers(&header, &deltanet_footers, &snapshot.deltanet_layers)
+        .map_err(RadixStoreError::HandoffFormat)?;
+
+    let token_prefix_hash = compute_handoff_token_prefix_hash(&snapshot.token_ids);
+    let envelope_meta = HandoffEnvelopeMeta::from_header(&header, token_prefix_hash)
+        .ok_or(RadixStoreError::InvalidHeaderField("envelope_meta"))?;
+    verify_handoff_envelope_meta(
+        &envelope_meta,
+        header.model_fingerprint_crc32c,
+        pinned_kv,
+        false,
+    )
+    .map_err(|e| RadixStoreError::CodecCorrupt(e.to_string()))?;
+
+    Ok(DecodedHandoffPacket {
+        header,
+        deltanet_footers,
+        snapshot,
+        envelope_meta,
+    })
+}
+
+/// Atomically serialize and fsync a `DHHAND01` handoff packet to `path`.
+pub fn write_handoff_packet_atomic(
+    path: &Path,
+    snap: &PrefixStateSnapshot,
+    opts: &HandoffExportOptions,
+) -> Result<HandoffFileSummary, RadixStoreError> {
+    let confined = validate_confined_handoff_path(path, None)?;
+    let (hdr, packet) = encode_handoff_packet(snap, opts)?;
+    if let Some(parent) = confined.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| RadixStoreError::Io(e.to_string()))?;
+    }
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        confined
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("handoff"),
+        std::process::id()
+    );
+    let tmp_path = match confined.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    };
+    {
+        let mut f = File::create(&tmp_path).map_err(|e| RadixStoreError::Io(e.to_string()))?;
+        f.write_all(&packet)
+            .and_then(|()| f.sync_data())
+            .map_err(|e| RadixStoreError::Io(e.to_string()))?;
+    }
+    fs::rename(&tmp_path, &confined).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        RadixStoreError::Io(e.to_string())
+    })?;
+    let kv_mode = hdr
+        .kv_quant_mode_enum()
+        .unwrap_or(snap.kv_quant_mode);
+    Ok(HandoffFileSummary {
+        path: confined,
+        seq_len: snap.seq_len,
+        model_fingerprint_crc32c: hdr.model_fingerprint_crc32c,
+        kv_quant_mode: kv_mode,
+        cold_kv_bits: hdr.cold_kv_bits,
+        gqa_layer_count: hdr.gqa_layer_count,
+        deltanet_layer_count: hdr.deltanet_layer_count,
+        tainted: hdr.is_tainted(),
+        bytes_written: packet.len() as u64,
+        payload_sha256_hex: to_hex_lower(&hdr.payload_sha256),
+        deltanet_digest_sha256_hex: to_hex_lower(&hdr.deltanet_digest_sha256),
+    })
+}
+
+/// Bounded read and fail-closed SHA-256 verification of a `DHHAND01` handoff packet on disk.
+pub fn read_handoff_packet_verified(
+    path: &Path,
+    expected_fp: Option<u32>,
+    pinned_kv: Option<KvQuantMode>,
+) -> Result<DecodedHandoffPacket, RadixStoreError> {
+    let confined = validate_confined_handoff_path(path, None)?;
+    let meta = fs::metadata(&confined).map_err(|e| RadixStoreError::Io(e.to_string()))?;
+    if !meta.is_file() {
+        return Err(RadixStoreError::ConfinedPathRejected(
+            "handoff source path must be a regular file".to_owned(),
+        ));
+    }
+    let max_file_bytes = (HANDOFF_HEADER_BYTES as u64)
+        + u64::from(HANDOFF_MAX_DELTANET_LAYERS) * (DELTANET_FOOTER_SIZE as u64)
+        + HANDOFF_MAX_PAYLOAD_BYTES;
+    if meta.len() < HANDOFF_HEADER_BYTES as u64 || meta.len() > max_file_bytes {
+        return Err(RadixStoreError::FileLengthMismatch {
+            expected: max_file_bytes.min(meta.len().max(HANDOFF_HEADER_BYTES as u64)),
+            actual: meta.len(),
+        });
+    }
+    let mut f = File::open(&confined).map_err(|e| RadixStoreError::Io(e.to_string()))?;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    f.read_to_end(&mut bytes)
+        .map_err(|e| RadixStoreError::Io(e.to_string()))?;
+    decode_handoff_packet(&bytes, expected_fp, pinned_kv)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,7 +920,7 @@ mod tests {
         let mut s = PrefixStateSnapshot {
             model_fingerprint_crc32c: fp, seq_len: tokens.len(), token_ids: tokens,
             kv_quant_mode: KvQuantMode::RhtInt8, gqa_kv_layers: vec![(0, vec![1, 2], vec![3, 4])],
-            gqa_kv_scales: vec![], gqa_kv_fallback: vec![], deltanet_layers: vec![(1, vec![5], vec![6])],
+            gqa_kv_scales: vec![], gqa_kv_fallback: vec![], biphasic_kv_layers: vec![], deltanet_layers: vec![(1, vec![5], vec![6])],
             ple_conv_state: vec![], qsa_k_blocks: vec![], last_hidden_bytes: vec![0u8; 16],
             mtp_seq_pos: 0, mtp_companion: None, snapshot_crc32c: 0,
         };

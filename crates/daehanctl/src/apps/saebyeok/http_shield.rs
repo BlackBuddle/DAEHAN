@@ -291,6 +291,9 @@ pub fn required_scope_for_route(method: &str, path: &str) -> RouteScopeRequireme
             RouteScopeRequirement::AllOf(SCOPE_ADMIN)
         }
         (_, p) if p.starts_with("/v1/solace/") => RouteScopeRequirement::AllOf(SCOPE_ADMIN),
+        (_, p) if p == "/v1/handoff" || p.starts_with("/v1/handoff/") => {
+            RouteScopeRequirement::AllOf(SCOPE_ADMIN)
+        }
         _ => RouteScopeRequirement::AllOf(SCOPE_READ),
     }
 }

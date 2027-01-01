@@ -425,6 +425,7 @@ fn act3_five_tier_radix_pre_answer_coli_park_rewind_and_nvme_spill() {
             gqa_kv_layers: vec![(0, vec![0x3Cu8; 256], vec![0x5Au8; 256])],
             gqa_kv_scales: vec![],
             gqa_kv_fallback: vec![],
+            biphasic_kv_layers: vec![],
             deltanet_layers: vec![(1, vec![0x11u8; 128], vec![0x22u8; 128])],
             ple_conv_state: vec![],
             qsa_k_blocks: vec![],

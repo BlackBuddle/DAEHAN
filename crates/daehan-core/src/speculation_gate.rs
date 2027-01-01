@@ -9,6 +9,7 @@
 //!   `1L MTP` + `SAM`.
 
 use crate::gbnf_pda::{GbnfArmMode, GbnfDraftController, GbnfGrammar};
+use crate::prompt_lookup::PromptLookupRing;
 
 /// Maximum supported batched verification width (`M in 1..=12`).
 pub const SPEC_GATE_MAX_WIDTH: usize = 12;
@@ -534,6 +535,117 @@ where
         tokens,
         len: count,
         effective_max_m: effective_m,
+    }
+}
+
+/// Zero-allocation auxiliary/fallback draft proposal combining [`SpeculativeMissGate`],
+/// [`ConfidenceSpecGate`], and [`PromptLookupRing`].
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct AuxPromptLookupProposal {
+    pub source: CompositeDraftKind,
+    pub tokens: [u32; SPEC_GATE_MAX_WIDTH - 1],
+    /// Calibrated predicted-acceptance priors for [`ConfidenceSpecGate`] width scheduling ONLY
+    /// (MUST NOT replace `PointMass` `q = 1.0` in `T > 0` rejection verification).
+    pub draft_probs: [f64; SPEC_GATE_MAX_WIDTH - 1],
+    pub len: usize,
+    pub matched_ngram_len: usize,
+    pub effective_max_m: usize,
+    pub scheduled_m: usize,
+}
+
+impl AuxPromptLookupProposal {
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[u32] {
+        &self.tokens[..self.len]
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn probs_slice(&self) -> &[f64] {
+        &self.draft_probs[..self.len]
+    }
+}
+
+/// Connect [`SpeculativeMissGate`], [`ConfidenceSpecGate`], and [`PromptLookupRing`] so
+/// `PromptLookupRing` acts as a zero-VRAM auxiliary/fallback drafter whenever primary drafters
+/// (`GBNF` / `1L MTP` / `SAM`) yield `0` tokens or are gated off.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn compose_spec_gate_with_prompt_lookup(
+    requested_m: usize,
+    miss_gate: &SpeculativeMissGate,
+    confidence_gate: &ConfidenceSpecGate,
+    prompt_lookup: &PromptLookupRing,
+    min_ngram: usize,
+    primary_source: CompositeDraftKind,
+    primary_tokens: &[u32],
+    primary_probs: &[f64],
+) -> AuxPromptLookupProposal {
+    let effective_max_m = miss_gate.max_verify_width(requested_m);
+    let max_draft = effective_max_m.saturating_sub(1);
+    if max_draft == 0 {
+        return AuxPromptLookupProposal {
+            effective_max_m: 1,
+            scheduled_m: 1,
+            ..AuxPromptLookupProposal::default()
+        };
+    }
+
+    let mut tokens = [0u32; SPEC_GATE_MAX_WIDTH - 1];
+    let mut draft_probs = [0.0f64; SPEC_GATE_MAX_WIDTH - 1];
+    let (source, raw_len, matched_ngram_len) =
+        if primary_source != CompositeDraftKind::DisabledM1 && !primary_tokens.is_empty() {
+            let count = primary_tokens.len().min(max_draft);
+            tokens[..count].copy_from_slice(&primary_tokens[..count]);
+            for j in 0..count {
+                let p = primary_probs.get(j).copied().filter(|v| v.is_finite());
+                draft_probs[j] = match p {
+                    Some(v) => v.clamp(0.0, 1.0),
+                    None if primary_source == CompositeDraftKind::GbnfForcedSpan => 0.98,
+                    None => (0.72 * 0.80_f64.powi(j as i32)).clamp(0.05, 0.96),
+                };
+            }
+            (primary_source, count, 0usize)
+        } else {
+            let pl = prompt_lookup.propose_with_confidence(min_ngram, max_draft);
+            if pl.len == 0 {
+                return AuxPromptLookupProposal {
+                    effective_max_m,
+                    scheduled_m: 1,
+                    ..AuxPromptLookupProposal::default()
+                };
+            }
+            let count = pl.len.min(max_draft);
+            tokens[..count].copy_from_slice(&pl.tokens[..count]);
+            draft_probs[..count].copy_from_slice(&pl.probs[..count]);
+            (
+                CompositeDraftKind::PromptLookupNgram,
+                count,
+                pl.matched_ngram_len,
+            )
+        };
+
+    let scheduled_m = confidence_gate
+        .spec_gate_pick_p(&draft_probs[..raw_len], effective_max_m)
+        .clamp(1, effective_max_m);
+    let final_len = raw_len.min(scheduled_m.saturating_sub(1));
+    if final_len == 0 {
+        return AuxPromptLookupProposal {
+            effective_max_m,
+            scheduled_m: 1,
+            ..AuxPromptLookupProposal::default()
+        };
+    }
+
+    AuxPromptLookupProposal {
+        source,
+        tokens,
+        draft_probs,
+        len: final_len,
+        matched_ngram_len,
+        effective_max_m,
+        scheduled_m: final_len + 1,
     }
 }
 

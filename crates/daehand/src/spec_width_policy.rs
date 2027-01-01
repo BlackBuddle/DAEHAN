@@ -13,6 +13,10 @@
 //!    acceptance EMA (`spec_accept_ema >= 0.45`) all hold — staying on the `M = 1` `16 B` compact
 //!    GPU sampler (`0` `FullLogits` DtoH copies, 100% exact target probability distribution).
 
+use daehan_core::speculation::{
+    compose_spec_gate_with_prompt_lookup, AuxPromptLookupProposal, CompositeDraftKind,
+    ConfidenceSpecGate, DEFAULT_SAM_DEPTH_DECAY_GAMMA,
+};
 use daehan_core::{CausalSuffixAutomatonDrafter, PromptLookupRing, SpeculativeMissGate};
 use daehan_cortex_gpu::MAX_BATCH_M;
 
@@ -163,6 +167,100 @@ pub fn resolve_spec_gate_cap(
 #[must_use]
 pub fn apply_slab_miss_gate_to_width(requested_m: usize, gate: &SpeculativeMissGate) -> usize {
     gate.max_verify_width(requested_m)
+}
+
+/// Decoupled lookup + [`SpeculativeMissGate`] + [`ConfidenceSpecGate`] auxiliary/fallback
+/// composer (`SAM` when `sam_allowed`, else CPU `PromptLookupRing` whenever `prompt_lookup_allowed`).
+///
+/// Decoupling `prompt_lookup_allowed` from `sam_allowed` allows `PromptLookupRing` to act as a
+/// zero-VRAM auxiliary/fallback drafter in `T > 0` decode even when `SAM` (`cur_top1_prob < 0.45`)
+/// or `1L MTP` (`cur_top1_prob < 0.62`) are gated off, while width scheduling is governed by
+/// [`SpeculativeMissGate`] and [`ConfidenceSpecGate`].
+#[allow(clippy::too_many_arguments)]
+#[inline]
+#[must_use]
+pub fn query_lookup_drafts_decoupled_with_gates(
+    sam: &CausalSuffixAutomatonDrafter,
+    prompt_lookup_ring: &PromptLookupRing,
+    miss_gate: &SpeculativeMissGate,
+    confidence_gate: &ConfidenceSpecGate,
+    allow_spec: bool,
+    sam_allowed: bool,
+    prompt_lookup_allowed: bool,
+    runtime_max_m: usize,
+    max_batch_here: usize,
+    h_gpu_ema: f64,
+) -> AuxPromptLookupProposal {
+    if !allow_spec || max_batch_here < 2 {
+        return AuxPromptLookupProposal {
+            effective_max_m: 1,
+            scheduled_m: 1,
+            ..AuxPromptLookupProposal::default()
+        };
+    }
+    let miss_cap = apply_slab_miss_gate_to_width(max_batch_here, miss_gate);
+    if miss_cap < 2 {
+        return AuxPromptLookupProposal {
+            effective_max_m: 1,
+            scheduled_m: 1,
+            ..AuxPromptLookupProposal::default()
+        };
+    }
+
+    if sam_allowed {
+        let mut sam_buf = [0u32; MAX_BATCH_M - 1];
+        let (sam_suffix_len, sam_drafts) = sam.query_draft_into(MAX_BATCH_M - 1, 8, &mut sam_buf);
+        if sam_drafts > 0 {
+            let lookup_cap = cap_lookup_spec_width(runtime_max_m, sam_suffix_len, h_gpu_ema);
+            let req_m = miss_cap.min(lookup_cap).max(1);
+            let c0 = (0.55 + 0.06 * (sam_suffix_len.min(6) as f64)).clamp(0.60, 0.96);
+            let mut sam_probs = [0.0f64; MAX_BATCH_M - 1];
+            let mut decay = 1.0f64;
+            for slot in sam_probs.iter_mut().take(sam_drafts) {
+                *slot = (c0 * decay).clamp(0.05, 0.96);
+                decay *= f64::from(DEFAULT_SAM_DEPTH_DECAY_GAMMA);
+            }
+            let mut prop = compose_spec_gate_with_prompt_lookup(
+                req_m,
+                miss_gate,
+                confidence_gate,
+                prompt_lookup_ring,
+                2,
+                CompositeDraftKind::SuffixAutomatonSam,
+                &sam_buf[..sam_drafts],
+                &sam_probs[..sam_drafts],
+            );
+            if prop.len > 0 {
+                prop.matched_ngram_len = sam_suffix_len;
+            }
+            return prop;
+        }
+    }
+
+    if prompt_lookup_allowed {
+        let pl_peek = prompt_lookup_ring.propose_with_confidence(2, miss_cap.saturating_sub(1));
+        if pl_peek.len > 0 {
+            let lookup_cap =
+                cap_lookup_spec_width(runtime_max_m, pl_peek.matched_ngram_len, h_gpu_ema);
+            let req_m = miss_cap.min(lookup_cap).max(1);
+            return compose_spec_gate_with_prompt_lookup(
+                req_m,
+                miss_gate,
+                confidence_gate,
+                prompt_lookup_ring,
+                2,
+                CompositeDraftKind::DisabledM1,
+                &[],
+                &[],
+            );
+        }
+    }
+
+    AuxPromptLookupProposal {
+        effective_max_m: miss_cap,
+        scheduled_m: 1,
+        ..AuxPromptLookupProposal::default()
+    }
 }
 
 #[cfg(test)]

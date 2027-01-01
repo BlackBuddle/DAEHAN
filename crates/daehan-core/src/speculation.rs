@@ -10,10 +10,11 @@ use crate::prompt_lookup::PromptLookupRing;
 use crate::shortlist::ShortlistCap;
 
 pub use crate::speculation_gate::{
-    compose_gbnf_or_fallback_drafts, spec_gate_deeper_p, spec_gate_pick_p, CompositeDraftKind,
-    CompositeDraftProposal, ConfidenceSpecGate, GbnfDraftSource, SpeculativeMissGate,
-    SLAB_MISS_GATE_EMA_ALPHA, SLAB_MISS_GATE_SEVERE_RATIO, SLAB_MISS_GATE_WARN_RATIO,
-    SPEC_CONFIDENCE_BINS, SPEC_T1_PROBE_INTERVAL,
+    compose_gbnf_or_fallback_drafts, compose_spec_gate_with_prompt_lookup, spec_gate_deeper_p,
+    spec_gate_pick_p, AuxPromptLookupProposal, CompositeDraftKind, CompositeDraftProposal,
+    ConfidenceSpecGate, GbnfDraftSource, SpeculativeMissGate, SLAB_MISS_GATE_EMA_ALPHA,
+    SLAB_MISS_GATE_SEVERE_RATIO, SLAB_MISS_GATE_WARN_RATIO, SPEC_CONFIDENCE_BINS,
+    SPEC_T1_PROBE_INTERVAL,
 };
 pub use crate::speculation_sampling::{
     argmax_logits_f32, argmax_probs_f64, sample_categorical_f64, sample_logits_extended_f32,

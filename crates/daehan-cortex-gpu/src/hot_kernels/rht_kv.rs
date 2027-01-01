@@ -78,6 +78,15 @@ pub fn kv_mode_byte_savings_fraction(mode: KvQuantMode, head_dim: usize) -> f64 
             }
             1.0 - ((head_dim as f64) + 4.0) / ((head_dim as f64) * 4.0)
         }
+        KvQuantMode::BiphasicQ2 | KvQuantMode::BiphasicQ3 | KvQuantMode::BiphasicQ4 => {
+            if head_dim == 0 {
+                return 0.0;
+            }
+            let bits = mode.cold_bits().unwrap_or(3) as f64;
+            let data_bytes = (head_dim as f64) * bits / 8.0;
+            let param_bytes = ((head_dim / 32).max(1) as f64) * 8.0;
+            1.0 - (data_bytes + param_bytes) / ((head_dim as f64) * 4.0)
+        }
     }
 }
 

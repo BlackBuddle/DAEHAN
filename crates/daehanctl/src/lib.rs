@@ -12,6 +12,7 @@ pub mod apps;
 pub mod connect_targets;
 pub mod self_verify;
 pub mod eval;
+pub mod handoff_cmd;
 pub mod http_gateway_util;
 pub mod init_oobe;
 pub mod mcp_server;

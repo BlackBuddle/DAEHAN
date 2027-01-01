@@ -327,6 +327,7 @@ fn v36_multiturn_skill_catalog_sse_tool_call_xml_policy_and_chatml_preservation(
     let (c1, sse1) = post_json(srv.addr, "/v1/chat/completions", &turn1_body);
     assert_eq!(c1, 200, "sse1={sse1}");
     let mut saw_index_0 = false;
+    let mut saw_tool_name = false;
     let mut saw_finish_tool_calls = false;
     let mut captured_call_id = String::new();
     let mut captured_args = String::new();
@@ -338,16 +339,25 @@ fn v36_multiturn_skill_catalog_sse_tool_call_xml_policy_and_chatml_preservation(
         if let Some(tcs) = choice.get("delta").and_then(|d| d.get("tool_calls")).and_then(JsonValue::as_array) {
             assert_eq!(tcs[0].get("index").and_then(JsonValue::as_u64), Some(0));
             saw_index_0 = true;
-            captured_call_id = tcs[0].get("id").and_then(JsonValue::as_str).unwrap().to_owned();
+            if let Some(id) = tcs[0].get("id").and_then(JsonValue::as_str) {
+                captured_call_id = id.to_owned();
+            }
             let func = tcs[0].get("function").unwrap();
-            assert_eq!(func.get("name").and_then(JsonValue::as_str), Some("mcp_read_file"));
-            captured_args = func.get("arguments").and_then(JsonValue::as_str).unwrap().to_owned();
+            if let Some(name) = func.get("name").and_then(JsonValue::as_str) {
+                assert_eq!(name, "mcp_read_file");
+                saw_tool_name = true;
+            }
+            if let Some(args_piece) = func.get("arguments").and_then(JsonValue::as_str) {
+                captured_args.push_str(args_piece);
+            }
         }
         if choice.get("finish_reason").and_then(JsonValue::as_str) == Some("tool_calls") {
             saw_finish_tool_calls = true;
         }
     }
     assert!(saw_index_0, "SSE delta.tool_calls[0].index == 0 missing: {sse1}");
+    assert!(saw_tool_name, "SSE delta.tool_calls[0].function.name missing: {sse1}");
+    assert!(!captured_call_id.is_empty(), "SSE delta.tool_calls[0].id missing: {sse1}");
     assert!(saw_finish_tool_calls, "finish_reason == tool_calls missing: {sse1}");
     assert!(captured_args.contains("\"path\":\"Cargo.toml\""));
 

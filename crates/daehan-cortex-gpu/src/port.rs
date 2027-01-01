@@ -26,6 +26,10 @@ use crate::composable_kernels::{
     PLE_DILATED_CONV_ADD_F32_ENTRY_SYMBOL, PLE_GATE_VFLAT_F32_ENTRY_SYMBOL,
     QSA_INDEXER_TOPK_F32_ENTRY_SYMBOL, ZERO_F32_ENTRY_SYMBOL, GEMM_F32_M4_ENTRY_SYMBOL,
 };
+use crate::hot_kernels::biphasic_kv::{
+    lowbit_row_code_bytes, lowbit_row_param_bytes, BIPHASIC_GROUP_SIZE,
+    GQA_ATTN_SPLIT_KV_LOWBIT_LSE_F32_ENTRY_SYMBOL, SPLIT_KV_LSE_MERGE_F32_ENTRY_SYMBOL,
+};
 use crate::hot_kernels::fused_epilogue::{
     FUSED_HC4_PRE_MIX_Q8_1_F32_ENTRY_SYMBOL, FUSED_RESIDUAL_RMSNORM_Q8_1_F32_ENTRY_SYMBOL,
     FUSED_SWIGLU_Q8_1_F32_ENTRY_SYMBOL,
@@ -2680,6 +2684,116 @@ where
             check_typed_ptr_arg(args[7], fb_bytes, false, config, &mut query_buffer_capacity)?;
             check_typed_ptr_arg(args[8], q_bytes, true, config, &mut query_buffer_capacity)?;
             check_typed_ptr_arg(args[9], sc_bytes, true, config, &mut query_buffer_capacity)?;
+            Ok(true)
+        }
+        GQA_ATTN_SPLIT_KV_LOWBIT_LSE_F32_ENTRY_SYMBOL => {
+            check_arity(13)?;
+            check_strict_1d_launch_geometry(spec)?;
+            if spec.block_dim != [32, 1, 1] {
+                return Err(CortexError::InvalidKernelLaunchConfig);
+            }
+            let num_tokens = match args[8] {
+                KernelArg::U32(v) => v as usize,
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            let num_heads = match args[9] {
+                KernelArg::U32(v) if v > 0 => v as usize,
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            let num_kv_heads = match args[10] {
+                KernelArg::U32(v) if v > 0 && num_heads % (v as usize) == 0 => v as usize,
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            let head_dim = match args[11] {
+                KernelArg::U32(v)
+                    if v > 0 && (v as usize) <= 512 && (v as usize) % BIPHASIC_GROUP_SIZE == 0 =>
+                {
+                    v as usize
+                }
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            let kv_bits = match args[12] {
+                KernelArg::U32(v) if matches!(v, 2 | 3 | 4 | 8) => v as u8,
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            if (spec.grid_dim[0] as usize) < num_heads {
+                return Err(CortexError::InvalidKernelLaunchConfig);
+            }
+            let q_bytes = num_heads
+                .checked_mul(head_dim)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+            let ml_bytes = num_heads
+                .checked_mul(4)
+                .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+            let row_code_bytes = if kv_bits == 8 {
+                head_dim
+            } else {
+                lowbit_row_code_bytes(head_dim, kv_bits)
+            };
+            let row_param_bytes = if kv_bits == 8 {
+                4
+            } else {
+                lowbit_row_param_bytes(head_dim)
+            };
+            let codes_bytes = num_tokens
+                .checked_mul(num_kv_heads)
+                .and_then(|n| n.checked_mul(row_code_bytes))
+                .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+            let params_bytes = num_tokens
+                .checked_mul(num_kv_heads)
+                .and_then(|n| n.checked_mul(row_param_bytes))
+                .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+            check_typed_ptr_arg(args[0], q_bytes, false, config, &mut query_buffer_capacity)?;
+            check_typed_ptr_arg(args[1], codes_bytes, false, config, &mut query_buffer_capacity)?;
+            check_typed_ptr_arg(args[2], params_bytes, false, config, &mut query_buffer_capacity)?;
+            check_typed_ptr_arg(args[3], codes_bytes, false, config, &mut query_buffer_capacity)?;
+            check_typed_ptr_arg(args[4], params_bytes, false, config, &mut query_buffer_capacity)?;
+            check_typed_ptr_arg(args[5], q_bytes, true, config, &mut query_buffer_capacity)?;
+            check_typed_ptr_arg(args[6], ml_bytes, true, config, &mut query_buffer_capacity)?;
+            check_typed_ptr_arg(args[7], ml_bytes, true, config, &mut query_buffer_capacity)?;
+            Ok(true)
+        }
+        SPLIT_KV_LSE_MERGE_F32_ENTRY_SYMBOL => {
+            check_arity(10)?;
+            check_strict_1d_launch_geometry(spec)?;
+            if spec.block_dim != [32, 1, 1] {
+                return Err(CortexError::InvalidKernelLaunchConfig);
+            }
+            let num_heads = match args[8] {
+                KernelArg::U32(v) if v > 0 => v as usize,
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            let dim_and_flags = match args[9] {
+                KernelArg::U32(v) if (v & 0xFFFF) > 0 && (v >> 17) == 0 => v,
+                _ => return Err(CortexError::InvalidKernelLaunchConfig),
+            };
+            let head_dim = (dim_and_flags & 0xFFFF) as usize;
+            let use_q_gate = ((dim_and_flags >> 16) & 1) != 0;
+            if (spec.grid_dim[0] as usize) < num_heads {
+                return Err(CortexError::InvalidKernelLaunchConfig);
+            }
+            let vec_bytes = num_heads
+                .checked_mul(head_dim)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+            let ml_bytes = num_heads
+                .checked_mul(4)
+                .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+            check_typed_ptr_arg(args[0], vec_bytes, false, config, &mut query_buffer_capacity)?;
+            check_typed_ptr_arg(args[1], ml_bytes, false, config, &mut query_buffer_capacity)?;
+            check_typed_ptr_arg(args[2], ml_bytes, false, config, &mut query_buffer_capacity)?;
+            check_typed_ptr_arg(args[3], vec_bytes, false, config, &mut query_buffer_capacity)?;
+            check_typed_ptr_arg(args[4], ml_bytes, false, config, &mut query_buffer_capacity)?;
+            check_typed_ptr_arg(args[5], ml_bytes, false, config, &mut query_buffer_capacity)?;
+            check_typed_ptr_arg(
+                args[6],
+                if use_q_gate { vec_bytes } else { 0 },
+                false,
+                config,
+                &mut query_buffer_capacity,
+            )?;
+            check_typed_ptr_arg(args[7], vec_bytes, true, config, &mut query_buffer_capacity)?;
             Ok(true)
         }
         FUSED_RESIDUAL_RMSNORM_Q8_1_F32_ENTRY_SYMBOL => {

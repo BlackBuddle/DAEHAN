@@ -21,8 +21,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use daehan_contract::{
     decode_h_lang_f32, encode_message_frames, peek_ipc_magic, project_hidden_to_h_lang, sha256,
-    BoundedGuiOp, GpuPowerState, IpcControlOp, IpcControlPacket, IpcFrameAssembler, IpcFrameKind,
-    IpcFramePacket, IpcLargePromptPayload, IpcLargeResponsePayload, IpcPromptPacket,
+    to_hex_lower, BoundedGuiOp, GpuPowerState, IpcControlOp, IpcControlPacket, IpcFrameAssembler,
+    IpcFrameKind, IpcFramePacket, IpcLargePromptPayload, IpcLargeResponsePayload, IpcPromptPacket,
     IpcResponsePacket, IpcStreamDeltaPacket, KvQuantMode, MotorSurfaceMode, ProviderOrigin,
     TaintLevel, TurnTimingsReport, DAEHAN_VIRTUAL_INPUT_PID, DAEHAN_VIRTUAL_INPUT_VID,
     DEFAULT_SLEEP_MICRO_RANK, IPC_CONTROL_MAGIC, IPC_FRAME_FLAG_CANCELLED, IPC_FRAME_FLAG_ERROR,
@@ -43,6 +43,9 @@ use daehan_gate::{
 };
 
 use crate::backend::{build_tools_system_prompt, DaemonBackendMode};
+use crate::radix_store::{
+    read_handoff_packet_verified, write_handoff_packet_atomic, HandoffExportOptions,
+};
 use crate::composable_engine::{UnifiedComposableEngine, UnifiedTurnReport};
 use crate::endocrine_tick::{
     step_live_endocrine_tick, EndocrineLiveSample, IdlePowerFsmTelemetry,
@@ -1524,6 +1527,8 @@ pub fn run_resident_daemon(
                                 IpcControlOp::MultimodalInfer
                                     | IpcControlOp::HotSwapModel
                                     | IpcControlOp::EmbedLatentSubgoal
+                                    | IpcControlOp::ExportHandoffState
+                                    | IpcControlOp::ImportHandoffState
                             )
                         })
                     }
@@ -2603,6 +2608,149 @@ pub fn run_resident_daemon(
                                     tokens_generated: 0,
                                     reflection_turns: 0,
                                     tainted: false,
+                                    text_utf8: truncate_utf8_bytes(
+                                        &resp_json,
+                                        IPC_PACKET_MAX_BYTES - 48,
+                                    ),
+                                    tool_call_cmd: None,
+                                }
+                            }
+                            IpcControlOp::ExportHandoffState => {
+                                requests_served += 1;
+                                let path_str = ctrl.prompt_utf8.trim();
+                                let mut out_tainted = ctrl.tainted;
+                                let resp_json = if path_str.is_empty() {
+                                    "ERROR: ExportHandoffState requires non-empty path in prompt_utf8"
+                                        .to_owned()
+                                } else {
+                                    match &mut slot {
+                                        DaemonRuntimeSlot::Loaded { engine, .. } => {
+                                            match engine.as_heterogeneous_mut() {
+                                                Some(het) => {
+                                                    match het.export_live_prefix_snapshot_for_handoff() {
+                                                        Ok(snap) => {
+                                                            out_tainted = het.is_handoff_tainted() || ctrl.tainted;
+                                                            let now_s = SystemTime::now()
+                                                                .duration_since(UNIX_EPOCH)
+                                                                .map(|d| d.as_secs())
+                                                                .unwrap_or(0);
+                                                            match write_handoff_packet_atomic(
+                                                                Path::new(path_str),
+                                                                &snap,
+                                                                &HandoffExportOptions {
+                                                                    tainted: out_tainted,
+                                                                    source_session_hash: ctrl.request_id,
+                                                                    created_unix_secs: now_s,
+                                                                    boundary_deviations_q16: Vec::new(),
+                                                                },
+                                                            ) {
+                                                                Ok(sum) => format!(
+                                                                    "{{\"status\":\"ok\",\"exported\":true,\"path\":{},\"seq_len\":{},\"model_fingerprint_crc32c\":{},\"kv_quant\":{},\"cold_kv_bits\":{},\"gqa_layer_count\":{},\"deltanet_layer_count\":{},\"tainted\":{},\"bytes_written\":{},\"payload_sha256\":{},\"deltanet_digest_sha256\":{}}}",
+                                                                    json_escape_str(&sum.path.to_string_lossy()),
+                                                                    sum.seq_len,
+                                                                    sum.model_fingerprint_crc32c,
+                                                                    json_escape_str(sum.kv_quant_mode.as_str()),
+                                                                    sum.cold_kv_bits,
+                                                                    sum.gqa_layer_count,
+                                                                    sum.deltanet_layer_count,
+                                                                    sum.tainted,
+                                                                    sum.bytes_written,
+                                                                    json_escape_str(&sum.payload_sha256_hex),
+                                                                    json_escape_str(&sum.deltanet_digest_sha256_hex),
+                                                                ),
+                                                                Err(e) => format!("ERROR: ExportHandoffState failed: {e}"),
+                                                            }
+                                                        }
+                                                        Err(e) => format!("ERROR: ExportHandoffState snapshot failed: {e}"),
+                                                    }
+                                                }
+                                                None => "ERROR: ExportHandoffState requires heterogeneous GPU engine".to_owned(),
+                                            }
+                                        }
+                                        DaemonRuntimeSlot::Unloaded { .. } => {
+                                            "ERROR: ExportHandoffState requires a loaded native model".to_owned()
+                                        }
+                                    }
+                                };
+                                IpcResponsePacket {
+                                    request_id: ctrl.request_id,
+                                    tokens_generated: 0,
+                                    reflection_turns: 0,
+                                    tainted: out_tainted,
+                                    text_utf8: truncate_utf8_bytes(
+                                        &resp_json,
+                                        IPC_PACKET_MAX_BYTES - 48,
+                                    ),
+                                    tool_call_cmd: None,
+                                }
+                            }
+                            IpcControlOp::ImportHandoffState => {
+                                requests_served += 1;
+                                let path_str = ctrl.prompt_utf8.trim();
+                                let mut out_tainted = ctrl.tainted;
+                                let resp_json = if path_str.is_empty() {
+                                    "ERROR: ImportHandoffState requires non-empty path in prompt_utf8"
+                                        .to_owned()
+                                } else {
+                                    match &mut slot {
+                                        DaemonRuntimeSlot::Loaded { engine, .. } => {
+                                            match engine.as_heterogeneous_mut() {
+                                                Some(het) => {
+                                                    let expected_fp = het.model_fingerprint_crc32c();
+                                                    match read_handoff_packet_verified(
+                                                        Path::new(path_str),
+                                                        Some(expected_fp),
+                                                        None,
+                                                    ) {
+                                                        Ok(decoded) => {
+                                                            let pkt_tainted = decoded.header.is_tainted() || ctrl.tainted;
+                                                            let payload_hex = to_hex_lower(&decoded.header.payload_sha256);
+                                                            let dn_hex = to_hex_lower(&decoded.header.deltanet_digest_sha256);
+                                                            let gqa_layers = decoded.header.gqa_layer_count;
+                                                            let dn_layers = decoded.header.deltanet_layer_count;
+                                                            let cold_bits = decoded.header.cold_kv_bits;
+                                                            let seq_len = decoded.snapshot.seq_len;
+                                                            let fp = decoded.snapshot.model_fingerprint_crc32c;
+                                                            match het.import_prefix_snapshot_for_handoff(
+                                                                decoded.snapshot,
+                                                                pkt_tainted,
+                                                            ) {
+                                                                Ok(()) => {
+                                                                    out_tainted = het.is_handoff_tainted();
+                                                                    let kv_mode = het.kv_quant_mode();
+                                                                    format!(
+                                                                        "{{\"status\":\"ok\",\"imported\":true,\"path\":{},\"seq_len\":{},\"model_fingerprint_crc32c\":{},\"kv_quant\":{},\"cold_kv_bits\":{},\"gqa_layer_count\":{},\"deltanet_layer_count\":{},\"tainted\":{},\"payload_sha256\":{},\"deltanet_digest_sha256\":{}}}",
+                                                                        json_escape_str(path_str),
+                                                                        seq_len,
+                                                                        fp,
+                                                                        json_escape_str(kv_mode.as_str()),
+                                                                        cold_bits,
+                                                                        gqa_layers,
+                                                                        dn_layers,
+                                                                        out_tainted,
+                                                                        json_escape_str(&payload_hex),
+                                                                        json_escape_str(&dn_hex),
+                                                                    )
+                                                                }
+                                                                Err(e) => format!("ERROR: ImportHandoffState restore failed: {e}"),
+                                                            }
+                                                        }
+                                                        Err(e) => format!("ERROR: ImportHandoffState verification failed: {e}"),
+                                                    }
+                                                }
+                                                None => "ERROR: ImportHandoffState requires heterogeneous GPU engine".to_owned(),
+                                            }
+                                        }
+                                        DaemonRuntimeSlot::Unloaded { .. } => {
+                                            "ERROR: ImportHandoffState requires a loaded native model".to_owned()
+                                        }
+                                    }
+                                };
+                                IpcResponsePacket {
+                                    request_id: ctrl.request_id,
+                                    tokens_generated: 0,
+                                    reflection_turns: 0,
+                                    tainted: out_tainted,
                                     text_utf8: truncate_utf8_bytes(
                                         &resp_json,
                                         IPC_PACKET_MAX_BYTES - 48,

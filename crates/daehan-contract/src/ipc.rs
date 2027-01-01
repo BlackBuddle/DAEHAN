@@ -673,6 +673,10 @@ pub enum IpcControlOp {
     StreamCancel = 10,
     /// Execute a `0`-token `lm_head`-bypass prefill and return the projected `h_lang` latent vector (`M27`).
     EmbedLatentSubgoal = 11,
+    /// Export live KV + `30L` DeltaNet + PLE/QSA/MTP session state into a SHA-256 `DHHAND01` file (`prompt_utf8 = path`).
+    ExportHandoffState = 12,
+    /// Import and fail-closed SHA-256 verify a `DHHAND01` file for `0`-prefill restoration (`prompt_utf8 = path`).
+    ImportHandoffState = 13,
 }
 
 impl IpcControlOp {
@@ -690,6 +694,8 @@ impl IpcControlOp {
             9 => Some(Self::ReclaimMemoryNow),
             10 => Some(Self::StreamCancel),
             11 => Some(Self::EmbedLatentSubgoal),
+            12 => Some(Self::ExportHandoffState),
+            13 => Some(Self::ImportHandoffState),
             _ => None,
         }
     }
@@ -2822,6 +2828,8 @@ mod tests {
             (9u8, IpcControlOp::ReclaimMemoryNow),
             (10u8, IpcControlOp::StreamCancel),
             (11u8, IpcControlOp::EmbedLatentSubgoal),
+            (12u8, IpcControlOp::ExportHandoffState),
+            (13u8, IpcControlOp::ImportHandoffState),
         ] {
             assert_eq!(IpcControlOp::from_u8(raw), Some(expected));
             assert_eq!(expected.as_u8(), raw);
@@ -2832,10 +2840,12 @@ mod tests {
                 temperature_milli: 0,
                 tainted: false,
                 use_sensory_ring: false,
-                prompt_utf8: if expected == IpcControlOp::HotSwapModel {
-                    "/models/qwen4".to_owned()
-                } else {
-                    String::new()
+                prompt_utf8: match expected {
+                    IpcControlOp::HotSwapModel => "/models/qwen4".to_owned(),
+                    IpcControlOp::ExportHandoffState | IpcControlOp::ImportHandoffState => {
+                        "/tmp/session.dhhand".to_owned()
+                    }
+                    _ => String::new(),
                 },
                 image_path_utf8: String::new(),
             };
@@ -2846,7 +2856,7 @@ mod tests {
             assert_eq!(dec, pkt);
         }
         assert_eq!(IpcControlOp::from_u8(0), None);
-        assert_eq!(IpcControlOp::from_u8(12), None);
+        assert_eq!(IpcControlOp::from_u8(14), None);
     }
 
     #[test]

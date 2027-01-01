@@ -201,8 +201,9 @@ pub use shortlist::{
     SHORTLIST_CAP_32K_SESSION_RING, SHORTLIST_CAP_32K_STATIC, SHORTLIST_CAP_32K_TOTAL,
 };
 pub use prompt_lookup::{
-    prompt_lookup_stats, PromptLookupRing, PromptLookupStats, PROMPT_LOOKUP_MAX_DRAFT,
-    PROMPT_LOOKUP_MAX_NGRAM, PROMPT_LOOKUP_MIN_NGRAM, PROMPT_LOOKUP_WINDOW,
+    prompt_lookup_stats, PromptLookupProposal, PromptLookupRing, PromptLookupStats,
+    PROMPT_LOOKUP_MAX_DRAFT, PROMPT_LOOKUP_MAX_NGRAM, PROMPT_LOOKUP_MIN_NGRAM,
+    PROMPT_LOOKUP_WINDOW,
 };
 pub use rht_math::{
     is_supported_rht_head_dim, planar_rht_kv_stats, rht_dequant_kv_slot_f32,
@@ -212,16 +213,16 @@ pub use rht_math::{
 };
 pub use speculation::{
     argmax_logits_f32, argmax_probs_f64, compose_gbnf_or_fallback_drafts,
-    expected_accepted_tokens_geometric_decay,
+    compose_spec_gate_with_prompt_lookup, expected_accepted_tokens_geometric_decay,
     leviathan_chen_emitted_distribution, leviathan_chen_residual_distribution,
     propose_next_speculative_drafts, propose_speculative_drafts,
     propose_speculative_drafts_with_gbnf, sam_peak_prob_allows_draft, sample_categorical_f64,
     sample_logits_extended_f32, sample_logits_extended_seeded_f32, softmax_probs_f64,
     softmax_probs_top_p_f64, spec_gate_deeper_p, spec_gate_pick_p, speculative_accept_prob,
     speculative_verify_sam_point_mass_exact, speculative_verify_step_exact, xorshift64_unit_f64,
-    CompositeDraftKind, CompositeDraftProposal, ConfidenceSpecGate, DraftProposal,
-    ExtendedSamplingParams, GbnfDraftSource, OnlineCostRatioSpecGate, SpeculationConfig,
-    SpeculationDraftSource, SpeculativeMissGate, SpeculativeStepOutcome,
+    AuxPromptLookupProposal, CompositeDraftKind, CompositeDraftProposal, ConfidenceSpecGate,
+    DraftProposal, ExtendedSamplingParams, GbnfDraftSource, OnlineCostRatioSpecGate,
+    SpeculationConfig, SpeculationDraftSource, SpeculativeMissGate, SpeculativeStepOutcome,
     DEFAULT_MTP_DEPTH_DECAY_GAMMA, DEFAULT_SAM_DEPTH_DECAY_GAMMA,
     DEFAULT_SAM_T_GT_0_MIN_PEAK_PROB, EXPLORE_INTERVAL_ROUNDS, MAX_SPECULATIVE_VERIFY_WIDTH,
     SLAB_MISS_GATE_EMA_ALPHA, SLAB_MISS_GATE_SEVERE_RATIO, SLAB_MISS_GATE_WARN_RATIO,
@@ -268,8 +269,11 @@ pub use thinking_split::{
     split_thinking_and_content, ThinkingSplitDelta, ThinkingStreamSplitter,
 };
 pub use colipark::{
-    HybridConversationPark, ParkConfig, ParkDecision, ParkError, ParkRequest, ParkStats,
-    ParkedConversation, DEFAULT_PARK_MAX_SHORT_GEN, DEFAULT_PARK_MIN_TOKENS,
+    compute_handoff_token_prefix_hash, effective_handoff_taint_level,
+    handoff_allows_clean_persistence, propagate_handoff_taint, verify_handoff_envelope_meta,
+    HandoffEnvelopeMeta, HandoffVerificationError, HybridConversationPark, ParkConfig,
+    ParkDecision, ParkError, ParkRequest, ParkStats, ParkedConversation,
+    DEFAULT_PARK_MAX_SHORT_GEN, DEFAULT_PARK_MIN_TOKENS,
 };
 pub use hybrid_radix::{
     canonicalize_tool_args_json, compute_chained_block_key, compute_prefix_hash64,
