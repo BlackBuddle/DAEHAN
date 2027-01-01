@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // Required Notice: Copyright (c) 2026 BlackBuddle (https://github.com/BlackBuddle/DAEHAN)
 //! Header-only `.gguf` direct-mount validator (`0` payload weight reads; supports Ollama
-//! per-layer `attention.head_count_kv` arrays, `ssm_dt` aliases, and `GSQ-RCO` `IQ2_S` /
+//! per-layer `attention.head_count_kv` arrays, `ssm_dt` aliases, `Q8_0` / `Q4_K_M` mixed quant
+//! layouts (`Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`/`Q5_K`/`Q6_K`/`Q8_0`), and `GSQ-RCO` `IQ2_S` /
 //! `IQ3_XXS` / `IQ3_S` validated through `TensorLayoutTag`; `0` unsafe, `0` external crates).
 
 use std::collections::BTreeMap;
