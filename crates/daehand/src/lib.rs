@@ -16,6 +16,7 @@ pub mod graph_ops_ssm;
 pub mod hippocampus;
 pub mod inference;
 pub mod ipc_ring;
+pub mod latent_shm;
 pub mod lm_head_lora;
 pub mod logprob_capture;
 pub mod ppl_eval;
@@ -84,6 +85,10 @@ pub use ipc_ring::{
     SUBMIT_DEADLINE_NS,
 };
 pub use lm_head_lora::{LmHeadLoraAdapter, LmHeadLoraConfig, DEFAULT_LM_HEAD_LORA_ENV};
+pub use latent_shm::{
+    read_latest_from_shm_file, LatentShmBridge, LatentShmError, LatentShmReader,
+    DEFAULT_SEQLOCK_MAX_SPINS, DEFAULT_VLA_LATENT_SHM_PATH,
+};
 pub use logprob_capture::{
     build_first_token_logprobs, decode_bounded_token_utf8, pick_constrained_argmax,
     to_ipc_token_logprobs,

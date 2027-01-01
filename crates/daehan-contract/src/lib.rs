@@ -24,6 +24,7 @@ pub mod sleep_format;
 pub mod types;
 pub mod v35_telemetry;
 pub mod vision_format;
+pub mod vla_latent;
 pub mod vram_lifecycle;
 
 pub use arch_spec::{
@@ -155,4 +156,10 @@ pub use v35_telemetry::{
 pub use vram_lifecycle::{
     evaluate_watchdog_guardrails, BorrowGuardToken, VramLifecycleState, WatchdogAction,
     WatchdogSample, WATCHDOG_CHUNK_MIB, WATCHDOG_CRITICAL_FLOOR_RATIO, WATCHDOG_INTERVAL_MS,
+};
+pub use vla_latent::{
+    clamp_vla_control_scalar, decode_frame_verified, decode_h_lang_f32, encode_frame,
+    encode_frame_into, f32_to_fp16, fp16_to_f32, project_hidden_to_h_lang, VlaLatentError,
+    VlaLatentFrame, VLA_CONTROL_SCALE_MAX, VLA_CONTROL_SCALE_MIN, VLA_LATENT_CRC_OFFSET,
+    VLA_LATENT_DIM, VLA_LATENT_FRAME_ALIGN, VLA_LATENT_FRAME_SIZE,
 };

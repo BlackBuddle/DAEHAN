@@ -19,6 +19,8 @@ pub mod cuda_driver_ffi;
 pub mod hot_kernels;
 pub mod port;
 pub mod sim;
+pub mod subspace_head;
+pub mod vision_cache;
 pub mod vision_kernels;
 pub mod vision_live_pipeline;
 pub mod vision_ptx;
@@ -179,6 +181,19 @@ pub use port::{
     ROUTER_TOPK_RECORD_BYTES,
 };
 pub use sim::SimHotCortex;
+pub use subspace_head::{
+    launch_subspace_lm_head_f32, score_lm_head_subspace_rows, score_lm_head_subspace_rows_f32,
+    validate_and_dedup_subspace_ids, LmHeadRowWeights, SubspaceHeadError, SubspaceHeadResult,
+    BUILTIN_SUBSPACE_LM_HEAD_F32_MODULE_ID, SUBSPACE_LM_HEAD_F32_ENTRY_SYMBOL,
+    SUBSPACE_LM_HEAD_F32_PTX,
+};
+pub use vision_cache::{
+    clamp_image_token_budget, compute_image_content_hash, compute_raw_image_sha256,
+    encode_image_cached_with_borrow, with_borrowed_vision_vram, CachedVisionEmbedding,
+    ImageTokenBudget, RuntimeVisionBorrowCoordinator, VisionBorrowCoordinator,
+    VisionBorrowExecError, VisionCacheStats, VisionEmbeddingCache, VisionVramBorrowGuard,
+    DEFAULT_MAX_IMAGE_TOKENS, VISION_CACHE_DEFAULT_SLOTS,
+};
 pub use vision_kernels::{
     load_builtin_vision_kernels, unreleased_vision_runtime_drop_count, VisionGpuModelRuntime,
     BUILTIN_LAYERNORM_F32_MODULE_ID, BUILTIN_VIT_MHA_STEP_F32_MODULE_ID, LAYERNORM_F32_ENTRY_SYMBOL,
