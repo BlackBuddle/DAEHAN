@@ -1202,3 +1202,71 @@ fn r5_r2_regression_nc1_h3_nm2_nm3_n4_tool_parser_and_sse() {
     assert_eq!(calls_nf.len(), 1);
     assert!(calls_nf[0].arguments_json.contains("</function></tool_call> ok"));
 }
+
+#[test]
+fn r5_r3_regression_markdown_args_and_inline_backtick_streaming() {
+    use daehan_core::{parse_structured_tool_calls_with_policy, BackendToolDef, ToolChoicePolicy};
+    use daehanctl::openai_wire::SseReasoningAndToolSplitter;
+
+    let write_tool = BackendToolDef {
+        name: "write_file".to_owned(),
+        description: "write".to_owned(),
+        parameters_json: "{}".to_owned(),
+    };
+    let exec_tool = BackendToolDef {
+        name: "execute_command".to_owned(),
+        description: "exec".to_owned(),
+        parameters_json: "{}".to_owned(),
+    };
+    let tools = vec![write_tool, exec_tool];
+
+    // 1. Two consecutive calls, each with 1 backtick in args (JSON and XML)
+    let two_json = "<tool_call>{\"name\":\"write_file\",\"arguments\":{\"content\":\"a`b\"}}</tool_call>\n<tool_call>{\"name\":\"write_file\",\"arguments\":{\"content\":\"c`d\"}}</tool_call>";
+    let (_, c1) = parse_structured_tool_calls_with_policy(two_json, &tools, &ToolChoicePolicy::Auto);
+    assert_eq!(c1.len(), 2, "R3-H1: both JSON calls with backticks in args must parse");
+
+    let two_xml = "<tool_call><function=write_file><parameter=content>a`b</parameter></function></tool_call>\n<tool_call><function=write_file><parameter=content>c`d</parameter></function></tool_call>";
+    let (_, c2) = parse_structured_tool_calls_with_policy(two_xml, &tools, &ToolChoicePolicy::Auto);
+    assert_eq!(c2.len(), 2, "R3-H1: both XML calls with backticks in args must parse");
+
+    // 2. First arg contains unclosed ```py fence, followed by second call
+    let unclosed_fence = "<tool_call><function=write_file><parameter=content>```py\nprint(1)</parameter></function></tool_call>\n<tool_call><function=execute_command><parameter=command>ls</parameter></function></tool_call>";
+    let (_, c3) =
+        parse_structured_tool_calls_with_policy(unclosed_fence, &tools, &ToolChoicePolicy::Auto);
+    assert_eq!(c3.len(), 2, "R3-H1: unclosed fence inside first arg must not swallow second call");
+
+    // 3. First arg ends with ```</parameter>, followed by second call
+    let trailing_fence = "<tool_call><function=write_file><parameter=content>hi\n```</parameter></function></tool_call>\n<tool_call><function=execute_command><parameter=command>pwd</parameter></function></tool_call>";
+    let (_, c4) =
+        parse_structured_tool_calls_with_policy(trailing_fence, &tools, &ToolChoicePolicy::Auto);
+    assert_eq!(c4.len(), 2, "R3-H1: ``` before </parameter> must not swallow second call");
+
+    // 4. Lone backtick in prose + backtick in next line's call arg
+    let prose_tick = "Check `note\n<tool_call><function=execute_command><parameter=command>echo `date`</parameter></function></tool_call>";
+    let (_, c5) =
+        parse_structured_tool_calls_with_policy(prose_tick, &tools, &ToolChoicePolicy::Auto);
+    assert_eq!(c5.len(), 1, "R3-H1: lone backtick in prose must not pair with backtick in tool arg");
+
+    // 5. 4-space indented call immediately after non-blank line (no blank line -> not indented code block)
+    let nonblank_indent = "Running:\n    <tool_call>{\"name\":\"execute_command\",\"arguments\":{\"command\":\"ls\"}}</tool_call>";
+    let (_, c6) =
+        parse_structured_tool_calls_with_policy(nonblank_indent, &tools, &ToolChoicePolicy::Auto);
+    assert_eq!(c6.len(), 1, "R3-H1: 4-space indent without preceding blank line is not code block");
+
+    // 6. R3-M1 / Sonnet N3: inline backtick quoted tool_call in streaming flushes IN-PLACE
+    let inline_stream =
+        "Use `<tool_call>{\"name\":\"execute_command\",\"arguments\":{\"command\":\"ls\"}}</tool_call>` like this, done.";
+    let mut sp = SseReasoningAndToolSplitter::with_tool_policy(&tools, &ToolChoicePolicy::Auto);
+    let mut out = String::new();
+    for ch in inline_stream.chars() {
+        let mut buf = [0u8; 4];
+        let (_, vis) = sp.push(ch.encode_utf8(&mut buf));
+        out.push_str(&vis);
+    }
+    let (_, tail) = sp.finish();
+    out.push_str(&tail);
+    assert_eq!(
+        out, inline_stream,
+        "R3-M1: inline backtick quoted tool_call must stay in-place in streaming"
+    );
+}

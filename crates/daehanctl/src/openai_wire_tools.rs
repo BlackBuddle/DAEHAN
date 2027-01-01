@@ -11,7 +11,7 @@ use std::path::Path;
 use daehan_contract::OpenAiErrorCode;
 use daehan_core::{
     json_escape_str, parse_json, parse_qwen_xml_tool_call, parse_structured_tool_calls_with_policy,
-    tool_call_codec::{find_close_tag_outside_values, markdown_ignored_ranges},
+    tool_call_codec::{find_close_tag_outside_values, ProseMarkdownTracker},
     BackendToolCall, BackendToolDef, JsonValue, RgbImage, ThinkingStreamSplitter, ToolChoicePolicy,
     TOOL_CALL_CLOSE, TOOL_CALL_CLOSE_ALT, TOOL_CALL_OPEN, TOOL_CALL_OPEN_XML,
 };
@@ -431,11 +431,6 @@ impl CloseTagScanner {
     }
 }
 
-#[inline]
-fn is_inside_ranges(pos: usize, ranges: &[(usize, usize)]) -> bool {
-    ranges.iter().any(|&(s, e)| pos >= s && pos < e)
-}
-
 /// Returns `true` if `s` contains only whitespace and/or stray unmatched closing tags
 /// (`</tool_call>`, `</|tool_call|>`), so bare `<function=...></function>\n</tool_call>`
 /// still parses as a trailing bare tool call.
@@ -501,7 +496,7 @@ pub fn parse_bare_xml_tool_calls_with_declared_tools(
     if declared_tools.is_empty() || matches!(tool_choice, ToolChoicePolicy::None) {
         return (assistant_text.to_owned(), Vec::new());
     }
-    let ignored_ranges = markdown_ignored_ranges(assistant_text);
+    let mut md_tracker = ProseMarkdownTracker::new();
     let mut candidates: Vec<(usize, usize, BackendToolCall)> = Vec::new();
     let mut cursor = 0usize;
 
@@ -511,10 +506,7 @@ pub fn parse_bare_xml_tool_calls_with_declared_tools(
             break;
         };
         let abs_open = cursor + rel_open;
-        if is_inside_ranges(abs_open, &ignored_ranges) {
-            cursor = abs_open + FUNCTION_OPEN_XML.len();
-            continue;
-        }
+        md_tracker.feed_prose(&assistant_text[cursor..abs_open]);
         let after_open = &assistant_text[abs_open..];
         let Some((rel_close, close_len)) =
             find_close_tag_outside_values(after_open, &[FUNCTION_CLOSE_XML])
@@ -522,6 +514,11 @@ pub fn parse_bare_xml_tool_calls_with_declared_tools(
             break;
         };
         let block_end = abs_open + rel_close + close_len;
+        if md_tracker.is_quoted_tool_open(&assistant_text[block_end..]) {
+            md_tracker.feed_prose(&assistant_text[abs_open..abs_open + FUNCTION_OPEN_XML.len()]);
+            cursor = abs_open + FUNCTION_OPEN_XML.len();
+            continue;
+        }
         let block = &assistant_text[abs_open..block_end];
         let default_id = format!("call_{}", candidates.len() + 1);
         if let Some(call) = parse_qwen_xml_tool_call(block, &default_id) {
@@ -534,9 +531,12 @@ pub fn parse_bare_xml_tool_calls_with_declared_tools(
                 };
             if allowed {
                 candidates.push((abs_open, block_end, call));
+            } else {
+                md_tracker.feed_prose(block);
             }
             cursor = block_end;
         } else {
+            md_tracker.feed_prose(&assistant_text[abs_open..abs_open + FUNCTION_OPEN_XML.len()]);
             cursor = abs_open + FUNCTION_OPEN_XML.len();
         }
     }
@@ -601,8 +601,7 @@ pub struct SseReasoningAndToolSplitter {
     pending_bare_closed: String,
     suppressed_blocks: Vec<String>,
     accumulated_reasoning: String,
-    active_fence: Option<(u8, usize)>,
-    line_buf: String,
+    md_tracker: ProseMarkdownTracker,
 }
 
 impl Default for SseReasoningAndToolSplitter {
@@ -632,8 +631,7 @@ impl SseReasoningAndToolSplitter {
             pending_bare_closed: String::new(),
             suppressed_blocks: Vec::new(),
             accumulated_reasoning: String::new(),
-            active_fence: None,
-            line_buf: String::new(),
+            md_tracker: ProseMarkdownTracker::new(),
         }
     }
 
@@ -674,38 +672,11 @@ impl SseReasoningAndToolSplitter {
         }
     }
 
-    fn update_fence_state(&mut self, emitted: &str) {
-        for ch in emitted.chars() {
-            if ch == '\n' {
-                let line = self.line_buf.trim_end_matches('\r');
-                let mut probe = line.trim_start();
-                while let Some(rest) = probe.strip_prefix('>') {
-                    probe = rest.trim_start_matches(' ');
-                }
-                if let Some(b @ (b'`' | b'~')) = probe.as_bytes().first().copied() {
-                    let run_len = probe.bytes().take_while(|&x| x == b).count();
-                    if run_len >= 3 {
-                        if let Some((f_ch, f_len)) = self.active_fence {
-                            if f_ch == b && run_len >= f_len && probe[run_len..].trim().is_empty() {
-                                self.active_fence = None;
-                            }
-                        } else {
-                            self.active_fence = Some((b, run_len));
-                        }
-                    }
-                }
-                self.line_buf.clear();
-            } else if self.line_buf.len() < 128 {
-                self.line_buf.push(ch);
-            }
-        }
-    }
-
     fn emit_visible(&mut self, s: &str, out_content: &mut String) {
         if s.is_empty() {
             return;
         }
-        self.update_fence_state(s);
+        self.md_tracker.feed_prose(s);
         out_content.push_str(s);
     }
 
@@ -717,7 +688,8 @@ impl SseReasoningAndToolSplitter {
     }
 
     fn is_valid_closed_block(&self, tag: ActiveToolTag, raw_block: &str) -> bool {
-        if self.active_fence.is_some() {
+        if self.md_tracker.is_in_line_code_or_quote() || self.md_tracker.has_open_inline_backtick()
+        {
             return false;
         }
         match tag {
@@ -906,7 +878,9 @@ impl SseReasoningAndToolSplitter {
                 let prefix = self.tool_pending[..pos].to_owned();
                 self.tool_pending.drain(..pos);
                 self.handle_gap_before_emit(&prefix, out_content);
-                if self.active_fence.is_some() {
+                if self.md_tracker.is_in_line_code_or_quote()
+                    || self.md_tracker.has_open_inline_backtick()
+                {
                     let open_txt = self.tool_pending[..open_len].to_owned();
                     self.tool_pending.drain(..open_len);
                     self.emit_visible(&open_txt, out_content);

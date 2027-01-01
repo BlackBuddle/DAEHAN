@@ -100,109 +100,201 @@ pub fn find_close_tag_outside_values(haystack: &str, close_tags: &[&str]) -> Opt
     None
 }
 
-/// Compute byte ranges `[start, end)` covered by markdown code contexts where tool-call tags
-/// must be treated as quoted prose:
-/// - Fenced code blocks (` ``` ` / `~~~`), including inside blockquotes
-/// - Markdown blockquote lines (`> ...`)
-/// - 4-space or tab indented code lines
-/// - Inline backtick spans (`` `...` ``)
-#[must_use]
-pub fn markdown_ignored_ranges(text: &str) -> Vec<(usize, usize)> {
-    let mut ranges = Vec::new();
-    let mut active_fence: Option<(u8, usize, usize)> = None;
-    let mut offset = 0usize;
+/// Incremental O(N) tracker of markdown code/quote state over *prose outside tool-call blocks*.
+/// Never fed bytes from inside parsed tool-call arguments, so backticks or unclosed code fences
+/// inside tool arguments cannot bleed across to swallow subsequent tool calls.
+#[derive(Debug, Clone)]
+pub struct ProseMarkdownTracker {
+    active_fence: Option<(u8, usize)>,
+    prev_line_blank: bool,
+    in_indented_code: bool,
+    inline_backticks: Option<usize>,
+    pending_ticks: usize,
+    line_buf: Vec<u8>,
+}
 
-    for raw_line in text.split_inclusive('\n') {
-        let line = raw_line.trim_end_matches(['\r', '\n']);
-        let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+impl Default for ProseMarkdownTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProseMarkdownTracker {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            active_fence: None,
+            prev_line_blank: true,
+            in_indented_code: false,
+            inline_backticks: None,
+            pending_ticks: 0,
+            line_buf: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn flush_pending_ticks(&mut self) {
+        let k = self.pending_ticks;
+        if k == 0 {
+            return;
+        }
+        self.pending_ticks = 0;
+        if self.active_fence.is_some() || self.is_current_line_code_or_quote() {
+            return;
+        }
+        match self.inline_backticks {
+            Some(open) if open == k => self.inline_backticks = None,
+            None => self.inline_backticks = Some(k),
+            Some(_) => {}
+        }
+    }
+
+    fn is_current_line_code_or_quote(&self) -> bool {
+        let line = self.line_buf.as_slice();
+        let leading_spaces = line.iter().take_while(|&&b| b == b' ').count();
         let after_lead = &line[leading_spaces..];
-        let is_blockquote = leading_spaces <= 3 && after_lead.starts_with('>');
-        let is_indented_code =
-            active_fence.is_none() && !is_blockquote && (leading_spaces >= 4 || line.starts_with('\t'));
+        if leading_spaces <= 3 && after_lead.first() == Some(&b'>') {
+            return true;
+        }
+        if (leading_spaces >= 4 || line.first() == Some(&b'\t'))
+            && (self.prev_line_blank || self.in_indented_code)
+        {
+            return true;
+        }
+        false
+    }
 
-        let fence_probe = if is_blockquote {
-            let mut s = after_lead;
-            while let Some(rest) = s.strip_prefix('>') {
-                s = rest.trim_start_matches(' ');
+    /// Feed prose bytes that sit *outside* any parsed tool-call block.
+    pub fn feed_prose(&mut self, prose: &str) {
+        for &b in prose.as_bytes() {
+            if b == b'`' {
+                self.pending_ticks += 1;
+                if self.line_buf.len() < 128 {
+                    self.line_buf.push(b);
+                }
+                continue;
             }
-            s
-        } else {
-            line.trim_start()
-        };
-
-        let first_b = fence_probe.as_bytes().first().copied();
-        let mut toggled_fence = false;
-        if let Some(ch @ (b'`' | b'~')) = first_b {
-            let run_len = fence_probe.bytes().take_while(|&b| b == ch).count();
-            if run_len >= 3 {
-                if let Some((f_ch, f_len, start)) = active_fence {
-                    if f_ch == ch && run_len >= f_len && fence_probe[run_len..].trim().is_empty() {
-                        ranges.push((start, offset + raw_line.len()));
-                        active_fence = None;
-                        toggled_fence = true;
-                    }
+            if self.pending_ticks > 0 {
+                // Only treat a backtick run as inline code if it isn't a line-leading fence.
+                let is_fence_prefix = self.line_buf.len() == self.pending_ticks
+                    || self.line_buf[..self.line_buf.len() - self.pending_ticks]
+                        .iter()
+                        .all(|&x| x == b' ' || x == b'>');
+                if !(is_fence_prefix && self.pending_ticks >= 3) {
+                    self.flush_pending_ticks();
                 } else {
-                    active_fence = Some((ch, run_len, offset));
-                    toggled_fence = true;
+                    self.pending_ticks = 0;
                 }
             }
-        }
+            if b == b'\n' {
+                let line = self
+                    .line_buf
+                    .strip_suffix(b"\r")
+                    .unwrap_or(self.line_buf.as_slice());
+                let leading_spaces = line.iter().take_while(|&&x| x == b' ').count();
+                let after_lead = &line[leading_spaces..];
+                let is_blank = line.iter().all(|&x| x == b' ' || x == b'\t');
+                let is_blockquote = leading_spaces <= 3 && after_lead.first() == Some(&b'>');
 
-        if !toggled_fence && active_fence.is_none() && (is_blockquote || is_indented_code) {
-            ranges.push((offset, offset + raw_line.len()));
+                let mut fence_probe = after_lead;
+                if is_blockquote {
+                    while let Some(rest) = fence_probe.strip_prefix(b">") {
+                        let sp = rest.iter().take_while(|&&x| x == b' ').count();
+                        fence_probe = &rest[sp..];
+                    }
+                }
+                let mut toggled_fence = false;
+                if let Some(&ch @ (b'`' | b'~')) = fence_probe.first() {
+                    let run_len = fence_probe.iter().take_while(|&&x| x == ch).count();
+                    if run_len >= 3 {
+                        if let Some((f_ch, f_len)) = self.active_fence {
+                            let trailing_blank = fence_probe[run_len..]
+                                .iter()
+                                .all(|&x| x == b' ' || x == b'\t');
+                            if f_ch == ch && run_len >= f_len && trailing_blank {
+                                self.active_fence = None;
+                                toggled_fence = true;
+                            }
+                        } else {
+                            self.active_fence = Some((ch, run_len));
+                            self.inline_backticks = None;
+                            toggled_fence = true;
+                        }
+                    }
+                }
+
+                if is_blank {
+                    self.inline_backticks = None;
+                    self.in_indented_code = false;
+                } else if !toggled_fence && self.active_fence.is_none() {
+                    self.in_indented_code = !is_blockquote
+                        && (leading_spaces >= 4 || line.first() == Some(&b'\t'))
+                        && (self.prev_line_blank || self.in_indented_code);
+                }
+                self.prev_line_blank = is_blank;
+                self.line_buf.clear();
+            } else if self.line_buf.len() < 128 {
+                self.line_buf.push(b);
+            }
         }
-        offset += raw_line.len();
-    }
-    if let Some((_, _, start)) = active_fence {
-        ranges.push((start, text.len()));
+        self.flush_pending_ticks();
     }
 
-    // Scan inline backtick code spans outside line-level ignored ranges (pure byte scan).
+    /// True if the current prose position is inside a fenced code block, blockquote line,
+    /// or blank-line-preceded 4-space/tab indented code block.
+    #[must_use]
+    pub fn is_in_line_code_or_quote(&self) -> bool {
+        self.active_fence.is_some() || self.is_current_line_code_or_quote()
+    }
+
+    /// True if prose currently has an unclosed inline backtick span.
+    #[must_use]
+    pub const fn has_open_inline_backtick(&self) -> bool {
+        self.inline_backticks.is_some()
+    }
+
+    /// Non-streaming check at a tool-call opening tag: returns `true` when the tag sits inside
+    /// a fenced code block, blockquote, indented code block, or an inline backtick span whose
+    /// matching closing backticks appear in `after_block` before the next blank line.
+    #[must_use]
+    pub fn is_quoted_tool_open(&self, after_block: &str) -> bool {
+        if self.is_in_line_code_or_quote() {
+            return true;
+        }
+        let Some(ticks) = self.inline_backticks else {
+            return false;
+        };
+        has_closing_backticks_in_paragraph(after_block, ticks)
+    }
+}
+
+fn has_closing_backticks_in_paragraph(text: &str, ticks: usize) -> bool {
     let bytes = text.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'`' && !ranges.iter().any(|&(s, e)| i >= s && i < e) {
-            let start = i;
-            let mut ticks = 0usize;
-            while i < bytes.len() && bytes[i] == b'`' {
-                ticks += 1;
-                i += 1;
-            }
-            let mut j = i;
-            let mut found_end = None;
-            while j < bytes.len() {
-                if bytes[j] == b'\n' && j + 1 < bytes.len() && bytes[j + 1] == b'\n' {
-                    break;
-                }
-                if bytes[j] == b'`' {
-                    let mut close_ticks = 0usize;
-                    while j + close_ticks < bytes.len() && bytes[j + close_ticks] == b'`' {
-                        close_ticks += 1;
-                    }
-                    if close_ticks == ticks {
-                        found_end = Some(j + close_ticks);
-                        break;
-                    }
-                    j += close_ticks;
-                    continue;
-                }
+        if bytes[i] == b'\n' {
+            let mut j = i + 1;
+            while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t' || bytes[j] == b'\r') {
                 j += 1;
             }
-            if let Some(end) = found_end {
-                ranges.push((start, end));
-                i = end;
+            if j < bytes.len() && bytes[j] == b'\n' {
+                return false;
             }
+        }
+        if bytes[i] == b'`' {
+            let mut run = 0usize;
+            while i + run < bytes.len() && bytes[i + run] == b'`' {
+                run += 1;
+            }
+            if run == ticks {
+                return true;
+            }
+            i += run;
             continue;
         }
         i += 1;
     }
-
-    ranges
-}
-
-#[inline]
-fn is_inside_ranges(pos: usize, ranges: &[(usize, usize)]) -> bool {
-    ranges.iter().any(|&(s, e)| pos >= s && pos < e)
+    false
 }
 
 #[inline]
@@ -339,7 +431,7 @@ fn parse_structured_tool_calls_inner(
         return (assistant_text.to_owned(), Vec::new());
     }
 
-    let ignored_ranges = markdown_ignored_ranges(assistant_text);
+    let mut md_tracker = ProseMarkdownTracker::new();
     let mut visible = String::with_capacity(assistant_text.len());
     let mut calls = Vec::new();
     let mut cursor = 0usize;
@@ -351,12 +443,10 @@ fn parse_structured_tool_calls_inner(
             break;
         };
         let abs_open = cursor + rel_open;
-        visible.push_str(&assistant_text[cursor..abs_open]);
-        if is_inside_ranges(abs_open, &ignored_ranges) {
-            visible.push_str(&assistant_text[abs_open..abs_open + open_len]);
-            cursor = abs_open + open_len;
-            continue;
-        }
+        let prose_before = &assistant_text[cursor..abs_open];
+        md_tracker.feed_prose(prose_before);
+        visible.push_str(prose_before);
+
         let after_open = &assistant_text[abs_open + open_len..];
         let close_tags: &[&str] = if is_xml_tag {
             &[TOOL_CALL_CLOSE, TOOL_CALL_CLOSE_ALT]
@@ -369,6 +459,13 @@ fn parse_structured_tool_calls_inner(
             break;
         };
         let block_end = abs_open + open_len + rel_close + close_len;
+        if md_tracker.is_quoted_tool_open(&assistant_text[block_end..]) {
+            let open_slice = &assistant_text[abs_open..abs_open + open_len];
+            md_tracker.feed_prose(open_slice);
+            visible.push_str(open_slice);
+            cursor = abs_open + open_len;
+            continue;
+        }
         let inner = after_open[..rel_close].trim();
         let default_id = format!("call_{}", calls.len() + 1);
         let parsed = if inner.is_empty() {
@@ -394,7 +491,9 @@ fn parse_structured_tool_calls_inner(
             if allowed {
                 calls.push(call);
             } else {
-                visible.push_str(&assistant_text[abs_open..block_end]);
+                let block = &assistant_text[abs_open..block_end];
+                md_tracker.feed_prose(block);
+                visible.push_str(block);
             }
         } else if allow_daehan_exec_fallback
             && declared_tools.is_empty()
@@ -409,7 +508,9 @@ fn parse_structured_tool_calls_inner(
             });
         } else {
             // Preserve unparseable or quoted block verbatim instead of swallowing or fabricating.
-            visible.push_str(&assistant_text[abs_open..block_end]);
+            let block = &assistant_text[abs_open..block_end];
+            md_tracker.feed_prose(block);
+            visible.push_str(block);
         }
         cursor = block_end;
     }
