@@ -2650,7 +2650,7 @@ L_iq4_blk:\n\
     prmt.b32 %r22, %r54, %r55, %r23; prmt.b32 %r24, %r56, %r57, %r23;\n\
     shr.u32 %r23, %r20, 3; and.b32 %r23, %r23, 0x01010101; mul.lo.u32 %r23, %r23, 255;\n\
     xor.b32 %r24, %r24, %r22; and.b32 %r24, %r24, %r23; xor.b32 %r22, %r22, %r24;\n\
-    ld.global.L2::cache_hint.u16 %r29, [%rd6+2], %rd32; ld.global.L2::cache_hint.u32 %r30, [%rd6+4], %rd32;\n\
+    ld.global.u16 %r29, [%rd6+2]; ld.global.u32 %r30, [%rd6+4];\n\
     shr.u32 %r30, %r30, %r31; and.b32 %r30, %r30, 15;\n\
     shr.u32 %r29, %r29, %r32; and.b32 %r29, %r29, 3; shl.b32 %r29, %r29, 4;\n\
     or.b32 %r33, %r30, %r29; sub.s32 %r33, %r33, 32;\n\
