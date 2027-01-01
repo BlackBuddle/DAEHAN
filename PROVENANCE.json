@@ -6,9 +6,9 @@
   "license_adapters": "Apache-2.0",
   "lineage_id": "HPE-BrainOS/DAEHAN-v3.8-7Crate-DAG",
   "contract_fingerprint_sha256": "11a796e5d52abe66e47b00e9cb0850bb7b8043ab519541b0044b00b0783c601e",
-  "git_head_parent": "036f0cd03a9adb90f141df202de44a8fd940925c",
-  "file_count": 365,
-  "merkle_root_sha256": "c43fe5aa944c5b767b613e2e841eaa0c92d5d876fc29257ad9dd4160bc816d86",
+  "git_head_parent": "814d79f60dfaad9af7f2bdee99cf6b3da3e76ab1",
+  "file_count": 367,
+  "merkle_root_sha256": "0edcdb43322a9e60a2834b8fe5854aafef4adf90694ca85341f41db174da897d",
   "binary_watermarks": {
     "iq4_xs_lut_centroids_i8": [
       -127,
@@ -4167,7 +4167,7 @@
     },
     {
       "path": "crates/daehan-core/src/family_registry.rs",
-      "sha256": "4b92fc2dd1f630bf6967e5a64b9f0ac18906db4128f9a1313e8926322d728397",
+      "sha256": "fb875dfb63c28a90d5f1cc56e8ff58e1eac4078c8d515d81807df2f8a010def3",
       "loc": 683,
       "structural_shingles": [
         "002a223a76791691",
@@ -4185,6 +4185,7 @@
         "01c89a58ea812c0b",
         "01f7cc5dda69f919",
         "0217a40f0737d90f",
+        "028008a89597f658",
         "028710f83564d703",
         "029ef9e212ac842e",
         "02c23e750b21ede1",
@@ -4232,8 +4233,7 @@
         "082c76b5517e0efb",
         "085ccde57cfbb830",
         "088e52bd40beaca2",
-        "089443d57ad95110",
-        "08a3de83c4046172"
+        "089443d57ad95110"
       ]
     },
     {
@@ -5717,8 +5717,8 @@
     },
     {
       "path": "crates/daehan-core/src/route_predictor.rs",
-      "sha256": "8de9fdbd3b1099e75dafa8fd7742840741dd241849b4815b6d48f36c4b25396d",
-      "loc": 614,
+      "sha256": "719f4d3caf40919f5945ade33411808f8470984bc2a8e92ca027d693a6b11530",
+      "loc": 689,
       "structural_shingles": [
         "000cea40d9cef822",
         "002a6ffc6711324c",
@@ -5738,6 +5738,7 @@
         "022ef329c20f7d47",
         "0239da987b5a259f",
         "023f5038e856ceb8",
+        "02986f1fc88dbb30",
         "02d379e0c74e61e7",
         "02e2ced42aa79077",
         "0337b238067d0b74",
@@ -5750,6 +5751,8 @@
         "03dd6b2d350be763",
         "03ebf4ba67f4e94b",
         "0415f0d089d8db2f",
+        "041df27ff6c93ac0",
+        "042a763c864fc8d2",
         "042af0485b35c1d0",
         "04477fc62fefef6a",
         "044e14a1513e69f7",
@@ -5758,6 +5761,7 @@
         "046ba38523e70d2c",
         "04714d2f2dba3a5c",
         "04718ad7f07480d7",
+        "047fa4a652017c1f",
         "048b64a9077bc5fd",
         "049c53bf72cb56c3",
         "04cd7722c24522f3",
@@ -5779,11 +5783,7 @@
         "0663c510f04867c6",
         "068d2f592864d057",
         "06c824d6ebe09ef5",
-        "06cc03bcc7401ec2",
-        "06fafafb01784437",
-        "07083923672b40ee",
-        "077b7a6b8d448581",
-        "0786e57188d91c70"
+        "06cc03bcc7401ec2"
       ]
     },
     {
@@ -6995,8 +6995,8 @@
     },
     {
       "path": "crates/daehan-core/tests/v40_graph_registry_e2.rs",
-      "sha256": "092abfede169b7447f47fd6520eb6f7b67706d453663f0976f7039cf30a66528",
-      "loc": 558,
+      "sha256": "f2b9989f43ddd79ec1592b4777ba885b23b56a55d0b22d6edbb88a261107a8a1",
+      "loc": 597,
       "structural_shingles": [
         "001bbb3bd7e7cce4",
         "001d164d79a9694f",
@@ -7036,6 +7036,7 @@
         "097fd1888df6c4fa",
         "0a0a249f811e090d",
         "0a1f31f8ab4347c4",
+        "0a4be532a90a3781",
         "0b6f7b1bbc117a2e",
         "0bba4b11288179e8",
         "0c0e07676527fe13",
@@ -7060,8 +7061,7 @@
         "14364f742918b59d",
         "14865163abbdd29f",
         "14a8dd93668f2ce2",
-        "14d3bcdb74ed8632",
-        "15b581792cdcce49"
+        "14d3bcdb74ed8632"
       ]
     },
     {
@@ -7137,8 +7137,8 @@
     },
     {
       "path": "crates/daehan-cortex-gpu/src/cuda_driver_ffi.rs",
-      "sha256": "b53dd69617d2f198a464e608cf3a3db70e5c8a4314f38531379e9391ab303126",
-      "loc": 3340,
+      "sha256": "f44083f27c91f39d6f71f2e87640a5f6e5dc3faddedb60288c83a2787165a747",
+      "loc": 3518,
       "structural_shingles": [
         "000400beb2b28ecb",
         "000cea40d9cef822",
@@ -7154,6 +7154,7 @@
         "008cee42179b5a73",
         "00a50e2a3dc083d2",
         "00aa10357b9cffc1",
+        "00b9e17e1319ac3e",
         "00bb3c645c756947",
         "00bed8ac9ad571fe",
         "00ca2c731992a264",
@@ -7162,6 +7163,7 @@
         "00edf14573c0580c",
         "00f0d8e67dd5c173",
         "00f339829557ea38",
+        "00fce577ff1cc078",
         "00ff334be0105283",
         "0106cc8dcc3e05bb",
         "01088cb302e0024e",
@@ -7201,9 +7203,7 @@
         "024a2478032628e3",
         "025023082ad45bbe",
         "025201ca63fc8ca6",
-        "0252d5ed6cfeb92c",
-        "025fbc849ec081c1",
-        "0265ec17a6ad0692"
+        "0252d5ed6cfeb92c"
       ]
     },
     {
@@ -7918,14 +7918,16 @@
     },
     {
       "path": "crates/daehan-cortex-gpu/src/hot_kernels/ptx_src.rs",
-      "sha256": "1dcbd421ae9f0129def6b36df834ed68c30a657b0712cb85da5fb64872d1278c",
-      "loc": 7070,
+      "sha256": "22a1d5818c1c52664069a83d7fe8a87a07290770092fc5d51c5b8df98c12e8d3",
+      "loc": 7383,
       "structural_shingles": [
         "000fa4dbbc591562",
         "0020b128e744277d",
         "00275c9f2118c4d3",
         "0034c90d48a09e50",
+        "004a1d929a57841c",
         "007928466e60efe2",
+        "008332abaf6d6c06",
         "009255ff45727c55",
         "00b6ec893af20712",
         "00e93a21eb1b9bda",
@@ -7937,6 +7939,7 @@
         "015476f9770a9416",
         "0176d2c76d3f6a57",
         "01ad19639ba8ec0e",
+        "01cf99da281c8f85",
         "01dcc87073c60a9b",
         "01e7bf06b4933c6a",
         "01f29306569359d6",
@@ -7944,6 +7947,7 @@
         "021587c836497c0b",
         "02375cd976238040",
         "0241dbf2682f347a",
+        "026268b89cd9aa65",
         "02637ee3fa330354",
         "026e6a2ea53654d0",
         "028c1f14351117a5",
@@ -7953,6 +7957,7 @@
         "0318695745c54622",
         "032afaac4c9a2871",
         "0362d68b9ab62353",
+        "0369c695c9fd9617",
         "037dd13b23769007",
         "0398ca750673da11",
         "039ee79321ca6472",
@@ -7963,6 +7968,9 @@
         "03e49b7be274c103",
         "041aab0640db00de",
         "042fad459f2f339d",
+        "04332eb4a36a675c",
+        "044f385ae99ffd01",
+        "045f203fb3e73398",
         "047ddc92f4025349",
         "04838745ced0188e",
         "0485d5bdac2f0e2f",
@@ -7976,21 +7984,13 @@
         "04e22e6ee8d6ae2d",
         "04ee41fb2d8f4a16",
         "04fed9abb3953f58",
-        "0500119491f32b86",
-        "052fc0d8bd0a5dfd",
-        "0541c0f9de4b347f",
-        "0553c5697f62ad53",
-        "055b6bb4e25ad488",
-        "059df9da54876784",
-        "05a11eed5f85be3c",
-        "05c360eb59b70497",
-        "05d1011118a143eb"
+        "0500119491f32b86"
       ]
     },
     {
       "path": "crates/daehan-cortex-gpu/src/hot_kernels/q4_grouped_dedup.rs",
-      "sha256": "6d031b6da5f4006ac411e24eb1024c5a6072658a0f987329a7886b786065b5aa",
-      "loc": 700,
+      "sha256": "8c325f6d229f43ea4681013cc95c40218aa04132447822637f2d3ee2ccde79c0",
+      "loc": 702,
       "structural_shingles": [
         "000f307d086b41cc",
         "00ab0c969fd005f3",
@@ -8002,6 +8002,7 @@
         "0109e420ef43f487",
         "012b8f1026ec7edf",
         "01354523c8213c95",
+        "015476f9770a9416",
         "0173b5339c0c97cf",
         "0176d2c76d3f6a57",
         "017cbd693fb05e1b",
@@ -8029,7 +8030,6 @@
         "03ae0edcb6f71d60",
         "03b82d16cd1ff943",
         "03eeca504d945d28",
-        "041aab0640db00de",
         "0479b2bfb2c842ab",
         "0485d5bdac2f0e2f",
         "0486560c50523994",
@@ -8042,7 +8042,7 @@
         "0514a7741044f0fd",
         "052fc0d8bd0a5dfd",
         "0541c0f9de4b347f",
-        "0553c5697f62ad53",
+        "055b6bb4e25ad488",
         "059bf391b37d2c5f",
         "059df9da54876784",
         "05a341d6c0cd298c",
@@ -8060,8 +8060,8 @@
     },
     {
       "path": "crates/daehan-cortex-gpu/src/hot_kernels/q4_superblock_dp4a.rs",
-      "sha256": "1f4e02f16f197518c035f515b740f1f9984acf3780a30642f6895dbf7b649f6a",
-      "loc": 3116,
+      "sha256": "9921e3aa084b64b39a624df1d180b8bbc893a76ef5f6741de6c5ac99689599ee",
+      "loc": 3120,
       "structural_shingles": [
         "0004e6921683642e",
         "000786a082086ec6",
@@ -8085,6 +8085,7 @@
         "014cab5e0655d918",
         "01526a6dd579f04a",
         "0154174af64dd5b0",
+        "015476f9770a9416",
         "01549e49faa34dd6",
         "015b9ed0b1d9d9f9",
         "015fbad3bdab8f67",
@@ -8125,8 +8126,7 @@
         "02e459ba851bb8da",
         "02eac36dc2fa43fc",
         "02f022c4b8cdaf13",
-        "02f460b1677b4f8c",
-        "02fafa05adf24956"
+        "02f460b1677b4f8c"
       ]
     },
     {
@@ -8273,8 +8273,8 @@
     },
     {
       "path": "crates/daehan-cortex-gpu/src/hot_kernels/runtime.rs",
-      "sha256": "1b700b9cd925fcf4983daa0b6acac7300b10961396c4563c967e47c3f9bc0971",
-      "loc": 13371,
+      "sha256": "9e55a920aabc7d4e29398c956ece44acfc6f70a3ec73917b87c63bb0a0a2bada",
+      "loc": 13494,
       "structural_shingles": [
         "000320c5a38449d2",
         "000400beb2b28ecb",
@@ -8332,20 +8332,20 @@
         "00f0d8e67dd5c173",
         "00f51649c754ffc6",
         "00f69dfb53f648b9",
+        "00f75af9cd922346",
         "00fe0d1268c890b0",
         "01009d37bdde7ed7",
         "0104e4fe95de5fda",
         "010a98ca0fb78b9e",
         "010d1da9ef6db62b",
         "010dcc9e89dec015",
-        "01124c503008f5f2",
-        "011d8b5fc912dc86"
+        "01124c503008f5f2"
       ]
     },
     {
       "path": "crates/daehan-cortex-gpu/src/hot_kernels/tests.rs",
-      "sha256": "0a7c7a31e4e0db26fef9029af07017c84861346f96fbfb3cffc7c9418ecc4586",
-      "loc": 7787,
+      "sha256": "d2a21495100bef152eb52fbd9fdae90249b2544b11e98f49e7d6f39dbabe01cc",
+      "loc": 7790,
       "structural_shingles": [
         "000400beb2b28ecb",
         "000786a082086ec6",
@@ -8557,8 +8557,8 @@
     },
     {
       "path": "crates/daehan-cortex-gpu/src/port.rs",
-      "sha256": "be9c2eee8f29ab601b61a272ab78ca3955752ecced2d8b4b251659e0834d9195",
-      "loc": 3820,
+      "sha256": "0c2cff2e70af868db1f31118f1043e720656a2dc2ed578a4edfc60885a709de9",
+      "loc": 3847,
       "structural_shingles": [
         "00005b733ddffc63",
         "0009b3a2fd726c00",
@@ -8576,6 +8576,7 @@
         "02018eec4d2c56cd",
         "020652e34afe68b0",
         "0220192e462393b1",
+        "0239da987b5a259f",
         "0243dbb9364e0648",
         "0265ff85479f011b",
         "026b26e8065469a1",
@@ -8622,14 +8623,13 @@
         "064b02f5322322f0",
         "064dc56b258fdf82",
         "067edc12cd3e33da",
-        "0684010ef9a6d10f",
-        "0684191660ca927b"
+        "0684010ef9a6d10f"
       ]
     },
     {
       "path": "crates/daehan-cortex-gpu/src/sim.rs",
-      "sha256": "dfddfd4c804129a5658da9e909e7bdb89d8359605946e5c13330dbe14ad93850",
-      "loc": 6238,
+      "sha256": "a3f656f2517e386cdd7fee882234be69751e1a3ce5a4083ebac955dee6372e81",
+      "loc": 6270,
       "structural_shingles": [
         "000786a082086ec6",
         "00078ed4d4e6ab9f",
@@ -9476,6 +9476,77 @@
         "05cf6fd61a5390ee",
         "05d32a6c0e949151",
         "05f369a5021e7a8b"
+      ]
+    },
+    {
+      "path": "crates/daehan-cortex-gpu/tests/w6_hotloop_ptx_parity.rs",
+      "sha256": "8391a7dbae026fe1e97f43bae5abb15359b45c93d9292eacfa1e5f9c5d428c0f",
+      "loc": 243,
+      "structural_shingles": [
+        "007f60dcfa0dbf8f",
+        "00fb739df20233aa",
+        "02040f5fec29a44a",
+        "0247ca8ec7a572c8",
+        "02943aee1c4e8853",
+        "02b2f0d7656bfaed",
+        "02f05ff6ee6b4661",
+        "0307015bd480fb84",
+        "030aab047f225c2e",
+        "03289d19eaaa1732",
+        "043cdd969b148718",
+        "046103ee4bff3815",
+        "04d9c37f9bd169b9",
+        "051a746481c6259d",
+        "05920f6aa9f97b71",
+        "05a341d6c0cd298c",
+        "05d32a6c0e949151",
+        "05eb91f20f61b8c5",
+        "061665d9babc3a78",
+        "0639cb9d411718d2",
+        "067667421638250d",
+        "0683e88826975336",
+        "07126e0078a3fdf9",
+        "07329aa77f3ca8ce",
+        "073fde2715474d2e",
+        "075cdf8c1db71e6c",
+        "07835a0806aca00f",
+        "07ab36cd3b04bc03",
+        "07b6a657acec6af9",
+        "07f83e90be4d429e",
+        "081be602c096e64f",
+        "082f8d291f4945a5",
+        "0848ec08de04c14c",
+        "088674d6e16e94f1",
+        "08bbfccf73fcb42b",
+        "08c6cbba0344ae6f",
+        "08dd9775b4ebed4c",
+        "0960bc262e75e1d4",
+        "097fd1888df6c4fa",
+        "09b81a479f1b94ce",
+        "0a4be532a90a3781",
+        "0a62fcb1476f22f9",
+        "0a8c727e2560b6da",
+        "0ace90c297863613",
+        "0ad5b3c19c51d550",
+        "0b97729e68081ed0",
+        "0bba4b11288179e8",
+        "0bbcfb736ca69568",
+        "0bcfcc6e86f754cf",
+        "0c872a70a1009a7f",
+        "0cf1c12f60899e13",
+        "0d13621fcedb2939",
+        "0d2bbe8f24a107b2",
+        "0d2e6794ce1dace5",
+        "0d709d92074be802",
+        "0d8549bc623a998e",
+        "0da05888dcf57e92",
+        "0dac84c59ce615d0",
+        "0db3ae1fb43db7f2",
+        "0dbe95756ecdd67a",
+        "0e17a3bba0d3d5a0",
+        "0ed14c12eef6d218",
+        "0eea6b193539d562",
+        "0f2ae6d4f890161c"
       ]
     },
     {
@@ -17678,8 +17749,8 @@
     },
     {
       "path": "crates/daehanctl/tests/saebyeok_l4_profile_e2.rs",
-      "sha256": "ef0eb36379a35aaea7396de7a75fc40e25c99b29df93065380df3c21d0c35334",
-      "loc": 1236,
+      "sha256": "22307d9bb6595a6c1db11d5e45dcd86fa1cc68888acf996a3698fc716fb997fa",
+      "loc": 1240,
       "structural_shingles": [
         "002928b138d2e9a4",
         "003cded93c30246b",
@@ -19027,13 +19098,13 @@
     },
     {
       "path": "crates/daehand/src/inference.rs",
-      "sha256": "29ce3269c7f8375326e781d41a4ce5461980cc4a9c6d4e275250ada1642cf250",
-      "loc": 7905,
+      "sha256": "d0c29059915328f214b69196f79a287c6822de090f71c95f74882a99b4664632",
+      "loc": 8165,
       "structural_shingles": [
         "000400beb2b28ecb",
         "00078ed4d4e6ab9f",
-        "00092cf2f8900eba",
         "000dfe1d885d130f",
+        "000ee04841cd0d6d",
         "0010a110f3798359",
         "0012671d6b45480a",
         "001a40e05b1943cb",
@@ -19046,7 +19117,6 @@
         "002928b138d2e9a4",
         "002a223a76791691",
         "002cf4239d5816f3",
-        "002d0fc9397d53e8",
         "002e925795155d04",
         "00333830ceec5d5d",
         "0034c90d48a09e50",
@@ -19093,7 +19163,8 @@
         "00fb739df20233aa",
         "00fc8afcc9a3a1c9",
         "00fd6aadde654f6e",
-        "00fd9acf44e31072"
+        "00fd9acf44e31072",
+        "00fe4d087fb8ca4c"
       ]
     },
     {
@@ -21495,6 +21566,77 @@
         "0b852bd20df8e7f7",
         "0ba0ef9945af5ee4",
         "0bba4b11288179e8"
+      ]
+    },
+    {
+      "path": "crates/daehand/tests/w6_embed_and_routing_e2.rs",
+      "sha256": "f3b2a2f041ffee8c2e9e1697c510eadd1c835a7ecd49aae6939a563d25c07147",
+      "loc": 139,
+      "structural_shingles": [
+        "00fb739df20233aa",
+        "011e69d00c26d177",
+        "0220192e462393b1",
+        "026b26e8065469a1",
+        "031303df7a9ae200",
+        "032cc4d4033f6c08",
+        "03b8ef48400a87d5",
+        "04d9c37f9bd169b9",
+        "05a341d6c0cd298c",
+        "05d658a533f961cf",
+        "0639cb9d411718d2",
+        "06412531b6f01df0",
+        "064b02f5322322f0",
+        "067667421638250d",
+        "082f8d291f4945a5",
+        "0882e9fe06a2510a",
+        "0a2b705f08ceafee",
+        "0a4be532a90a3781",
+        "0b3f898234821bd0",
+        "0bc081949ea2dc68",
+        "0bc73edb9f1f6554",
+        "0cf1c12f60899e13",
+        "0d2bbe8f24a107b2",
+        "0e0833bd0547ad37",
+        "0f31523acb0f5d9a",
+        "0fa7f73e19c72eab",
+        "0fb468464714c7c6",
+        "109f41e8618539ac",
+        "10da555ce29c4062",
+        "10ddb182bd998071",
+        "11c0a16ac1504dec",
+        "11ed2cce7ed661c2",
+        "120f12a9ef6e1c6f",
+        "12a50f31a385a55d",
+        "13479b7651734836",
+        "1447b17adec0c754",
+        "14a8dd93668f2ce2",
+        "15726afd9ba0686d",
+        "161180c93437dcf6",
+        "16ab835fa4e9d42f",
+        "179bdd52fe160ea6",
+        "17b143786cb0ddd9",
+        "17c2c1956c09d263",
+        "182351c6ccf81302",
+        "19c955e983b7840b",
+        "1a0b32c9646c846e",
+        "1a1291f93cba7f40",
+        "1a24cd461ef68814",
+        "1a305b3fb41c8c4d",
+        "1a8557de3989bb4b",
+        "1aaca35ea131a4dc",
+        "1b06ee0ed3307cd4",
+        "1cb400f0c2df1910",
+        "1ccfa2fbea0727d2",
+        "1d1b70b0eecc755c",
+        "1d91017f194a9031",
+        "1e968f1f7fe984a3",
+        "1ecdaf4e26199338",
+        "1ee79f78a5bcd69e",
+        "1f225870154c58af",
+        "1f7b781690fcc314",
+        "1fc61f4372da4197",
+        "21f024e468d4936a",
+        "21f35486c74882b6"
       ]
     },
     {
