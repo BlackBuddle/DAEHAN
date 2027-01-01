@@ -1315,26 +1315,7 @@ mod linux_cuda {
             self.use_low_prio_stream
         }
 
-        /// Zero `byte_len` bytes in `buffer_id` at `byte_offset` directly on device (`cuMemsetD8Async_v2`).
-    pub fn memset_device_buffer_zero(
-        &mut self,
-        buf: DeviceBufferId,
-        byte_offset: usize,
-        byte_len: usize,
-    ) -> Result<(), CortexError> {
-        #[cfg(target_os = "linux")]
-        {
-            self.inner
-                .memset_device_buffer_zero(buf, byte_offset, byte_len)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (buf, byte_offset, byte_len);
-            Err(CortexError::CudaDriverUnavailable("non-Linux host"))
-        }
-    }
-
-    /// M13: Pin up to `24 MiB` of DeltaNet/KDA recurrent state inside `AD104` `36 MiB` L2.
+        /// M13: Pin up to `24 MiB` of DeltaNet/KDA recurrent state inside `AD104` `36 MiB` L2.
         /// Gracefully no-ops (`applied: false`) on older drivers lacking L2 persistence APIs.
         pub fn configure_l2_persisting_window(
             &mut self,
@@ -2402,7 +2383,7 @@ mod linux_cuda {
                 buffer_id,
                 byte_offset,
                 byte_len,
-                byte_len.min(AD104_L2_MAX_PERSIST_BYTES),
+                byte_len.min(super::AD104_L2_MAX_PERSIST_BYTES),
                 hit_ratio,
             )?;
             Ok(rep.applied)
@@ -2854,8 +2835,7 @@ impl CudaDriverCortex {
     ) -> Result<(), CortexError> {
         #[cfg(target_os = "linux")]
         {
-            self.inner
-                .memset_device_buffer_zero(buf, byte_offset, byte_len)
+            HotCortexPort::memset_device_buffer_zero(&mut self.inner, buf, byte_offset, byte_len)
         }
         #[cfg(not(target_os = "linux"))]
         {
