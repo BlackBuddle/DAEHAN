@@ -1270,7 +1270,7 @@ pub fn run_resident_daemon(
     };
     let mut arbiter_lease = ArbiterLeaseGuard::new();
     arbiter_lease.user_pinned = config.arbiter_pinned;
-    let mut prev_vram_free_mib = 0.0f64;
+    let mut baseline_vram_free_mib = 0.0f64;
     let mut last_arbiter_evicted_chunks = 0usize;
     let reclaim_policy = BackgroundReclaimPolicy {
         idle_reclaim_after_secs: config.idle_reclaim_secs as f64,
@@ -1389,20 +1389,33 @@ pub fn run_resident_daemon(
             let tau_ret = action.tau_ret.clamp(0.05, 0.95);
 
             // Step v4.2 3-tier causal ResourceArbiter and publish 64-byte DHARB001 SHM frame.
-            let external_vram_delta_mib = if gpu_loaded && prev_vram_free_mib > 0.0 {
-                (prev_vram_free_mib - vram_free_mib).max(0.0)
+            if gpu_loaded && baseline_vram_free_mib <= 0.0 {
+                baseline_vram_free_mib = vram_free_mib;
+            }
+            let external_vram_delta_mib = if gpu_loaded && baseline_vram_free_mib > 0.0 {
+                (baseline_vram_free_mib - vram_free_mib).max(0.0)
             } else {
                 0.0
             };
-            prev_vram_free_mib = vram_free_mib;
+            if gpu_loaded && vram_free_mib > baseline_vram_free_mib {
+                baseline_vram_free_mib = vram_free_mib;
+            }
+            let current_resident_chunks = if gpu_loaded && vram_total_mib > vram_free_mib {
+                (((vram_total_mib - vram_free_mib) / 64.0).floor() as usize).max(1)
+            } else {
+                0
+            };
             let now_mono_ms = now.duration_since(start_time).as_millis() as u64;
             let active_turn_recently = now.duration_since(last_activity).as_millis() < 250;
-            arbiter_lease.active_turn = active_turn_recently;
             if active_turn_recently {
-                arbiter_lease.expires_mono_ms = now_mono_ms.saturating_add(1_000);
-                arbiter_lease.ttl_ms = 1_000;
-            } else {
-                arbiter_lease.ttl_ms = 0;
+                let mut refreshed = ArbiterLeaseGuard::for_turn(
+                    arbiter_lease.lease_token.wrapping_add(1).max(1),
+                    now_mono_ms,
+                    1_000,
+                );
+                refreshed.user_pinned = arbiter_lease.user_pinned;
+                refreshed.rt_robot_active = arbiter_lease.rt_robot_active;
+                arbiter_lease = refreshed;
             }
             let (arb_dec, _arb_frame) = step_arbiter_tick(
                 &mut resource_arbiter,
@@ -1429,16 +1442,21 @@ pub fn run_resident_daemon(
                     seat0_human_active: false,
                     external_vram_delta_mib,
                     thermal_pressure: (cpu_psi_pct / 100.0).clamp(0.0, 1.0),
-                    current_resident_chunks: 0,
+                    current_resident_chunks,
                     current_evicted_chunks: last_arbiter_evicted_chunks,
                     power_state: power_fsm_telemetry.current_state,
                 },
-                arbiter_policy_override,
+                None,
                 arbiter_shm_writer.as_mut(),
             );
-            if arb_dec.vram_target_delta_chunks < 0 {
-                last_arbiter_evicted_chunks = last_arbiter_evicted_chunks
-                    .saturating_add(arb_dec.vram_target_delta_chunks.unsigned_abs() as usize);
+            let damped_evict = daehan_cortex_gpu::hot_kernels::compute_damped_evict_count(
+                arb_dec.vram_target_delta_chunks,
+                current_resident_chunks,
+                4,
+            );
+            if damped_evict > 0 {
+                last_arbiter_evicted_chunks =
+                    last_arbiter_evicted_chunks.saturating_add(damped_evict);
             }
 
             let idle_sec = now.duration_since(last_activity).as_secs_f64();

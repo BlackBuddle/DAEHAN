@@ -37,7 +37,7 @@ use super::http_prewarm::{
     build_cancelled_plan_http_response, handle_prewarm, try_handle_l0_or_l1_plan,
 };
 use super::lowering::parse_solace_tool_calls_with_monitor;
-use super::plan_compile::compile_solace_action_plan_with_tier;
+use super::plan_compile::compile_solace_action_plan_with_guard_mode;
 use super::prompt_plan::{
     build_solace_infer_request, rank_set_of_mark_elements, SolaceApprovalError,
 };
@@ -395,8 +395,14 @@ fn handle_plan(
         }
     };
 
-    let compiled = compile_solace_action_plan_with_tier(
-        plan_id.clone(), &req, &ranked, assistant_msg_ko, intents, "L2_Multimodal",
+    let compiled = compile_solace_action_plan_with_guard_mode(
+        plan_id.clone(),
+        &req,
+        &ranked,
+        assistant_msg_ko,
+        intents,
+        "L2_Multimodal",
+        ctx.guard_mode,
     );
     let now_ms = solace.mono_now_ms();
     let nonce = solace.next_challenge_nonce(&compiled.plan_sha256, now_ms);
@@ -652,6 +658,7 @@ mod tests {
             psi_10ms_pct: 0.0,
             sensory_dir: None,
             disconnected_fn: None,
+            guard_mode: daehan_contract::GuardMode::Enforce,
         };
         assert_eq!(
             handle_solace_route(

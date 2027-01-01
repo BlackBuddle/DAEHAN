@@ -1865,6 +1865,15 @@ fn handle_http_connection_v38_inner(
     };
 
     if path.starts_with("/v1/os/") {
+        if !is_loopback_peer {
+            let _ = write_http_json(
+                &mut stream,
+                403,
+                "Forbidden",
+                "{\"error\":{\"code\":\"loopback_required\",\"message\":\"/v1/os/* endpoints are restricted to loopback peers (127.0.0.1 / ::1)\"}}",
+            );
+            return Ok(());
+        }
         if let Some(bus) = os_bus {
             if method == "GET" && path == "/v1/os/arbiter" {
                 sync_arbiter_snapshot_from_shm(&bus.arbiter);
@@ -1900,6 +1909,9 @@ fn handle_http_connection_v38_inner(
                 .as_ref()
                 .is_some_and(probe_tcp_peer_disconnected)
         };
+        let active_guard_mode = os_bus
+            .map(|b| b.guard.lock().unwrap_or_else(|e| e.into_inner()).mode())
+            .unwrap_or(GuardMode::Enforce);
         let solace_ctx = SolaceRuntimeContext {
             admission,
             queue_timeout,
@@ -1909,6 +1921,7 @@ fn handle_http_connection_v38_inner(
             psi_10ms_pct: read_linux_psi_10ms_pct(),
             sensory_dir: sensory_ring_path,
             disconnected_fn: Some(&disconnected_fn),
+            guard_mode: active_guard_mode,
         };
         if let Some((code, status_text, json_body)) = handle_solace_route(
             method,
@@ -3129,17 +3142,40 @@ pub fn run_openai_server(
         GuardProfile::Desktop
     };
     let effective_guard_mode = if security.profile.is_saebyeok() {
-        cfg.guard_mode.unwrap_or(GuardMode::Enforce)
+        match cfg.guard_mode {
+            Some(GuardMode::Off) => {
+                return Err(
+                    "saebyeok profile forbids --guard-mode off; use enforce or audit".to_owned()
+                );
+            }
+            Some(m) => m,
+            None => GuardMode::Enforce,
+        }
     } else {
-        cfg.guard_mode.unwrap_or_else(|| GuardMode::default_for_profile(guard_profile))
+        cfg.guard_mode
+            .unwrap_or_else(|| GuardMode::default_for_profile(guard_profile))
+    };
+    let parsed_policy_override = match cfg.arbiter_policy_path.as_deref() {
+        Some(p) => {
+            let raw = std::fs::read_to_string(p)
+                .map_err(|e| format!("failed to read --arbiter-policy '{}': {e}", p.display()))?;
+            Some(
+                daehan_core::parse_arbiter_policy_json(&raw)
+                    .map_err(|e| format!("invalid --arbiter-policy '{}': {e}", p.display()))?,
+            )
+        }
+        None => None,
     };
     let os_bus = Arc::new(OsBusState::new(guard_profile, effective_guard_mode));
     {
         let mut arb = os_bus.arbiter.lock().unwrap_or_else(|e| e.into_inner());
-        arb.lease_pinned = cfg.arbiter_pinned;
-        arb.policy_override_active = cfg.arbiter_policy_path.is_some();
+        let force_pin = parsed_policy_override.is_some_and(|ov| ov.force_pin == Some(true));
+        arb.lease_pinned = cfg.arbiter_pinned || force_pin;
+        arb.policy_override_active = parsed_policy_override.is_some();
         if cfg.arbiter_pinned {
             arb.pin_reason = "cli --pin".to_owned();
+        } else if force_pin {
+            arb.pin_reason = "arbiter_policy.json force_pin".to_owned();
         }
     }
     let state = Arc::new(ServerState {

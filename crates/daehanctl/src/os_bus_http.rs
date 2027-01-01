@@ -488,6 +488,16 @@ fn handle_guard(state: &OsBusState, method: &str, body: &str) -> (u16, String) {
             let Some(mode) = val.get("mode").and_then(JsonValue::as_str).and_then(GuardMode::parse_str) else {
                 return err_resp(422, "invalid_guard_mode", "'mode' must be 'off', 'audit', or 'enforce'");
             };
+            {
+                let guard = state.guard.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.profile() == GuardProfile::Saebyeok && mode == GuardMode::Off {
+                    return err_resp(
+                        403,
+                        "saebyeok_guard_off_forbidden",
+                        "GuardMode::Off is forbidden in saebyeok robotics profile",
+                    );
+                }
+            }
             if let Some(ref sock) = state.gate_approve_sock {
                 if let Ok(mut cli) = GateSocketClient::connect_approve(sock, Duration::from_secs(2)) {
                     if let Err(err) = cli.os_guard_set(mode) {

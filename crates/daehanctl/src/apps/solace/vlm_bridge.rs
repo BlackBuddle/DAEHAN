@@ -10,6 +10,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use daehan_contract::GuardMode;
 use daehan_core::{BackendChatRole, BackendInferRequest, JsonValue, RgbImage};
 
 use crate::apps::vlm::{
@@ -34,6 +35,7 @@ pub struct SolaceRuntimeContext<'a> {
     pub psi_10ms_pct: f32,
     pub sensory_dir: Option<&'a Path>,
     pub disconnected_fn: Option<&'a dyn Fn() -> bool>,
+    pub guard_mode: GuardMode,
 }
 
 impl SolaceRuntimeContext<'_> {

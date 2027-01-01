@@ -249,21 +249,16 @@ def simulate_baseline(
         free_mib = max(0.0, raw_free_mib)
         free_ratio = free_mib / TOTAL_VRAM_MIB
 
-        # Simple single-threshold immediate rule (reacts to > 115 MiB external delta or free < 0.25)
+        # Fair equal-budget single-threshold immediate rule (same 256 MiB / 0.15 trigger,
+        # >= 0.25 restore, no artificial cold-miss/thermal eviction strawman; lacks hysteresis,
+        # lease pinning, critical damping, and reload-cost-aware victim selection).
         delta_chunks = 0
         if free_ratio < HARD_FLOOR_RATIO:
             deficit = (HARD_FLOOR_RATIO * TOTAL_VRAM_MIB) - raw_free_mib
             delta_chunks = -max(1, int(math.ceil(deficit / CHUNK_MIB)))
-        elif step["ext_delta_mib"] > 115.0 or free_ratio < 0.25:
-            delta_chunks = -max(1, int(math.ceil(step["ext_delta_mib"] / CHUNK_MIB)))
-        elif step["cold_miss_rate"] > 0.55 and len(resident) > 8:
-            # Without causal separation, baseline mistakes cold-miss stall for memory pressure
-            delta_chunks = -2
-        elif step["thermal_pressure"] > 0.70 and len(resident) > 8:
-            # Without causal separation, baseline sheds VRAM under thermal pressure
-            delta_chunks = -2
-        elif len(evicted_pool) > 0 and step["ext_delta_mib"] < 100.0 and free_ratio > 0.22:
-            # Immediate refill causes ping-pong oscillation
+        elif step["ext_delta_mib"] > 256.0 or free_ratio < 0.15:
+            delta_chunks = -max(1, int(math.ceil(max(64.0, step["ext_delta_mib"]) / CHUNK_MIB)))
+        elif len(evicted_pool) > 0 and step["ext_delta_mib"] < 128.0 and free_ratio >= 0.25:
             delta_chunks = min(4, len(evicted_pool))
 
         cur_dir = -1 if delta_chunks < 0 else (1 if delta_chunks > 0 else 0)

@@ -268,7 +268,16 @@ impl ManagedWorkspace {
             }
             drop(stdin);
         }
-        let exited = matches!(self.child.try_wait(), Ok(Some(_)));
+        let mut exited = matches!(self.child.try_wait(), Ok(Some(_)));
+        if !exited {
+            for _ in 0..10 {
+                thread::sleep(Duration::from_millis(10));
+                if matches!(self.child.try_wait(), Ok(Some(_))) {
+                    exited = true;
+                    break;
+                }
+            }
+        }
         if !exited {
             let _ = self.child.kill();
             let _ = self.child.wait();
@@ -310,6 +319,11 @@ impl ParallelWorkspacePool {
             workspaces: BTreeMap::new(),
             helper_bin: Some(helper_bin),
         }
+    }
+
+    #[must_use]
+    pub fn helper_bin(&self) -> Option<&Path> {
+        self.helper_bin.as_deref()
     }
 
     #[must_use]
@@ -399,14 +413,23 @@ impl ParallelWorkspacePool {
 
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .env("WAYLAND_DISPLAY", &wayland_display)
+            .stderr(Stdio::null());
+        for (k, v) in &spec.env_pairs {
+            if matches!(
+                k.as_str(),
+                "WAYLAND_DISPLAY"
+                    | "ID_SEAT"
+                    | "DAEHAN_WORKSPACE_ID"
+                    | "DAEHAN_SEAT0_ISOLATED"
+            ) {
+                continue;
+            }
+            cmd.env(k, v);
+        }
+        cmd.env("WAYLAND_DISPLAY", &wayland_display)
             .env("ID_SEAT", &seat_id)
             .env("DAEHAN_WORKSPACE_ID", spec.id.get().to_string())
             .env("DAEHAN_SEAT0_ISOLATED", "1");
-        for (k, v) in &spec.env_pairs {
-            cmd.env(k, v);
-        }
 
         let mut child = cmd.spawn().map_err(|e| {
             GateError::ExecError(format!(

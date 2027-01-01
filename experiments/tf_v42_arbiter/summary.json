@@ -1,20 +1,20 @@
 {
   "n_seeds": 16,
-  "mean_baseline_cost_ms": 8554.901991500621,
+  "mean_baseline_cost_ms": 3825.717602608481,
   "mean_candidate_cost_ms": 357.7111269480233,
-  "relative_reduction_pct": 95.81864143734887,
-  "baseline_false_evictions_total": 1072,
+  "relative_reduction_pct": 90.64982928420734,
+  "baseline_false_evictions_total": 0,
   "candidate_false_evictions_total": 0,
-  "baseline_oscillations_total": 1136,
+  "baseline_oscillations_total": 240,
   "candidate_oscillations_total": 0,
   "candidate_oom_breaches_total": 0,
   "invariants_verdict": "PASS",
   "benchmark": {
-    "baseline_latency_ms": 1.0600124993895104,
-    "candidate_latency_ms": 0.469631250174037,
-    "baseline_p99_ms": 1.7851000011432916,
-    "candidate_p99_ms": 0.7683999865548685,
-    "baseline_mem_kb": 1.125,
+    "baseline_latency_ms": 0.43051041666331,
+    "candidate_latency_ms": 0.42925833258777857,
+    "baseline_p99_ms": 0.52299999515526,
+    "candidate_p99_ms": 0.5219999875407666,
+    "baseline_mem_kb": 1.234375,
     "candidate_mem_kb": 1.203125
   }
 }

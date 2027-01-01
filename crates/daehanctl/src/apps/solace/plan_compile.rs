@@ -8,7 +8,8 @@ use super::contract::{
     MonitorRect, SolaceActionIntent, SolaceActionPlan, SolaceElementRef, SolaceMode,
     SolaceOverlayOp, SolacePlanRequest, SolaceRiskTier,
 };
-use super::goal_hijack::evaluate_goal_hijack;
+use daehan_contract::GuardMode;
+use super::goal_hijack::evaluate_with_mode;
 use super::lowering::{
     find_element_by_mark, is_valid_solace_keycode, lower_to_bounded_gui_ops,
     lower_to_desktop_client_ops, validate_key_combo,
@@ -80,8 +81,30 @@ pub fn compile_solace_action_plan_with_tier(
     intents: Vec<SolaceActionIntent>,
     decision_tier: &str,
 ) -> SolaceActionPlan {
+    compile_solace_action_plan_with_guard_mode(
+        plan_id,
+        req,
+        ranked_elements,
+        assistant_message_ko,
+        intents,
+        decision_tier,
+        GuardMode::Enforce,
+    )
+}
+
+#[must_use]
+pub fn compile_solace_action_plan_with_guard_mode(
+    plan_id: impl Into<String>,
+    req: &SolacePlanRequest,
+    ranked_elements: &[SolaceElementRef],
+    assistant_message_ko: String,
+    intents: Vec<SolaceActionIntent>,
+    decision_tier: &str,
+    guard_mode: GuardMode,
+) -> SolaceActionPlan {
     let plan_id = plan_id.into();
-    let hijack = evaluate_goal_hijack(
+    let hijack = evaluate_with_mode(
+        guard_mode,
         &req.goal,
         &intents,
         ranked_elements,

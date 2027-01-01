@@ -128,6 +128,8 @@ fn pump_half_duplex(mut src: TcpStream, mut dst: TcpStream, stop: Arc<AtomicBool
     }
 }
 
+const MAX_PROXY_CONCURRENT_CONNS: usize = 64;
+
 fn run_proxy_accept_loop(listener: TcpListener, target_port: u16, stop: Arc<AtomicBool>) {
     let target_addr = SocketAddr::from(([127, 0, 0, 1], target_port));
     let mut conn_handles: Vec<JoinHandle<()>> = Vec::new();
@@ -135,6 +137,11 @@ fn run_proxy_accept_loop(listener: TcpListener, target_port: u16, stop: Arc<Atom
     while !stop.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((client, _peer)) => {
+                conn_handles.retain(|h| !h.is_finished());
+                if conn_handles.len() >= MAX_PROXY_CONCURRENT_CONNS {
+                    drop(client);
+                    continue;
+                }
                 let stop_conn = Arc::clone(&stop);
                 if let Ok(handle) = thread::Builder::new()
                     .name("dh-port-proxy-conn".to_owned())
@@ -340,6 +347,11 @@ impl OsPortController {
             ));
         }
         let bind_port = req.listen_port.unwrap_or(0);
+        if bind_port > 0 && bind_port == req.target_port {
+            return Err(GateError::InvalidCfg(format!(
+                "proxy listen_port ({bind_port}) must not equal target_port"
+            )));
+        }
         if bind_port > 0 && self.proxies.contains_key(&bind_port) {
             return Err(GateError::QuotaExceeded(format!(
                 "managed proxy already bound on port {bind_port}"
@@ -348,6 +360,11 @@ impl OsPortController {
 
         let listener = TcpListener::bind(("127.0.0.1", bind_port))?;
         let listen_port = listener.local_addr()?.port();
+        if listen_port == req.target_port {
+            return Err(GateError::InvalidCfg(format!(
+                "proxy bound listen_port ({listen_port}) equals target_port"
+            )));
+        }
         listener.set_nonblocking(true)?;
 
         let stop = Arc::new(AtomicBool::new(false));

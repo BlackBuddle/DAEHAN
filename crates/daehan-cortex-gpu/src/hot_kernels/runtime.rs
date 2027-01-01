@@ -53,8 +53,8 @@ use super::ptx_src::{
     BUILTIN_VQ165_2D_DOWN_Q24_40_ADD_MODULE_ID, BUILTIN_VQ165_2D_GATE_UP_SWIGLU_F32_MODULE_ID,
 };
 use super::borrow_vram::{
-    select_coldest_chunk_mask, sort_evicted_by_heat_desc, EvictedHotExpertRef,
-    VramLifecycleStateStore, VramLifecycleTransitionReport,
+    reload_cost_score, select_coldest_chunks_cost_aware, sort_evicted_by_heat_desc,
+    EvictedHotExpertRef, VramLifecycleStateStore, VramLifecycleTransitionReport,
 };
 use super::dense_gpu::{
     finish_layer_dense_and_router, init_q_gate_passthrough_buffer, DenseFfnTensors,
@@ -13351,7 +13351,8 @@ fn evict_coldest_chunks_from_vq_cache(
         return Ok((0, 0, Vec::new()));
     }
     let to_evict = chunks_to_evict.min(n_chunks);
-    let mut chunk_heats: Vec<(u64, usize)> = Vec::with_capacity(n_chunks);
+    let chunk_bytes = (64 * 1024 * 1024u64).max(1);
+    let mut chunk_heats: Vec<(u64, u64, usize)> = Vec::with_capacity(n_chunks);
     for c_idx in 0..n_chunks {
         let start = cache.chunk_slot_bases[c_idx];
         let end = if c_idx + 1 < n_chunks {
@@ -13359,15 +13360,20 @@ fn evict_coldest_chunks_from_vq_cache(
         } else {
             cache.global_slots.len()
         };
-        let mut heat: u64 = 0;
+        let mut cost_heat: u64 = 0;
         for slot in &cache.global_slots[start..end] {
             if slot.expert_id.is_some() {
-                heat = heat.saturating_add((slot.freq as u64) * 4 + (slot.hits as u64) + 1);
+                cost_heat = cost_heat.saturating_add(reload_cost_score(
+                    slot.freq,
+                    slot.hits,
+                    750,
+                    chunk_bytes,
+                ));
             }
         }
-        chunk_heats.push((heat, c_idx));
+        chunk_heats.push((cost_heat, chunk_bytes, c_idx));
     }
-    let evict_mask = select_coldest_chunk_mask(&chunk_heats, to_evict);
+    let evict_mask = select_coldest_chunks_cost_aware(&chunk_heats, to_evict);
 
     let mut evicted_experts = Vec::new();
     let mut new_chunks = Vec::with_capacity(n_chunks - to_evict);
