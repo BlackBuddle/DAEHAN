@@ -8,6 +8,7 @@ pub use daehan_core::WORKSPACE_VERSION;
 pub mod backend;
 pub mod composable_engine;
 pub mod daemon;
+pub mod dflash2;
 pub mod dual_daemon;
 pub mod endocrine_tick;
 pub mod graph_ops;
@@ -47,6 +48,13 @@ pub use daemon::{
     send_large_prompt_over_shared_ipc, send_large_prompt_stream_over_shared_ipc,
     send_large_prompt_stream_over_shared_ipc_cancellable, send_prompt_over_shared_ipc,
     ResidentDaemonConfig, ResidentDaemonSummary,
+};
+pub use dflash2::{
+    select_best_candidate_16, validate_and_reduce_context_taps, DFlash2BlockDrafter,
+    DFlash2BypassReason, DFlash2Candidate, DFlash2CondConvBlock, DFlash2Config,
+    DFlash2DraftOutcome, DFlash2Error, SelectedDFlash2Candidate, TargetHiddenReduction,
+    TargetLayerTap, DFLASH2_CONV_TAPS, DFLASH2_MAX_BLOCK_SIZE, DFLASH2_MIN_BLOCK_SIZE,
+    DFLASH2_NUM_CANDIDATES,
 };
 pub use dual_daemon::{run_dual_daemon_crash_isolation, CrashIsolationReport};
 pub use hippocampus::{

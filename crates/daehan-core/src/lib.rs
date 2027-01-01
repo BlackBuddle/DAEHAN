@@ -13,14 +13,18 @@ pub mod backend_port;
 pub mod cfg_validator;
 pub mod colipark;
 pub mod deflate;
+pub mod draft_vocab;
 pub mod family_registry;
 pub mod forward_oracle;
+pub mod gbnf_parser;
+pub mod gbnf_pda;
 pub mod general_90tps;
 pub mod host_planner;
 pub mod hybrid_radix;
 pub mod image_codec;
 pub mod jpeg_codec;
 pub mod json_mini;
+pub mod json_schema_gbnf;
 pub mod logprob_subspace;
 pub mod math;
 pub mod motor_sleep;
@@ -34,6 +38,7 @@ pub mod routing;
 pub mod safetensors;
 pub mod shortlist;
 pub mod speculation;
+pub mod speculation_gate;
 pub mod speculation_sampling;
 pub mod thinking_budget;
 pub mod thinking_split;
@@ -203,17 +208,37 @@ pub use rht_math::{
     RHT_FALLBACK_SCALE_SENTINEL,
 };
 pub use speculation::{
-    argmax_logits_f32, argmax_probs_f64, expected_accepted_tokens_geometric_decay,
+    argmax_logits_f32, argmax_probs_f64, compose_gbnf_or_fallback_drafts,
+    expected_accepted_tokens_geometric_decay,
     leviathan_chen_emitted_distribution, leviathan_chen_residual_distribution,
-    propose_next_speculative_drafts, propose_speculative_drafts, sam_peak_prob_allows_draft,
-    sample_categorical_f64, sample_logits_extended_f32, sample_logits_extended_seeded_f32,
-    softmax_probs_f64, softmax_probs_top_p_f64, speculative_accept_prob,
+    propose_next_speculative_drafts, propose_speculative_drafts,
+    propose_speculative_drafts_with_gbnf, sam_peak_prob_allows_draft, sample_categorical_f64,
+    sample_logits_extended_f32, sample_logits_extended_seeded_f32, softmax_probs_f64,
+    softmax_probs_top_p_f64, spec_gate_deeper_p, spec_gate_pick_p, speculative_accept_prob,
     speculative_verify_sam_point_mass_exact, speculative_verify_step_exact, xorshift64_unit_f64,
-    DraftProposal, ExtendedSamplingParams, OnlineCostRatioSpecGate, SpeculationConfig,
-    SpeculationDraftSource, SpeculativeStepOutcome, DEFAULT_MTP_DEPTH_DECAY_GAMMA,
-    DEFAULT_SAM_DEPTH_DECAY_GAMMA, DEFAULT_SAM_T_GT_0_MIN_PEAK_PROB, EXPLORE_INTERVAL_ROUNDS,
-    MAX_SPECULATIVE_VERIFY_WIDTH, SPEC_EMA_NEW_WEIGHT, SPEC_EMA_OLD_WEIGHT, SPEC_MIN_ROUND_MS,
-    SPEC_ZERO_ACCEPT_STREAK_LIMIT,
+    CompositeDraftKind, CompositeDraftProposal, ConfidenceSpecGate, DraftProposal,
+    ExtendedSamplingParams, GbnfDraftSource, OnlineCostRatioSpecGate, SpeculationConfig,
+    SpeculationDraftSource, SpeculativeMissGate, SpeculativeStepOutcome,
+    DEFAULT_MTP_DEPTH_DECAY_GAMMA, DEFAULT_SAM_DEPTH_DECAY_GAMMA,
+    DEFAULT_SAM_T_GT_0_MIN_PEAK_PROB, EXPLORE_INTERVAL_ROUNDS, MAX_SPECULATIVE_VERIFY_WIDTH,
+    SLAB_MISS_GATE_EMA_ALPHA, SLAB_MISS_GATE_SEVERE_RATIO, SLAB_MISS_GATE_WARN_RATIO,
+    SPEC_CONFIDENCE_BINS, SPEC_EMA_NEW_WEIGHT, SPEC_EMA_OLD_WEIGHT, SPEC_MIN_ROUND_MS,
+    SPEC_T1_PROBE_INTERVAL, SPEC_ZERO_ACCEPT_STREAK_LIMIT,
+};
+pub use gbnf_pda::{
+    ByteSet, GbnfArmMode, GbnfDraftController, GbnfError, GbnfGrammar, GbnfPdaState,
+    GBNF_ADAPTIVE_MIN_ACCEPTANCE, GBNF_ADAPTIVE_MIN_WINDOW, GBNF_ADAPTIVE_WINDOW_CAP,
+    GR_MAX_DEPTH, GR_MAX_RULES, GR_MAX_STACKS, GR_MAX_WORK,
+};
+pub use json_schema_gbnf::{
+    compile_json_schema_to_gbnf, compile_json_schema_to_gbnf_source,
+    compile_response_format_to_gbnf, parse_response_format_value, JsonSchemaGbnfError,
+    ResponseFormatSpec, MAX_JSON_SCHEMA_NESTING, MAX_RESPONSE_FORMAT_BYTES,
+};
+pub use draft_vocab::{
+    AdaptiveDraftVocab, DraftVocabError, DraftVocabTracker, DH_VOCAB_USAGE_MAGIC,
+    DH_VOCAB_USAGE_TRAILER_MAGIC, DH_VOCAB_USAGE_VERSION, DRAFT_VOCAB_HALVING_INTERVAL,
+    DRAFT_VOCAB_TARGET_SIZE,
 };
 pub use thinking_budget::{
     ThinkCloseReason, ThinkingBudgetAction, ThinkingBudgetConfig, ThinkingBudgetScheduler,

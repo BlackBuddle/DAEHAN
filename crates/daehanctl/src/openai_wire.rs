@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 
 use daehan_contract::{GatewayHealthSnapshot, KvQuantMode, OpenAiErrorCode, TurnTimingsReport};
 use daehan_core::{
-    json_escape_str, parse_json, BackendChatMessage, BackendChatRole, BackendError,
-    BackendInferRequest, BackendToolDef, ExtendedSamplingParams, JsonValue, TokenLogprobEntry,
+    compile_response_format_to_gbnf, json_escape_str, parse_json, parse_response_format_value,
+    BackendChatMessage, BackendChatRole, BackendError, BackendInferRequest, BackendToolDef,
+    ExtendedSamplingParams, GbnfGrammar, JsonValue, ResponseFormatSpec, TokenLogprobEntry,
 };
 
 use crate::apps::vlm::wire_images::{body_hints_multimodal_image, MAX_MULTIMODAL_BODY_BYTES};
@@ -171,13 +172,29 @@ pub fn check_json_nesting_depth(body: &str, max_depth: usize) -> Result<(), Open
     Ok(())
 }
 
-/// Parsed OpenAI `/v1/chat/completions` request including extended v3.5 sampling & stream flags.
+/// Parsed OpenAI `/v1/chat/completions` request including extended v3.5 sampling, `response_format`, & stream flags.
 #[derive(Debug, Clone)]
 pub struct ParsedChatRequest {
     pub infer_req: BackendInferRequest,
     pub stream: bool,
     pub include_usage: bool,
     pub extended_sampling: ExtendedSamplingParams,
+    pub response_format: Option<ResponseFormatSpec>,
+}
+
+impl ParsedChatRequest {
+    /// Compile any preserved `response_format` into a lossless `GBNF` grammar for `0-FLOP` drafting.
+    pub fn compile_response_format_gbnf(&self) -> Result<Option<GbnfGrammar>, OpenAiWireError> {
+        let Some(ref rf) = self.response_format else {
+            return Ok(None);
+        };
+        compile_response_format_to_gbnf(rf).map_err(|e| {
+            OpenAiWireError::new(
+                OpenAiErrorCode::InvalidRequest,
+                format!("failed to compile 'response_format' to GBNF: {e}"),
+            )
+        })
+    }
 }
 
 fn parse_finite_f32(
@@ -353,10 +370,19 @@ pub fn parse_chat_request_v36(
         }
     }
 
+    let response_format = match root.get("response_format") {
+        None | Some(JsonValue::Null) => None,
+        Some(rf_val) => Some(parse_response_format_value(rf_val).map_err(|e| {
+            OpenAiWireError::new(
+                OpenAiErrorCode::InvalidRequest,
+                format!("invalid 'response_format': {e}"),
+            )
+        })?),
+    };
+
     let _ = (
         root.get("parallel_tool_calls"), root.get("store"), root.get("reasoning_effort"),
         root.get("metadata"), root.get("service_tier"), root.get("user"),
-        root.get("response_format"),
     );
 
     let mut stop_sequences = Vec::new();
@@ -393,6 +419,7 @@ pub fn parse_chat_request_v36(
             temperature, top_p, min_p, presence_penalty, frequency_penalty,
             repetition_penalty, seed: seed.unwrap_or(0x9E37_79B9_7F4A_7C15),
         },
+        response_format,
     })
 }
 

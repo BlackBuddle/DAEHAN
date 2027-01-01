@@ -9,6 +9,12 @@ use daehan_contract::SpecWidthBucket;
 use crate::prompt_lookup::PromptLookupRing;
 use crate::shortlist::ShortlistCap;
 
+pub use crate::speculation_gate::{
+    compose_gbnf_or_fallback_drafts, spec_gate_deeper_p, spec_gate_pick_p, CompositeDraftKind,
+    CompositeDraftProposal, ConfidenceSpecGate, GbnfDraftSource, SpeculativeMissGate,
+    SLAB_MISS_GATE_EMA_ALPHA, SLAB_MISS_GATE_SEVERE_RATIO, SLAB_MISS_GATE_WARN_RATIO,
+    SPEC_CONFIDENCE_BINS, SPEC_T1_PROBE_INTERVAL,
+};
 pub use crate::speculation_sampling::{
     argmax_logits_f32, argmax_probs_f64, sample_categorical_f64, sample_logits_extended_f32,
     sample_logits_extended_seeded_f32, softmax_probs_f64, softmax_probs_top_p_f64,
@@ -662,30 +668,16 @@ pub fn speculative_verify_sam_point_mass_exact(
 /// Peak-probability gate for `0-MiB` `SAM` drafting on non-MTP models (`U2-3`).
 #[inline]
 #[must_use]
-pub fn sam_peak_prob_allows_draft(
-    target_peak_prob: f32,
-    temperature: f32,
-    min_peak_prob: f32,
-) -> bool {
-    if !temperature.is_finite() || temperature <= 1e-6 {
-        return true;
-    }
-    if !target_peak_prob.is_finite() || !min_peak_prob.is_finite() {
-        return false;
-    }
+pub fn sam_peak_prob_allows_draft(target_peak_prob: f32, temperature: f32, min_peak_prob: f32) -> bool {
+    if !temperature.is_finite() || temperature <= 1e-6 { return true; }
+    if !target_peak_prob.is_finite() || !min_peak_prob.is_finite() { return false; }
     target_peak_prob >= min_peak_prob.clamp(0.0, 1.0)
 }
 
 /// Expected accepted tokens `E[tau]` under recursive geometric depth decay.
 #[must_use]
-pub fn expected_accepted_tokens_geometric_decay(
-    alpha_0: f64,
-    m_width: usize,
-    depth_decay_gamma: f64,
-) -> f64 {
-    if m_width <= 1 || !alpha_0.is_finite() || !depth_decay_gamma.is_finite() {
-        return 1.0;
-    }
+pub fn expected_accepted_tokens_geometric_decay(alpha_0: f64, m_width: usize, depth_decay_gamma: f64) -> f64 {
+    if m_width <= 1 || !alpha_0.is_finite() || !depth_decay_gamma.is_finite() { return 1.0; }
     let a0 = alpha_0.clamp(0.0, 1.0);
     let gamma = depth_decay_gamma.clamp(0.0, 1.0);
     let m_eff = m_width.min(MAX_SPECULATIVE_VERIFY_WIDTH);
@@ -715,23 +707,32 @@ pub fn deltanet_sequential_s_state_cost_ms(m_width: usize, has_deltanet: bool) -
 /// Select the next online EMA bucket and propose drafts from the v3.5 cascade in one call.
 #[must_use]
 pub fn propose_next_speculative_drafts(
-    gate: &mut OnlineCostRatioSpecGate,
-    prompt_lookup: &PromptLookupRing,
-    mtp_drafts: &[u32],
-    sam_drafts: &[u32],
-    target_peak_prob: f32,
-    temperature: f32,
-    config: &SpeculationConfig,
+    gate: &mut OnlineCostRatioSpecGate, pl: &PromptLookupRing, mtp: &[u32], sam: &[u32],
+    peak_p: f32, temp: f32, cfg: &SpeculationConfig,
 ) -> (SpecWidthBucket, DraftProposal) {
     let bucket = gate.select_bucket();
-    let proposal = propose_speculative_drafts(
-        bucket,
-        prompt_lookup,
-        mtp_drafts,
-        sam_drafts,
-        target_peak_prob,
-        temperature,
-        config,
-    );
-    (bucket, proposal)
+    (bucket, propose_speculative_drafts(bucket, pl, mtp, sam, peak_p, temp, cfg))
+}
+
+/// Compose `GbnfDraftSource` (`0-FLOP`) -> `PromptLookup` -> `1L MTP` -> `SAM` under `SpeculativeMissGate`.
+#[must_use]
+pub fn propose_speculative_drafts_with_gbnf<F: FnMut(&[u8]) -> Option<(u32, usize)>>(
+    bucket: SpecWidthBucket, miss_gate: &SpeculativeMissGate, gbnf: Option<&GbnfDraftSource>,
+    match_prefix: F, pl: &PromptLookupRing, mtp: &[u32], sam: &[u32],
+    peak_p: f32, temp: f32, cfg: &SpeculationConfig,
+) -> CompositeDraftProposal {
+    let req_m = bucket.as_width().min(cfg.clamped_verify_width());
+    let eff_m = miss_gate.max_verify_width(req_m);
+    let b = match eff_m {
+        0..=1 => SpecWidthBucket::M1, 2..=3 => SpecWidthBucket::M2,
+        4..=7 => SpecWidthBucket::M4, 8..=11 => SpecWidthBucket::M8, _ => SpecWidthBucket::M12,
+    };
+    let base = propose_speculative_drafts(b, pl, mtp, sam, peak_p, temp, cfg);
+    let fb = match base.source {
+        SpeculationDraftSource::DisabledM1 => CompositeDraftKind::DisabledM1,
+        SpeculationDraftSource::PromptLookupNgram => CompositeDraftKind::PromptLookupNgram,
+        SpeculationDraftSource::Native1LMtp => CompositeDraftKind::Native1LMtp,
+        SpeculationDraftSource::SuffixAutomatonSam => CompositeDraftKind::SuffixAutomatonSam,
+    };
+    compose_gbnf_or_fallback_drafts(req_m, miss_gate, gbnf, match_prefix, fb, base.as_slice())
 }
