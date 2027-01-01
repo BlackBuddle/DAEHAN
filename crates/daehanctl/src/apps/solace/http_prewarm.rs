@@ -137,6 +137,7 @@ pub(crate) fn handle_prewarm(
         enable_thinking: false,
         top_logprobs: 0,
         allowed_token_ids: Vec::new(),
+        gbnf_grammar: None,
     };
     attach_vlm_image_to_infer_req(&mut warm_req, prepared.clone());
     let _ = backend.infer(&warm_req);

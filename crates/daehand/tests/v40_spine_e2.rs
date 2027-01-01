@@ -494,10 +494,10 @@ fn act4_gbnf_pda_response_format_spec_miss_gate_draft_vocab_and_dflash2() {
         .expect("compile GBNF")
         .expect("json_schema produces GBNF");
     let mut pda = grammar.start_pda();
-    assert!(pda.feed_bytes(b"{\""), "opening object + key quote must be legal");
+    assert!(pda.feed_bytes(b"{\"s"), "opening object + key prefix must be legal");
     let prefix = pda.forced_span(64);
     assert!(
-        prefix == b"status\"" || prefix == b"code\"",
+        prefix == b"tatus\"" || prefix == b"ode\"",
         "forced_span must emit deterministic JSON key bytes, got {:?}",
         String::from_utf8_lossy(&prefix)
     );

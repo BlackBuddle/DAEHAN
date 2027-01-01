@@ -540,6 +540,7 @@ fn test_ipc_ring_system_prefix_cache_and_tool_choice_roundtrip_parity_integratio
         enable_thinking: false,
         top_logprobs: 0,
         allowed_token_ids: Vec::new(),
+        gbnf_grammar: None,
     };
 
     for (policy, expected_wire) in [
@@ -635,6 +636,7 @@ fn test_ipc_ring_system_prefix_cache_and_tool_choice_roundtrip_parity_integratio
         tool_choice_utf8: "bogus_policy".to_owned(),
         top_logprobs: 0,
         allowed_token_ids: Vec::new(),
+        gbnf_grammar_utf8: String::new(),
     };
     let (bad_resp, _) =
         send_large_prompt_over_shared_ipc(&ipc_ring_path, &bad_tc_payload, Duration::from_secs(10))

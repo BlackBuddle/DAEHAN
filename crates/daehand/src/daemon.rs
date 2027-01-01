@@ -822,6 +822,29 @@ fn load_native_runtime_slot(
     })
 }
 
+/// Build a [`ClosedLoopSleepCoordinator`] from a loaded [`UnifiedComposableEngine`] using
+/// `arch_spec()` so headerless `UniversalGraphRuntime` checkpoints never panic.
+pub fn build_sleep_coordinator_for_engine(
+    engine: &UnifiedComposableEngine,
+    model_dir: &Path,
+) -> Result<ClosedLoopSleepCoordinator, String> {
+    let h = engine.arch_spec().hidden_dim.max(1);
+    let (sleep_rank, sleep_max_slots) = match engine.sleep_generation() {
+        Some(g) => (g.header().rank, g.header().max_slots),
+        None => (
+            DEFAULT_SLEEP_MICRO_RANK.min(h).max(1),
+            MAX_SLEEP_MICRO_EXPERTS,
+        ),
+    };
+    ClosedLoopSleepCoordinator::new(
+        model_dir,
+        u32::from(engine.arch_spec().num_layers).max(1),
+        h,
+        sleep_rank,
+        sleep_max_slots,
+    )
+}
+
 fn build_sleep_coordinator_for_slot(
     slot: &DaemonRuntimeSlot,
     fallback_dir: &Path,
@@ -829,23 +852,7 @@ fn build_sleep_coordinator_for_slot(
     match slot {
         DaemonRuntimeSlot::Loaded {
             engine, model_dir, ..
-        } => {
-            let h = engine.header().hidden_dim.max(1);
-            let (sleep_rank, sleep_max_slots) = match engine.sleep_generation() {
-                Some(g) => (g.header().rank, g.header().max_slots),
-                None => (
-                    DEFAULT_SLEEP_MICRO_RANK.min(h).max(1),
-                    MAX_SLEEP_MICRO_EXPERTS,
-                ),
-            };
-            ClosedLoopSleepCoordinator::new(
-                model_dir,
-                u32::from(engine.header().num_layers).max(1),
-                h,
-                sleep_rank,
-                sleep_max_slots,
-            )
-        }
+        } => build_sleep_coordinator_for_engine(engine, model_dir),
         DaemonRuntimeSlot::Unloaded { .. } => {
             ClosedLoopSleepCoordinator::new(fallback_dir, 40, 16, 4, 4)
         }
@@ -996,6 +1003,7 @@ fn run_unified_turn(
     tainted: bool,
     top_logprobs: u8,
     allowed_token_ids: &[u32],
+    gbnf_grammar: Option<&str>,
     hooks: TurnExecutionHooks<'_>,
     mut on_delta: Option<&mut dyn FnMut(Option<u32>, &str, u32, u32) -> bool>,
 ) -> Result<UnifiedTurnOutcome, String> {
@@ -1016,6 +1024,7 @@ fn run_unified_turn(
                 enable_thinking,
                 top_logprobs,
                 allowed_token_ids,
+                gbnf_grammar,
             };
             let has_delta_cb = on_delta.is_some();
             let mut adapter = |tok_id: u32, delta: &str, p_toks: usize, g_toks: usize| -> bool {
@@ -1748,6 +1757,11 @@ pub fn run_resident_daemon(
                                                             large.tainted,
                                                             large.top_logprobs,
                                                             &large.allowed_token_ids,
+                                                            if large.gbnf_grammar_utf8.is_empty() {
+                                                                None
+                                                            } else {
+                                                                Some(large.gbnf_grammar_utf8.as_str())
+                                                            },
                                                             turn_hooks,
                                                             Some(&mut on_delta),
                                                         )
@@ -1937,6 +1951,11 @@ pub fn run_resident_daemon(
                                                             large.tainted,
                                                             large.top_logprobs,
                                                             &large.allowed_token_ids,
+                                                            if large.gbnf_grammar_utf8.is_empty() {
+                                                                None
+                                                            } else {
+                                                                Some(large.gbnf_grammar_utf8.as_str())
+                                                            },
                                                             turn_hooks,
                                                             None,
                                                         )
@@ -2197,6 +2216,7 @@ pub fn run_resident_daemon(
                                     pkt.tainted,
                                     0,
                                     &[],
+                                    None,
                                     turn_hooks,
                                     None,
                                 ) {
@@ -2858,6 +2878,7 @@ pub fn run_resident_daemon(
                                             ctrl.tainted,
                                             0,
                                             &[],
+                                            None,
                                             turn_hooks,
                                             None,
                                         )

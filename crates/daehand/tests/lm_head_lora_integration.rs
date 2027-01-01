@@ -1198,6 +1198,7 @@ fn v34_b0_c3_heterogeneous_hc4_lora_unlocks_m1_to_m4_speculation_and_temp_gt_zer
         enable_thinking: false,
         top_logprobs: 0,
         allowed_token_ids: &[],
+        gbnf_grammar: None,
     };
     eng.clear_prefix_cache();
     let rep_t1 = eng

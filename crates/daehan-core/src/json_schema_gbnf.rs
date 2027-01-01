@@ -7,7 +7,7 @@
 use core::fmt;
 use std::collections::BTreeMap;
 
-use crate::gbnf_pda::{GbnfError, GbnfGrammar};
+use crate::gbnf_pda::{GbnfError, GbnfGrammar, GR_MAX_RULES};
 use crate::json_mini::{parse_json, JsonValue};
 
 /// Hard Fail-Closed `response_format` payload byte ceiling (`1 MiB`).
@@ -16,6 +16,10 @@ pub const MAX_RESPONSE_FORMAT_BYTES: usize = 1024 * 1024;
 pub const MAX_JSON_SCHEMA_NESTING: usize = 32;
 /// Maximum bounded repetition count expanded for `minItems`/`maxItems` arrays.
 const MAX_BOUNDED_ARRAY_EXPANSION: usize = 16;
+/// Maximum object property count compiled with unordered subset-DP alternation.
+/// Uses strictly acyclic DAG factoring (`<= 2^6 - 1 = 63` subset rules, `<= 6` active PDA stacks).
+/// Objects beyond this cap (or tight on `GR_MAX_RULES`) fall back to canonical `BTreeMap` order.
+const MAX_UNORDERED_OBJECT_PROPS: usize = 6;
 
 /// Parsed OpenAI `response_format` specification preserved across wire & daemon layers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,19 +161,16 @@ pub fn parse_response_format_value(
     }
 }
 
-/// Compile a [`ResponseFormatSpec`] into an optional [`GbnfGrammar`] (`None` for `Text`).
-pub fn compile_response_format_to_gbnf(
+/// Compile a [`ResponseFormatSpec`] into an optional GBNF source string (`None` for `Text`).
+pub fn compile_response_format_to_gbnf_source(
     spec: &ResponseFormatSpec,
-) -> Result<Option<GbnfGrammar>, JsonSchemaGbnfError> {
+) -> Result<Option<String>, JsonSchemaGbnfError> {
     match spec {
         ResponseFormatSpec::Text => Ok(None),
-        ResponseFormatSpec::JsonObject => {
-            let src = format!(
-                "root ::= ws json-object ws\n{}",
-                BASE_JSON_GRAMMAR_RULES
-            );
-            Ok(Some(GbnfGrammar::parse(&src)?))
-        }
+        ResponseFormatSpec::JsonObject => Ok(Some(format!(
+            "root ::= ws json-object ws\n{}",
+            BASE_JSON_GRAMMAR_RULES
+        ))),
         ResponseFormatSpec::JsonSchema { schema_json, .. } => {
             if schema_json.len() > MAX_RESPONSE_FORMAT_BYTES {
                 return Err(JsonSchemaGbnfError::PayloadTooLarge {
@@ -180,7 +181,7 @@ pub fn compile_response_format_to_gbnf(
             let val = parse_json(schema_json).map_err(|e| {
                 JsonSchemaGbnfError::InvalidSchema(format!("invalid schema JSON: {e}"))
             })?;
-            Ok(Some(compile_json_schema_to_gbnf(&val)?))
+            Ok(Some(compile_json_schema_to_gbnf_source(&val)?))
         }
         ResponseFormatSpec::RawGbnf { grammar } => {
             if grammar.len() > MAX_RESPONSE_FORMAT_BYTES {
@@ -189,9 +190,19 @@ pub fn compile_response_format_to_gbnf(
                     limit: MAX_RESPONSE_FORMAT_BYTES,
                 });
             }
-            Ok(Some(GbnfGrammar::parse(grammar)?))
+            Ok(Some(grammar.clone()))
         }
     }
+}
+
+/// Compile a [`ResponseFormatSpec`] into an optional [`GbnfGrammar`] (`None` for `Text`).
+pub fn compile_response_format_to_gbnf(
+    spec: &ResponseFormatSpec,
+) -> Result<Option<GbnfGrammar>, JsonSchemaGbnfError> {
+    let Some(src) = compile_response_format_to_gbnf_source(spec)? else {
+        return Ok(None);
+    };
+    Ok(Some(GbnfGrammar::parse(&src)?))
 }
 
 /// Compile a parsed JSON Schema [`JsonValue`] directly into a compiled [`GbnfGrammar`].
@@ -542,45 +553,86 @@ impl<'a> SchemaCompiler<'a> {
             }
         }
 
+        let mut all_kv: Vec<String> = Vec::with_capacity(props.len());
         let mut req_kv: Vec<String> = Vec::new();
         let mut opt_kv: Vec<String> = Vec::new();
+        let mut req_mask: usize = 0;
         for (prop_name, prop_schema) in props {
             let val_rule = self.compile_node(prop_schema, depth + 1)?;
             let key_lit = gbnf_quote_literal(&JsonValue::String(prop_name.clone()).to_json_string());
             let kv_rule = self.alloc_rule("kv", format!("{key_lit} ws \":\" ws {val_rule}"));
+            let idx = all_kv.len();
+            all_kv.push(kv_rule.clone());
             if required_names.iter().any(|r| r == prop_name) {
+                if idx < MAX_UNORDERED_OBJECT_PROPS {
+                    req_mask |= 1usize << idx;
+                }
                 req_kv.push(kv_rule);
             } else {
                 opt_kv.push(kv_rule);
             }
         }
 
-        let body = if !req_kv.is_empty() {
+        let prop_count = all_kv.len();
+        let est_rules = if prop_count <= MAX_UNORDERED_OBJECT_PROPS {
+            (1usize << prop_count).saturating_mul(3).saturating_add(64)
+        } else {
+            usize::MAX
+        };
+        let use_unordered = prop_count >= 2
+            && prop_count <= MAX_UNORDERED_OBJECT_PROPS
+            && self.rules.len().saturating_add(est_rules) <= GR_MAX_RULES;
+
+        let body = if use_unordered {
+            let mut memo: Vec<Option<String>> = vec![None; 1usize << prop_count];
+            let start = self.compile_unordered_subset(&all_kv, (1usize << prop_count) - 1, req_mask, &mut memo);
+            if req_mask == 0 {
+                format!("\"{{\" ws ( {start} )? ws \"}}\"")
+            } else {
+                format!("\"{{\" ws {start} ws \"}}\"")
+            }
+        } else if !req_kv.is_empty() {
+            // Canonical BTreeMap order fallback beyond MAX_UNORDERED_OBJECT_PROPS or tight GR_MAX_RULES budget.
             let mut seq = Vec::new();
             for (i, kv) in req_kv.iter().enumerate() {
-                if i > 0 {
-                    seq.push("ws \",\" ws".to_owned());
-                }
+                if i > 0 { seq.push("ws \",\" ws".to_owned()); }
                 seq.push(kv.clone());
             }
-            for kv in &opt_kv {
-                seq.push(format!("( ws \",\" ws {kv} )?"));
-            }
+            for kv in &opt_kv { seq.push(format!("( ws \",\" ws {kv} )?")); }
             format!("\"{{\" ws {} ws \"}}\"", seq.join(" "))
         } else {
-            // All properties optional: allow empty `{}` or any ordered non-empty subset without leading comma.
+            // All properties optional: empty `{}` or ordered non-empty subset without leading comma.
             let mut alts = Vec::with_capacity(opt_kv.len() + 1);
             for start in 0..opt_kv.len() {
                 let mut parts = vec![opt_kv[start].clone()];
-                for later in &opt_kv[(start + 1)..] {
-                    parts.push(format!("( ws \",\" ws {later} )?"));
-                }
+                for later in &opt_kv[(start + 1)..] { parts.push(format!("( ws \",\" ws {later} )?")); }
                 alts.push(parts.join(" "));
             }
             let inner = self.alloc_rule("optprops", alts.join(" | "));
             format!("\"{{\" ws ( {inner} )? ws \"}}\"")
         };
         Ok(self.alloc_rule("obj", body))
+    }
+
+    /// Acyclic subset-DP rule for valid permutations of `rem` (`<= n` active PDA stacks).
+    fn compile_unordered_subset(&mut self, all_kv: &[String], rem: usize, req_mask: usize, memo: &mut [Option<String>]) -> String {
+        if let Some(ref existing) = memo[rem] { return existing.clone(); }
+        let mut alts = Vec::new();
+        for i in 0..all_kv.len() {
+            let bit = 1usize << i;
+            if (rem & bit) == 0 { continue; }
+            let next_rem = rem & !bit;
+            if next_rem == 0 {
+                alts.push(all_kv[i].clone());
+            } else {
+                let sub = self.compile_unordered_subset(all_kv, next_rem, req_mask, memo);
+                let sep = if (next_rem & req_mask) == 0 { format!("{} ( ws \",\" ws {sub} )?", all_kv[i]) } else { format!("{} ws \",\" ws {sub}", all_kv[i]) };
+                alts.push(sep);
+            }
+        }
+        let name = self.alloc_rule("ord", alts.join(" | "));
+        memo[rem] = Some(name.clone());
+        name
     }
 }
 
@@ -622,10 +674,16 @@ mod tests {
         let mut p3 = grammar.start_pda();
         assert!(!p3.feed_bytes(bad_enum.as_bytes()));
 
-        // Forced span fires deterministically after opening key quote `"`: `"active"` -> `active"`!
+        // Reordered required keys (<= 6 properties) must pass PDA!
+        let reordered = r#"{"score":0.95,"name":"daehan","mode":"fast","count":7,"active":true}"#;
+        let mut p_reord = grammar.start_pda();
+        assert!(p_reord.feed_bytes(reordered.as_bytes()), "reordered keys must pass");
+        assert!(p_reord.can_terminate());
+
+        // Forced span fires deterministically once the unique key prefix `"a` is committed: `"active"` -> `ctive"`!
         let mut p4 = grammar.start_pda();
-        assert!(p4.feed_bytes(b"{\""));
-        assert_eq!(p4.forced_span(32), b"active\"");
+        assert!(p4.feed_bytes(b"{\"a"));
+        assert_eq!(p4.forced_span(32), b"ctive\"");
     }
 
     #[test]

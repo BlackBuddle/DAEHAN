@@ -204,6 +204,7 @@ fn sub_50ms_slot_cancel_epoch_aborts_active_stream_and_recycles_slot() {
         sensory_slots: Vec::new(),
         top_logprobs: 0,
         allowed_token_ids: Vec::new(),
+        gbnf_grammar_utf8: String::new(),
     };
 
     let mut received_chunks = 0usize;

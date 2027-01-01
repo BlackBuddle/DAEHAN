@@ -140,6 +140,7 @@ fn synthetic_dense_llama_and_gemma_import_to_native_backend_roundtrip() {
             enable_thinking: false,
             top_logprobs: 0,
             allowed_token_ids: Vec::new(),
+            gbnf_grammar: None,
         };
         let resp = port.infer(&req).expect("dense infer ok");
         assert!(resp.prompt_tokens > 0);
@@ -202,6 +203,7 @@ fn synthetic_qwen4_hc4_ple_qsa_mtp_import_to_native_backend_and_lossless_parity(
         enable_thinking: false,
         top_logprobs: 0,
         allowed_token_ids: Vec::new(),
+        gbnf_grammar: None,
     };
 
     // 1. Strict M=1 baseline
@@ -444,6 +446,7 @@ fn file_backed_slab_prefix_kv_bit_exact_parity_and_reclaim_wake() {
         enable_thinking: false,
         top_logprobs: 0,
         allowed_token_ids: &[],
+        gbnf_grammar: None,
     };
     let mut cb = |_tok: u32, _delta: &str, _pt: usize, _gt: usize| -> bool {
         streamed_tokens += 1;
@@ -539,6 +542,7 @@ fn large_ipc_16kib_streaming_reclaim_hotswap_and_unload() {
         tool_choice_utf8: String::new(),
         top_logprobs: 0,
         allowed_token_ids: Vec::new(),
+        gbnf_grammar_utf8: String::new(),
     };
     let encoded_wire_len = large_req.encode_bytes().expect("encode large req").len();
     assert!(
@@ -575,6 +579,7 @@ fn large_ipc_16kib_streaming_reclaim_hotswap_and_unload() {
         tool_choice_utf8: String::new(),
         top_logprobs: 0,
         allowed_token_ids: Vec::new(),
+        gbnf_grammar_utf8: String::new(),
     };
     let mut got_deltas = 0usize;
     send_large_prompt_stream_over_shared_ipc(&ring_client, &stream_req, Duration::from_secs(30), |d| {
@@ -868,6 +873,7 @@ fn w3_major4_streaming_dhfr_invokes_gate_records_anchor_and_skips_on_cancel_or_t
             tool_choice_utf8: String::new(),
             top_logprobs: 0,
             allowed_token_ids: Vec::new(),
+            gbnf_grammar_utf8: String::new(),
         };
         let mut chunks = 0usize;
         send_large_prompt_stream_over_shared_ipc(

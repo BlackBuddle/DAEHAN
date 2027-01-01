@@ -268,6 +268,7 @@ pub fn parse_anthropic_messages_request_v36(
             enable_thinking: false,
             top_logprobs: 0,
             allowed_token_ids: Vec::new(),
+            gbnf_grammar: None,
         },
         stream,
     ))

@@ -84,6 +84,8 @@ pub const IPC_MAX_STOP_SEQUENCES: usize = 32;
 pub const IPC_MAX_SENSORY_SLOTS: usize = 16;
 /// Maximum ASCII byte length of a single sensory slot name in [`IpcLargePromptPayload::sensory_slots`].
 pub const IPC_MAX_SENSORY_SLOT_NAME_BYTES: usize = 64;
+/// Maximum UTF-8 byte length permitted for [`IpcLargePromptPayload::gbnf_grammar_utf8`] (`64 KiB`).
+pub const IPC_MAX_GBNF_GRAMMAR_BYTES: usize = 65_536;
 
 /// Large prompt bitflag: trailing named `sensory_slots` list (`DHLP` only, `v3.6` backward-compatible).
 pub const LARGE_PROMPT_FLAG_HAS_SENSORY_SLOTS: u8 = 1 << 4;
@@ -91,8 +93,10 @@ pub const LARGE_PROMPT_FLAG_HAS_SENSORY_SLOTS: u8 = 1 << 4;
 pub const LARGE_PROMPT_FLAG_HAS_SYSTEM_AND_TOOL_CHOICE: u8 = 1 << 5;
 /// Large prompt bitflag: trailing `top_logprobs` + `allowed_token_ids` (`DHLP` only, `v3.7` backward-compatible).
 pub const LARGE_PROMPT_FLAG_HAS_LOGPROB_OPTS: u8 = 1 << 6;
+/// Large prompt bitflag: trailing `gbnf_grammar_utf8` (`DHLP` only, `w7c` backward-compatible).
+pub const LARGE_PROMPT_FLAG_HAS_GBNF_GRAMMAR: u8 = 1 << 7;
 /// Valid bitmask for [`IpcLargePromptPayload`] flags (`flags: u8`).
-pub const LARGE_PROMPT_VALID_FLAGS_MASK: u8 = 0x7F;
+pub const LARGE_PROMPT_VALID_FLAGS_MASK: u8 = 0xFF;
 
 const IPC_LARGE_PROMPT_MAGIC: [u8; 4] = *b"DHLP";
 const IPC_LARGE_RESPONSE_MAGIC: [u8; 4] = *b"DHLR";
@@ -1477,6 +1481,8 @@ pub struct IpcLargePromptPayload {
     pub top_logprobs: u8,
     /// Optional allowed token-ID subspace (`<= 64` entries; empty omits constraint).
     pub allowed_token_ids: Vec<u32>,
+    /// Optional compiled GBNF grammar source UTF-8 (`<= 65,536 B`; empty omits trailer).
+    pub gbnf_grammar_utf8: String,
 }
 
 impl IpcLargePromptPayload {
@@ -1562,6 +1568,22 @@ impl IpcLargePromptPayload {
                 max_bytes: IPC_MAX_MESSAGE_BYTES,
             })?;
         }
+        let has_gbnf_grammar = !self.gbnf_grammar_utf8.is_empty();
+        if has_gbnf_grammar {
+            if self.gbnf_grammar_utf8.len() > IPC_MAX_GBNF_GRAMMAR_BYTES {
+                return Err(IpcPacketError::PayloadTooLarge {
+                    total_bytes: self.gbnf_grammar_utf8.len(),
+                    max_bytes: IPC_MAX_GBNF_GRAMMAR_BYTES,
+                });
+            }
+            total = total
+                .checked_add(4)
+                .and_then(|n| n.checked_add(self.gbnf_grammar_utf8.len()))
+                .ok_or(IpcPacketError::PayloadTooLarge {
+                    total_bytes: usize::MAX,
+                    max_bytes: IPC_MAX_MESSAGE_BYTES,
+                })?;
+        }
         if total > IPC_MAX_MESSAGE_BYTES {
             return Err(IpcPacketError::PayloadTooLarge {
                 total_bytes: total,
@@ -1590,6 +1612,9 @@ impl IpcLargePromptPayload {
         }
         if has_logprob_opts {
             flags |= LARGE_PROMPT_FLAG_HAS_LOGPROB_OPTS;
+        }
+        if has_gbnf_grammar {
+            flags |= LARGE_PROMPT_FLAG_HAS_GBNF_GRAMMAR;
         }
 
         let mut out = Vec::with_capacity(total);
@@ -1633,6 +1658,10 @@ impl IpcLargePromptPayload {
                 &self.allowed_token_ids,
                 &mut out,
             )?;
+        }
+        if has_gbnf_grammar {
+            out.extend_from_slice(&(self.gbnf_grammar_utf8.len() as u32).to_le_bytes());
+            out.extend_from_slice(self.gbnf_grammar_utf8.as_bytes());
         }
 
         let crc = crc32c(&out);
@@ -1782,6 +1811,42 @@ impl IpcLargePromptPayload {
                 (0, Vec::new())
             };
 
+        let gbnf_grammar_utf8 = if (flags & LARGE_PROMPT_FLAG_HAS_GBNF_GRAMMAR) != 0 {
+            let gbnf_len_u32 = read_u32_le(src, &mut cursor, body_end)?;
+            let gbnf_len = usize::try_from(gbnf_len_u32).map_err(|_| {
+                IpcPacketError::PayloadTooLarge {
+                    total_bytes: usize::MAX,
+                    max_bytes: IPC_MAX_GBNF_GRAMMAR_BYTES,
+                }
+            })?;
+            if gbnf_len == 0 {
+                return Err(IpcPacketError::InvalidFlags(flags));
+            }
+            if gbnf_len > IPC_MAX_GBNF_GRAMMAR_BYTES {
+                return Err(IpcPacketError::PayloadTooLarge {
+                    total_bytes: gbnf_len,
+                    max_bytes: IPC_MAX_GBNF_GRAMMAR_BYTES,
+                });
+            }
+            let end = cursor.checked_add(gbnf_len).ok_or(IpcPacketError::Truncated {
+                expected: usize::MAX,
+                actual: src.len(),
+            })?;
+            if end > body_end {
+                return Err(IpcPacketError::Truncated {
+                    expected: end.saturating_add(PACKET_CRC_BYTES),
+                    actual: src.len(),
+                });
+            }
+            let text = core::str::from_utf8(&src[cursor..end])
+                .map_err(|_| IpcPacketError::InvalidUtf8)?
+                .to_owned();
+            cursor = end;
+            text
+        } else {
+            String::new()
+        };
+
         if cursor != body_end {
             return Err(IpcPacketError::TrailingBytes {
                 expected: cursor + PACKET_CRC_BYTES,
@@ -1807,6 +1872,7 @@ impl IpcLargePromptPayload {
             tool_choice_utf8,
             top_logprobs,
             allowed_token_ids,
+            gbnf_grammar_utf8,
         })
     }
 }
@@ -2804,6 +2870,7 @@ mod tests {
             tool_choice_utf8: String::new(),
             top_logprobs: 0,
             allowed_token_ids: Vec::new(),
+            gbnf_grammar_utf8: String::new(),
         };
         let encoded_prompt = large_prompt.encode_bytes().expect("encode large prompt");
         assert!(encoded_prompt.len() > 12 * 1024);
@@ -3004,6 +3071,7 @@ mod tests {
             tool_choice_utf8: String::new(),
             top_logprobs: 0,
             allowed_token_ids: Vec::new(),
+            gbnf_grammar_utf8: String::new(),
         };
         assert!(matches!(
             too_many.encode_bytes(),
@@ -3298,6 +3366,7 @@ mod tests {
             tool_choice_utf8: String::new(),
             top_logprobs: 0,
             allowed_token_ids: Vec::new(),
+            gbnf_grammar_utf8: String::new(),
         };
         let base_wire = base_prompt.encode_bytes().expect("encode base prompt");
         assert_eq!(base_wire[5] & LARGE_PROMPT_FLAG_HAS_SENSORY_SLOTS, 0);

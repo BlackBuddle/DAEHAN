@@ -253,6 +253,7 @@ fn v35_daehand_kv_quant_modes_extended_sampling_and_turn_timings() {
         enable_thinking: false,
         top_logprobs: 0,
         allowed_token_ids: Vec::new(),
+        gbnf_grammar: None,
     };
     let r1 = backend
         .infer_with_extended_sampling(&req, None, None)

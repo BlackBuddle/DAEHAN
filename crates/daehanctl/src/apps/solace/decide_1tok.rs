@@ -183,6 +183,7 @@ pub fn build_1tok_infer_request(
         enable_thinking: false,
         top_logprobs: 20,
         allowed_token_ids: Vec::new(),
+        gbnf_grammar: None,
     }
 }
 

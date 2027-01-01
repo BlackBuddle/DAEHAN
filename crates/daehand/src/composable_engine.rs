@@ -4551,6 +4551,7 @@ impl UnifiedComposableEngine {
                     enable_thinking: false,
                     top_logprobs: 0,
                     allowed_token_ids: &[],
+                    gbnf_grammar: None,
                 };
                 let rep = eng.run_prompt_turn_with_options(
                     None,
@@ -4635,6 +4636,7 @@ impl UnifiedComposableEngine {
                     enable_thinking: false,
                     top_logprobs: 0,
                     allowed_token_ids: &[],
+                    gbnf_grammar: None,
                 };
                 let rep = eng.run_prompt_turn_multimodal(
                     None,

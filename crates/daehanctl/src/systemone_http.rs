@@ -113,6 +113,7 @@ fn score_systemone_labels_via_backend(
         enable_thinking: false,
         top_logprobs: labels.len().min(20) as u8,
         allowed_token_ids: Vec::new(),
+        gbnf_grammar: None,
     };
 
     let resp = backend.infer(&infer_req).map_err(|err| {
