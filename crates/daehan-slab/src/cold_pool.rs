@@ -13,6 +13,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use daehan_contract::{
     validate_hot_weights_metadata, HotTensorDtype, HotTensorRole, HotWeightsHeader,
@@ -599,18 +600,83 @@ pub const MAX_COLD_POOL_BATCH: usize = 24;
 pub const MAX_SPEC_BATCH_TOKENS: usize = 4;
 /// Extended speculative verification batch width (`M in 1..=12`, tiled in `<= 4`-token passes).
 pub const MAX_SPEC_BATCH_TOKENS_EXTENDED: usize = 12;
-/// CPU PSI `some` percentage threshold (`>= 50%`) triggering spin-wait yield backoff.
-/// Only heavy external OS contention (`>= 50%` `some_avg10`) drops the worker spin budget;
+/// CPU PSI `some` percentage threshold (`>= 50%`) triggering immediate `Condvar` sleep transition.
+/// Only heavy external OS contention (`>= 50%` `some_avg10`) aborts active spinning immediately;
 /// self-induced 6-core `AVX-512` inference bursts (`~20-35%`) must not trigger futex thrashing.
 pub const CPU_PSI_SPIN_YIELD_THRESHOLD_PCT: f64 = 50.0;
+/// Hard monotonic spin ceiling in microseconds (`M20`) before transitioning to `Condvar` sleep.
+pub const SPIN_CEILING_US: u64 = 80;
 /// Maximum unique cold experts deduplicated across a single `M=1..4` speculative layer (`4 * Top-8 = 32`).
 const MAX_UNION_EXPERTS: usize = 32;
 
 const EPOCH_MASK_48: u64 = 0x0000_FFFF_FFFF_FFFF;
-const WORKER_SPIN_BUDGET: u32 = 32_768;
-const CALLER_SPIN_BUDGET: u32 = 16_384;
-const WORKER_PSI_YIELD_SPIN_BUDGET: u32 = 64;
-const CALLER_PSI_YIELD_SPIN_BUDGET: u32 = 64;
+const SPIN_POLL_STRIDE: u32 = 8;
+
+/// Physical-core RT isolation mask (`--rt-protect-cores`, `M20`) reserving specified physical
+/// cores (e.g., `[0, 1]` for `100 Hz` RT gate / Tier 1 reflex / full-duplex audio) so cold
+/// inference worker affinities exclude them.
+///
+/// Fail-safe invariant: filtering a non-empty `discovered_p_cores` list NEVER yields `0` workers;
+/// if every discovered core is listed in `rt_protect_cores`, falls back to the highest physical
+/// core ID.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RtCoreIsolationMask {
+    pub rt_protect_cores: Vec<usize>,
+}
+
+impl RtCoreIsolationMask {
+    #[must_use]
+    pub fn new(mut rt_protect_cores: Vec<usize>) -> Self {
+        rt_protect_cores.sort_unstable();
+        rt_protect_cores.dedup();
+        Self { rt_protect_cores }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_protected(&self, core_id: usize) -> bool {
+        self.rt_protect_cores.binary_search(&core_id).is_ok()
+    }
+
+    /// Filter `discovered_p_cores` to exclude all `rt_protect_cores`.
+    ///
+    /// If `discovered_p_cores` is non-empty and all cores are protected, falls back to the
+    /// highest physical core ID (`*discovered_p_cores.iter().max().unwrap()`) so the worker
+    /// pool is never left with `0` eligible cores.
+    #[must_use]
+    pub fn filter_worker_cores(&self, discovered_p_cores: &[usize]) -> Vec<usize> {
+        if discovered_p_cores.is_empty() {
+            return Vec::new();
+        }
+        let filtered: Vec<usize> = discovered_p_cores
+            .iter()
+            .copied()
+            .filter(|&c| !self.is_protected(c))
+            .collect();
+        if filtered.is_empty() {
+            let highest = *discovered_p_cores.iter().max().unwrap();
+            vec![highest]
+        } else {
+            filtered
+        }
+    }
+
+    /// Deterministically select a non-protected physical core for `worker_idx` from
+    /// `discovered_p_cores` (fail-safe highest physical core if all are protected).
+    #[must_use]
+    pub fn select_worker_core(
+        &self,
+        discovered_p_cores: &[usize],
+        worker_idx: usize,
+    ) -> Option<usize> {
+        let allowed = self.filter_worker_cores(discovered_p_cores);
+        if allowed.is_empty() {
+            None
+        } else {
+            Some(allowed[worker_idx % allowed.len()])
+        }
+    }
+}
 
 /// Compute default `ColdExpertWorkerPool` thread count capped to `max(1, physical_cores - 2)`
 /// (`6` on an 8C/16T CPU, `<= 8`) so OS / desktop foreground apps retain at least 2 physical cores
@@ -821,8 +887,12 @@ struct ColdPoolShared {
     /// When `true` (`CPU PSI >= 20%` or non-finite), spin loops call `thread::yield_now()`
     /// and shorten spin budgets so foreground tasks are never starved.
     psi_yield_spin: AtomicBool,
-    /// Monotonic counter of spin-yield invocations executed under `CPU PSI >= 20%`.
+    /// Monotonic counter of spin-yield / immediate-sleep transitions under `CPU PSI >= 50%`.
     psi_spin_yield_events: AtomicU64,
+    /// Monotonic counter of `80 us` spin-ceiling or PSI-triggered transitions to `Condvar` sleep.
+    spin_ceiling_sleep_transitions: AtomicU64,
+    /// Configured physical RT-core isolation mask (`--rt-protect-cores`).
+    rt_isolation: RtCoreIsolationMask,
     /// Disjoint per-slot scratch storage (`len == MAX_COLD_POOL_BATCH`).
     slots: Vec<Mutex<ColdSlotScratch>>,
     wake_mu: Mutex<WakeState>,
@@ -831,14 +901,40 @@ struct ColdPoolShared {
     done_cv: Condvar,
 }
 
-/// RAII guard keeping [`ColdExpertWorkerPool`] background workers in active-turn zero-futex
-/// atomic spin mode.
+/// RAII guard keeping [`ColdExpertWorkerPool`] background workers in bounded (`<= 80 us`)
+/// active-turn atomic spin mode (`M20`).
 ///
-/// Refcounted via `active_turns`, so nested or concurrent guards are safe; dropping the last
-/// live guard returns idle workers to `Condvar` sleep (`0.0%` idle CPU between turns).
+/// Refcounted via `active_turns`, so nested or concurrent guards are safe; active spinning uses
+/// a monotonic [`Instant::now`] `80 us` hard ceiling (`SPIN_CEILING_US`) with
+/// `core::hint::spin_loop()`, transitioning immediately to `Condvar` sleep on expiry, guard
+/// drop, or `CPU PSI >= 50%`.
 #[must_use = "dropping ColdTurnSpinGuard immediately exits active-turn spin mode"]
 pub struct ColdTurnSpinGuard<'a> {
     shared: &'a ColdPoolShared,
+    entered_at: Instant,
+}
+
+impl<'a> ColdTurnSpinGuard<'a> {
+    /// Monotonic microseconds elapsed since this active-turn spin guard was acquired.
+    #[inline]
+    #[must_use]
+    pub fn elapsed_us(&self) -> u64 {
+        self.entered_at.elapsed().as_micros() as u64
+    }
+
+    /// Configured hard spin ceiling in microseconds (`SPIN_CEILING_US = 80`).
+    #[inline]
+    #[must_use]
+    pub const fn spin_ceiling_us(&self) -> u64 {
+        SPIN_CEILING_US
+    }
+
+    /// True iff `CPU PSI >= 50%` is currently forcing immediate `Condvar` sleep.
+    #[inline]
+    #[must_use]
+    pub fn is_psi_sleep_forced(&self) -> bool {
+        self.shared.psi_yield_spin.load(Ordering::Acquire)
+    }
 }
 
 impl fmt::Debug for ColdTurnSpinGuard<'_> {
@@ -848,6 +944,8 @@ impl fmt::Debug for ColdTurnSpinGuard<'_> {
                 "active_turns",
                 &self.shared.active_turns.load(Ordering::Relaxed),
             )
+            .field("spin_ceiling_us", &SPIN_CEILING_US)
+            .field("elapsed_us", &self.elapsed_us())
             .finish()
     }
 }
@@ -1705,37 +1803,63 @@ fn execute_claimed_slots(shared: &ColdPoolShared, target_epoch: u64) {
 }
 
 fn worker_loop(shared: Arc<ColdPoolShared>, worker_idx: usize, expected_workers: usize) {
-    let _ = apply_worker_thread_affinity_and_nice(worker_idx, expected_workers);
+    let affinity_slot = if shared.rt_isolation.rt_protect_cores.is_empty() {
+        worker_idx
+    } else {
+        // Offset worker affinity slot past protected low-ID RT cores (e.g., [0, 1]) safely.
+        let mut slot = worker_idx;
+        for &prot in &shared.rt_isolation.rt_protect_cores {
+            if prot <= slot {
+                slot = slot.saturating_add(1);
+            }
+        }
+        slot
+    };
+    let _ = apply_worker_thread_affinity_and_nice(affinity_slot, expected_workers);
     let mut last_epoch = 0u64;
     let mut signaled_ready = false;
+    let spin_ceiling = Duration::from_micros(SPIN_CEILING_US);
 
     loop {
         let mut spun_epoch: Option<u64> = None;
 
         if signaled_ready && shared.active_turns.load(Ordering::Acquire) > 0 {
-            let yield_mode = shared.psi_yield_spin.load(Ordering::Acquire);
-            let spin_limit = if yield_mode {
-                WORKER_PSI_YIELD_SPIN_BUDGET
+            if shared.psi_yield_spin.load(Ordering::Acquire) {
+                // CPU PSI >= 50%: transition immediately to Condvar sleep without spinning.
+                shared.psi_spin_yield_events.fetch_add(1, Ordering::Relaxed);
+                shared
+                    .spin_ceiling_sleep_transitions
+                    .fetch_add(1, Ordering::Relaxed);
             } else {
-                WORKER_SPIN_BUDGET
-            };
-            for _ in 0..spin_limit {
-                if shared.atomic_shutdown.load(Ordering::Acquire) {
-                    return;
-                }
-                let observed = shared.atomic_job_epoch.load(Ordering::Acquire);
-                if observed != last_epoch {
-                    last_epoch = observed;
-                    spun_epoch = Some(observed);
-                    break;
-                }
-                if shared.active_turns.load(Ordering::Acquire) == 0 {
-                    break;
-                }
-                if yield_mode || shared.psi_yield_spin.load(Ordering::Relaxed) {
-                    shared.psi_spin_yield_events.fetch_add(1, Ordering::Relaxed);
-                    thread::yield_now();
-                } else {
+                let spin_start = Instant::now();
+                let mut iter = 0u32;
+                loop {
+                    if shared.atomic_shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let observed = shared.atomic_job_epoch.load(Ordering::Acquire);
+                    if observed != last_epoch {
+                        last_epoch = observed;
+                        spun_epoch = Some(observed);
+                        break;
+                    }
+                    if shared.active_turns.load(Ordering::Acquire) == 0 {
+                        break;
+                    }
+                    if shared.psi_yield_spin.load(Ordering::Relaxed) {
+                        shared.psi_spin_yield_events.fetch_add(1, Ordering::Relaxed);
+                        shared
+                            .spin_ceiling_sleep_transitions
+                            .fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+                    if iter % SPIN_POLL_STRIDE == 0 && spin_start.elapsed() >= spin_ceiling {
+                        shared
+                            .spin_ceiling_sleep_transitions
+                            .fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+                    iter = iter.wrapping_add(1);
                     core::hint::spin_loop();
                 }
             }
@@ -1826,6 +1950,25 @@ impl ColdExpertWorkerPool {
         intermediate_dim: usize,
         requested_workers: usize,
     ) -> Result<Self, String> {
+        Self::with_i8_hot_store_and_rt_isolation(
+            slab_store,
+            i8_hot_store,
+            hidden_dim,
+            intermediate_dim,
+            requested_workers,
+            RtCoreIsolationMask::default(),
+        )
+    }
+
+    /// Construct a persistent worker pool with explicit [`RtCoreIsolationMask`] (`--rt-protect-cores`).
+    pub fn with_i8_hot_store_and_rt_isolation(
+        slab_store: Arc<EpochSlabStore>,
+        i8_hot_store: Option<Arc<ColdI8ExpertMmapStore>>,
+        hidden_dim: usize,
+        intermediate_dim: usize,
+        requested_workers: usize,
+        rt_isolation: RtCoreIsolationMask,
+    ) -> Result<Self, String> {
         if hidden_dim == 0 || intermediate_dim == 0 {
             return Err(format!(
                 "ColdExpertWorkerPool requires non-zero dimensions (hidden_dim={hidden_dim}, intermediate_dim={intermediate_dim})"
@@ -1895,6 +2038,8 @@ impl ColdExpertWorkerPool {
             caller_parked: AtomicBool::new(false),
             psi_yield_spin: AtomicBool::new(false),
             psi_spin_yield_events: AtomicU64::new(0),
+            spin_ceiling_sleep_transitions: AtomicU64::new(0),
+            rt_isolation,
             slots,
             wake_mu: Mutex::new(WakeState {
                 job_epoch: 0,
@@ -1999,10 +2144,38 @@ impl ColdExpertWorkerPool {
         self.shared.psi_yield_spin.load(Ordering::Acquire)
     }
 
-    /// Cumulative spin-yield invocations executed while `CPU PSI >= 50%`.
+    /// Cumulative spin-yield / immediate-sleep events triggered while `CPU PSI >= 50%`.
     #[must_use]
     pub fn psi_spin_yield_events(&self) -> u64 {
         self.shared.psi_spin_yield_events.load(Ordering::Relaxed)
+    }
+
+    /// Cumulative transitions from active spinning to `Condvar` sleep on `80 us` expiry or PSI.
+    #[must_use]
+    pub fn spin_ceiling_sleep_transitions(&self) -> u64 {
+        self.shared
+            .spin_ceiling_sleep_transitions
+            .load(Ordering::Relaxed)
+    }
+
+    /// Configured physical RT-core isolation mask (`--rt-protect-cores`).
+    #[must_use]
+    pub fn rt_core_isolation(&self) -> &RtCoreIsolationMask {
+        &self.shared.rt_isolation
+    }
+
+    /// Compute effective worker core assignments for `discovered_p_cores` excluding protected RT cores.
+    #[must_use]
+    pub fn effective_worker_core_assignments(&self, discovered_p_cores: &[usize]) -> Vec<usize> {
+        let allowed = self
+            .rt_core_isolation()
+            .filter_worker_cores(discovered_p_cores);
+        if allowed.is_empty() {
+            return Vec::new();
+        }
+        (0..self.num_workers)
+            .map(|w| allowed[w % allowed.len()])
+            .collect()
     }
 
     /// Prefetch next-layer (`next_layer_idx`) cold expert weight prefixes into CPU L3 cache
@@ -2050,6 +2223,7 @@ impl ColdExpertWorkerPool {
         self.shared.active_turns.fetch_add(1, Ordering::AcqRel);
         ColdTurnSpinGuard {
             shared: &self.shared,
+            entered_at: Instant::now(),
         }
     }
 
@@ -2073,22 +2247,34 @@ impl ColdExpertWorkerPool {
         execute_claimed_slots(&self.shared, next_epoch);
 
         if self.shared.remaining_slots.load(Ordering::Acquire) != 0 {
-            let yield_mode = self.is_psi_yield_spin();
-            let spin_limit = if yield_mode {
-                CALLER_PSI_YIELD_SPIN_BUDGET
+            if self.is_psi_yield_spin() {
+                self.shared
+                    .psi_spin_yield_events
+                    .fetch_add(1, Ordering::Relaxed);
+                self.shared
+                    .spin_ceiling_sleep_transitions
+                    .fetch_add(1, Ordering::Relaxed);
             } else {
-                CALLER_SPIN_BUDGET
-            };
-            for _ in 0..spin_limit {
-                if self.shared.remaining_slots.load(Ordering::Acquire) == 0 {
-                    break;
-                }
-                if yield_mode || self.shared.psi_yield_spin.load(Ordering::Relaxed) {
-                    self.shared
-                        .psi_spin_yield_events
-                        .fetch_add(1, Ordering::Relaxed);
-                    thread::yield_now();
-                } else {
+                let spin_start = Instant::now();
+                let spin_ceiling = Duration::from_micros(SPIN_CEILING_US);
+                let mut iter = 0u32;
+                while self.shared.remaining_slots.load(Ordering::Acquire) != 0 {
+                    if self.shared.psi_yield_spin.load(Ordering::Relaxed) {
+                        self.shared
+                            .psi_spin_yield_events
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.shared
+                            .spin_ceiling_sleep_transitions
+                            .fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+                    if iter % SPIN_POLL_STRIDE == 0 && spin_start.elapsed() >= spin_ceiling {
+                        self.shared
+                            .spin_ceiling_sleep_transitions
+                            .fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+                    iter = iter.wrapping_add(1);
                     core::hint::spin_loop();
                 }
             }
@@ -4306,5 +4492,99 @@ mod tests {
             "unexpected incomplete-triple error: {inc_err}"
         );
         let _ = std::fs::remove_file(&incomplete_path);
+    }
+
+    #[test]
+    fn test_m20_rt_core_isolation_mask_and_highest_core_failsafe() {
+        let p_cores = [0usize, 1, 2, 3, 4, 5, 6, 7];
+
+        // Exclude RT-protected cores [0, 1] (100 Hz gate / Tier 1 reflex / audio).
+        let mask = RtCoreIsolationMask::new(vec![1, 0, 1]);
+        assert_eq!(mask.rt_protect_cores, vec![0, 1]);
+        assert!(mask.is_protected(0));
+        assert!(mask.is_protected(1));
+        assert!(!mask.is_protected(2));
+        let filtered = mask.filter_worker_cores(&p_cores);
+        assert_eq!(filtered, vec![2, 3, 4, 5, 6, 7]);
+        assert_eq!(mask.select_worker_core(&p_cores, 0), Some(2));
+        assert_eq!(mask.select_worker_core(&p_cores, 5), Some(7));
+
+        // Fail-safe: protecting EVERY discovered physical core never leaves 0 workers;
+        // falls back deterministically to the highest physical core ID (7).
+        let all_protected = RtCoreIsolationMask::new(p_cores.to_vec());
+        assert_eq!(all_protected.filter_worker_cores(&p_cores), vec![7]);
+        assert_eq!(all_protected.select_worker_core(&p_cores, 3), Some(7));
+
+        // Empty discovered list yields empty cleanly.
+        assert!(mask.filter_worker_cores(&[]).is_empty());
+    }
+
+    #[test]
+    fn test_m20_80us_spin_ceiling_and_psi_immediate_condvar_sleep() {
+        let bytes = build_vqff_slab_arena(4, 0x51A0_0080);
+        let gen = LoadedSuperSlabGeneration::from_bytes(&bytes).expect("load");
+        let store = Arc::new(EpochSlabStore::new(gen, 32));
+        let pool = ColdExpertWorkerPool::with_i8_hot_store_and_rt_isolation(
+            Arc::clone(&store),
+            None,
+            TEST_HIDDEN,
+            TEST_INTERMEDIATE,
+            4,
+            RtCoreIsolationMask::new(vec![0, 1]),
+        )
+        .expect("create isolated pool");
+
+        let assigned = pool.effective_worker_core_assignments(&[0, 1, 2, 3, 4, 5]);
+        assert_eq!(assigned, vec![2, 3, 4, 5]);
+
+        let act_i8 = vec![10i8; TEST_HIDDEN];
+        let mut out = vec![0.0f32; TEST_HIDDEN];
+        let selected = [(0u32, 0.5f32), (1, 0.5)];
+
+        // 1. Even while ColdTurnSpinGuard stays held, after >= 80 us idle workers MUST
+        //    transition to Condvar sleep automatically (spin ceiling enforcement).
+        {
+            let guard = pool.enter_active_turn();
+            assert_eq!(guard.spin_ceiling_us(), SPIN_CEILING_US);
+            assert_eq!(SPIN_CEILING_US, 80);
+            pool.eval_layer_cold_experts_into(0, &selected, &act_i8, 0.05, &mut out)
+                .expect("dispatch under active turn");
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while pool.shared.sleeping_workers.load(Ordering::SeqCst) < 3 {
+                assert!(
+                    Instant::now() < deadline,
+                    "workers did not sleep after 80 us spin ceiling (sleeping={})",
+                    pool.shared.sleeping_workers.load(Ordering::SeqCst)
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(
+                pool.spin_ceiling_sleep_transitions() >= 1,
+                "expected >= 1 spin-ceiling sleep transition"
+            );
+            assert!(guard.elapsed_us() >= SPIN_CEILING_US);
+        }
+
+        // 2. Under CPU PSI >= 50%, workers skip spinning and transition immediately to Condvar.
+        pool.set_cpu_psi_pct(55.0);
+        {
+            let guard = pool.enter_active_turn();
+            assert!(guard.is_psi_sleep_forced());
+            let before_psi = pool.psi_spin_yield_events();
+            pool.eval_layer_cold_experts_into(0, &selected, &act_i8, 0.05, &mut out)
+                .expect("dispatch under high PSI");
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while pool.shared.sleeping_workers.load(Ordering::SeqCst) < 3 {
+                assert!(Instant::now() < deadline, "workers did not sleep under PSI >= 50%");
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(
+                pool.psi_spin_yield_events() > before_psi,
+                "expected immediate PSI sleep event counter increment"
+            );
+        }
+        pool.set_cpu_psi_pct(10.0);
     }
 }

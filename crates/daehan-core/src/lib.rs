@@ -29,6 +29,7 @@ pub mod prompt_lookup;
 pub mod provider_wire;
 pub mod qwen4_policy;
 pub mod rht_math;
+pub mod route_predictor;
 pub mod routing;
 pub mod safetensors;
 pub mod shortlist;
@@ -39,6 +40,7 @@ pub mod thinking_split;
 pub mod tokenizer;
 pub mod tokenizer_universal;
 pub mod tool_call_codec;
+pub mod usage_placement;
 pub mod vision;
 
 pub use backend_port::{
@@ -165,6 +167,17 @@ pub use host_planner::{
 pub use provider_wire::{
     encode_anthropic_messages_request, encode_gemini_generate_content_request,
     encode_openai_chat_request, ProviderSseDecoder, ProviderSseEvent, ProviderWireDialect,
+};
+pub use route_predictor::{
+    plan_two_phase_promotions, PilotRouterHook, PromotionHysteresisConfig, PromotionPlan,
+    PromotionSwap, RoutePredictor, Wmp1Weights, DEFAULT_MISS_DEMAND_GATE_THRESHOLD,
+    DEFAULT_MISS_WINDOW_TOKENS, DEFAULT_PROMOTION_HYSTERESIS_MARGIN,
+    DEFAULT_PROMOTION_HYSTERESIS_RATIO, DEFAULT_ROUTE_EMA_ALPHA,
+};
+pub use usage_placement::{
+    CheckpointIdentity, ExpertUsageEntry, TopicPrewarmer, UsageFileError, UsageStats,
+    DH_USAGE_MAGIC, DH_USAGE_VERSION, PLACE_BY_CONV_MIN_CONVS, USAGE_HEAT_DECAY_PER_TOKEN,
+    USAGE_HEAT_HALF_LIFE_TOKENS,
 };
 pub use routing::{
     allows_hippocampus_or_sleep_write, detect_secret_or_credential_pattern, redact_secrets,
