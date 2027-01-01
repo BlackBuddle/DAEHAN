@@ -48,7 +48,7 @@
 
 ## 4. 이번 리서치와 레퍼런스 GPU 호스트 실측으로 확정한 필수 설계 보강점 4가지
 
-심층 문헌 감사(`17`종 `arXiv` 실존 대조)와 레퍼런스 GPU 호스트 비파괴 C 마이크로벤치를 교차 검증하여 아래 4대 설계 계약을 [`INVARIANTS.md`](INVARIANTS.md)와 [`BRAIN-OS-Deep-Design.md`](BRAIN-OS-Deep-Design.md)에 확정 반영했다.
+심층 문헌 감사(`17`종 `arXiv` 실존 대조)와 레퍼런스 GPU 호스트 비파괴 C 마이크로벤치를 교차 검증하여 아래 4대 설계 계약을 `INVARIANTS.md`와 [`BRAIN-OS-Deep-Design.md`](BRAIN-OS-Deep-Design.md)에 확정 반영했다.
 
 ### 보강점 1. 데스크탑 외장 GPU `D3cold` 및 `P2` 복사 링크 함정 → **2단 전원 FSM(`P8 14.93W` / `DPMS-Off DeepSleep`) + PTX `P0` 킥 (실측 완료)**
 - **발견된 물리 문제**: NVIDIA 공식 Linux RTD3 규격상 데스크탑 외장 GPU(`RTX 4070 SUPER`)는 모니터 스캔아웃(`scanout_active == 1`) 또는 `VRAM > 200 MB` 상주 시 `D3cold` 진입이 차단되며(ATX 보드 `_PR3` 미배선 시 `D3hot`/`P8` 하한), 강제 언로드 시 `10.8 GiB` 가중치 재적재 스톨이 발생한다. 더 나아가 `libcuda.so.1` 실측 결과 **SM 커널 실행 없이 `cuMemcpyHtoDAsync`만 호출하면 드라이버가 `P2 Gen2 x16`(`7.51 GB/s`, `10.8 GiB` 복원 `1,544.23 ms` + 콜드 컨텍스트 `151.56 ms` = `1.70초` 스톨)에 머무는 숨은 함정**을 발견했다.

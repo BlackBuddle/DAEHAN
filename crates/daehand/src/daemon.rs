@@ -20,15 +20,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use daehan_contract::{
-    encode_message_frames, peek_ipc_magic, BoundedGuiOp, GpuPowerState, IpcControlOp,
-    IpcControlPacket, IpcFrameAssembler, IpcFrameKind, IpcFramePacket, IpcLargePromptPayload,
-    IpcLargeResponsePayload, IpcPromptPacket, IpcResponsePacket, IpcStreamDeltaPacket,
-    KvQuantMode, MotorSurfaceMode, ProviderOrigin, TaintLevel, TurnTimingsReport,
-    DAEHAN_VIRTUAL_INPUT_PID, DAEHAN_VIRTUAL_INPUT_VID, DEFAULT_SLEEP_MICRO_RANK,
-    IPC_CONTROL_MAGIC,
-    IPC_FRAME_FLAG_CANCELLED, IPC_FRAME_FLAG_ERROR, IPC_FRAME_FLAG_HAS_TOOL_CALL,
-    IPC_FRAME_FLAG_TAINTED, IPC_FRAME_MAGIC, IPC_PACKET_MAX_BYTES, IPC_PROMPT_MAGIC,
-    IPC_STREAM_CHUNK_MAGIC, IPC_STREAM_DELTA_MAX_BYTES, MAX_SLEEP_MICRO_EXPERTS,
+    decode_h_lang_f32, encode_message_frames, peek_ipc_magic, project_hidden_to_h_lang, sha256,
+    BoundedGuiOp, GpuPowerState, IpcControlOp, IpcControlPacket, IpcFrameAssembler, IpcFrameKind,
+    IpcFramePacket, IpcLargePromptPayload, IpcLargeResponsePayload, IpcPromptPacket,
+    IpcResponsePacket, IpcStreamDeltaPacket, KvQuantMode, MotorSurfaceMode, ProviderOrigin,
+    TaintLevel, TurnTimingsReport, DAEHAN_VIRTUAL_INPUT_PID, DAEHAN_VIRTUAL_INPUT_VID,
+    DEFAULT_SLEEP_MICRO_RANK, IPC_CONTROL_MAGIC, IPC_FRAME_FLAG_CANCELLED, IPC_FRAME_FLAG_ERROR,
+    IPC_FRAME_FLAG_HAS_TOOL_CALL, IPC_FRAME_FLAG_TAINTED, IPC_FRAME_MAGIC, IPC_PACKET_MAX_BYTES,
+    IPC_PROMPT_MAGIC, IPC_STREAM_CHUNK_MAGIC, IPC_STREAM_DELTA_MAX_BYTES, MAX_SLEEP_MICRO_EXPERTS,
 };
 use daehan_core::{
     evaluate_motor_reflex_step, json_escape_str, parse_json,
@@ -1513,7 +1512,9 @@ pub fn run_resident_daemon(
                         IpcControlPacket::decode_from(&msg.payload).is_ok_and(|c| {
                             matches!(
                                 c.op,
-                                IpcControlOp::MultimodalInfer | IpcControlOp::HotSwapModel
+                                IpcControlOp::MultimodalInfer
+                                    | IpcControlOp::HotSwapModel
+                                    | IpcControlOp::EmbedLatentSubgoal
                             )
                         })
                     }
@@ -2514,6 +2515,78 @@ pub fn run_resident_daemon(
                                     reflection_turns: 0,
                                     tainted: false,
                                     text_utf8: json,
+                                    tool_call_cmd: None,
+                                }
+                            }
+                            IpcControlOp::EmbedLatentSubgoal => {
+                                requests_served += 1;
+                                let text = ctrl.prompt_utf8.trim();
+                                let resp_json = if text.is_empty() {
+                                    "ERROR: EmbedLatentSubgoal requires non-empty prompt_utf8"
+                                        .to_owned()
+                                } else {
+                                    match &mut slot {
+                                        DaemonRuntimeSlot::Loaded { engine, .. } => {
+                                            match engine.embed_hidden_state(text) {
+                                                Ok(hidden) => {
+                                                    let h_fp16 = project_hidden_to_h_lang(&hidden);
+                                                    let h_f32 = decode_h_lang_f32(&h_fp16);
+                                                    let digest = sha256(text.as_bytes());
+                                                    let task_hash = u64::from_le_bytes([
+                                                        digest[0], digest[1], digest[2], digest[3],
+                                                        digest[4], digest[5], digest[6], digest[7],
+                                                    ]);
+                                                    let mono_ns = SystemTime::now()
+                                                        .duration_since(UNIX_EPOCH)
+                                                        .map(|d| d.as_nanos() as u64)
+                                                        .unwrap_or(1);
+                                                    let seq_res =
+                                                        crate::latent_shm::LatentShmBridge::open_default()
+                                                            .and_then(|shm| {
+                                                                shm.publish_hidden_state(
+                                                                    mono_ns,
+                                                                    task_hash,
+                                                                    0.5,
+                                                                    0.5,
+                                                                    &hidden,
+                                                                )
+                                                            });
+                                                    match seq_res {
+                                                        Ok(seq_version) => {
+                                                            let nums: Vec<String> = h_f32
+                                                                .iter()
+                                                                .map(|v| format!("{v:.6}"))
+                                                                .collect();
+                                                            format!(
+                                                                "{{\"status\":\"ok\",\"generated_tokens\":0,\"seq_version\":{seq_version},\"task_hash\":{task_hash},\"h_lang_f32\":[{}]}}",
+                                                                nums.join(",")
+                                                            )
+                                                        }
+                                                        Err(e) => format!(
+                                                            "ERROR: EmbedLatentSubgoal SHM publish failed: {e}"
+                                                        ),
+                                                    }
+                                                }
+                                                Err(e) => format!(
+                                                    "ERROR: EmbedLatentSubgoal failed: {e}"
+                                                ),
+                                            }
+                                        }
+                                        DaemonRuntimeSlot::Unloaded { .. } => {
+                                            "ERROR: EmbedLatentSubgoal requires a loaded native model"
+                                                .to_owned()
+                                        }
+                                    }
+                                };
+                                IpcResponsePacket {
+                                    request_id: ctrl.request_id,
+                                    tokens_generated: 0,
+                                    reflection_turns: 0,
+                                    tainted: false,
+                                    text_utf8: truncate_utf8_bytes(
+                                        &resp_json,
+                                        IPC_PACKET_MAX_BYTES - 48,
+                                    ),
                                     tool_call_cmd: None,
                                 }
                             }

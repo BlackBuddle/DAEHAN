@@ -1283,7 +1283,7 @@ unsafe fn iq4_xs_row_dot_q24_40_avx512_inner(
         let x_ref: &[i8; 256] = &*(x_i8.as_ptr().add(b * 256).cast::<[i8; 256]>());
         let weighted_dot = iq4_xs_block_weighted_dot_avx512_with_lut(blk_ref, x_ref, lut_u8_512);
         let d_f16 = u16::from_le_bytes([blk_ref[0], blk_ref[1]]);
-        let term = crate::simd_q4::q24_40_term_from_int_dot(
+        let term = crate::simd_q4_types::q24_40_term_from_int_dot(
             i64::from(weighted_dot),
             d_f16,
             row_scale_f16,
@@ -1311,13 +1311,13 @@ unsafe fn q4_k_row_dot_q24_40_avx512_inner(
         let (pos_dot, min_dot) = q4_k_block_weighted_dots_avx512(blk_ref, x_ref);
         let d_f16 = u16::from_le_bytes([blk_ref[0], blk_ref[1]]);
         let dmin_f16 = u16::from_le_bytes([blk_ref[2], blk_ref[3]]);
-        let pos_term = crate::simd_q4::q24_40_term_from_int_dot(
+        let pos_term = crate::simd_q4_types::q24_40_term_from_int_dot(
             i64::from(pos_dot),
             d_f16,
             row_scale_f16,
             act_scale,
         );
-        let min_term = crate::simd_q4::q24_40_term_from_int_dot(
+        let min_term = crate::simd_q4_types::q24_40_term_from_int_dot(
             i64::from(min_dot),
             dmin_f16,
             row_scale_f16,
@@ -1430,7 +1430,7 @@ unsafe fn eval_iq4_xs_rows_q8_sb_k_avx512<const K: usize>(
     n_blocks: usize,
     row_start: usize,
     n_rows: usize,
-    active_x: [&[crate::simd_q4::Q8SuperBlock256]; K],
+    active_x: [&[crate::simd_q4_types::Q8SuperBlock256]; K],
     out_f32: &mut [&mut [f32]; K],
 ) {
     use core::arch::x86_64::*;
@@ -1443,7 +1443,7 @@ unsafe fn eval_iq4_xs_rows_q8_sb_k_avx512<const K: usize>(
         for t in 0..K {
             for b in 0..n_blocks {
                 let d_bits = active_x[t].get_unchecked(b).d_f16_bits;
-                if let Some((m, e)) = crate::simd_q4::decode_f16_mant_exp(d_bits) {
+                if let Some((m, e)) = crate::simd_q4_types::decode_f16_mant_exp(d_bits) {
                     dx_mant[t][b] = m;
                     dx_exp[t][b] = e;
                 }
@@ -1464,7 +1464,7 @@ unsafe fn eval_iq4_xs_rows_q8_sb_k_avx512<const K: usize>(
             let blk_ptr = row_ptr.add(b * daehan_contract::IQ4_XS_SUPERBLOCK_BYTES);
             let blk_ref: &[u8; 136] = &*(blk_ptr.cast::<[u8; 136]>());
             let d_w = u16::from_le_bytes([blk_ref[0], blk_ref[1]]);
-            let Some((dw_m, dw_e)) = crate::simd_q4::decode_f16_mant_exp(d_w) else {
+            let Some((dw_m, dw_e)) = crate::simd_q4_types::decode_f16_mant_exp(d_w) else {
                 continue;
             };
             if dw_m == 0 {
@@ -1507,9 +1507,9 @@ unsafe fn eval_iq4_xs_rows_q8_sb_k_avx512<const K: usize>(
                         *dx_exp.get_unchecked(t).get_unchecked(b),
                     )
                 } else {
-                    crate::simd_q4::decode_f16_mant_exp(xb.d_f16_bits).unwrap_or((0, 0))
+                    crate::simd_q4_types::decode_f16_mant_exp(xb.d_f16_bits).unwrap_or((0, 0))
                 };
-                let term = crate::simd_q4::q24_40_term_from_decoded_f16_i64(
+                let term = crate::simd_q4_types::q24_40_term_from_decoded_f16_i64(
                     w_dot, dw_m, dw_e, dx_m, dx_e,
                 );
                 acc[t] = acc[t].saturating_add(term);
@@ -1528,7 +1528,7 @@ unsafe fn eval_q4_k_rows_q8_sb_k_avx512<const K: usize>(
     n_blocks: usize,
     row_start: usize,
     n_rows: usize,
-    active_x: [&[crate::simd_q4::Q8SuperBlock256]; K],
+    active_x: [&[crate::simd_q4_types::Q8SuperBlock256]; K],
     out_f32: &mut [&mut [f32]; K],
 ) {
     use core::arch::x86_64::*;
@@ -1541,7 +1541,7 @@ unsafe fn eval_q4_k_rows_q8_sb_k_avx512<const K: usize>(
         for t in 0..K {
             for b in 0..n_blocks {
                 let d_bits = active_x[t].get_unchecked(b).d_f16_bits;
-                if let Some((m, e)) = crate::simd_q4::decode_f16_mant_exp(d_bits) {
+                if let Some((m, e)) = crate::simd_q4_types::decode_f16_mant_exp(d_bits) {
                     dx_mant[t][b] = m;
                     dx_exp[t][b] = e;
                 }
@@ -1562,8 +1562,8 @@ unsafe fn eval_q4_k_rows_q8_sb_k_avx512<const K: usize>(
             let blk_ref: &[u8; 144] = &*(blk_ptr.cast::<[u8; 144]>());
             let d_w = u16::from_le_bytes([blk_ref[0], blk_ref[1]]);
             let dmin_w = u16::from_le_bytes([blk_ref[2], blk_ref[3]]);
-            let (dw_m, dw_e) = crate::simd_q4::decode_f16_mant_exp(d_w).unwrap_or((0, 0));
-            let (dmin_m, dmin_e) = crate::simd_q4::decode_f16_mant_exp(dmin_w).unwrap_or((0, 0));
+            let (dw_m, dw_e) = crate::simd_q4_types::decode_f16_mant_exp(d_w).unwrap_or((0, 0));
+            let (dmin_m, dmin_e) = crate::simd_q4_types::decode_f16_mant_exp(dmin_w).unwrap_or((0, 0));
             if dw_m == 0 && dmin_m == 0 {
                 continue;
             }
@@ -1601,11 +1601,11 @@ unsafe fn eval_q4_k_rows_q8_sb_k_avx512<const K: usize>(
                         *dx_exp.get_unchecked(t).get_unchecked(b),
                     )
                 } else {
-                    crate::simd_q4::decode_f16_mant_exp(xb.d_f16_bits).unwrap_or((0, 0))
+                    crate::simd_q4_types::decode_f16_mant_exp(xb.d_f16_bits).unwrap_or((0, 0))
                 };
                 let pos_t = if dw_m != 0 {
                     let pos_dot = _mm512_reduce_add_epi32(pos_acc[t]);
-                    crate::simd_q4::q24_40_term_from_decoded_f16_i64(
+                    crate::simd_q4_types::q24_40_term_from_decoded_f16_i64(
                         pos_dot, dw_m, dw_e, dx_m, dx_e,
                     )
                 } else {
@@ -1614,7 +1614,7 @@ unsafe fn eval_q4_k_rows_q8_sb_k_avx512<const K: usize>(
                 let min_t = if dmin_m != 0 {
                     let sub_256 = _mm256_loadu_si256(xb.sub_sums.as_ptr().cast::<__m256i>());
                     let min_dot = hsum_epi32_256_512(_mm256_mullo_epi32(m_256, sub_256));
-                    crate::simd_q4::q24_40_term_from_decoded_f16_i64(
+                    crate::simd_q4_types::q24_40_term_from_decoded_f16_i64(
                         min_dot, dmin_m, dmin_e, dx_m, dx_e,
                     )
                 } else {
@@ -1633,7 +1633,7 @@ unsafe fn eval_q4_k_rows_q8_sb_k_avx512<const K: usize>(
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 unsafe fn iq4_xs_row_dot_q8_sb_q24_40_avx512_inner(
     row_blocks: &[u8],
-    x_blocks: &[crate::simd_q4::Q8SuperBlock256],
+    x_blocks: &[crate::simd_q4_types::Q8SuperBlock256],
 ) -> i64 {
     use core::arch::x86_64::*;
 
@@ -1648,10 +1648,10 @@ unsafe fn iq4_xs_row_dot_q8_sb_q24_40_avx512_inner(
             .add(b * daehan_contract::IQ4_XS_SUPERBLOCK_BYTES);
         let blk_ref: &[u8; 136] = &*(blk_ptr.cast::<[u8; 136]>());
         let d_w = u16::from_le_bytes([blk_ref[0], blk_ref[1]]);
-        let Some((dw_m, dw_e)) = crate::simd_q4::decode_f16_mant_exp(d_w) else {
+        let Some((dw_m, dw_e)) = crate::simd_q4_types::decode_f16_mant_exp(d_w) else {
             continue;
         };
-        let Some((dx_m, dx_e)) = crate::simd_q4::decode_f16_mant_exp(xb.d_f16_bits) else {
+        let Some((dx_m, dx_e)) = crate::simd_q4_types::decode_f16_mant_exp(xb.d_f16_bits) else {
             continue;
         };
         if dw_m == 0 || dx_m == 0 {
@@ -1680,7 +1680,7 @@ unsafe fn iq4_xs_row_dot_q8_sb_q24_40_avx512_inner(
         let sub_256 = _mm256_loadu_si256(xb.sub_sums.as_ptr().cast::<__m256i>());
         let bias_sum = hsum_epi32_256_512(_mm256_mullo_epi32(sc_256, sub_256));
         let w_dot = _mm512_reduce_add_epi32(pos_acc) - (bias_sum << 7);
-        acc = acc.saturating_add(crate::simd_q4::q24_40_term_from_decoded_f16_i64(
+        acc = acc.saturating_add(crate::simd_q4_types::q24_40_term_from_decoded_f16_i64(
             w_dot, dw_m, dw_e, dx_m, dx_e,
         ));
     }
@@ -1691,7 +1691,7 @@ unsafe fn iq4_xs_row_dot_q8_sb_q24_40_avx512_inner(
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 unsafe fn q4_k_row_dot_q8_sb_q24_40_avx512_inner(
     row_blocks: &[u8],
-    x_blocks: &[crate::simd_q4::Q8SuperBlock256],
+    x_blocks: &[crate::simd_q4_types::Q8SuperBlock256],
 ) -> i64 {
     use core::arch::x86_64::*;
 
@@ -1706,9 +1706,9 @@ unsafe fn q4_k_row_dot_q8_sb_q24_40_avx512_inner(
         let blk_ref: &[u8; 144] = &*(blk_ptr.cast::<[u8; 144]>());
         let d_w = u16::from_le_bytes([blk_ref[0], blk_ref[1]]);
         let dmin_w = u16::from_le_bytes([blk_ref[2], blk_ref[3]]);
-        let (dw_m, dw_e) = crate::simd_q4::decode_f16_mant_exp(d_w).unwrap_or((0, 0));
-        let (dmin_m, dmin_e) = crate::simd_q4::decode_f16_mant_exp(dmin_w).unwrap_or((0, 0));
-        let Some((dx_m, dx_e)) = crate::simd_q4::decode_f16_mant_exp(xb.d_f16_bits) else {
+        let (dw_m, dw_e) = crate::simd_q4_types::decode_f16_mant_exp(d_w).unwrap_or((0, 0));
+        let (dmin_m, dmin_e) = crate::simd_q4_types::decode_f16_mant_exp(dmin_w).unwrap_or((0, 0));
+        let Some((dx_m, dx_e)) = crate::simd_q4_types::decode_f16_mant_exp(xb.d_f16_bits) else {
             continue;
         };
         if dx_m == 0 || (dw_m == 0 && dmin_m == 0) {
@@ -1733,7 +1733,7 @@ unsafe fn q4_k_row_dot_q8_sb_q24_40_avx512_inner(
                 pos_acc = _mm512_add_epi32(pos_acc, _mm512_mullo_epi32(dot, sc_vec));
             }
             let pos_dot = _mm512_reduce_add_epi32(pos_acc);
-            crate::simd_q4::q24_40_term_from_decoded_f16_i64(pos_dot, dw_m, dw_e, dx_m, dx_e)
+            crate::simd_q4_types::q24_40_term_from_decoded_f16_i64(pos_dot, dw_m, dw_e, dx_m, dx_e)
         } else {
             0
         };
@@ -1741,7 +1741,7 @@ unsafe fn q4_k_row_dot_q8_sb_q24_40_avx512_inner(
             let m_256 = _mm256_loadu_si256(m_arr.as_ptr().cast::<__m256i>());
             let sub_256 = _mm256_loadu_si256(xb.sub_sums.as_ptr().cast::<__m256i>());
             let min_dot = hsum_epi32_256_512(_mm256_mullo_epi32(m_256, sub_256));
-            crate::simd_q4::q24_40_term_from_decoded_f16_i64(min_dot, dmin_m, dmin_e, dx_m, dx_e)
+            crate::simd_q4_types::q24_40_term_from_decoded_f16_i64(min_dot, dmin_m, dmin_e, dx_m, dx_e)
         } else {
             0
         };
@@ -1762,7 +1762,7 @@ pub fn try_eval_iq4_xs_rows_q8_sb_multi_token_avx512(
     row_end: usize,
     m_width: usize,
     token_mask: u8,
-    x_blocks_per_token: &[&[crate::simd_q4::Q8SuperBlock256]],
+    x_blocks_per_token: &[&[crate::simd_q4_types::Q8SuperBlock256]],
     out_per_token: &mut [&mut [f32]; 4],
 ) -> bool {
     if cols == 0 || cols % daehan_contract::Q4_SUPERBLOCK_WEIGHTS != 0 || row_end < row_start {
@@ -1902,7 +1902,7 @@ pub fn try_eval_q4_k_rows_q8_sb_multi_token_avx512(
     row_end: usize,
     m_width: usize,
     token_mask: u8,
-    x_blocks_per_token: &[&[crate::simd_q4::Q8SuperBlock256]],
+    x_blocks_per_token: &[&[crate::simd_q4_types::Q8SuperBlock256]],
     out_per_token: &mut [&mut [f32]; 4],
 ) -> bool {
     if cols == 0 || cols % daehan_contract::Q4_SUPERBLOCK_WEIGHTS != 0 || row_end < row_start {
@@ -2035,7 +2035,7 @@ pub fn try_eval_q4_k_rows_q8_sb_multi_token_avx512(
 #[must_use]
 pub fn try_iq4_xs_row_dot_q8_sb_q24_40_avx512(
     row_blocks: &[u8],
-    x_blocks: &[crate::simd_q4::Q8SuperBlock256],
+    x_blocks: &[crate::simd_q4_types::Q8SuperBlock256],
 ) -> Option<i64> {
     if x_blocks.is_empty() {
         return None;
@@ -2061,7 +2061,7 @@ pub fn try_iq4_xs_row_dot_q8_sb_q24_40_avx512(
 #[must_use]
 pub fn try_q4_k_row_dot_q8_sb_q24_40_avx512(
     row_blocks: &[u8],
-    x_blocks: &[crate::simd_q4::Q8SuperBlock256],
+    x_blocks: &[crate::simd_q4_types::Q8SuperBlock256],
 ) -> Option<i64> {
     if x_blocks.is_empty() {
         return None;

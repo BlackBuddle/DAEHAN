@@ -5,7 +5,7 @@
 use daehan_contract::{WeightQuantKind, Q4_K_SUPERBLOCK_BYTES, Q4_SUPERBLOCK_WEIGHTS};
 use daehan_core::{f16_le_to_f32, f64_to_f16_clamped_bits};
 
-use super::{q24_40_term_from_int_dot, q4_packed_row_bytes, q4_quantize_rows_into};
+use crate::simd_q4_types::{q24_40_term_from_int_dot, q4_packed_row_bytes};
 
 /// Decode the 8 unsigned 6-bit sub-block scales `sc[0..8]` and mins `m[0..8]` from a `144 B`
 /// `Q4_K` super-block (exact `ggml` `get_scale_min_k4`).
@@ -251,6 +251,27 @@ pub fn q4_k_quantize_matrix(
         .checked_mul(row_bytes)
         .ok_or_else(|| "Q4_K matrix byte size overflow".to_owned())?;
     let mut out = vec![0u8; total];
-    q4_quantize_rows_into(weights_f32, rows, cols, WeightQuantKind::Q4K, &mut out)?;
+    let expected = rows
+        .checked_mul(cols)
+        .ok_or_else(|| "Q4_K element count overflow".to_owned())?;
+    if weights_f32.len() < expected {
+        return Err(format!("Q4_K source weights len {} < {rows}x{cols}", weights_f32.len()));
+    }
+    let blocks_per_row = cols / Q4_SUPERBLOCK_WEIGHTS;
+    for r in 0..rows {
+        let src_row = &weights_f32[r * cols..(r + 1) * cols];
+        let dst_row = &mut out[r * row_bytes..(r + 1) * row_bytes];
+        for b in 0..blocks_per_row {
+            let src_blk: &[f32; Q4_SUPERBLOCK_WEIGHTS] = src_row
+                [b * Q4_SUPERBLOCK_WEIGHTS..(b + 1) * Q4_SUPERBLOCK_WEIGHTS]
+                .try_into()
+                .unwrap();
+            let dst_blk: &mut [u8; Q4_K_SUPERBLOCK_BYTES] = (&mut dst_row
+                [b * Q4_K_SUPERBLOCK_BYTES..(b + 1) * Q4_K_SUPERBLOCK_BYTES])
+                .try_into()
+                .unwrap();
+            q4_k_quantize_block_256(src_blk, dst_blk);
+        }
+    }
     Ok(out)
 }

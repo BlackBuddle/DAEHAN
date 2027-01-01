@@ -3659,6 +3659,44 @@ impl HeterogeneousInferenceEngine {
         Ok(&self.logits[..vocab_size])
     }
 
+    /// Execute a `0`-token `lm_head`-bypass prefill over `text` and return the real final hidden
+    /// state (`M27`). Always resets turn state before and after so active chat state is never leaked.
+    pub fn embed_hidden_state(&mut self, text: &str) -> Result<Vec<f32>, String> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err("embed_hidden_state requires non-empty text".to_owned());
+        }
+        let tokens = self.tokenizer.encode(trimmed);
+        if tokens.is_empty() {
+            return Err("embed_hidden_state tokenizer produced 0 tokens".to_owned());
+        }
+        if tokens.len() >= self.gpu.max_seq_len() {
+            return Err(format!(
+                "embed_hidden_state input ({} tokens) exceeds max_seq_len ({})",
+                tokens.len(),
+                self.gpu.max_seq_len()
+            ));
+        }
+        self.reset_turn_state()?;
+        let res = (|| -> Result<Vec<f32>, String> {
+            for &tok in &tokens {
+                let p = self.mrope_next_pos;
+                let _ = self.forward_token_with_head_mode(
+                    tok,
+                    [p, p, p],
+                    None,
+                    FinalHeadMode::SkipLmHead,
+                )?;
+            }
+            let h_dim = self.gpu.header().hidden_dim as usize;
+            let mut hidden = vec![0.0f32; h_dim];
+            self.download_last_hidden(&mut hidden)?;
+            Ok(hidden)
+        })();
+        let _ = self.reset_turn_state();
+        res
+    }
+
     /// Execute a batched (`1..=4` tokens) heterogeneous forward pass returning `[m_width * vocab_size]`
     /// logits (used to verify exact `M = 1` vs `M = 2..4` `W4` trunk + `Q4FF` MoE parity).
     pub fn forward_token_batch_logits(&mut self, token_ids: &[u32]) -> Result<&[f32], String> {

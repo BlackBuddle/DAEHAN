@@ -667,6 +667,8 @@ pub enum IpcControlOp {
     ReclaimMemoryNow = 9,
     /// Cancel in-flight streaming generation matching `request_id` on client disconnect.
     StreamCancel = 10,
+    /// Execute a `0`-token `lm_head`-bypass prefill and return the projected `h_lang` latent vector (`M27`).
+    EmbedLatentSubgoal = 11,
 }
 
 impl IpcControlOp {
@@ -683,6 +685,7 @@ impl IpcControlOp {
             8 => Some(Self::UnloadModel),
             9 => Some(Self::ReclaimMemoryNow),
             10 => Some(Self::StreamCancel),
+            11 => Some(Self::EmbedLatentSubgoal),
             _ => None,
         }
     }
@@ -2752,6 +2755,7 @@ mod tests {
             (8u8, IpcControlOp::UnloadModel),
             (9u8, IpcControlOp::ReclaimMemoryNow),
             (10u8, IpcControlOp::StreamCancel),
+            (11u8, IpcControlOp::EmbedLatentSubgoal),
         ] {
             assert_eq!(IpcControlOp::from_u8(raw), Some(expected));
             assert_eq!(expected.as_u8(), raw);
@@ -2776,7 +2780,7 @@ mod tests {
             assert_eq!(dec, pkt);
         }
         assert_eq!(IpcControlOp::from_u8(0), None);
-        assert_eq!(IpcControlOp::from_u8(11), None);
+        assert_eq!(IpcControlOp::from_u8(12), None);
     }
 
     #[test]

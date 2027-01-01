@@ -724,6 +724,20 @@ impl InferenceBackendPort for NativeDaehanBackend {
         Ok(())
     }
 
+    fn embed_hidden_state(&self, text: &str) -> Result<Vec<f32>, BackendError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| BackendError::BackendUnavailable("native engine lock poisoned".to_owned()))?;
+        let Some(eng) = guard.as_mut() else {
+            return Err(BackendError::BackendUnavailable(
+                "no resident native model loaded for embed_hidden_state".to_owned(),
+            ));
+        };
+        eng.embed_hidden_state(text)
+            .map_err(|e| BackendError::InferenceFailed(sanitize_backend_internal_err(e)))
+    }
+
     fn health_check(&self) -> Result<(), BackendError> {
         if self.inner.is_poisoned() {
             return Err(BackendError::BackendUnavailable(

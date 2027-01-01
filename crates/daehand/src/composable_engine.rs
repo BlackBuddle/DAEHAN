@@ -4040,6 +4040,50 @@ impl UnifiedComposableEngine {
         }
     }
 
+    /// Execute a `0`-token `lm_head`-bypass prefill over `text` and return the real final hidden
+    /// state vector (`M27`). Fail-closed when unloaded or empty.
+    pub fn embed_hidden_state(&mut self, text: &str) -> Result<Vec<f32>, String> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err("embed_hidden_state requires non-empty text".to_owned());
+        }
+        match &mut self.core {
+            UnifiedEngineCore::HeterogeneousGpu(eng) => eng.embed_hidden_state(trimmed),
+            UnifiedEngineCore::CompactComposable(eng) => {
+                let tokens = eng.tokenizer.encode(trimmed);
+                if tokens.is_empty() {
+                    return Err("embed_hidden_state tokenizer produced 0 tokens".to_owned());
+                }
+                eng.reset_kv_and_state();
+                let res = (|| -> Result<Vec<f32>, String> {
+                    for (pos, &tok) in tokens.iter().enumerate() {
+                        let p = ((pos as i64) + eng.rope_delta).max(0) as u32;
+                        let _ = eng.forward_token_step(tok, None, pos, [p, p, p], false)?;
+                    }
+                    Ok(eng.last_hidden_single().to_vec())
+                })();
+                eng.reset_kv_and_state();
+                res
+            }
+            UnifiedEngineCore::UniversalGraph(rt) => {
+                let tokens = rt.tokenizer().encode(trimmed);
+                if tokens.is_empty() {
+                    return Err("embed_hidden_state tokenizer produced 0 tokens".to_owned());
+                }
+                rt.reset_state();
+                let res = (|| -> Result<Vec<f32>, String> {
+                    for (pos, &tok) in tokens.iter().enumerate() {
+                        let _ = rt.forward_token_logits(tok, pos)?;
+                    }
+                    Ok(rt.last_hidden().to_vec())
+                })();
+                rt.reset_state();
+                res
+            }
+            UnifiedEngineCore::Unloaded => Err("UnifiedComposableEngine is unloaded".to_owned()),
+        }
+    }
+
     /// Snapshot causal state on `UniversalGraph` (`0.0` drift restore).
     pub fn snapshot_universal_state(&self) -> Result<UniversalGraphStateSnapshot, String> {
         match &self.core {

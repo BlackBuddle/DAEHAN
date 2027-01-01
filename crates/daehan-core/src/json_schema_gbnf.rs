@@ -446,15 +446,32 @@ impl<'a> SchemaCompiler<'a> {
             }
             _ => "json-value".to_owned(),
         };
-        let min_items = obj
+        let min_raw = obj
             .get("minItems")
             .and_then(JsonValue::as_u64)
-            .unwrap_or(0)
-            .min(MAX_BOUNDED_ARRAY_EXPANSION as u64) as usize;
-        let max_items = obj
-            .get("maxItems")
-            .and_then(JsonValue::as_u64)
-            .map(|v| (v as usize).min(MAX_BOUNDED_ARRAY_EXPANSION));
+            .unwrap_or(0);
+        let max_raw = obj.get("maxItems").and_then(JsonValue::as_u64);
+        if let Some(max_n) = max_raw {
+            if max_n < min_raw {
+                return Err(JsonSchemaGbnfError::InvalidSchema(
+                    "array maxItems < minItems".to_owned(),
+                ));
+            }
+        }
+        if min_raw > MAX_BOUNDED_ARRAY_EXPANSION as u64 {
+            return Err(JsonSchemaGbnfError::InvalidSchema(format!(
+                "array minItems ({min_raw}) exceeds bounded expansion limit ({MAX_BOUNDED_ARRAY_EXPANSION})"
+            )));
+        }
+        if let Some(max_n) = max_raw {
+            if max_n > MAX_BOUNDED_ARRAY_EXPANSION as u64 {
+                return Err(JsonSchemaGbnfError::InvalidSchema(format!(
+                    "array maxItems ({max_n}) exceeds bounded expansion limit ({MAX_BOUNDED_ARRAY_EXPANSION})"
+                )));
+            }
+        }
+        let min_items = min_raw as usize;
+        let max_items = max_raw.map(|v| v as usize);
 
         let body = if min_items == 0 && max_items.is_none() {
             format!("\"[\" ws ( {item_rule} ( ws \",\" ws {item_rule} )* )? ws \"]\"")
@@ -652,5 +669,11 @@ mod tests {
             compile_json_schema_to_gbnf(&deep_val),
             Err(JsonSchemaGbnfError::NestingTooDeep { limit: 32 })
         ));
+
+        // Inverted minItems > maxItems above clamp limit must fail closed before clamping!
+        let inv = parse_json(r#"{"type":"array","minItems":20,"maxItems":18,"items":{"type":"integer"}}"#).unwrap();
+        assert!(compile_json_schema_to_gbnf(&inv).is_err());
+        let over = parse_json(r#"{"type":"array","maxItems":20,"items":{"type":"integer"}}"#).unwrap();
+        assert!(compile_json_schema_to_gbnf(&over).is_err());
     }
 }

@@ -16,11 +16,14 @@ use daehan_core::{q24_40_to_f32, vq165_swiglu_elem_f32};
 
 use crate::simd_avx2::SimdLutBackend;
 
-use super::{
-    decode_cold_expert_q4_header, decode_f16_mant_exp, decode_iq4_xs_subscales,
-    decode_q4_k_scales_mins, q24_40_term_from_decoded_f16_i64, q4_packed_row_bytes,
-    q4_superblock_bytes, Q4SimdDispatcher, Q8SuperBlock256,
+use crate::simd_q4_types::{
+    decode_f16_mant_exp, q24_40_term_from_decoded_f16_i64, q4_packed_row_bytes, q4_superblock_bytes,
+    Q8SuperBlock256,
 };
+use super::dispatcher::Q4SimdDispatcher;
+use super::ffn_eval::decode_cold_expert_q4_header;
+use super::iq4xs::decode_iq4_xs_subscales;
+use super::q4k::decode_q4_k_scales_mins;
 
 #[inline]
 const fn weakest_backend(a: SimdLutBackend, b: SimdLutBackend) -> SimdLutBackend {
@@ -437,10 +440,8 @@ pub fn eval_cold_expert_q4_ffn_slice_fused_q8_sb_multi_token(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::simd_q4::{
-        eval_cold_expert_q4_ffn_slice_q8_sb_multi_token, pack_cold_expert_q4_ffn,
-        quantize_f32_slice_to_q8_sb_into,
-    };
+    use super::super::ffn_eval::{eval_cold_expert_q4_ffn_slice_q8_sb_multi_token, pack_cold_expert_q4_ffn};
+    use crate::simd_q4_types::quantize_f32_slice_to_q8_sb_into;
 
     fn synth_vec(n: usize, mut s: u64) -> Vec<f32> {
         (0..n)

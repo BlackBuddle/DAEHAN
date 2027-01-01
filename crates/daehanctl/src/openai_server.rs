@@ -650,6 +650,44 @@ impl InferenceBackendPort for IpcRingOpenAiBackend {
         Ok(())
     }
 
+    fn embed_hidden_state(&self, text: &str) -> Result<Vec<f32>, BackendError> {
+        let pkt = IpcControlPacket {
+            op: IpcControlOp::EmbedLatentSubgoal,
+            request_id: self.req_seq.fetch_add(1, Ordering::Relaxed),
+            max_new_tokens: 0,
+            temperature_milli: 0,
+            tainted: false,
+            use_sensory_ring: false,
+            prompt_utf8: text.to_owned(),
+            image_path_utf8: String::new(),
+        };
+        let (resp, _) =
+            send_control_over_shared_ipc(&self.ipc_ring_path, &pkt, Duration::from_secs(60))
+                .map_err(BackendError::BackendUnavailable)?;
+        if resp.text_utf8.starts_with("ERROR:") {
+            return Err(BackendError::InferenceFailed(resp.text_utf8));
+        }
+        let val = parse_json(&resp.text_utf8).map_err(|e| {
+            BackendError::InferenceFailed(format!("EmbedLatentSubgoal invalid JSON: {e}"))
+        })?;
+        let arr = val
+            .get("h_lang_f32")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| {
+                BackendError::InferenceFailed(
+                    "EmbedLatentSubgoal response missing h_lang_f32".to_owned(),
+                )
+            })?;
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let f = item.as_f64().ok_or_else(|| {
+                BackendError::InferenceFailed("EmbedLatentSubgoal non-numeric vector".to_owned())
+            })?;
+            out.push(f as f32);
+        }
+        Ok(out)
+    }
+
     fn health_check(&self) -> Result<(), BackendError> {
         // Non-blocking lock-free shared-ring header check so `/v1/health` NEVER stalls behind
         // an active generation in `daehand`!
@@ -1816,6 +1854,15 @@ pub fn handle_http_connection_v38(
             let _ = write_http_json(&mut stream, code, text, &json);
         }
         ("POST", "/v1/systemone") => {
+            if let Err(wire_err) = validate_http_json_body_bounds(body_str, false) {
+                let _ = write_http_json(
+                    &mut stream,
+                    wire_err.http_status,
+                    http_status_text(wire_err.http_status),
+                    &wire_err.to_json(),
+                );
+                return Ok(());
+            }
             let wait_stream_clone = stream.try_clone().ok();
             let disconnected_fn = || {
                 wait_stream_clone
@@ -1850,6 +1897,36 @@ pub fn handle_http_connection_v38(
             let _ = write_http_json(&mut stream, code, text, &json);
         }
         ("POST", "/v1/embeddings") => {
+            if let Err(wire_err) = validate_http_json_body_bounds(body_str, false) {
+                let _ = write_http_json(
+                    &mut stream,
+                    wire_err.http_status,
+                    http_status_text(wire_err.http_status),
+                    &wire_err.to_json(),
+                );
+                return Ok(());
+            }
+            let wait_stream_clone = stream.try_clone().ok();
+            let disconnected_fn = || {
+                wait_stream_clone
+                    .as_ref()
+                    .is_some_and(probe_tcp_peer_disconnected)
+            };
+            let _slot_guard = match admission.try_acquire_infer(queue_timeout, &disconnected_fn) {
+                Ok(g) => g,
+                Err(wire_err) => {
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(
+                        BUSY_503_WRITE_TIMEOUT_MS,
+                    )));
+                    let _ = write_http_json(
+                        &mut stream,
+                        wire_err.http_status,
+                        http_status_text(wire_err.http_status),
+                        &wire_err.to_json(),
+                    );
+                    return Ok(());
+                }
+            };
             let cur_default = default_model_id
                 .read()
                 .map(|g| g.clone())
@@ -1857,11 +1934,53 @@ pub fn handle_http_connection_v38(
             let (code, text, json) = handle_embeddings_http(
                 body_str,
                 &cur_default,
+                backend,
                 security.profile.is_saebyeok(),
             );
             let _ = write_http_json(&mut stream, code, text, &json);
         }
         ("POST", "/v1/vla/latent") => {
+            if let Err(wire_err) = validate_http_json_body_bounds(body_str, false) {
+                let _ = write_http_json(
+                    &mut stream,
+                    wire_err.http_status,
+                    http_status_text(wire_err.http_status),
+                    &wire_err.to_json(),
+                );
+                return Ok(());
+            }
+            let wait_stream_clone = stream.try_clone().ok();
+            let disconnected_fn = || {
+                wait_stream_clone
+                    .as_ref()
+                    .is_some_and(probe_tcp_peer_disconnected)
+            };
+            let _slot_guard = match admission.try_acquire_infer(queue_timeout, &disconnected_fn) {
+                Ok(g) => g,
+                Err(wire_err) => {
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(
+                        BUSY_503_WRITE_TIMEOUT_MS,
+                    )));
+                    let _ = write_http_json(
+                        &mut stream,
+                        wire_err.http_status,
+                        http_status_text(wire_err.http_status),
+                        &wire_err.to_json(),
+                    );
+                    return Ok(());
+                }
+            };
+            let shm_bridge = match default_gateway_latent_shm() {
+                Ok(b) => b,
+                Err(msg) => {
+                    let json = format!(
+                        "{{\"error\":{{\"code\":\"shm_open_failed\",\"message\":{}}}}}",
+                        json_escape_str(msg),
+                    );
+                    let _ = write_http_json(&mut stream, 503, "Service Unavailable", &json);
+                    return Ok(());
+                }
+            };
             let cur_default = default_model_id
                 .read()
                 .map(|g| g.clone())
@@ -1869,7 +1988,8 @@ pub fn handle_http_connection_v38(
             let (code, text, json) = handle_vla_latent_http(
                 body_str,
                 &cur_default,
-                Some(default_gateway_latent_shm()),
+                backend,
+                Some(shm_bridge),
                 security.profile.is_saebyeok(),
             );
             let _ = write_http_json(&mut stream, code, text, &json);
@@ -2217,7 +2337,7 @@ pub fn handle_http_connection_v38(
                     return Ok(());
                 }
             };
-            let _compiled_response_gbnf = match parsed.compile_response_format_gbnf() {
+            let compiled_response_gbnf = match parsed.compile_response_format_gbnf() {
                 Ok(g) => g,
                 Err(wire_err) => {
                     let _ = write_http_json(
@@ -2527,6 +2647,22 @@ pub fn handle_http_connection_v38(
                         let mut resp = routed_resp.response;
                         let (reasoning_text, mut visible_content) =
                             split_non_stream_reasoning(&resp.content);
+                        if let Some(ref grammar) = compiled_response_gbnf {
+                            let mut pda = grammar.start_pda();
+                            let ok = pda.is_alive()
+                                && pda.feed_bytes(visible_content.as_bytes())
+                                && pda.can_terminate();
+                            if !ok {
+                                let json = "{\"error\":{\"code\":\"response_format_gbnf_violation\",\"message\":\"completion violated requested response_format GBNF grammar\"}}";
+                                let _ = write_http_json(
+                                    &mut stream,
+                                    422,
+                                    "Unprocessable Entity",
+                                    json,
+                                );
+                                return Ok(());
+                            }
+                        }
                         if resp.tool_calls.is_empty()
                             && (!routed_req.infer_req.tools.is_empty()
                                 || visible_content.contains("<tool_call>")

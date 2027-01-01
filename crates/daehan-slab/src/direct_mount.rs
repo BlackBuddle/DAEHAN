@@ -13,7 +13,8 @@ use std::sync::Arc;
 use daehan_contract::{
     crc32c, crc32c_update, validate_hot_weights_metadata, validate_raw_tensor_layout,
     HotTensorDtypeV3, HotWeightsHeader, LayoutMismatchError, NeuralGraphSpec, SequenceMixerKind,
-    TensorLayoutTag, HOT_TENSOR_DESCRIPTOR_SIZE, HOT_WEIGHTS_HEADER_SIZE,
+    TensorLayoutTag, DAEHAN_HOT_ABI_VERSION, DAEHAN_HOT_ABI_VERSION_V3, DAEHAN_HOT_ABI_VERSION_V4,
+    DAEHAN_HOT_MAGIC, HOT_TENSOR_DESCRIPTOR_SIZE, HOT_WEIGHTS_HEADER_SIZE,
 };
 use daehan_core::{
     decode_tensor_bytes_to_f32, parse_json, parse_safetensors_header_bytes,
@@ -212,12 +213,38 @@ fn collect_safetensors_shards(dir: &Path) -> Result<Vec<PathBuf>, DirectMountErr
             let fname = fname_val.as_str().ok_or_else(|| {
                 DirectMountError::InvalidFormat("weight_map entry must be string".to_owned())
             })?;
-            if fname.contains("..") || fname.contains('/') || fname.contains('\\') {
+            if fname.is_empty()
+                || fname.contains(':')
+                || fname.contains("..")
+                || fname.contains('/')
+                || fname.contains('\\')
+            {
                 return Err(DirectMountError::InvalidFormat(format!(
                     "unsafe shard path '{fname}' in index"
                 )));
             }
-            unique.entry(fname.to_owned()).or_insert_with(|| dir.join(fname));
+            let mut comps = Path::new(fname).components();
+            match (comps.next(), comps.next()) {
+                (Some(std::path::Component::Normal(_)), None) => {}
+                _ => {
+                    return Err(DirectMountError::InvalidFormat(format!(
+                        "unsafe shard path component '{fname}' in index"
+                    )));
+                }
+            }
+            let shard_path = dir.join(fname);
+            if shard_path.exists() {
+                let meta = fs::symlink_metadata(&shard_path).map_err(|e| {
+                    DirectMountError::Io(format!("stat '{}': {e}", shard_path.display()))
+                })?;
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(DirectMountError::InvalidFormat(format!(
+                        "shard '{}' must be a regular non-symlink file",
+                        shard_path.display()
+                    )));
+                }
+            }
+            unique.entry(fname.to_owned()).or_insert(shard_path);
         }
         let shards: Vec<PathBuf> = unique.into_values().collect();
         if !shards.is_empty() {
@@ -492,10 +519,35 @@ pub fn inspect_dhhot_dir_header_only(
     f.read_exact(&mut hdr_buf)
         .map_err(|e| DirectMountError::Io(format!("read DHHOT002 header: {e}")))?;
     let pre = HotWeightsHeader::from_le_bytes(&hdr_buf);
-    let desc_len = usize::try_from(pre.tensor_count)
-        .ok()
-        .and_then(|n| n.checked_mul(HOT_TENSOR_DESCRIPTOR_SIZE))
+    if pre.magic != DAEHAN_HOT_MAGIC {
+        return Err(DirectMountError::InvalidFormat("invalid DHHOT002 magic".to_owned()));
+    }
+    if pre.abi_version != DAEHAN_HOT_ABI_VERSION
+        && pre.abi_version != DAEHAN_HOT_ABI_VERSION_V3
+        && pre.abi_version != DAEHAN_HOT_ABI_VERSION_V4
+    {
+        return Err(DirectMountError::InvalidFormat(format!(
+            "unsupported DHHOT002 abi_version {}",
+            pre.abi_version
+        )));
+    }
+    if pre.header_crc32c != pre.compute_crc32c() {
+        return Err(DirectMountError::InvalidFormat(
+            "DHHOT002 header CRC32C mismatch".to_owned(),
+        ));
+    }
+    const MAX_DHHOT_DESC_TABLE_BYTES: u64 = 64 * 1024 * 1024;
+    let remaining = file_len - HOT_WEIGHTS_HEADER_SIZE as u64;
+    let desc_len_u64 = u64::from(pre.tensor_count)
+        .checked_mul(HOT_TENSOR_DESCRIPTOR_SIZE as u64)
         .ok_or_else(|| DirectMountError::InvalidFormat("DHHOT002 desc table overflow".to_owned()))?;
+    if desc_len_u64 > remaining || desc_len_u64 > MAX_DHHOT_DESC_TABLE_BYTES {
+        return Err(DirectMountError::InvalidFormat(format!(
+            "DHHOT002 desc table size {desc_len_u64} exceeds bounds (remaining={remaining}, cap={MAX_DHHOT_DESC_TABLE_BYTES})"
+        )));
+    }
+    let desc_len = usize::try_from(desc_len_u64)
+        .map_err(|_| DirectMountError::InvalidFormat("DHHOT002 desc table overflow".to_owned()))?;
     let mut desc_buf = vec![0u8; desc_len];
     f.read_exact(&mut desc_buf)
         .map_err(|e| DirectMountError::Io(format!("read DHHOT002 descriptors: {e}")))?;
@@ -576,4 +628,51 @@ fn extract_per_layer_kv_heads(spec: &NeuralGraphSpec) -> Vec<u16> {
             SequenceMixerKind::Mamba2Ssm { .. } | SequenceMixerKind::ShortGatedConv { .. } => 0,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod redteam_tests {
+    use super::*;
+
+    #[test]
+    fn test_dhhot_crafted_tensor_count_u32_max_rejected_without_oom() {
+        let dir = std::env::temp_dir().join(format!(
+            "daehan_redteam_dhhot_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let mut hdr = HotWeightsHeader::from_le_bytes(&[0u8; HOT_WEIGHTS_HEADER_SIZE]);
+        hdr.magic = DAEHAN_HOT_MAGIC;
+        hdr.abi_version = DAEHAN_HOT_ABI_VERSION_V3;
+        hdr.tensor_count = u32::MAX;
+        hdr.header_crc32c = hdr.compute_crc32c();
+        fs::write(dir.join("model.daehan-hot"), hdr.to_le_bytes()).unwrap();
+        let res = inspect_dhhot_dir_header_only(&dir, 4096, 256, 2);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(res.is_err(), "u32::MAX tensor_count on header-only file must fail closed");
+    }
+
+    #[test]
+    fn test_safetensors_index_rejects_windows_drive_and_ads() {
+        let dir = std::env::temp_dir().join(format!(
+            "daehan_redteam_idx_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::create_dir_all(&dir);
+        for bad in ["C:evil.safetensors", "shard.safetensors:ads", "../escape.safetensors"] {
+            let idx = format!("{{\"weight_map\":{{\"t\":\"{bad}\"}}}}");
+            fs::write(dir.join("model.safetensors.index.json"), idx).unwrap();
+            let res = collect_safetensors_shards(&dir);
+            assert!(res.is_err(), "index must reject unsafe shard name '{bad}'");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

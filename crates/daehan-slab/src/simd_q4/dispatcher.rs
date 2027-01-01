@@ -26,7 +26,7 @@ use crate::simd_avx512::{
 
 use super::iq4xs::{iq4_xs_block_weighted_dot_scalar, iq4_xs_row_dot_q24_40_scalar};
 use super::q4k::{q4_k_block_weighted_dots_scalar, q4_k_row_dot_q24_40_scalar};
-use super::{
+use crate::simd_q4_types::{
     q24_40_term_from_f16_pair, q4_packed_row_bytes, q4_superblock_bytes, Q8SuperBlock256,
     F16_ONE_BITS,
 };

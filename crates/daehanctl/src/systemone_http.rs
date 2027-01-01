@@ -27,14 +27,17 @@ use crate::openai_wire::map_backend_error_to_wire;
 /// Maximum input strings accepted in a single `POST /v1/embeddings` batch request.
 const MAX_EMBEDDING_INPUTS: usize = 64;
 
-static GATEWAY_LATENT_SHM: OnceLock<LatentShmBridge> = OnceLock::new();
+static GATEWAY_LATENT_SHM: OnceLock<Result<LatentShmBridge, String>> = OnceLock::new();
 
-/// Process-wide `LatentShmBridge` used by `POST /v1/vla/latent` (opens `/dev/shm/daehan_h_lang`
-/// on Linux, falling back cleanly to the lock-free in-memory Seqlock ring when unavailable).
-#[must_use]
-pub fn default_gateway_latent_shm() -> &'static LatentShmBridge {
-    GATEWAY_LATENT_SHM
-        .get_or_init(|| LatentShmBridge::open_default().unwrap_or_else(|_| LatentShmBridge::in_memory()))
+/// Process-wide `LatentShmBridge` used by `POST /v1/vla/latent`.
+/// On Linux, fails closed if `/dev/shm/daehan_h_lang` cannot be opened/verified (`0600`, matching
+/// euid, non-symlink, no group/other write) rather than silently falling back to an isolated ring.
+pub fn default_gateway_latent_shm() -> Result<&'static LatentShmBridge, &'static str> {
+    let res = GATEWAY_LATENT_SHM.get_or_init(|| LatentShmBridge::open_default().map_err(|e| e.to_string()));
+    match res {
+        Ok(b) => Ok(b),
+        Err(e) => Err(e.as_str()),
+    }
 }
 
 fn monotonic_like_ns() -> u64 {
@@ -59,29 +62,6 @@ fn check_saebyeok_model_guard(
         ));
     }
     Ok(resolve_wire_model_alias(requested, default_model).to_owned())
-}
-
-/// Deterministic `0`-token text-to-hidden feature projection feeding `project_hidden_to_h_lang`
-/// (`0` generated tokens, `0` `lm_head` full-vocab pass).
-#[must_use]
-pub fn derive_zero_token_hidden_features(text: &str) -> [f32; 256] {
-    let mut out = [0.0f32; 256];
-    let digest = sha256(text.as_bytes());
-    let mut seed_state = u64::from_le_bytes([
-        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
-    ]);
-    for (i, slot) in out.iter_mut().enumerate() {
-        // SplitMix64 expansion seeded by SHA-256 of prompt + byte statistics.
-        seed_state = seed_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = seed_state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^= z >> 31;
-        let byte_mix = f32::from(digest[i % 32]) / 255.0 - 0.5;
-        let unit = ((z >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
-        *slot = unit * 0.75 + byte_mix * 0.25;
-    }
-    out
 }
 
 fn task_hash_from_text(text: &str) -> u64 {
@@ -219,10 +199,12 @@ pub fn handle_systemone_http(
     }
 }
 
-/// Handle `POST /v1/embeddings`: `0`-token `lm_head`-bypass embedding vector endpoint (`M27`).
+/// Handle `POST /v1/embeddings`: `0`-token `lm_head`-bypass real hidden-state embedding endpoint (`M27`).
+/// Fails closed if the active backend does not support real `embed_hidden_state` extraction.
 pub fn handle_embeddings_http(
     body_str: &str,
     default_model: &str,
+    backend: &dyn InferenceBackendPort,
     saebyeok_profile: bool,
 ) -> (u16, &'static str, String) {
     let root = match parse_json_strict_unique(body_str) {
@@ -299,7 +281,17 @@ pub fn handle_embeddings_http(
     let mut items_json = Vec::with_capacity(inputs.len());
     for (idx, text) in inputs.iter().enumerate() {
         prompt_tokens = prompt_tokens.saturating_add(text.split_whitespace().count().max(1));
-        let hidden = derive_zero_token_hidden_features(text);
+        let hidden = match backend.embed_hidden_state(text) {
+            Ok(h) if !h.is_empty() => h,
+            Ok(_) => {
+                let json = "{\"error\":{\"code\":\"empty_hidden_state\",\"message\":\"backend returned an empty hidden state\"}}".to_owned();
+                return (503, "Service Unavailable", json);
+            }
+            Err(err) => {
+                let (_, code, status_text, json) = map_backend_error_to_wire(&err);
+                return (code, status_text, json);
+            }
+        };
         let h_fp16 = project_hidden_to_h_lang(&hidden);
         let h_f32 = decode_h_lang_f32(&h_fp16);
         let vec_str: Vec<String> = h_f32.iter().map(|v| format!("{v:.6}")).collect();
@@ -317,11 +309,12 @@ pub fn handle_embeddings_http(
     (200, "OK", json)
 }
 
-/// Handle `POST /v1/vla/latent`: `0`-token `lm_head`-bypass VLA latent subgoal endpoint + SHM
-/// Seqlock publisher (`M27`).
+/// Handle `POST /v1/vla/latent`: `0`-token `lm_head`-bypass real VLA latent subgoal endpoint + SHM
+/// Seqlock publisher (`M27`). Fails closed when the backend lacks real `embed_hidden_state`.
 pub fn handle_vla_latent_http(
     body_str: &str,
     default_model: &str,
+    backend: &dyn InferenceBackendPort,
     latent_shm: Option<&LatentShmBridge>,
     saebyeok_profile: bool,
 ) -> (u16, &'static str, String) {
@@ -418,7 +411,17 @@ pub fn handle_vla_latent_http(
         }
     };
 
-    let hidden = derive_zero_token_hidden_features(instruction);
+    let hidden = match backend.embed_hidden_state(instruction) {
+        Ok(h) if !h.is_empty() => h,
+        Ok(_) => {
+            let json = "{\"error\":{\"code\":\"empty_hidden_state\",\"message\":\"backend returned an empty hidden state\"}}".to_owned();
+            return (503, "Service Unavailable", json);
+        }
+        Err(err) => {
+            let (_, code, status_text, json) = map_backend_error_to_wire(&err);
+            return (code, status_text, json);
+        }
+    };
     let h_fp16 = project_hidden_to_h_lang(&hidden);
     let mono_ns = monotonic_like_ns();
 
@@ -508,6 +511,25 @@ mod tests {
         fn health_check(&self) -> Result<(), BackendError> {
             Ok(())
         }
+        fn embed_hidden_state(&self, text: &str) -> Result<Vec<f32>, BackendError> {
+            let mut out = vec![0.0f32; 256];
+            let d = sha256(text.as_bytes());
+            for (i, slot) in out.iter_mut().enumerate() {
+                *slot = (f32::from(d[i % 32]) / 255.0) - 0.5;
+            }
+            Ok(out)
+        }
+    }
+
+    struct NoEmbedBackend;
+    impl InferenceBackendPort for NoEmbedBackend {
+        fn backend_kind(&self) -> BackendKind { BackendKind::NativeDaehan }
+        fn list_models(&self) -> Result<Vec<ModelDescriptor>, BackendError> { Ok(Vec::new()) }
+        fn capabilities(&self) -> BackendCapabilities { BackendCapabilities::default() }
+        fn infer(&self, _req: &BackendInferRequest) -> Result<BackendInferResponse, BackendError> {
+            Err(BackendError::BackendUnavailable("unused".to_owned()))
+        }
+        fn health_check(&self) -> Result<(), BackendError> { Ok(()) }
     }
 
     #[test]
@@ -574,9 +596,14 @@ mod tests {
 
     #[test]
     fn test_embeddings_and_vla_latent_http_zero_tokens_and_shm_bridge() {
+        let backend = MockSystemOneBackend {
+            calls: AtomicU32::new(0),
+            logprobs: Vec::new(),
+        };
         let (code, _, body) = handle_embeddings_http(
             r#"{"input":["pick red mug","place on tray"]}"#,
             "daehan-test",
+            &backend,
             false,
         );
         assert_eq!(code, 200);
@@ -588,6 +615,7 @@ mod tests {
         let (code, _, body) = handle_vla_latent_http(
             r#"{"instruction":"grasp handle gently","stiffness":0.01,"vel_scale":9.0}"#,
             "daehan-test",
+            &backend,
             Some(&shm),
             false,
         );
@@ -599,6 +627,23 @@ mod tests {
         assert_eq!(latest.recommended_stiffness, 0.1);
         assert_eq!(latest.recommended_vel_scale, 1.0);
         assert_eq!(latest.seq_version, 2);
+
+        // Fail-closed: backend without real embed_hidden_state must NEVER return synthetic vectors!
+        let (no_emb_code, _, _) = handle_embeddings_http(
+            r#"{"input":"hello"}"#,
+            "daehan-test",
+            &NoEmbedBackend,
+            false,
+        );
+        assert_eq!(no_emb_code, 503);
+        let (no_vla_code, _, _) = handle_vla_latent_http(
+            r#"{"instruction":"move"}"#,
+            "daehan-test",
+            &NoEmbedBackend,
+            Some(&shm),
+            false,
+        );
+        assert_eq!(no_vla_code, 503);
     }
 
     #[test]

@@ -9,7 +9,7 @@ use core::fmt;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{fence, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use daehan_contract::{
     clamp_vla_control_scalar, decode_frame_verified, encode_frame_into, project_hidden_to_h_lang,
@@ -146,6 +146,27 @@ fn validate_shm_path(path: &Path) -> Result<(), LatentShmError> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn read_linux_euid() -> Result<u32, LatentShmError> {
+    let raw = std::fs::read_to_string("/proc/self/status")
+        .map_err(|e| LatentShmError::Io(format!("read /proc/self/status: {e}")))?;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            let mut it = rest.split_whitespace();
+            let _real = it.next();
+            let eff = it.next().ok_or_else(|| {
+                LatentShmError::Io("malformed Uid line in /proc/self/status".to_owned())
+            })?;
+            return eff
+                .parse::<u32>()
+                .map_err(|e| LatentShmError::Io(format!("parse effective uid: {e}")));
+        }
+    }
+    Err(LatentShmError::Io(
+        "Uid line missing in /proc/self/status".to_owned(),
+    ))
+}
+
 fn open_or_create_shm_file(path: &Path) -> Result<File, LatentShmError> {
     validate_shm_path(path)?;
     let mut opts = OpenOptions::new();
@@ -159,7 +180,7 @@ fn open_or_create_shm_file(path: &Path) -> Result<File, LatentShmError> {
         const O_NOFOLLOW_FLAG: i32 = 0x20000;
         const O_CLOEXEC_FLAG: i32 = 0x80000;
         opts.custom_flags(O_NOFOLLOW_FLAG | O_CLOEXEC_FLAG)
-            .mode(0o660);
+            .mode(0o600);
     }
     let file = opts
         .open(path)
@@ -173,6 +194,26 @@ fn open_or_create_shm_file(path: &Path) -> Result<File, LatentShmError> {
             path.display()
         )));
     }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let my_euid = read_linux_euid()?;
+        if meta.uid() != my_euid {
+            return Err(LatentShmError::InvalidPath(format!(
+                "'{}' owner uid {} does not match process euid {}",
+                path.display(),
+                meta.uid(),
+                my_euid
+            )));
+        }
+        if (meta.mode() & 0o022) != 0 {
+            return Err(LatentShmError::InvalidPath(format!(
+                "'{}' has overly permissive mode {:o} (group/other write forbidden)",
+                path.display(),
+                meta.mode() & 0o777
+            )));
+        }
+    }
     if meta.len() < VLA_LATENT_FRAME_SIZE as u64 {
         file.set_len(VLA_LATENT_FRAME_SIZE as u64)
             .map_err(|e| LatentShmError::Io(format!("set_len '{}': {e}", path.display())))?;
@@ -180,13 +221,16 @@ fn open_or_create_shm_file(path: &Path) -> Result<File, LatentShmError> {
     Ok(file)
 }
 
-/// Lock-free Seqlock publisher & reader bridge for `0-token` [`VlaLatentFrame`]s (`M27`).
+/// Lock-free-reader / mutex-serialized-writer Seqlock bridge for `0-token` [`VlaLatentFrame`]s (`M27`).
 ///
 /// - Steady-state [`Self::publish_frame`] and [`Self::publish_hidden_state`] perform **0 B heap
 ///   allocation** (stack-only `[u8; 320]` wire encoding + atomic `SeqlockSlot` stores + optional
 ///   positional `pwrite`/`seek_write` to `/dev/shm/daehan_h_lang`).
+/// - Serializes concurrent writers via `write_lock: Mutex<()>` so parallel callers can never
+///   corrupt the Seqlock sequence or CRC32C payload.
 /// - Guarantees odd `seq_version` while writing and non-zero even `seq_version` + `CRC32C` on commit.
 pub struct LatentShmBridge {
+    write_lock: Mutex<()>,
     slot: Arc<AtomicSeqlockSlot>,
     file: Option<File>,
     backing_path: Option<PathBuf>,
@@ -206,6 +250,7 @@ impl LatentShmBridge {
     #[must_use]
     pub fn in_memory() -> Self {
         Self {
+            write_lock: Mutex::new(()),
             slot: Arc::new(AtomicSeqlockSlot::new_zeroed()),
             file: None,
             backing_path: None,
@@ -219,6 +264,7 @@ impl LatentShmBridge {
     pub fn open_path(path: &Path) -> Result<Self, LatentShmError> {
         let file = open_or_create_shm_file(path)?;
         Ok(Self {
+            write_lock: Mutex::new(()),
             slot: Arc::new(AtomicSeqlockSlot::new_zeroed()),
             file: Some(file),
             backing_path: Some(path.to_path_buf()),
@@ -285,6 +331,10 @@ impl LatentShmBridge {
         recommended_vel_scale: f32,
         h_lang_fp16: [u16; VLA_LATENT_DIM],
     ) -> Result<u64, LatentShmError> {
+        let _writer_guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let cur = self.slot.seq.load(Ordering::Relaxed);
         let next_odd = if (cur & 1) == 0 {
             cur.wrapping_add(1)
@@ -574,5 +624,55 @@ mod tests {
         assert_eq!(from_file.task_hash, 0xABCD_1234);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_concurrent_multi_writer_seqlock_zero_torn_crc() {
+        let bridge = Arc::new(LatentShmBridge::in_memory());
+        let done = Arc::new(AtomicBool::new(false));
+        let mut writers = Vec::new();
+        for wid in 0u64..4 {
+            let b = Arc::clone(&bridge);
+            writers.push(std::thread::spawn(move || {
+                for iter in 1u64..=400 {
+                    let bits = f32_to_fp16(((wid * 10 + (iter % 10)) as f32) * 0.01);
+                    let seq = b
+                        .publish_frame(iter, wid, 0.4, 0.8, [bits; VLA_LATENT_DIM])
+                        .expect("serialized publish must succeed");
+                    assert_eq!(seq & 1, 0);
+                }
+            }));
+        }
+        let mut readers = Vec::new();
+        for _ in 0..2 {
+            let r = bridge.reader();
+            let flag = Arc::clone(&done);
+            readers.push(std::thread::spawn(move || {
+                let mut ok_reads = 0u64;
+                while !flag.load(Ordering::Acquire) {
+                    match r.read_latest(256) {
+                        Ok(frame) => {
+                            let expected_bits = frame.h_lang_fp16[0];
+                            for &v in &frame.h_lang_fp16 {
+                                assert_eq!(v, expected_bits, "torn frame detected across concurrent writers");
+                            }
+                            ok_reads += 1;
+                        }
+                        Err(LatentShmError::NoFramePublished)
+                        | Err(LatentShmError::TornReadExhausted) => {}
+                        Err(e) => panic!("unexpected SHM error under concurrent writers: {e}"),
+                    }
+                }
+                ok_reads
+            }));
+        }
+        for w in writers {
+            w.join().unwrap();
+        }
+        done.store(true, Ordering::Release);
+        for r in readers {
+            let _ = r.join().unwrap();
+        }
+        assert_eq!(bridge.publish_count(), 1_600);
     }
 }

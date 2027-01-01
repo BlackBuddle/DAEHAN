@@ -344,6 +344,15 @@ pub trait InferenceBackendPort: Send + Sync {
             "unload_model is not supported by this backend".to_owned(),
         ))
     }
+
+    /// Execute a `0`-token `lm_head`-bypass prefill over `text` and return the real final
+    /// hidden-state vector (`M27`). Fail-closed on backends without hidden-state extraction.
+    fn embed_hidden_state(&self, text: &str) -> Result<Vec<f32>, BackendError> {
+        let _ = text;
+        Err(BackendError::BackendUnavailable(
+            "embed_hidden_state is not supported by this backend".to_owned(),
+        ))
+    }
 }
 
 #[cfg(test)]

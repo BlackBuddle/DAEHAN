@@ -32,6 +32,7 @@ pub mod sensory_multi_ring;
 pub mod simd_avx2;
 pub mod simd_avx512;
 pub mod simd_q4;
+pub mod simd_q4_types;
 pub mod slab_store;
 pub mod sleep_bank;
 pub mod universal_import;

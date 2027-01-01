@@ -166,5 +166,5 @@
 
 ## 5. 확정 진행 현황 및 구현 진입 경로
 
-1. **설계·실측 완료 (`10/10 PASS`)**: 레퍼런스 GPU 호스트 비파괴 마이크로벤치 실측 보정, `H1~H5` Holm `p_adj = 0.002412` 사전등록 통계 검증 승격, [`INVARIANTS.md`](INVARIANTS.md) · [`BRAIN-OS-Deep-Design.md`](BRAIN-OS-Deep-Design.md) · [`BRAIN-OS-Literature-Review.md`](BRAIN-OS-Literature-Review.md) 동기화 완료.
+1. **설계·실측 완료 (`10/10 PASS`)**: 레퍼런스 GPU 호스트 비파괴 마이크로벤치 실측 보정, `H1~H5` Holm `p_adj = 0.002412` 사전등록 통계 검증 승격, `INVARIANTS.md` · [`BRAIN-OS-Deep-Design.md`](BRAIN-OS-Deep-Design.md) · [`BRAIN-OS-Literature-Review.md`](BRAIN-OS-Literature-Review.md) 동기화 완료.
 2. **후속 진화 (`v3.1 -> v3.6.0`)**: 본 `v3.1` 아키텍처 기초 위에서 `7-Crate` 런타임, 통합 `4-Bit` 엔진, Planar `RHT_INT8` KV, `0-Spill` PTX 게이트, `32K` 멀티모달 파이프라인, 5종 에이전트 플릿 하네스 및 L4 `apps/{solace,vlm}` 분리까지 완성되었다([`docs/ARCHITECTURE.md`](ARCHITECTURE.md) 및 [`CHANGELOG.md`](../CHANGELOG.md) 참조).

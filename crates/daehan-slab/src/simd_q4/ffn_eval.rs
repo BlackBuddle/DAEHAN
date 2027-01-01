@@ -12,10 +12,81 @@ use daehan_core::{quantize_row_symmetric_i8, vq165_swiglu_elem_f32};
 use crate::simd_avx2::SimdLutBackend;
 
 use super::dispatcher::{weakest_backend, Q4SimdDispatcher};
-use super::{
-    q4_quantize_rows_into, q4_superblock_bytes, quantize_f32_slice_to_q8_sb_into, Q8SuperBlock256,
-    F16_ONE_BITS,
+use crate::simd_q4_types::{
+    q4_superblock_bytes, quantize_f32_slice_to_q8_sb_into, Q8SuperBlock256, F16_ONE_BITS,
 };
+use super::iq4xs::iq4_xs_quantize_block_256;
+use super::q4k::q4_k_quantize_block_256;
+
+fn q4_quantize_rows_local(
+    weights_f32: &[f32],
+    rows: usize,
+    cols: usize,
+    quant: WeightQuantKind,
+    out: &mut [u8],
+) -> Result<(), String> {
+    let sb = q4_superblock_bytes(quant)
+        .ok_or_else(|| format!("unsupported Q4 quant kind {quant:?} (expected Iq4Xs or Q4K)"))?;
+    if cols == 0 || cols % Q4_SUPERBLOCK_WEIGHTS != 0 {
+        return Err(format!(
+            "Q4 quantization requires cols ({cols}) > 0 and divisible by {Q4_SUPERBLOCK_WEIGHTS}"
+        ));
+    }
+    let expected = rows
+        .checked_mul(cols)
+        .ok_or_else(|| "Q4 matrix element count overflow".to_owned())?;
+    if weights_f32.len() < expected {
+        return Err(format!(
+            "Q4 source weights len {} < {}x{}",
+            weights_f32.len(),
+            rows,
+            cols
+        ));
+    }
+    let blocks_per_row = cols / Q4_SUPERBLOCK_WEIGHTS;
+    let row_bytes = blocks_per_row
+        .checked_mul(sb)
+        .ok_or_else(|| "Q4 row byte count overflow".to_owned())?;
+    let total_bytes = rows
+        .checked_mul(row_bytes)
+        .ok_or_else(|| "Q4 matrix byte count overflow".to_owned())?;
+    if out.len() < total_bytes {
+        return Err(format!(
+            "Q4 destination buffer len {} < required {total_bytes}",
+            out.len()
+        ));
+    }
+    for r in 0..rows {
+        let src_row = &weights_f32[r * cols..(r + 1) * cols];
+        let dst_row = &mut out[r * row_bytes..(r + 1) * row_bytes];
+        for b in 0..blocks_per_row {
+            let src_blk: &[f32; Q4_SUPERBLOCK_WEIGHTS] = src_row
+                [b * Q4_SUPERBLOCK_WEIGHTS..(b + 1) * Q4_SUPERBLOCK_WEIGHTS]
+                .try_into()
+                .unwrap();
+            match quant {
+                WeightQuantKind::Iq4Xs => {
+                    let dst_blk: &mut [u8; daehan_contract::IQ4_XS_SUPERBLOCK_BYTES] =
+                        (&mut dst_row[b * daehan_contract::IQ4_XS_SUPERBLOCK_BYTES
+                            ..(b + 1) * daehan_contract::IQ4_XS_SUPERBLOCK_BYTES])
+                            .try_into()
+                            .unwrap();
+                    iq4_xs_quantize_block_256(src_blk, dst_blk);
+                }
+                WeightQuantKind::Q4K => {
+                    let dst_blk: &mut [u8; daehan_contract::Q4_K_SUPERBLOCK_BYTES] =
+                        (&mut dst_row[b * daehan_contract::Q4_K_SUPERBLOCK_BYTES
+                            ..(b + 1) * daehan_contract::Q4_K_SUPERBLOCK_BYTES])
+                            .try_into()
+                            .unwrap();
+                    q4_k_quantize_block_256(src_blk, dst_blk);
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Pack a single MoE SwiGLU expert `(gate_w[I×H], up_w[I×H], down_w[H×I])` into canonical
 /// `64 B`-aligned `ColdExpertQ4FfnHeader` (`"Q4FF"`) format (`IQ4_XS` = `1,677,376 B` / `40` slots
@@ -47,9 +118,9 @@ pub fn pack_cold_expert_q4_ffn(
     let u_off = hdr.up_blocks_offset as usize;
     let d_off = hdr.down_blocks_offset as usize;
 
-    q4_quantize_rows_into(gate_w, i_dim, h, quant, &mut buf[g_off..g_off + gu_blocks_len])?;
-    q4_quantize_rows_into(up_w, i_dim, h, quant, &mut buf[u_off..u_off + gu_blocks_len])?;
-    q4_quantize_rows_into(down_w, h, i_dim, quant, &mut buf[d_off..d_off + dn_blocks_len])?;
+    q4_quantize_rows_local(gate_w, i_dim, h, quant, &mut buf[g_off..g_off + gu_blocks_len])?;
+    q4_quantize_rows_local(up_w, i_dim, h, quant, &mut buf[u_off..u_off + gu_blocks_len])?;
+    q4_quantize_rows_local(down_w, h, i_dim, quant, &mut buf[d_off..d_off + dn_blocks_len])?;
 
     // Unit f16 row scales (`1.0 = 0x3C00`) since IQ4_XS / Q4_K carry per-superblock `d` scales.
     let one_le = F16_ONE_BITS.to_le_bytes();
