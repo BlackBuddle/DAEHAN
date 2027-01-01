@@ -35,7 +35,6 @@ use crate::composable_kernels::{
     DEFAULT_HC4_COUNT, DEFAULT_HC4_LOWRANK, DEFAULT_QSA_COMPRESS_RATIO, DEFAULT_QSA_INDEXER_BUDGET,
 };
 
-pub(crate) use ptx_src::BUILTIN_HOT_GEMM_F32_M4_MODULE_ID;
 pub use ptx_src::{
     build_gated_deltanet_step_sigmoid_ptx, load_builtin_hot_kernels,
     BATCH_QUANTIZE_ROW_I8_F32_ENTRY_SYMBOL, BATCH_QUANTIZE_ROW_I8_F32_PTX,
