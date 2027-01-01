@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // Required Notice: Copyright (c) 2026 BlackBuddle (https://github.com/BlackBuddle/DAEHAN)
 //! GPU-resident Biphasic KV partition cache (`0` flat `max_seq_len` duplication, `0` per-token
-//! GPU<->Host roundtrips on steady-state decode; demotes 1 `256`-token page every 256 tokens).
+//! GPU<->Host roundtrips on steady-state non-demotion decode; demotes 1 `256`-token page via host
+//! staging every 256 tokens).
+//!
+//! **VRAM-vs-speed tradeoff (experimental VRAM-saving mode):** Reduces long-context KV VRAM by
+//! ~20-29% vs `RhtInt8` at the cost of higher decode latency (~1.8x once cold pages exist) due to
+//! separate cold/hot split-KV attention launches, 2x inverse RHT transforms, and LSE merge.
 
 use daehan_contract::v35_telemetry::BiphasicKvConfig;
 
@@ -89,15 +94,12 @@ impl BiphasicLayerGpuState {
             &mut self.cold_k_codes, &mut self.cold_k_params, &mut self.cold_v_codes, &mut self.cold_v_params,
             &mut self.hot_k_codes, &mut self.hot_k_scales, &mut self.hot_v_codes, &mut self.hot_v_scales,
         ]);
-        self.cold_tokens = 0; self.cold_cap = 0; self.hot_tokens = 0; self.hot_cap = 0;
-        self.has_sink_page = false;
+        self.cold_tokens = 0; self.cold_cap = 0; self.hot_tokens = 0; self.hot_cap = 0; self.has_sink_page = false;
         res
     }
 
     fn release_cold(&mut self, cortex: &mut dyn HotCortexPort) -> Result<(), CortexError> {
-        let res = Self::release_slots(cortex, &mut [
-            &mut self.cold_k_codes, &mut self.cold_k_params, &mut self.cold_v_codes, &mut self.cold_v_params,
-        ]);
+        let res = Self::release_slots(cortex, &mut [&mut self.cold_k_codes, &mut self.cold_k_params, &mut self.cold_v_codes, &mut self.cold_v_params]);
         self.cold_tokens = 0; self.cold_cap = 0;
         res
     }
@@ -121,12 +123,7 @@ pub(super) struct BiphasicGpuCache {
 }
 
 impl BiphasicGpuCache {
-    pub(super) fn new(
-        num_gqa_layers: usize,
-        num_kv_heads: usize,
-        head_dim: usize,
-        cold_dtype: PagedKvDtype,
-    ) -> Result<Self, CortexError> {
+    pub(super) fn new(num_gqa_layers: usize, num_kv_heads: usize, head_dim: usize, cold_dtype: PagedKvDtype) -> Result<Self, CortexError> {
         if num_gqa_layers == 0 || num_kv_heads == 0 || head_dim == 0 || !cold_dtype.is_packed_lowbit() {
             return Err(CortexError::InvalidKernelLaunchConfig);
         }
@@ -166,11 +163,7 @@ impl BiphasicGpuCache {
         self.num_kv_heads * lowbit_row_param_bytes(self.head_dim)
     }
 
-    fn ensure_ws_buf(
-        cortex: &mut dyn HotCortexPort,
-        slot: &mut Option<(DeviceBufferId, usize)>,
-        min_bytes: usize,
-    ) -> Result<DeviceBufferId, CortexError> {
+    fn ensure_ws_buf(cortex: &mut dyn HotCortexPort, slot: &mut Option<(DeviceBufferId, usize)>, min_bytes: usize) -> Result<DeviceBufferId, CortexError> {
         let need = min_bytes.max(64);
         if let Some((id, cap)) = *slot {
             if cap >= need { return Ok(id); }
@@ -183,10 +176,7 @@ impl BiphasicGpuCache {
     }
 
     fn grow_buf_preserving(
-        cortex: &mut dyn HotCortexPort,
-        slot: &mut Option<(DeviceBufferId, usize)>,
-        new_bytes: usize,
-        valid_bytes: usize,
+        cortex: &mut dyn HotCortexPort, slot: &mut Option<(DeviceBufferId, usize)>, new_bytes: usize, valid_bytes: usize, roundtrips: &mut u64,
     ) -> Result<DeviceBufferId, CortexError> {
         let need = new_bytes.max(64);
         if let Some((id, cap)) = *slot {
@@ -203,6 +193,7 @@ impl BiphasicGpuCache {
                     let _ = cortex.free_device_buffer(new_id);
                     return Err(e);
                 }
+                *roundtrips = roundtrips.saturating_add(1);
             }
             let _ = cortex.free_device_buffer(old_id);
         }
@@ -210,52 +201,39 @@ impl BiphasicGpuCache {
         Ok(new_id)
     }
 
-    fn ensure_hot_cap(
-        &mut self,
-        cortex: &mut dyn HotCortexPort,
-        idx: usize,
-        min_tokens: usize,
-    ) -> Result<(), CortexError> {
+    fn ensure_hot_cap(&mut self, cortex: &mut dyn HotCortexPort, idx: usize, min_tokens: usize) -> Result<(), CortexError> {
         let l = self.layers.get(idx).ok_or(CortexError::InvalidKernelLaunchConfig)?;
         if l.hot_cap >= min_tokens && l.hot_k_codes.is_some() { return Ok(()); }
         let new_cap = min_tokens.max(1).next_multiple_of(KV_PAGE_TOKENS);
         let (c_row, s_row) = (self.hot_row_code_bytes(), self.hot_row_scale_bytes());
+        let rt = &mut self.host_roundtrip_count;
         let l = &mut self.layers[idx];
         let (vc, vs) = (l.hot_tokens * c_row, l.hot_tokens * s_row);
-        Self::grow_buf_preserving(cortex, &mut l.hot_k_codes, new_cap * c_row, vc)?;
-        Self::grow_buf_preserving(cortex, &mut l.hot_k_scales, new_cap * s_row, vs)?;
-        Self::grow_buf_preserving(cortex, &mut l.hot_v_codes, new_cap * c_row, vc)?;
-        Self::grow_buf_preserving(cortex, &mut l.hot_v_scales, new_cap * s_row, vs)?;
+        Self::grow_buf_preserving(cortex, &mut l.hot_k_codes, new_cap * c_row, vc, rt)?;
+        Self::grow_buf_preserving(cortex, &mut l.hot_k_scales, new_cap * s_row, vs, rt)?;
+        Self::grow_buf_preserving(cortex, &mut l.hot_v_codes, new_cap * c_row, vc, rt)?;
+        Self::grow_buf_preserving(cortex, &mut l.hot_v_scales, new_cap * s_row, vs, rt)?;
         l.hot_cap = new_cap;
         Ok(())
     }
 
-    fn ensure_cold_cap(
-        &mut self,
-        cortex: &mut dyn HotCortexPort,
-        idx: usize,
-        min_tokens: usize,
-    ) -> Result<(), CortexError> {
+    fn ensure_cold_cap(&mut self, cortex: &mut dyn HotCortexPort, idx: usize, min_tokens: usize) -> Result<(), CortexError> {
         let l = self.layers.get(idx).ok_or(CortexError::InvalidKernelLaunchConfig)?;
         if l.cold_cap >= min_tokens && l.cold_k_codes.is_some() { return Ok(()); }
         let new_cap = min_tokens.max(1).next_multiple_of(KV_PAGE_TOKENS);
         let (c_row, p_row) = (self.cold_row_code_bytes(), self.cold_row_param_bytes());
+        let rt = &mut self.host_roundtrip_count;
         let l = &mut self.layers[idx];
         let (vc, vp) = (l.cold_tokens * c_row, l.cold_tokens * p_row);
-        Self::grow_buf_preserving(cortex, &mut l.cold_k_codes, new_cap * c_row, vc)?;
-        Self::grow_buf_preserving(cortex, &mut l.cold_k_params, new_cap * p_row, vp)?;
-        Self::grow_buf_preserving(cortex, &mut l.cold_v_codes, new_cap * c_row, vc)?;
-        Self::grow_buf_preserving(cortex, &mut l.cold_v_params, new_cap * p_row, vp)?;
+        Self::grow_buf_preserving(cortex, &mut l.cold_k_codes, new_cap * c_row, vc, rt)?;
+        Self::grow_buf_preserving(cortex, &mut l.cold_k_params, new_cap * p_row, vp, rt)?;
+        Self::grow_buf_preserving(cortex, &mut l.cold_v_codes, new_cap * c_row, vc, rt)?;
+        Self::grow_buf_preserving(cortex, &mut l.cold_v_params, new_cap * p_row, vp, rt)?;
         l.cold_cap = new_cap;
         Ok(())
     }
 
-    fn quantize_rht_i8_page_to_cold(
-        &self,
-        i8_codes: &[u8],
-        scales_bytes: &[u8],
-        num_tokens: usize,
-    ) -> Result<(Vec<u8>, Vec<u8>), CortexError> {
+    fn quantize_rht_i8_page_to_cold(&self, i8_codes: &[u8], scales_bytes: &[u8], num_tokens: usize) -> Result<(Vec<u8>, Vec<u8>), CortexError> {
         let bits = self.cold_dtype.cold_bits().ok_or(CortexError::InvalidKernelLaunchConfig)?;
         let (h_dim, n_kv) = (self.head_dim, self.num_kv_heads);
         let (hc, hp) = (lowbit_row_code_bytes(h_dim, bits), lowbit_row_param_f32_count(h_dim));
@@ -277,12 +255,7 @@ impl BiphasicGpuCache {
         Ok((out_codes, out_params))
     }
 
-    fn dequantize_cold_to_rht_i8(
-        &self,
-        cold_codes: &[u8],
-        cold_params: &[u8],
-        num_tokens: usize,
-    ) -> Result<(Vec<u8>, Vec<u8>), CortexError> {
+    fn dequantize_cold_to_rht_i8(&self, cold_codes: &[u8], cold_params: &[u8], num_tokens: usize) -> Result<(Vec<u8>, Vec<u8>), CortexError> {
         let bits = self.cold_dtype.cold_bits().ok_or(CortexError::InvalidKernelLaunchConfig)?;
         let (h_dim, n_kv) = (self.head_dim, self.num_kv_heads);
         let (hc, hp) = (lowbit_row_code_bytes(h_dim, bits), lowbit_row_param_f32_count(h_dim));
@@ -306,12 +279,7 @@ impl BiphasicGpuCache {
         Ok((out_codes, out_scales))
     }
 
-    fn demote_one_hot_page(
-        &mut self,
-        cortex: &mut dyn HotCortexPort,
-        idx: usize,
-        has_sink_page: bool,
-    ) -> Result<(), CortexError> {
+    fn demote_one_hot_page(&mut self, cortex: &mut dyn HotCortexPort, idx: usize, has_sink_page: bool) -> Result<(), CortexError> {
         let sink_off = usize::from(has_sink_page) * KV_PAGE_TOKENS;
         let (hot_tokens, cold_tokens) = (self.layers[idx].hot_tokens, self.layers[idx].cold_tokens);
         if hot_tokens < sink_off + KV_PAGE_TOKENS { return Ok(()); }
@@ -351,6 +319,7 @@ impl BiphasicGpuCache {
         let l = &mut self.layers[idx];
         l.cold_tokens += KV_PAGE_TOKENS; l.hot_tokens -= KV_PAGE_TOKENS; l.has_sink_page = has_sink_page;
         self.demotion_count = self.demotion_count.saturating_add(1);
+        self.host_roundtrip_count = self.host_roundtrip_count.saturating_add(1);
         Ok(())
     }
 
@@ -568,6 +537,7 @@ impl BiphasicGpuCache {
             cortex.upload_device_buffer(hks_buf, sink_toks * hs_row, &hk_scales)?;
             cortex.upload_device_buffer(hv_buf, sink_toks * hc_row, &hv_bytes)?;
             cortex.upload_device_buffer(hvs_buf, sink_toks * hs_row, &hv_scales)?;
+            self.host_roundtrip_count = self.host_roundtrip_count.saturating_add(1);
         }
         let l = &mut self.layers[idx];
         l.cold_tokens = keep_cold_full;
@@ -576,16 +546,7 @@ impl BiphasicGpuCache {
         Ok(())
     }
 
-    fn download_page_raw(
-        &self,
-        cortex: &mut dyn HotCortexPort,
-        dt: PagedKvDtype,
-        bufs: QuadBuf,
-        tok_off: usize,
-        n_tok: usize,
-        c_row: usize,
-        p_row: usize,
-    ) -> Result<Vec<u8>, CortexError> {
+    fn download_page_raw(&self, cortex: &mut dyn HotCortexPort, dt: PagedKvDtype, bufs: QuadBuf, tok_off: usize, n_tok: usize, c_row: usize, p_row: usize) -> Result<Vec<u8>, CortexError> {
         let mut raw = vec![0u8; dt.page_bytes_per_layer(self.num_kv_heads, self.head_dim)];
         let (d_plane, p_plane) = (KV_PAGE_TOKENS * c_row, KV_PAGE_TOKENS * p_row);
         let (dc, dp) = (n_tok * c_row, n_tok * p_row);
@@ -600,12 +561,7 @@ impl BiphasicGpuCache {
         Ok(raw)
     }
 
-    pub(super) fn export_layer_pages_raw(
-        &self,
-        cortex: &mut dyn HotCortexPort,
-        idx: usize,
-        seq_len: usize,
-    ) -> Result<(Vec<u8>, Vec<u16>, Vec<Vec<u8>>), CortexError> {
+    pub(super) fn export_layer_pages_raw(&self, cortex: &mut dyn HotCortexPort, idx: usize, seq_len: usize) -> Result<(Vec<u8>, Vec<u16>, Vec<Vec<u8>>), CortexError> {
         let l = self.layers.get(idx).ok_or(CortexError::InvalidKernelLaunchConfig)?;
         if seq_len > l.seq_len() { return Err(CortexError::InvalidKernelLaunchConfig); }
         let (mut dtypes, mut valids, mut payloads) = (Vec::new(), Vec::new(), Vec::new());
@@ -643,14 +599,7 @@ impl BiphasicGpuCache {
         Ok((dtypes, valids, payloads))
     }
 
-    pub(super) fn restore_layer_pages_raw(
-        &mut self,
-        cortex: &mut dyn HotCortexPort,
-        idx: usize,
-        dtypes: &[u8],
-        valids: &[u16],
-        payloads: &[Vec<u8>],
-    ) -> Result<(), CortexError> {
+    pub(super) fn restore_layer_pages_raw(&mut self, cortex: &mut dyn HotCortexPort, idx: usize, dtypes: &[u8], valids: &[u16], payloads: &[Vec<u8>]) -> Result<(), CortexError> {
         if idx >= self.layers.len() || dtypes.len() != valids.len() || dtypes.len() != payloads.len() {
             return Err(CortexError::InvalidKernelLaunchConfig);
         }
@@ -661,8 +610,11 @@ impl BiphasicGpuCache {
             if n > KV_PAGE_TOKENS || payload.len() != dt.page_bytes_per_layer(self.num_kv_heads, self.head_dim) {
                 return Err(CortexError::InvalidKernelLaunchConfig);
             }
-            if dt == self.cold_dtype {
+            if dt == self.cold_dtype && n == KV_PAGE_TOKENS {
                 cold_toks += n;
+            } else if dt == self.cold_dtype && n < KV_PAGE_TOKENS {
+                // N-M4: re-promote trailing partial cold page to hot RhtInt8 so cold_tokens stays page-aligned.
+                hot_toks += n;
             } else if dt == PagedKvDtype::RhtInt8 {
                 if i == 0 { first_is_hot = true; }
                 hot_toks += n;
@@ -673,21 +625,22 @@ impl BiphasicGpuCache {
         let mut next = BiphasicLayerGpuState { has_sink_page: first_is_hot && cold_toks > 0, ..Default::default() };
         let (hc_row, hs_row) = (self.hot_row_code_bytes(), self.hot_row_scale_bytes());
         let (cc_row, cp_row) = (self.cold_row_code_bytes(), self.cold_row_param_bytes());
+        let mut dummy_rt = 0u64;
         let build_res = (|| -> Result<(), CortexError> {
             if cold_toks > 0 {
                 let cap = cold_toks.next_multiple_of(KV_PAGE_TOKENS);
-                Self::grow_buf_preserving(cortex, &mut next.cold_k_codes, cap * cc_row, 0)?;
-                Self::grow_buf_preserving(cortex, &mut next.cold_k_params, cap * cp_row, 0)?;
-                Self::grow_buf_preserving(cortex, &mut next.cold_v_codes, cap * cc_row, 0)?;
-                Self::grow_buf_preserving(cortex, &mut next.cold_v_params, cap * cp_row, 0)?;
+                Self::grow_buf_preserving(cortex, &mut next.cold_k_codes, cap * cc_row, 0, &mut dummy_rt)?;
+                Self::grow_buf_preserving(cortex, &mut next.cold_k_params, cap * cp_row, 0, &mut dummy_rt)?;
+                Self::grow_buf_preserving(cortex, &mut next.cold_v_codes, cap * cc_row, 0, &mut dummy_rt)?;
+                Self::grow_buf_preserving(cortex, &mut next.cold_v_params, cap * cp_row, 0, &mut dummy_rt)?;
                 next.cold_cap = cap;
             }
             if hot_toks > 0 {
                 let cap = hot_toks.next_multiple_of(KV_PAGE_TOKENS);
-                Self::grow_buf_preserving(cortex, &mut next.hot_k_codes, cap * hc_row, 0)?;
-                Self::grow_buf_preserving(cortex, &mut next.hot_k_scales, cap * hs_row, 0)?;
-                Self::grow_buf_preserving(cortex, &mut next.hot_v_codes, cap * hc_row, 0)?;
-                Self::grow_buf_preserving(cortex, &mut next.hot_v_scales, cap * hs_row, 0)?;
+                Self::grow_buf_preserving(cortex, &mut next.hot_k_codes, cap * hc_row, 0, &mut dummy_rt)?;
+                Self::grow_buf_preserving(cortex, &mut next.hot_k_scales, cap * hs_row, 0, &mut dummy_rt)?;
+                Self::grow_buf_preserving(cortex, &mut next.hot_v_codes, cap * hc_row, 0, &mut dummy_rt)?;
+                Self::grow_buf_preserving(cortex, &mut next.hot_v_scales, cap * hs_row, 0, &mut dummy_rt)?;
                 next.hot_cap = cap;
             }
             let (mut c_off, mut h_off) = (0usize, 0usize);
@@ -695,6 +648,19 @@ impl BiphasicGpuCache {
                 let dt = PagedKvDtype::from_u8(dt_raw).ok_or(CortexError::InvalidKernelLaunchConfig)?;
                 let n = usize::from(vt);
                 if n == 0 { continue; }
+                if dt == self.cold_dtype && n < KV_PAGE_TOKENS {
+                    let (d_plane, p_plane) = (KV_PAGE_TOKENS * cc_row, KV_PAGE_TOKENS * cp_row);
+                    let (dc, dp) = (n * cc_row, n * cp_row);
+                    let (hk, hks) = self.dequantize_cold_to_rht_i8(&payload[..dc], &payload[2 * d_plane..2 * d_plane + dp], n)?;
+                    let (hv, hvs) = self.dequantize_cold_to_rht_i8(&payload[d_plane..d_plane + dc], &payload[2 * d_plane + p_plane..2 * d_plane + p_plane + dp], n)?;
+                    let bufs = next.hot_bufs()?;
+                    cortex.upload_device_buffer(bufs.0, h_off * hc_row, &hk)?;
+                    cortex.upload_device_buffer(bufs.1, h_off * hs_row, &hks)?;
+                    cortex.upload_device_buffer(bufs.2, h_off * hc_row, &hv)?;
+                    cortex.upload_device_buffer(bufs.3, h_off * hs_row, &hvs)?;
+                    h_off += n;
+                    continue;
+                }
                 let (bufs, off, c_row, p_row) = if dt == self.cold_dtype {
                     let o = c_off; c_off += n;
                     (next.cold_bufs()?, o, cc_row, cp_row)
@@ -707,9 +673,7 @@ impl BiphasicGpuCache {
                 cortex.upload_device_buffer(bufs.0, off * c_row, &payload[..dc])?;
                 cortex.upload_device_buffer(bufs.2, off * c_row, &payload[d_plane..d_plane + dc])?;
                 cortex.upload_device_buffer(bufs.1, off * p_row, &payload[2 * d_plane..2 * d_plane + dp])?;
-                cortex.upload_device_buffer(
-                    bufs.3, off * p_row, &payload[2 * d_plane + p_plane..2 * d_plane + p_plane + dp],
-                )?;
+                cortex.upload_device_buffer(bufs.3, off * p_row, &payload[2 * d_plane + p_plane..2 * d_plane + p_plane + dp])?;
             }
             next.cold_tokens = cold_toks;
             next.hot_tokens = hot_toks;

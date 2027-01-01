@@ -21,7 +21,8 @@ fn print_usage() {
            daehand [--backend native] --model-dir <DIR> [--lm-head-lora <PATH>] \
            [--ipc-ring <PATH>] [--sensory-ring <PATH>] [--multi-sensory-ring <PATH>] [--gate-sock <PATH>] [--sim] \
            [--max-seq-len <N>] [--l3-bytes <N>] [--idle-deepsleep-sec <F64>] [--scanout-active <0|1>] \
-           [--vram-headroom-pct <F64>] [--idle-reclaim-secs <U64>] [--kv-quant rht_int8|f32|biphasic_q2|biphasic_q3|biphasic_q4]",
+           [--vram-headroom-pct <F64>] [--idle-reclaim-secs <U64>] [--kv-quant rht_int8|f32|biphasic_q2|biphasic_q3|biphasic_q4] \
+           [--handoff-root <DIR>]",
         daehand::WORKSPACE_VERSION
     );
 }
@@ -160,6 +161,15 @@ fn parse_args_with_env(
                     .get(i)
                     .ok_or("--kv-quant requires 'rht_int8', 'f32', 'biphasic_q2', 'biphasic_q3', or 'biphasic_q4'")?;
                 cfg.kv_quant_mode = KvQuantMode::parse_str(v)?;
+            }
+            "--handoff-root" => {
+                i += 1;
+                let v = args.get(i).ok_or("--handoff-root requires a directory path")?;
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    return Err("--handoff-root path cannot be empty".to_owned());
+                }
+                cfg.handoff_root = Some(PathBuf::from(trimmed));
             }
             other => return Err(format!("unknown daehand option '{other}'")),
         }
@@ -310,5 +320,19 @@ mod tests {
             .expect("finite positive idle_deepsleep_sec")
             .expect("some config");
         assert!((parsed_ok.idle_deepsleep_sec - 45.5).abs() < 1e-9);
+
+        let with_root = vec![
+            "--model-dir".to_owned(),
+            "/models/qwen4".to_owned(),
+            "--handoff-root".to_owned(),
+            "/var/lib/daehan/handoff".to_owned(),
+        ];
+        let parsed_root = parse_args_with_env(&with_root, None)
+            .expect("valid --handoff-root")
+            .expect("some config");
+        assert_eq!(
+            parsed_root.handoff_root,
+            Some(PathBuf::from("/var/lib/daehan/handoff"))
+        );
     }
 }

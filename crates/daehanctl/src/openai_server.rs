@@ -30,11 +30,12 @@ use daehan_core::{
     StreamTokenChunk, TokenLogprobEntry, ToolChoicePolicy,
 };
 use crate::apps::saebyeok::{
-    compute_healthz_hmac, evaluate_pre_body_shield, load_or_create_health_hmac_key, now_unix_secs,
-    read_ros2_state_http_response, required_scope_for_route, resolve_wire_model_alias,
-    validate_loopback_bind_addr, AuthFailure, AuthFailureLimiter, GatewayProfile, ModelPinError,
-    ModelPinRegistry, PerTokenRateLimiter, PreBodyHead, RouteScopeRequirement, TokenStore,
-    SCOPE_ADMIN, SCOPE_INFER,
+    compute_healthz_hmac, evaluate_pre_body_shield, load_bearer_token_file_strict,
+    load_or_create_health_hmac_key, now_unix_secs, read_ros2_state_http_response,
+    required_scope_for_route, resolve_wire_model_alias, validate_loopback_bind_addr, AuthFailure,
+    AuthFailureLimiter, GatewayProfile, ModelPinError, ModelPinRegistry, PerTokenRateLimiter,
+    PreBodyHead, RouteScopeRequirement, ScopeMask, TokenRecord, TokenStore, TokenStoreSnapshot,
+    SCOPE_ADMIN, SCOPE_INFER, TOKEN_PREFIX_DAEHAN, TOKEN_PREFIX_SAEBYEOK, TOKEN_WIRE_LEN,
 };
 use crate::apps::vlm::{
     smart_resize_for_slot_cap, MAX_IMAGES_PER_REQUEST, MAX_MULTIMODAL_BODY_BYTES,
@@ -50,7 +51,8 @@ use crate::openai_wire::{
     MAX_OPENAI_BODY_BYTES,
 };
 use daehan_gate::{
-    ActionPacket, ApprovalToken, ChannelKind, DaehanGate, GateError, GateOutcome, TaintSource,
+    sha256, ActionPacket, ApprovalToken, ChannelKind, DaehanGate, GateError, GateOutcome,
+    TaintSource,
 };
 use daehand::{
     derive_multi_sensory_ring_path, send_control_over_shared_ipc,
@@ -141,6 +143,10 @@ pub struct OpenAiServerConfig {
     pub profile: GatewayProfile,
     /// Optional path to `0600` `dht_`/`sbt_` token store JSON (enables `saebyeok` profile + RBAC).
     pub token_store_path: Option<PathBuf>,
+    /// Optional path to a `0600` bearer token file (`dht_`/`sbt_`) or `TokenStore` JSON file used
+    /// strictly to authenticate `SCOPE_ADMIN` requests on `/v1/handoff/{export,import}` without
+    /// switching `desktop`/`coding` profile into `saebyeok`.
+    pub handoff_token_file: Option<PathBuf>,
     /// Optional path to `models.toml` SHA-256 artifact pin registry verified at startup & load.
     pub models_pin_path: Option<PathBuf>,
     /// Optional path override for read-only `GET /v1/ros2/state` snapshot file.
@@ -179,6 +185,7 @@ impl Default for OpenAiServerConfig {
             max_infer_slots: 1,
             profile: GatewayProfile::Desktop,
             token_store_path: None,
+            handoff_token_file: None,
             models_pin_path: None,
             ros2_state_file: None,
             allowed_hosts: Vec::new(),
@@ -576,12 +583,10 @@ impl InferenceBackendPort for IpcRingOpenAiBackend {
         }
 
         let (thinking, visible) = split_non_stream_reasoning(&content);
-        let (cleaned_visible, tool_calls) = if !req.tools.is_empty()
-            && !matches!(req.tool_choice, ToolChoicePolicy::None)
-        {
+        let (cleaned_visible, tool_calls) = if !matches!(req.tool_choice, ToolChoicePolicy::None) {
             let (mut cleaned, mut parsed) =
                 parse_structured_tool_calls_safe(&visible, &req.tools, &req.tool_choice);
-            if parsed.is_empty() && visible.contains("<function=") {
+            if parsed.is_empty() && !req.tools.is_empty() && visible.contains("<function=") {
                 (cleaned, parsed) = parse_bare_xml_tool_calls_with_declared_tools(
                     &visible,
                     &req.tools,
@@ -2670,9 +2675,10 @@ pub fn handle_http_connection_v4_with_workspace(
                 let mut sse_started = false;
                 let mut write_failed = false;
                 let mut first_token_ms: Option<f64> = None;
-                let holdback_tools = !routed_req.infer_req.tools.is_empty()
-                    && !matches!(routed_req.infer_req.tool_choice, ToolChoicePolicy::None);
-                let mut splitter = SseReasoningAndToolSplitter::with_tool_holdback(holdback_tools);
+                let mut splitter = SseReasoningAndToolSplitter::with_tool_policy(
+                    &routed_req.infer_req.tools,
+                    &routed_req.infer_req.tool_choice,
+                );
 
                 let mut stream_cb = |chunk: &StreamTokenChunk| -> bool {
                     if !sse_started {
@@ -2752,7 +2758,6 @@ pub fn handle_http_connection_v4_with_workspace(
                             let resp = &mut routed_resp.response;
                             let (_, visible_content) = split_non_stream_reasoning(&resp.content);
                             if resp.tool_calls.is_empty()
-                                && !routed_req.infer_req.tools.is_empty()
                                 && !matches!(routed_req.infer_req.tool_choice, ToolChoicePolicy::None)
                             {
                                 let (_, mut parsed_tc) = parse_structured_tool_calls_safe(
@@ -2760,7 +2765,10 @@ pub fn handle_http_connection_v4_with_workspace(
                                     &routed_req.infer_req.tools,
                                     &routed_req.infer_req.tool_choice,
                                 );
-                                if parsed_tc.is_empty() && visible_content.contains("<function=") {
+                                if parsed_tc.is_empty()
+                                    && !routed_req.infer_req.tools.is_empty()
+                                    && visible_content.contains("<function=")
+                                {
                                     (_, parsed_tc) = parse_bare_xml_tool_calls_with_declared_tools(
                                         &visible_content,
                                         &routed_req.infer_req.tools,
@@ -2924,7 +2932,6 @@ pub fn handle_http_connection_v4_with_workspace(
                             }
                         }
                         if resp.tool_calls.is_empty()
-                            && !routed_req.infer_req.tools.is_empty()
                             && !matches!(routed_req.infer_req.tool_choice, ToolChoicePolicy::None)
                         {
                             let (mut cleaned_vis, mut parsed_tc) = parse_structured_tool_calls_safe(
@@ -2932,7 +2939,10 @@ pub fn handle_http_connection_v4_with_workspace(
                                 &routed_req.infer_req.tools,
                                 &routed_req.infer_req.tool_choice,
                             );
-                            if parsed_tc.is_empty() && visible_content.contains("<function=") {
+                            if parsed_tc.is_empty()
+                                && !routed_req.infer_req.tools.is_empty()
+                                && visible_content.contains("<function=")
+                            {
                                 (cleaned_vis, parsed_tc) =
                                     parse_bare_xml_tool_calls_with_declared_tools(
                                         &visible_content,
@@ -3228,6 +3238,38 @@ fn apply_saebyeok_infer_guards<'a>(
     }
 }
 
+/// Load a `TokenStore` for `/v1/handoff/{export,import}` authentication in `desktop`/`coding`
+/// profile from either a `0600` raw bearer token file (`dht_`/`sbt_`) or a `0600` `TokenStore` JSON file.
+fn load_handoff_token_store(path: &Path) -> Result<TokenStore, String> {
+    if let Ok(raw) = load_bearer_token_file_strict(path) {
+        let ok_pfx =
+            raw.starts_with(TOKEN_PREFIX_DAEHAN) || raw.starts_with(TOKEN_PREFIX_SAEBYEOK);
+        if raw.len() == TOKEN_WIRE_LEN && ok_pfx {
+            let rec = TokenRecord {
+                token_id: raw[..12].to_owned(),
+                device_label: "handoff-admin".to_owned(),
+                scope_mask: ScopeMask::new(SCOPE_ADMIN),
+                token_sha256: sha256(raw.as_bytes()),
+                created_unix_s: now_unix_secs(),
+                expires_unix_s: None,
+                revoked_unix_s: None,
+                rate_limit_per_window: None,
+            };
+            return Ok(TokenStore::in_memory(TokenStoreSnapshot {
+                schema_version: 1,
+                auth_epoch: 1,
+                tokens: vec![rec],
+            }));
+        }
+    }
+    TokenStore::load_from_file(path, false).map_err(|e| {
+        format!(
+            "--handoff-token-file '{}' must be a 0600 dht_/sbt_ bearer token file or TokenStore JSON: {e}",
+            path.display()
+        )
+    })
+}
+
 /// Bind and serve OpenAI-compatible HTTP/1.1 requests on a bounded multi-threaded worker pool
 /// (`<= 16` concurrent worker threads) until `shutdown_flag` or `max_requests`.
 pub fn run_openai_server(
@@ -3280,6 +3322,8 @@ pub fn run_openai_server(
 
     let token_store = if let Some(ref ts_path) = cfg.token_store_path {
         Some(Arc::new(TokenStore::load_from_file(ts_path, false)?))
+    } else if let Some(ref ht_path) = cfg.handoff_token_file {
+        Some(Arc::new(load_handoff_token_store(ht_path)?))
     } else {
         None
     };

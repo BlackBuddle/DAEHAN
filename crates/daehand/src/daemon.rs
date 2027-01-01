@@ -44,7 +44,8 @@ use daehan_gate::{
 
 use crate::backend::{build_tools_system_prompt, DaemonBackendMode};
 use crate::radix_store::{
-    read_handoff_packet_verified, write_handoff_packet_atomic, HandoffExportOptions,
+    read_handoff_packet_verified_confined, write_handoff_packet_atomic_confined,
+    HandoffExportOptions,
 };
 use crate::composable_engine::{UnifiedComposableEngine, UnifiedTurnReport};
 use crate::endocrine_tick::{
@@ -95,6 +96,9 @@ pub struct ResidentDaemonConfig {
     pub lm_head_lora_path: Option<PathBuf>,
     /// Active GQA/QSA KV cache storage mode (`rht_int8` default or `f32` opt-out).
     pub kv_quant_mode: KvQuantMode,
+    /// Optional confined root directory for IPC `DHHAND01` handoff export/import (`--handoff-root`).
+    /// When `None`, defaults to [`crate::radix_store::default_handoff_state_dir`].
+    pub handoff_root: Option<PathBuf>,
 }
 
 impl Default for ResidentDaemonConfig {
@@ -117,6 +121,7 @@ impl Default for ResidentDaemonConfig {
             idle_reclaim_secs: 180,
             lm_head_lora_path: None,
             kv_quant_mode: KvQuantMode::RhtInt8,
+            handoff_root: None,
         }
     }
 }
@@ -2634,8 +2639,9 @@ pub fn run_resident_daemon(
                                                                 .duration_since(UNIX_EPOCH)
                                                                 .map(|d| d.as_secs())
                                                                 .unwrap_or(0);
-                                                            match write_handoff_packet_atomic(
+                                                            match write_handoff_packet_atomic_confined(
                                                                 Path::new(path_str),
+                                                                config.handoff_root.as_deref(),
                                                                 &snap,
                                                                 &HandoffExportOptions {
                                                                     tainted: out_tainted,
@@ -2697,8 +2703,9 @@ pub fn run_resident_daemon(
                                             match engine.as_heterogeneous_mut() {
                                                 Some(het) => {
                                                     let expected_fp = het.model_fingerprint_crc32c();
-                                                    match read_handoff_packet_verified(
+                                                    match read_handoff_packet_verified_confined(
                                                         Path::new(path_str),
+                                                        config.handoff_root.as_deref(),
                                                         Some(expected_fp),
                                                         None,
                                                     ) {

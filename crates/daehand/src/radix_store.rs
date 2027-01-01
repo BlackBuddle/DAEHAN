@@ -937,6 +937,50 @@ fn unique_handoff_tmp_suffix() -> String {
     to_hex_lower(&digest[..8])
 }
 
+#[cfg(unix)]
+fn open_readonly_nonblock(path: &Path) -> std::io::Result<File> {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    const O_NONBLOCK: i32 = 0x0004;
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    const O_NONBLOCK: i32 = 0x0800;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_readonly_nonblock(path: &Path) -> std::io::Result<File> {
+    File::open(path)
+}
+
+fn create_dir_all_restricted(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)
+    }
+}
+
 /// Atomically serialize and fsync a `DHHAND01` handoff packet to `path` confined to
 /// `allowed_root` (or [`default_handoff_state_dir`] when `None`). Refuses to overwrite existing
 /// non-`DHHAND01` files or symlinks, and creates temp files with `create_new` + `0o600` + random suffix.
@@ -954,7 +998,7 @@ pub fn write_handoff_packet_atomic_confined(
             ));
         }
         let mut existing =
-            File::open(&confined).map_err(|e| RadixStoreError::Io(e.to_string()))?;
+            open_readonly_nonblock(&confined).map_err(|e| RadixStoreError::Io(e.to_string()))?;
         let mut magic = [0u8; 8];
         if existing.read_exact(&mut magic).is_err() || magic != HANDOFF_MAGIC {
             return Err(RadixStoreError::ConfinedPathRejected(
@@ -965,7 +1009,11 @@ pub fn write_handoff_packet_atomic_confined(
 
     let (hdr, packet) = encode_handoff_packet(snap, opts)?;
     if let Some(parent) = confined.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|e| RadixStoreError::Io(e.to_string()))?;
+        if allowed_root.is_none() {
+            create_dir_all_restricted(parent).map_err(|e| RadixStoreError::Io(e.to_string()))?;
+        } else {
+            fs::create_dir_all(parent).map_err(|e| RadixStoreError::Io(e.to_string()))?;
+        }
     }
     let tmp_name = format!(
         ".{}.tmp.{}",
@@ -1031,7 +1079,7 @@ pub fn read_handoff_packet_verified_confined(
     pinned_kv: Option<KvQuantMode>,
 ) -> Result<DecodedHandoffPacket, RadixStoreError> {
     let confined = validate_confined_handoff_path(path, allowed_root)?;
-    let f = File::open(&confined).map_err(|e| RadixStoreError::Io(e.to_string()))?;
+    let f = open_readonly_nonblock(&confined).map_err(|e| RadixStoreError::Io(e.to_string()))?;
     let meta = f.metadata().map_err(|e| RadixStoreError::Io(e.to_string()))?;
     if !meta.is_file() {
         return Err(RadixStoreError::ConfinedPathRejected(

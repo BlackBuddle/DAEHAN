@@ -571,7 +571,10 @@ fn r2_launch_wrapper_rejects_invalid_args_and_u32_overflow() {
 
 #[test]
 fn r2_ptx_nan_inf_parity_cpu_vs_gpu_and_clause21() {
-    let mut cortex = open_hot_cortex_auto(true, 2).unwrap();
+    // N-M1: prefer real CUDA backend (prefer_sim = false); fall back to Sim only if CUDA absent.
+    let mut cortex = open_hot_cortex_auto(false, 2).unwrap_or_else(|_| {
+        Box::new(SimHotCortex::new(2).expect("SimHotCortex"))
+    });
     cortex.wake_p0_if_needed().unwrap();
     load_builtin_hot_kernels(cortex.as_mut()).unwrap();
 

@@ -626,3 +626,53 @@ fn r3_h1_header_flag_tampering_and_session_peek_v2_rejection() {
         Err(RadixStoreError::UnsupportedVersion(1))
     ));
 }
+
+#[test]
+fn r3_h2_split_page_biphasic_import_rejected_without_destroying_live_rht_session() {
+    let tmp = TempDirGuard::new("h2_split_page");
+    let mod_dir = build_4l_model_dir(tmp.path());
+    let prompt_38 = "a b c d e f g h i j k l m n o p q r s t u v w x y z a b c d e f";
+
+    // Build a valid BiphasicQ3 snapshot, then split its single page into [1, seq_len-1] pages
+    // (intermediate page != 256 tokens -> invalid at runtime!) and reseal CRC32C.
+    let mut eng_bi = HeterogeneousInferenceEngine::load(&mod_dir, true, 256).unwrap();
+    eng_bi.set_kv_quant_mode(KvQuantMode::BiphasicQ3).unwrap();
+    eng_bi.run_prompt_turn(None, prompt_38, 4, 0.0, false).unwrap();
+    let mut split_snap = eng_bi.export_live_prefix_snapshot_for_handoff().unwrap();
+    assert!(split_snap.seq_len >= 2);
+    let total = split_snap.seq_len as u16;
+    for bl in &mut split_snap.biphasic_kv_layers {
+        let dt0 = bl.page_dtypes[0];
+        let payload0 = bl.page_payloads[0].clone();
+        bl.page_dtypes = vec![dt0, dt0];
+        bl.page_valid_tokens = vec![1, total - 1];
+        bl.page_payloads = vec![payload0.clone(), payload0];
+    }
+    split_snap.snapshot_crc32c = split_snap.compute_crc32c();
+
+    // Start a live RhtInt8 session (~40 tokens) and snapshot its live tokens.
+    let mut eng_live = HeterogeneousInferenceEngine::load(&mod_dir, true, 256).unwrap();
+    eng_live
+        .run_prompt_turn(None, &format!("{prompt_38} extra tail"), 6, 0.0, false)
+        .expect("live RhtInt8 turn");
+    assert_eq!(eng_live.kv_quant_mode(), KvQuantMode::RhtInt8);
+    let before = eng_live
+        .export_live_prefix_snapshot_for_handoff()
+        .expect("live export before failed import");
+    assert!(before.seq_len >= 30);
+
+    // Importing the [1, N-1] split-page BiphasicQ3 snapshot MUST fail BEFORE mutating mode/state.
+    assert!(
+        eng_live.import_prefix_snapshot_for_handoff(split_snap, false).is_err(),
+        "H2 regression: split-page [1, N-1] BiphasicQ3 snapshot must be rejected"
+    );
+    assert_eq!(
+        eng_live.kv_quant_mode(),
+        KvQuantMode::RhtInt8,
+        "H2 regression: live RhtInt8 mode must remain intact after rejected split-page import"
+    );
+    let after = eng_live
+        .export_live_prefix_snapshot_for_handoff()
+        .expect("H2 regression: live session must remain exportable after rejected import");
+    assert_eq!(after.token_ids, before.token_ids);
+}

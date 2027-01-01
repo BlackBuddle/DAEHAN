@@ -12232,9 +12232,18 @@ impl HotGpuModelRuntime {
         &self,
         seq_len: usize,
     ) -> Result<(usize, usize, usize, usize, usize, usize), CortexError> {
+        self.prefix_state_byte_sizes_for_mode(seq_len, self.kv_quant_mode)
+    }
+
+    #[inline]
+    fn prefix_state_byte_sizes_for_mode(
+        &self,
+        seq_len: usize,
+        mode: KvQuantMode,
+    ) -> Result<(usize, usize, usize, usize, usize, usize), CortexError> {
         let gqa_kv_dim = self.header.gqa_kv_dim();
         let num_kv_heads = self.header.num_kv_heads as usize;
-        let (kv_prefix_bytes, kv_scales_bytes, kv_fallback_bytes) = match self.kv_quant_mode {
+        let (kv_prefix_bytes, kv_scales_bytes, kv_fallback_bytes) = match mode {
             KvQuantMode::F32 => (
                 seq_len
                     .checked_mul(gqa_kv_dim)
@@ -12490,17 +12499,14 @@ impl HotGpuModelRuntime {
         Ok(snap)
     }
 
-    /// Call `self.ensure_live()?`, validate `snapshot.verify_crc32c()`, `snapshot.kv_quant_mode`,
-    /// `!snapshot.token_ids.is_empty()`, `snapshot.seq_len == snapshot.token_ids.len()`,
-    /// `snapshot.seq_len <= self.max_seq_len`, `snapshot.model_fingerprint_crc32c`, and
-    /// `snapshot.last_hidden_bytes.len()` before mutating VRAM; then upload all `GQA` KV
-    /// (`RhtInt8`, `F32`, or `BiphasicQ2/Q3/Q4` paged layers), `DeltaNet` `Conv1D` + recurrent state
-    /// into Slot `0` (`self.state_buf`), reset `self.active_deltanet_slot = 0`, restore `PLE`
-    /// conv1d state, restore `last_hidden_bytes`, and zero `q24_40_accum`.
-    pub fn restore_prefix_state(
-        &mut self,
-        cortex: &mut dyn HotCortexPort,
+    /// Side-effect-free structural & byte-size validation of a [`PrefixStateSnapshot`] against a
+    /// target [`KvQuantMode`] (without mutating `self.kv_quant_mode` or VRAM). Used both as the
+    /// pre-flight gate before mode-switching handoff imports (`H2`) and inside
+    /// [`Self::restore_prefix_state`].
+    pub fn validate_prefix_state_for_mode(
+        &self,
         snapshot: &PrefixStateSnapshot,
+        target_mode: KvQuantMode,
     ) -> Result<(), CortexError> {
         self.ensure_live()?;
         if !snapshot.verify_crc32c() {
@@ -12513,7 +12519,7 @@ impl HotGpuModelRuntime {
             return Err(CortexError::InvalidKernelLaunchConfig);
         }
         if snapshot.model_fingerprint_crc32c != self.model_fingerprint_crc32c()
-            || snapshot.kv_quant_mode != self.kv_quant_mode
+            || snapshot.kv_quant_mode != target_mode
         {
             return Err(CortexError::InvalidKernelLaunchConfig);
         }
@@ -12541,15 +12547,20 @@ impl HotGpuModelRuntime {
             conv_state_bytes,
             deltanet_state_bytes,
             ple_state_bytes,
-        ) = self.prefix_state_byte_sizes(snapshot.seq_len)?;
+        ) = self.prefix_state_byte_sizes_for_mode(snapshot.seq_len, target_mode)?;
 
         if snapshot.ple_conv_state.len() != ple_state_bytes {
             return Err(CortexError::InvalidKernelLaunchConfig);
         }
 
-        let is_biphasic = self.kv_quant_mode.is_biphasic();
-        let is_flat_rht = self.kv_quant_mode == KvQuantMode::RhtInt8;
-        let expected_cold_dtype = self.biphasic_cold_dtype();
+        let is_biphasic = target_mode.is_biphasic();
+        let is_flat_rht = target_mode == KvQuantMode::RhtInt8;
+        let expected_cold_dtype = match target_mode {
+            KvQuantMode::BiphasicQ2 => Some(PagedKvDtype::PackedQ2),
+            KvQuantMode::BiphasicQ3 => Some(PagedKvDtype::PackedQ3),
+            KvQuantMode::BiphasicQ4 => Some(PagedKvDtype::PackedQ4),
+            _ => None,
+        };
         let num_kv_heads = self.header.num_kv_heads as usize;
         let head_dim = self.header.head_dim as usize;
 
@@ -12689,6 +12700,39 @@ impl HotGpuModelRuntime {
                 return Err(CortexError::InvalidKernelLaunchConfig);
             }
         }
+        Ok(())
+    }
+
+    /// Call `self.validate_prefix_state_for_mode(snapshot, self.kv_quant_mode)?` before mutating
+    /// VRAM; then upload all `GQA` KV (`RhtInt8`, `F32`, or `BiphasicQ2/Q3/Q4` paged layers),
+    /// `DeltaNet` `Conv1D` + recurrent state into Slot `0` (`self.state_buf`), reset
+    /// `self.active_deltanet_slot = 0`, restore `PLE` conv1d state, restore `last_hidden_bytes`,
+    /// and zero `q24_40_accum`.
+    pub fn restore_prefix_state(
+        &mut self,
+        cortex: &mut dyn HotCortexPort,
+        snapshot: &PrefixStateSnapshot,
+    ) -> Result<(), CortexError> {
+        self.validate_prefix_state_for_mode(snapshot, self.kv_quant_mode)?;
+        let is_biphasic = self.kv_quant_mode.is_biphasic();
+        let is_flat_rht = self.kv_quant_mode == KvQuantMode::RhtInt8;
+        let (
+            kv_prefix_bytes,
+            kv_scales_bytes,
+            kv_fallback_bytes,
+            conv_state_bytes,
+            deltanet_state_bytes,
+            ple_state_bytes,
+        ) = self.prefix_state_byte_sizes(snapshot.seq_len)?;
+        let h_dim = self.header.hidden_dim as usize;
+        let h_bytes = h_dim
+            .checked_mul(4)
+            .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+        let hc_flat_bytes = self
+            .hc_count
+            .checked_mul(h_bytes)
+            .ok_or(CortexError::InvalidKernelLaunchConfig)?;
+        let lh_len = snapshot.last_hidden_bytes.len();
 
         // Commit state into VRAM and reset `active_deltanet_slot = 0`.
         let mut gqa_pos = 0usize;

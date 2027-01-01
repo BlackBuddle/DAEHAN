@@ -10,9 +10,10 @@ use std::path::Path;
 
 use daehan_contract::OpenAiErrorCode;
 use daehan_core::{
-    json_escape_str, parse_json, parse_qwen_xml_tool_call, BackendToolCall, BackendToolDef,
-    JsonValue, RgbImage, ThinkingStreamSplitter, ToolChoicePolicy, TOOL_CALL_CLOSE,
-    TOOL_CALL_CLOSE_ALT, TOOL_CALL_OPEN, TOOL_CALL_OPEN_XML,
+    json_escape_str, parse_json, parse_qwen_xml_tool_call, parse_structured_tool_calls_with_policy,
+    tool_call_codec::{find_close_tag_outside_values, markdown_ignored_ranges},
+    BackendToolCall, BackendToolDef, JsonValue, RgbImage, ThinkingStreamSplitter, ToolChoicePolicy,
+    TOOL_CALL_CLOSE, TOOL_CALL_CLOSE_ALT, TOOL_CALL_OPEN, TOOL_CALL_OPEN_XML,
 };
 
 const FUNCTION_OPEN_XML: &str = "<function=";
@@ -320,111 +321,114 @@ enum ActiveToolTag {
     BareFunctionXml,
 }
 
-/// Find the earliest closing tag in `close_tags` appearing strictly OUTSIDE `<parameter=...>`
-/// XML values and OUTSIDE JSON string literals (preventing parameter payloads containing
-/// `</tool_call>` or `</function>` from truncating the tool call or leaking tail text).
-fn find_close_tag_outside_values(haystack: &str, close_tags: &[&str]) -> Option<(usize, usize)> {
-    let bytes = haystack.as_bytes();
-    let is_json_mode = haystack.trim_start().starts_with('{');
-    let mut i = 0usize;
-    let mut in_json_str = false;
-    let mut escaped = false;
-    let mut in_param = false;
+impl ActiveToolTag {
+    const XML_CLOSE: &'static [&'static [u8]] = &[TOOL_CALL_CLOSE.as_bytes()];
+    const PIPE_CLOSE: &'static [&'static [u8]] = &[TOOL_CALL_CLOSE_ALT.as_bytes()];
+    const BARE_CLOSE: &'static [&'static [u8]] = &[
+        FUNCTION_CLOSE_XML.as_bytes(),
+        TOOL_CALL_CLOSE.as_bytes(),
+        TOOL_CALL_CLOSE_ALT.as_bytes(),
+    ];
 
-    while i < bytes.len() {
-        if is_json_mode {
-            if in_json_str {
-                if escaped {
-                    escaped = false;
-                } else if bytes[i] == b'\\' {
-                    escaped = true;
-                } else if bytes[i] == b'"' {
-                    in_json_str = false;
-                }
-                i += 1;
-                continue;
+    const fn close_tags_bytes(self) -> &'static [&'static [u8]] {
+        match self {
+            Self::ToolCallXml => Self::XML_CLOSE,
+            Self::ToolCallPipe => Self::PIPE_CLOSE,
+            Self::BareFunctionXml => Self::BARE_CLOSE,
+        }
+    }
+}
+
+/// Incremental O(N) byte-level closing-tag scanner that resumes from `cursor` on each appended
+/// chunk (avoiding O(N^2) rescans on large tool arguments) and never slices `&str` at arbitrary
+/// byte offsets (avoiding UTF-8 char-boundary panics on multi-byte payloads).
+#[derive(Debug, Clone, Copy, Default)]
+struct CloseTagScanner {
+    cursor: usize,
+    json_mode: Option<bool>,
+    in_json_str: bool,
+    escaped: bool,
+    in_param: bool,
+}
+
+impl CloseTagScanner {
+    fn scan(&mut self, buf: &[u8], close_tags: &[&[u8]]) -> Option<(usize, usize)> {
+        if self.json_mode.is_none() {
+            while self.cursor < buf.len() && buf[self.cursor].is_ascii_whitespace() {
+                self.cursor += 1;
             }
-            if bytes[i] == b'"' {
-                in_json_str = true;
-                i += 1;
-                continue;
+            if self.cursor >= buf.len() {
+                return None;
             }
-            let tail = &haystack[i..];
-            for tag in close_tags {
-                if tail.starts_with(tag) {
-                    return Some((i, tag.len()));
-                }
-            }
-            i += 1;
-        } else {
-            let tail = &haystack[i..];
-            if in_param {
-                if tail.starts_with(PARAM_CLOSE_XML) {
-                    in_param = false;
-                    i += PARAM_CLOSE_XML.len();
+            self.json_mode = Some(buf[self.cursor] == b'{');
+        }
+        let is_json = self.json_mode.unwrap_or(false);
+        let param_open = PARAM_OPEN_XML.as_bytes();
+        let param_close = PARAM_CLOSE_XML.as_bytes();
+
+        while self.cursor < buf.len() {
+            if is_json {
+                if self.in_json_str {
+                    if self.escaped {
+                        self.escaped = false;
+                    } else if buf[self.cursor] == b'\\' {
+                        self.escaped = true;
+                    } else if buf[self.cursor] == b'"' {
+                        self.in_json_str = false;
+                    }
+                    self.cursor += 1;
                     continue;
                 }
-                i += 1;
-                continue;
-            }
-            if tail.starts_with(PARAM_OPEN_XML) {
-                in_param = true;
-                i += PARAM_OPEN_XML.len();
-                continue;
-            }
-            for tag in close_tags {
-                if tail.starts_with(tag) {
-                    return Some((i, tag.len()));
+                if buf[self.cursor] == b'"' {
+                    self.in_json_str = true;
+                    self.cursor += 1;
+                    continue;
                 }
-            }
-            i += 1;
-        }
-    }
-    None
-}
-
-impl ActiveToolTag {
-    fn find_close(self, haystack: &str) -> Option<(usize, usize)> {
-        match self {
-            Self::ToolCallXml => find_close_tag_outside_values(haystack, &[TOOL_CALL_CLOSE]),
-            Self::ToolCallPipe => find_close_tag_outside_values(haystack, &[TOOL_CALL_CLOSE_ALT]),
-            Self::BareFunctionXml => find_close_tag_outside_values(
-                haystack,
-                &[FUNCTION_CLOSE_XML, TOOL_CALL_CLOSE, TOOL_CALL_CLOSE_ALT],
-            ),
-        }
-    }
-}
-
-/// Compute byte ranges `[start, end)` covered by fenced markdown code blocks (` ``` ` / `~~~`).
-fn markdown_code_fence_ranges(text: &str) -> Vec<(usize, usize)> {
-    let mut ranges = Vec::new();
-    let mut active_fence: Option<(u8, usize, usize)> = None; // (char, fence_len, start_byte)
-    let mut offset = 0usize;
-
-    for raw_line in text.split_inclusive('\n') {
-        let line = raw_line.trim_end_matches(['\r', '\n']);
-        let trimmed = line.trim_start();
-        let first_b = trimmed.as_bytes().first().copied();
-        if let Some(ch @ (b'`' | b'~')) = first_b {
-            let run_len = trimmed.bytes().take_while(|&b| b == ch).count();
-            if run_len >= 3 {
-                if let Some((f_ch, f_len, start)) = active_fence {
-                    if f_ch == ch && run_len >= f_len && trimmed[run_len..].trim().is_empty() {
-                        ranges.push((start, offset + raw_line.len()));
-                        active_fence = None;
+                let tail = &buf[self.cursor..];
+                for &tag in close_tags {
+                    if tail.starts_with(tag) {
+                        return Some((self.cursor, tag.len()));
                     }
-                } else {
-                    active_fence = Some((ch, run_len, offset));
+                    if tail.len() < tag.len() && tag.starts_with(tail) {
+                        return None;
+                    }
                 }
+                self.cursor += 1;
+            } else {
+                let tail = &buf[self.cursor..];
+                if self.in_param {
+                    if tail.starts_with(param_close) {
+                        self.in_param = false;
+                        self.cursor += param_close.len();
+                        continue;
+                    }
+                    if tail.len() < param_close.len() && param_close.starts_with(tail) {
+                        return None;
+                    }
+                    self.cursor += 1;
+                    continue;
+                }
+                if tail.starts_with(param_open) {
+                    self.in_param = true;
+                    self.cursor += param_open.len();
+                    continue;
+                }
+                if tail.len() < param_open.len() && param_open.starts_with(tail) {
+                    return None;
+                }
+                for &tag in close_tags {
+                    if tail.starts_with(tag) {
+                        return Some((self.cursor, tag.len()));
+                    }
+                    if tail.len() < tag.len() && tag.starts_with(tail) {
+                        return None;
+                    }
+                }
+                self.cursor += 1;
             }
         }
-        offset += raw_line.len();
+        None
     }
-    if let Some((_, _, start)) = active_fence {
-        ranges.push((start, text.len()));
-    }
-    ranges
 }
 
 #[inline]
@@ -432,126 +436,61 @@ fn is_inside_ranges(pos: usize, ranges: &[(usize, usize)]) -> bool {
     ranges.iter().any(|&(s, e)| pos >= s && pos < e)
 }
 
-fn parse_json_tool_call_inner(inner: &str, default_id: &str) -> Option<BackendToolCall> {
-    let JsonValue::Object(map) = parse_json(inner).ok()? else {
-        return None;
-    };
-    let target_obj = map
-        .get("function")
-        .and_then(JsonValue::as_object)
-        .unwrap_or(&map);
-    let name = target_obj.get("name").and_then(JsonValue::as_str)?.trim();
-    if name.is_empty() {
-        return None;
-    }
-    let id = map
-        .get("id")
-        .and_then(JsonValue::as_str)
-        .or_else(|| target_obj.get("id").and_then(JsonValue::as_str))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(default_id)
-        .to_owned();
-    let arguments_json = match target_obj.get("arguments") {
-        Some(JsonValue::String(s)) => {
-            if s.trim().is_empty() {
-                "{}".to_owned()
-            } else {
-                s.clone()
-            }
+/// Returns `true` if `s` contains only whitespace and/or stray unmatched closing tags
+/// (`</tool_call>`, `</|tool_call|>`), so bare `<function=...></function>\n</tool_call>`
+/// still parses as a trailing bare tool call.
+#[inline]
+fn is_ignorable_bare_xml_gap(s: &str) -> bool {
+    let mut rest = s.trim();
+    while !rest.is_empty() {
+        if let Some(after) = rest
+            .strip_prefix(TOOL_CALL_CLOSE)
+            .or_else(|| rest.strip_prefix(TOOL_CALL_CLOSE_ALT))
+        {
+            rest = after.trim();
+        } else {
+            return false;
         }
-        Some(val) => val.to_json_string(),
-        None => "{}".to_owned(),
-    };
-    Some(BackendToolCall {
-        id,
-        name: name.to_owned(),
-        arguments_json,
-    })
+    }
+    true
+}
+
+/// Returns `true` if `s` is whitespace + zero or more stray close tags + a non-empty proper
+/// prefix of `</tool_call>` or `</|tool_call|>` (so streaming waits for the next byte).
+#[inline]
+fn is_partial_ignorable_bare_xml_gap(s: &str) -> bool {
+    let mut rest = s.trim();
+    while !rest.is_empty() {
+        if let Some(after) = rest
+            .strip_prefix(TOOL_CALL_CLOSE)
+            .or_else(|| rest.strip_prefix(TOOL_CALL_CLOSE_ALT))
+        {
+            rest = after.trim();
+        } else {
+            return TOOL_CALL_CLOSE.starts_with(rest) || TOOL_CALL_CLOSE_ALT.starts_with(rest);
+        }
+    }
+    false
 }
 
 /// Extract structured `<tool_call>...</tool_call>` / `<|tool_call|>...</|tool_call|>` blocks
-/// recognizing closing tags strictly outside `<parameter>` values and JSON string literals,
-/// and never fabricating `daehan_exec` for malformed/quoted payloads.
+/// via the unified safe `daehan-core` parser (recognizing closing tags strictly outside
+/// `<parameter>` values and JSON strings, ignoring markdown code contexts, and never fabricating
+/// `daehan_exec` or promoting quoted XML when `declared_tools` is empty).
 #[must_use]
 pub fn parse_structured_tool_calls_safe(
     assistant_text: &str,
     declared_tools: &[BackendToolDef],
     tool_choice: &ToolChoicePolicy,
 ) -> (String, Vec<BackendToolCall>) {
-    if declared_tools.is_empty() || matches!(tool_choice, ToolChoicePolicy::None) {
-        return (assistant_text.to_owned(), Vec::new());
-    }
-    let fence_ranges = markdown_code_fence_ranges(assistant_text);
-    let mut visible = String::with_capacity(assistant_text.len());
-    let mut calls = Vec::new();
-    let mut cursor = 0usize;
-
-    while cursor < assistant_text.len() {
-        let rest = &assistant_text[cursor..];
-        let a = rest.find(TOOL_CALL_OPEN).map(|i| (i, TOOL_CALL_OPEN.len(), false));
-        let b = rest
-            .find(TOOL_CALL_OPEN_XML)
-            .map(|i| (i, TOOL_CALL_OPEN_XML.len(), true));
-        let next_open = match (a, b) {
-            (Some(x), Some(y)) => Some(if x.0 <= y.0 { x } else { y }),
-            (Some(x), None) => Some(x),
-            (None, Some(y)) => Some(y),
-            (None, None) => None,
-        };
-        let Some((rel_open, open_len, is_xml_tag)) = next_open else {
-            visible.push_str(rest);
-            break;
-        };
-        let abs_open = cursor + rel_open;
-        visible.push_str(&assistant_text[cursor..abs_open]);
-        if is_inside_ranges(abs_open, &fence_ranges) {
-            visible.push_str(&assistant_text[abs_open..abs_open + open_len]);
-            cursor = abs_open + open_len;
-            continue;
-        }
-        let after_open = &assistant_text[abs_open + open_len..];
-        let close_tags: &[&str] = if is_xml_tag {
-            &[TOOL_CALL_CLOSE, TOOL_CALL_CLOSE_ALT]
-        } else {
-            &[TOOL_CALL_CLOSE_ALT, TOOL_CALL_CLOSE]
-        };
-        let Some((rel_close, close_len)) = find_close_tag_outside_values(after_open, close_tags)
-        else {
-            visible.push_str(&assistant_text[abs_open..]);
-            break;
-        };
-        let inner = after_open[..rel_close].trim();
-        let default_id = format!("call_{}", calls.len() + 1);
-        let parsed = parse_json_tool_call_inner(inner, &default_id)
-            .or_else(|| parse_qwen_xml_tool_call(inner, &default_id));
-        if let Some(call) = parsed {
-            let in_declared = declared_tools.iter().any(|t| t.name.trim() == call.name);
-            let allowed = in_declared
-                && match tool_choice {
-                    ToolChoicePolicy::Named(required) => call.name == required.trim(),
-                    ToolChoicePolicy::Auto | ToolChoicePolicy::Required => true,
-                    ToolChoicePolicy::None => false,
-                };
-            if allowed {
-                calls.push(call);
-            }
-            cursor = abs_open + open_len + rel_close + close_len;
-        } else {
-            // Preserve unparseable block verbatim as visible content rather than swallowing or fabricating.
-            let end = abs_open + open_len + rel_close + close_len;
-            visible.push_str(&assistant_text[abs_open..end]);
-            cursor = end;
-        }
-    }
-
-    (visible.trim().to_owned(), calls)
+    parse_structured_tool_calls_with_policy(assistant_text, declared_tools, tool_choice)
 }
 
 /// Extract bare `<function=NAME>...</function>` tool calls when `<tool_call>` wrappers were omitted:
 /// - Never runs when `declared_tools` is empty or `tool_choice` is `None`.
-/// - Only promotes blocks outside markdown code fences (` ``` ` / `~~~`) and forming a contiguous
-///   trailing sequence at the end of `assistant_text`.
+/// - Only promotes blocks outside markdown code contexts (fences, backticks, blockquotes,
+///   4-space code blocks) and forming a contiguous trailing sequence at the end of `assistant_text`
+///   (treating stray unmatched `</tool_call>` / `</|tool_call|>` as ignorable trailing whitespace).
 /// - Rejects undeclared tool names and respects [`ToolChoicePolicy`].
 #[must_use]
 pub fn parse_bare_xml_tool_calls_with_declared_tools(
@@ -562,7 +501,7 @@ pub fn parse_bare_xml_tool_calls_with_declared_tools(
     if declared_tools.is_empty() || matches!(tool_choice, ToolChoicePolicy::None) {
         return (assistant_text.to_owned(), Vec::new());
     }
-    let fence_ranges = markdown_code_fence_ranges(assistant_text);
+    let ignored_ranges = markdown_ignored_ranges(assistant_text);
     let mut candidates: Vec<(usize, usize, BackendToolCall)> = Vec::new();
     let mut cursor = 0usize;
 
@@ -572,7 +511,7 @@ pub fn parse_bare_xml_tool_calls_with_declared_tools(
             break;
         };
         let abs_open = cursor + rel_open;
-        if is_inside_ranges(abs_open, &fence_ranges) {
+        if is_inside_ranges(abs_open, &ignored_ranges) {
             cursor = abs_open + FUNCTION_OPEN_XML.len();
             continue;
         }
@@ -606,16 +545,16 @@ pub fn parse_bare_xml_tool_calls_with_declared_tools(
         return (assistant_text.to_owned(), Vec::new());
     }
     // Only promote bare `<function=...>` blocks that sit at the trailing end of the response
-    // (only whitespace after the last block and between consecutive promoted blocks).
+    // (only whitespace or stray `</tool_call>` after the last block and between consecutive blocks).
     let last_end = candidates[candidates.len() - 1].1;
-    if !assistant_text[last_end..].trim().is_empty() {
+    if !is_ignorable_bare_xml_gap(&assistant_text[last_end..]) {
         return (assistant_text.to_owned(), Vec::new());
     }
     let mut promote_from = candidates.len() - 1;
     while promote_from > 0 {
         let prev_end = candidates[promote_from - 1].1;
         let cur_start = candidates[promote_from].0;
-        if assistant_text[prev_end..cur_start].trim().is_empty() {
+        if is_ignorable_bare_xml_gap(&assistant_text[prev_end..cur_start]) {
             promote_from -= 1;
         } else {
             break;
@@ -636,21 +575,34 @@ pub fn parse_bare_xml_tool_calls_with_declared_tools(
     (visible, calls)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolHoldbackMode {
+    Disabled,
+    /// Hold back only `<tool_call>` / `<|tool_call|>` JSON blocks (when `tools` is empty and
+    /// `tool_choice != None`, preserving `v35_sse` while streaming bare `<function=>` intact).
+    StructuredJsonOnly,
+    /// Hold back `<tool_call>`, `<|tool_call|>`, and bare `<function=>`.
+    All,
+}
+
 /// Incremental SSE splitter combining [`ThinkingStreamSplitter`] with optional `<tool_call>` /
 /// `<|tool_call|>` / bare `<function=` holdback.
 ///
-/// When holdback is disabled (`tools` empty or `tool_choice == "none"`), all non-thinking text
-/// streams immediately without buffering. When holdback is enabled, raw held-back text is
-/// preserved so unclosed tags (`max_tokens` truncation or prose mentioning `<function=`) flush
-/// intact on EOF instead of disappearing.
+/// - Uses an O(N) incremental byte-level scanner (`CloseTagScanner`) with zero UTF-8 panics.
+/// - Flushes invalid or non-trailing closed blocks IN-PLACE immediately instead of deferring
+///   to EOF so inline prose (`A <function=foo>x</function> B`) preserves exact original order.
 #[derive(Debug, Clone)]
 pub struct SseReasoningAndToolSplitter {
     thinking: ThinkingStreamSplitter,
-    enable_tool_holdback: bool,
+    holdback_mode: ToolHoldbackMode,
+    allowed_tool_names: Option<Vec<String>>,
     tool_pending: String,
-    inside_tool_tag: Option<(ActiveToolTag, usize)>,
+    inside_tool_tag: Option<(ActiveToolTag, usize, CloseTagScanner)>,
+    pending_bare_closed: String,
     suppressed_blocks: Vec<String>,
     accumulated_reasoning: String,
+    active_fence: Option<(u8, usize)>,
+    line_buf: String,
 }
 
 impl Default for SseReasoningAndToolSplitter {
@@ -669,24 +621,190 @@ impl SseReasoningAndToolSplitter {
     pub const fn with_tool_holdback(enable_tool_holdback: bool) -> Self {
         Self {
             thinking: ThinkingStreamSplitter::new(),
-            enable_tool_holdback,
+            holdback_mode: if enable_tool_holdback {
+                ToolHoldbackMode::All
+            } else {
+                ToolHoldbackMode::Disabled
+            },
+            allowed_tool_names: None,
             tool_pending: String::new(),
             inside_tool_tag: None,
+            pending_bare_closed: String::new(),
             suppressed_blocks: Vec::new(),
             accumulated_reasoning: String::new(),
+            active_fence: None,
+            line_buf: String::new(),
+        }
+    }
+
+    /// Construct a splitter calibrated to the request's declared `tools` and `tool_choice`:
+    /// - `ToolChoicePolicy::None` -> holdback disabled
+    /// - Empty `declared_tools` -> holds back only valid JSON `<tool_call>` blocks
+    /// - Non-empty `declared_tools` -> holds back `<tool_call>` and bare `<function=>`, validating
+    ///   declared tool names immediately on block close to flush prose in-place.
+    #[must_use]
+    pub fn with_tool_policy(
+        declared_tools: &[BackendToolDef],
+        tool_choice: &ToolChoicePolicy,
+    ) -> Self {
+        if matches!(tool_choice, ToolChoicePolicy::None) {
+            return Self::with_tool_holdback(false);
+        }
+        if declared_tools.is_empty() {
+            return Self {
+                holdback_mode: ToolHoldbackMode::StructuredJsonOnly,
+                ..Self::with_tool_holdback(false)
+            };
+        }
+        let names: Vec<String> = match tool_choice {
+            ToolChoicePolicy::Named(req) => declared_tools
+                .iter()
+                .map(|t| t.name.trim().to_owned())
+                .filter(|n| n == req.trim())
+                .collect(),
+            _ => declared_tools
+                .iter()
+                .map(|t| t.name.trim().to_owned())
+                .collect(),
+        };
+        Self {
+            holdback_mode: ToolHoldbackMode::All,
+            allowed_tool_names: Some(names),
+            ..Self::with_tool_holdback(true)
+        }
+    }
+
+    fn update_fence_state(&mut self, emitted: &str) {
+        for ch in emitted.chars() {
+            if ch == '\n' {
+                let line = self.line_buf.trim_end_matches('\r');
+                let mut probe = line.trim_start();
+                while let Some(rest) = probe.strip_prefix('>') {
+                    probe = rest.trim_start_matches(' ');
+                }
+                if let Some(b @ (b'`' | b'~')) = probe.as_bytes().first().copied() {
+                    let run_len = probe.bytes().take_while(|&x| x == b).count();
+                    if run_len >= 3 {
+                        if let Some((f_ch, f_len)) = self.active_fence {
+                            if f_ch == b && run_len >= f_len && probe[run_len..].trim().is_empty() {
+                                self.active_fence = None;
+                            }
+                        } else {
+                            self.active_fence = Some((b, run_len));
+                        }
+                    }
+                }
+                self.line_buf.clear();
+            } else if self.line_buf.len() < 128 {
+                self.line_buf.push(ch);
+            }
+        }
+    }
+
+    fn emit_visible(&mut self, s: &str, out_content: &mut String) {
+        if s.is_empty() {
+            return;
+        }
+        self.update_fence_state(s);
+        out_content.push_str(s);
+    }
+
+    fn is_allowed_tool_name(&self, name: &str) -> bool {
+        match &self.allowed_tool_names {
+            Some(list) => list.iter().any(|n| n == name),
+            None => true,
+        }
+    }
+
+    fn is_valid_closed_block(&self, tag: ActiveToolTag, raw_block: &str) -> bool {
+        if self.active_fence.is_some() {
+            return false;
+        }
+        match tag {
+            ActiveToolTag::ToolCallXml | ActiveToolTag::ToolCallPipe => {
+                let defs: Vec<BackendToolDef> = self
+                    .allowed_tool_names
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|n| BackendToolDef {
+                        name: n.clone(),
+                        description: String::new(),
+                        parameters_json: "{}".to_owned(),
+                    })
+                    .collect();
+                let (_, calls) = match self.holdback_mode {
+                    ToolHoldbackMode::StructuredJsonOnly => {
+                        parse_structured_tool_calls_with_policy(
+                            raw_block,
+                            &[],
+                            &ToolChoicePolicy::Auto,
+                        )
+                    }
+                    ToolHoldbackMode::All if self.allowed_tool_names.is_some() => {
+                        parse_structured_tool_calls_with_policy(
+                            raw_block,
+                            &defs,
+                            &ToolChoicePolicy::Auto,
+                        )
+                    }
+                    ToolHoldbackMode::All => {
+                        // Legacy `with_tool_holdback(true)` without explicit tool list:
+                        // accept valid JSON or valid Qwen XML inside `<tool_call>`.
+                        let inner = raw_block
+                            .strip_prefix(TOOL_CALL_OPEN_XML)
+                            .and_then(|s| s.strip_suffix(TOOL_CALL_CLOSE))
+                            .or_else(|| {
+                                raw_block
+                                    .strip_prefix(TOOL_CALL_OPEN)
+                                    .and_then(|s| s.strip_suffix(TOOL_CALL_CLOSE_ALT))
+                            })
+                            .unwrap_or("")
+                            .trim();
+                        let ok = parse_qwen_xml_tool_call(inner, "c").is_some()
+                            || parse_structured_tool_calls_with_policy(
+                                raw_block,
+                                &[],
+                                &ToolChoicePolicy::Auto,
+                            )
+                            .1
+                            .first()
+                            .is_some();
+                        return ok;
+                    }
+                    ToolHoldbackMode::Disabled => return false,
+                };
+                !calls.is_empty()
+            }
+            ActiveToolTag::BareFunctionXml => {
+                if self.holdback_mode != ToolHoldbackMode::All {
+                    return false;
+                }
+                let Some(call) = parse_qwen_xml_tool_call(raw_block, "c") else {
+                    return false;
+                };
+                self.is_allowed_tool_name(&call.name)
+            }
         }
     }
 
     #[inline]
-    fn longest_open_prefix(s: &str) -> usize {
+    fn longest_open_prefix(&self, s: &str) -> usize {
+        let tags: &[&str] = match self.holdback_mode {
+            ToolHoldbackMode::Disabled => return 0,
+            ToolHoldbackMode::StructuredJsonOnly => &[TOOL_CALL_OPEN_XML, TOOL_CALL_OPEN],
+            ToolHoldbackMode::All => &[TOOL_CALL_OPEN_XML, TOOL_CALL_OPEN, FUNCTION_OPEN_XML],
+        };
+        let bytes = s.as_bytes();
         let mut best = 0usize;
-        for tag in [TOOL_CALL_OPEN_XML, TOOL_CALL_OPEN, FUNCTION_OPEN_XML] {
-            let max_p = s.len().min(tag.len().saturating_sub(1));
+        for &tag in tags {
+            let tb = tag.as_bytes();
+            let max_p = bytes.len().min(tb.len().saturating_sub(1));
             for len in (1..=max_p).rev() {
                 if len <= best {
                     break;
                 }
-                if s.is_char_boundary(s.len() - len) && tag.starts_with(&s[s.len() - len..]) {
+                if tb.starts_with(&bytes[bytes.len() - len..]) {
                     best = len;
                     break;
                 }
@@ -695,64 +813,122 @@ impl SseReasoningAndToolSplitter {
         best
     }
 
+    fn flush_pending_bare_in_place(&mut self, out_content: &mut String) {
+        if !self.pending_bare_closed.is_empty() {
+            let raw = std::mem::take(&mut self.pending_bare_closed);
+            self.emit_visible(&raw, out_content);
+        }
+    }
+
+    fn handle_gap_before_emit(&mut self, segment: &str, out_content: &mut String) {
+        if segment.is_empty() {
+            return;
+        }
+        if self.pending_bare_closed.is_empty() {
+            self.emit_visible(segment, out_content);
+            return;
+        }
+        if is_ignorable_bare_xml_gap(segment) {
+            self.pending_bare_closed.push_str(segment);
+        } else {
+            self.flush_pending_bare_in_place(out_content);
+            self.emit_visible(segment, out_content);
+        }
+    }
+
     fn filter_tool_calls(&mut self, text: &str, out_content: &mut String) {
         if text.is_empty() {
             return;
         }
-        if !self.enable_tool_holdback {
-            out_content.push_str(text);
+        if self.holdback_mode == ToolHoldbackMode::Disabled {
+            self.emit_visible(text, out_content);
             return;
         }
         self.tool_pending.push_str(text);
         loop {
-            if let Some((active_tag, open_len)) = self.inside_tool_tag {
-                let search_slice = &self.tool_pending[open_len..];
-                if let Some((rel_pos, close_len)) = active_tag.find_close(search_slice) {
+            if let Some((active_tag, open_len, mut scanner)) = self.inside_tool_tag {
+                let search_bytes = &self.tool_pending.as_bytes()[open_len..];
+                if let Some((rel_pos, close_len)) =
+                    scanner.scan(search_bytes, active_tag.close_tags_bytes())
+                {
                     let end = open_len + rel_pos + close_len;
                     let raw_block = self.tool_pending[..end].to_owned();
                     self.tool_pending.drain(..end);
                     self.inside_tool_tag = None;
-                    self.suppressed_blocks.push(raw_block);
+                    if self.is_valid_closed_block(active_tag, &raw_block) {
+                        if active_tag == ActiveToolTag::BareFunctionXml {
+                            self.pending_bare_closed.push_str(&raw_block);
+                        } else {
+                            if !self.pending_bare_closed.is_empty() {
+                                let bare = std::mem::take(&mut self.pending_bare_closed);
+                                self.suppressed_blocks.push(bare);
+                            }
+                            self.suppressed_blocks.push(raw_block);
+                        }
+                    } else {
+                        // Invalid / fenced / undeclared block: flush IN-PLACE immediately.
+                        self.flush_pending_bare_in_place(out_content);
+                        self.emit_visible(&raw_block, out_content);
+                    }
                     continue;
                 }
-                // Keep raw held-back bytes intact so finish() can flush them if EOF hits unclosed.
+                self.inside_tool_tag = Some((active_tag, open_len, scanner));
                 break;
             }
-            let candidates = [
-                (
-                    self.tool_pending.find(TOOL_CALL_OPEN_XML),
-                    TOOL_CALL_OPEN_XML.len(),
-                    ActiveToolTag::ToolCallXml,
-                ),
-                (
-                    self.tool_pending.find(TOOL_CALL_OPEN),
-                    TOOL_CALL_OPEN.len(),
-                    ActiveToolTag::ToolCallPipe,
-                ),
-                (
-                    self.tool_pending.find(FUNCTION_OPEN_XML),
-                    FUNCTION_OPEN_XML.len(),
-                    ActiveToolTag::BareFunctionXml,
-                ),
-            ];
+
             let mut earliest: Option<(usize, usize, ActiveToolTag)> = None;
-            for (pos_opt, open_len, tag) in candidates {
+            let mut consider = |pos_opt: Option<usize>, open_len: usize, tag: ActiveToolTag| {
                 if let Some(pos) = pos_opt {
                     if earliest.is_none_or(|(bp, _, _)| pos < bp) {
                         earliest = Some((pos, open_len, tag));
                     }
                 }
+            };
+            consider(
+                self.tool_pending.find(TOOL_CALL_OPEN_XML),
+                TOOL_CALL_OPEN_XML.len(),
+                ActiveToolTag::ToolCallXml,
+            );
+            consider(
+                self.tool_pending.find(TOOL_CALL_OPEN),
+                TOOL_CALL_OPEN.len(),
+                ActiveToolTag::ToolCallPipe,
+            );
+            if self.holdback_mode == ToolHoldbackMode::All {
+                consider(
+                    self.tool_pending.find(FUNCTION_OPEN_XML),
+                    FUNCTION_OPEN_XML.len(),
+                    ActiveToolTag::BareFunctionXml,
+                );
             }
+
             if let Some((pos, open_len, tag)) = earliest {
-                out_content.push_str(&self.tool_pending[..pos]);
+                let prefix = self.tool_pending[..pos].to_owned();
                 self.tool_pending.drain(..pos);
-                self.inside_tool_tag = Some((tag, open_len));
+                self.handle_gap_before_emit(&prefix, out_content);
+                if self.active_fence.is_some() {
+                    let open_txt = self.tool_pending[..open_len].to_owned();
+                    self.tool_pending.drain(..open_len);
+                    self.emit_visible(&open_txt, out_content);
+                    continue;
+                }
+                self.inside_tool_tag = Some((tag, open_len, CloseTagScanner::default()));
                 continue;
             }
-            let emit_len = self.tool_pending.len() - Self::longest_open_prefix(&self.tool_pending);
+
+            // If we have a closed bare `<function=...>` waiting to see whether prose or EOF follows,
+            // pause if `tool_pending` could still complete a stray `</tool_call>` close tag.
+            if !self.pending_bare_closed.is_empty()
+                && is_partial_ignorable_bare_xml_gap(&self.tool_pending)
+            {
+                break;
+            }
+
+            let emit_len = self.tool_pending.len() - self.longest_open_prefix(&self.tool_pending);
             if emit_len > 0 {
-                out_content.push_str(&self.tool_pending[..emit_len]);
+                let seg = self.tool_pending[..emit_len].to_owned();
                 self.tool_pending.drain(..emit_len);
+                self.handle_gap_before_emit(&seg, out_content);
             }
             break;
         }
@@ -778,9 +954,21 @@ impl SseReasoningAndToolSplitter {
         let mut content = String::new();
         self.filter_tool_calls(&tail.content, &mut content);
         if !self.tool_pending.is_empty() {
-            content.push_str(&self.tool_pending);
-            self.tool_pending.clear();
-            self.inside_tool_tag = None;
+            let pending = std::mem::take(&mut self.tool_pending);
+            let was_open = self.inside_tool_tag.take().is_some();
+            if !was_open
+                && !self.pending_bare_closed.is_empty()
+                && is_ignorable_bare_xml_gap(&pending)
+            {
+                self.pending_bare_closed.push_str(&pending);
+            } else {
+                self.flush_pending_bare_in_place(&mut content);
+                self.emit_visible(&pending, &mut content);
+            }
+        }
+        if !self.pending_bare_closed.is_empty() {
+            let bare = std::mem::take(&mut self.pending_bare_closed);
+            self.suppressed_blocks.push(bare);
         }
         (tail.reasoning, content)
     }

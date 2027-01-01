@@ -31,26 +31,188 @@ pub const TOOL_RESPONSE_OPEN: &str = "<tool_response>";
 /// Canonical Qwen3.6 tool response closing tag.
 pub const TOOL_RESPONSE_CLOSE: &str = "</tool_response>";
 
-#[inline]
-fn find_next_tool_call_open(text: &str) -> Option<(usize, usize)> {
-    let a = text.find(TOOL_CALL_OPEN).map(|i| (i, TOOL_CALL_OPEN.len()));
-    let b = text
-        .find(TOOL_CALL_OPEN_XML)
-        .map(|i| (i, TOOL_CALL_OPEN_XML.len()));
-    match (a, b) {
-        (Some(x), Some(y)) => Some(if x.0 <= y.0 { x } else { y }),
-        (Some(x), None) => Some(x),
-        (None, Some(y)) => Some(y),
-        (None, None) => None,
+const PARAM_OPEN_XML: &str = "<parameter=";
+const PARAM_CLOSE_XML: &str = "</parameter>";
+
+/// Find the earliest closing tag in `close_tags` appearing strictly OUTSIDE `<parameter=...>`
+/// XML values and OUTSIDE JSON string literals, using byte-slice comparisons so multi-byte
+/// UTF-8 payloads (e.g. Hangul, emoji) never panic on char boundaries.
+#[must_use]
+pub fn find_close_tag_outside_values(haystack: &str, close_tags: &[&str]) -> Option<(usize, usize)> {
+    let bytes = haystack.as_bytes();
+    let is_json_mode = haystack.trim_start().starts_with('{');
+    let mut i = 0usize;
+    let mut in_json_str = false;
+    let mut escaped = false;
+    let mut in_param = false;
+
+    while i < bytes.len() {
+        if is_json_mode {
+            if in_json_str {
+                if escaped {
+                    escaped = false;
+                } else if bytes[i] == b'\\' {
+                    escaped = true;
+                } else if bytes[i] == b'"' {
+                    in_json_str = false;
+                }
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_json_str = true;
+                i += 1;
+                continue;
+            }
+            let tail = &bytes[i..];
+            for tag in close_tags {
+                let tb = tag.as_bytes();
+                if tail.starts_with(tb) {
+                    return Some((i, tb.len()));
+                }
+            }
+            i += 1;
+        } else {
+            let tail = &bytes[i..];
+            if in_param {
+                if tail.starts_with(PARAM_CLOSE_XML.as_bytes()) {
+                    in_param = false;
+                    i += PARAM_CLOSE_XML.len();
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if tail.starts_with(PARAM_OPEN_XML.as_bytes()) {
+                in_param = true;
+                i += PARAM_OPEN_XML.len();
+                continue;
+            }
+            for tag in close_tags {
+                let tb = tag.as_bytes();
+                if tail.starts_with(tb) {
+                    return Some((i, tb.len()));
+                }
+            }
+            i += 1;
+        }
     }
+    None
+}
+
+/// Compute byte ranges `[start, end)` covered by markdown code contexts where tool-call tags
+/// must be treated as quoted prose:
+/// - Fenced code blocks (` ``` ` / `~~~`), including inside blockquotes
+/// - Markdown blockquote lines (`> ...`)
+/// - 4-space or tab indented code lines
+/// - Inline backtick spans (`` `...` ``)
+#[must_use]
+pub fn markdown_ignored_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut active_fence: Option<(u8, usize, usize)> = None;
+    let mut offset = 0usize;
+
+    for raw_line in text.split_inclusive('\n') {
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+        let after_lead = &line[leading_spaces..];
+        let is_blockquote = leading_spaces <= 3 && after_lead.starts_with('>');
+        let is_indented_code =
+            active_fence.is_none() && !is_blockquote && (leading_spaces >= 4 || line.starts_with('\t'));
+
+        let fence_probe = if is_blockquote {
+            let mut s = after_lead;
+            while let Some(rest) = s.strip_prefix('>') {
+                s = rest.trim_start_matches(' ');
+            }
+            s
+        } else {
+            line.trim_start()
+        };
+
+        let first_b = fence_probe.as_bytes().first().copied();
+        let mut toggled_fence = false;
+        if let Some(ch @ (b'`' | b'~')) = first_b {
+            let run_len = fence_probe.bytes().take_while(|&b| b == ch).count();
+            if run_len >= 3 {
+                if let Some((f_ch, f_len, start)) = active_fence {
+                    if f_ch == ch && run_len >= f_len && fence_probe[run_len..].trim().is_empty() {
+                        ranges.push((start, offset + raw_line.len()));
+                        active_fence = None;
+                        toggled_fence = true;
+                    }
+                } else {
+                    active_fence = Some((ch, run_len, offset));
+                    toggled_fence = true;
+                }
+            }
+        }
+
+        if !toggled_fence && active_fence.is_none() && (is_blockquote || is_indented_code) {
+            ranges.push((offset, offset + raw_line.len()));
+        }
+        offset += raw_line.len();
+    }
+    if let Some((_, _, start)) = active_fence {
+        ranges.push((start, text.len()));
+    }
+
+    // Scan inline backtick code spans outside line-level ignored ranges (pure byte scan).
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'`' && !ranges.iter().any(|&(s, e)| i >= s && i < e) {
+            let start = i;
+            let mut ticks = 0usize;
+            while i < bytes.len() && bytes[i] == b'`' {
+                ticks += 1;
+                i += 1;
+            }
+            let mut j = i;
+            let mut found_end = None;
+            while j < bytes.len() {
+                if bytes[j] == b'\n' && j + 1 < bytes.len() && bytes[j + 1] == b'\n' {
+                    break;
+                }
+                if bytes[j] == b'`' {
+                    let mut close_ticks = 0usize;
+                    while j + close_ticks < bytes.len() && bytes[j + close_ticks] == b'`' {
+                        close_ticks += 1;
+                    }
+                    if close_ticks == ticks {
+                        found_end = Some(j + close_ticks);
+                        break;
+                    }
+                    j += close_ticks;
+                    continue;
+                }
+                j += 1;
+            }
+            if let Some(end) = found_end {
+                ranges.push((start, end));
+                i = end;
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    ranges
 }
 
 #[inline]
-fn find_next_tool_call_close(text: &str) -> Option<(usize, usize)> {
-    let a = text.find(TOOL_CALL_CLOSE).map(|i| (i, TOOL_CALL_CLOSE.len()));
+fn is_inside_ranges(pos: usize, ranges: &[(usize, usize)]) -> bool {
+    ranges.iter().any(|&(s, e)| pos >= s && pos < e)
+}
+
+#[inline]
+fn find_next_tool_call_open(text: &str) -> Option<(usize, usize, bool)> {
+    let a = text
+        .find(TOOL_CALL_OPEN)
+        .map(|i| (i, TOOL_CALL_OPEN.len(), false));
     let b = text
-        .find(TOOL_CALL_CLOSE_ALT)
-        .map(|i| (i, TOOL_CALL_CLOSE_ALT.len()));
+        .find(TOOL_CALL_OPEN_XML)
+        .map(|i| (i, TOOL_CALL_OPEN_XML.len(), true));
     match (a, b) {
         (Some(x), Some(y)) => Some(if x.0 <= y.0 { x } else { y }),
         (Some(x), None) => Some(x),
@@ -138,7 +300,7 @@ pub fn parse_qwen_xml_tool_call(inner: &str, default_id: &str) -> Option<Backend
         return None;
     }
     let body_start = &after_fn[gt_idx + 1..];
-    let close_idx = body_start.find("</function>")?;
+    let (close_idx, _) = find_close_tag_outside_values(body_start, &["</function>"])?;
     let mut param_rest = &body_start[..close_idx];
 
     let mut params = BTreeMap::new();
@@ -167,11 +329,100 @@ pub fn parse_qwen_xml_tool_call(inner: &str, default_id: &str) -> Option<Backend
     })
 }
 
+fn parse_structured_tool_calls_inner(
+    assistant_text: &str,
+    declared_tools: &[BackendToolDef],
+    tool_choice: &ToolChoicePolicy,
+    allow_daehan_exec_fallback: bool,
+) -> (String, Vec<BackendToolCall>) {
+    if matches!(tool_choice, ToolChoicePolicy::None) {
+        return (assistant_text.to_owned(), Vec::new());
+    }
+
+    let ignored_ranges = markdown_ignored_ranges(assistant_text);
+    let mut visible = String::with_capacity(assistant_text.len());
+    let mut calls = Vec::new();
+    let mut cursor = 0usize;
+
+    while cursor < assistant_text.len() {
+        let rest = &assistant_text[cursor..];
+        let Some((rel_open, open_len, is_xml_tag)) = find_next_tool_call_open(rest) else {
+            visible.push_str(rest);
+            break;
+        };
+        let abs_open = cursor + rel_open;
+        visible.push_str(&assistant_text[cursor..abs_open]);
+        if is_inside_ranges(abs_open, &ignored_ranges) {
+            visible.push_str(&assistant_text[abs_open..abs_open + open_len]);
+            cursor = abs_open + open_len;
+            continue;
+        }
+        let after_open = &assistant_text[abs_open + open_len..];
+        let close_tags: &[&str] = if is_xml_tag {
+            &[TOOL_CALL_CLOSE, TOOL_CALL_CLOSE_ALT]
+        } else {
+            &[TOOL_CALL_CLOSE_ALT, TOOL_CALL_CLOSE]
+        };
+        let Some((rel_close, close_len)) = find_close_tag_outside_values(after_open, close_tags)
+        else {
+            visible.push_str(&assistant_text[abs_open..]);
+            break;
+        };
+        let block_end = abs_open + open_len + rel_close + close_len;
+        let inner = after_open[..rel_close].trim();
+        let default_id = format!("call_{}", calls.len() + 1);
+        let parsed = if inner.is_empty() {
+            None
+        } else if declared_tools.is_empty() && !allow_daehan_exec_fallback {
+            // When no tools are declared in policy mode, never promote quoted XML or fabricate
+            // daehan_exec; only accept explicit structured JSON outside markdown code contexts.
+            parse_json_tool_call(inner, &default_id)
+        } else {
+            parse_json_tool_call(inner, &default_id)
+                .or_else(|| parse_qwen_xml_tool_call(inner, &default_id))
+        };
+
+        if let Some(call) = parsed {
+            let in_declared = declared_tools.is_empty()
+                || declared_tools.iter().any(|t| t.name.trim() == call.name);
+            let allowed = in_declared
+                && match tool_choice {
+                    ToolChoicePolicy::Named(required) => call.name == required.trim(),
+                    ToolChoicePolicy::Auto | ToolChoicePolicy::Required => true,
+                    ToolChoicePolicy::None => false,
+                };
+            if allowed {
+                calls.push(call);
+            } else {
+                visible.push_str(&assistant_text[abs_open..block_end]);
+            }
+        } else if allow_daehan_exec_fallback
+            && declared_tools.is_empty()
+            && !inner.is_empty()
+            && !matches!(tool_choice, ToolChoicePolicy::Named(_))
+        {
+            let arguments_json = format!("{{\"cmd\":{}}}", json_escape_str(inner));
+            calls.push(BackendToolCall {
+                id: default_id,
+                name: "daehan_exec".to_owned(),
+                arguments_json,
+            });
+        } else {
+            // Preserve unparseable or quoted block verbatim instead of swallowing or fabricating.
+            visible.push_str(&assistant_text[abs_open..block_end]);
+        }
+        cursor = block_end;
+    }
+
+    (visible.trim().to_owned(), calls)
+}
+
 /// Extract structured [`BackendToolCall`] records from `<tool_call>` / `<|tool_call|>` blocks
 /// honoring `declared_tools` and [`ToolChoicePolicy`]:
 /// - [`ToolChoicePolicy::None`]: suppresses all tool-call parsing and returns `(assistant_text, [])`.
-/// - When `!declared_tools.is_empty()`, malformed non-JSON / non-XML payloads are blocked instead
-///   of being fabricated into fake `"daehan_exec"` calls.
+/// - Ignores blocks inside markdown code fences, inline backticks, blockquotes, and 4-space code blocks.
+/// - Ignores closing tags appearing inside `<parameter=...>` values or JSON string literals.
+/// - Never fabricates `"daehan_exec"` and never promotes quoted XML when `declared_tools` is empty.
 /// - [`ToolChoicePolicy::Named(target)`]: accepts only calls whose `name == target`.
 #[must_use]
 pub fn parse_structured_tool_calls_with_policy(
@@ -179,59 +430,14 @@ pub fn parse_structured_tool_calls_with_policy(
     declared_tools: &[BackendToolDef],
     tool_choice: &ToolChoicePolicy,
 ) -> (String, Vec<BackendToolCall>) {
-    if matches!(tool_choice, ToolChoicePolicy::None) {
-        return (assistant_text.to_owned(), Vec::new());
-    }
-
-    let mut visible = String::with_capacity(assistant_text.len());
-    let mut calls = Vec::new();
-    let mut rest = assistant_text;
-
-    while let Some((open_idx, open_len)) = find_next_tool_call_open(rest) {
-        visible.push_str(&rest[..open_idx]);
-        let after_open = &rest[open_idx + open_len..];
-        let Some((close_idx, close_len)) = find_next_tool_call_close(after_open) else {
-            visible.push_str(&rest[open_idx..]);
-            rest = "";
-            break;
-        };
-        let inner = after_open[..close_idx].trim();
-        if !inner.is_empty() {
-            let default_id = format!("call_{}", calls.len() + 1);
-            let parsed = parse_json_tool_call(inner, &default_id)
-                .or_else(|| parse_qwen_xml_tool_call(inner, &default_id));
-
-            if let Some(call) = parsed {
-                let allowed = match tool_choice {
-                    ToolChoicePolicy::Named(required) => call.name == required.trim(),
-                    ToolChoicePolicy::Auto | ToolChoicePolicy::Required => true,
-                    ToolChoicePolicy::None => false,
-                };
-                if allowed {
-                    calls.push(call);
-                }
-            } else if declared_tools.is_empty()
-                && !matches!(tool_choice, ToolChoicePolicy::Named(_))
-            {
-                let arguments_json = format!("{{\"cmd\":{}}}", json_escape_str(inner));
-                calls.push(BackendToolCall {
-                    id: default_id,
-                    name: "daehan_exec".to_owned(),
-                    arguments_json,
-                });
-            }
-        }
-        rest = &after_open[close_idx + close_len..];
-    }
-    visible.push_str(rest);
-    (visible.trim().to_owned(), calls)
+    parse_structured_tool_calls_inner(assistant_text, declared_tools, tool_choice, false)
 }
 
-/// Legacy 1-argument structured tool-call extractor preserving backward compatibility when
-/// `declared_tools` is empty (`Auto` policy).
+/// Legacy 1-argument structured tool-call extractor preserving backward compatibility with
+/// `"daehan_exec"` fallback when `declared_tools` is empty (`Auto` policy).
 #[must_use]
 pub fn parse_structured_tool_calls(assistant_text: &str) -> (String, Vec<BackendToolCall>) {
-    parse_structured_tool_calls_with_policy(assistant_text, &[], &ToolChoicePolicy::Auto)
+    parse_structured_tool_calls_inner(assistant_text, &[], &ToolChoicePolicy::Auto, true)
 }
 
 fn format_tool_response_block(msg: &BackendChatMessage) -> String {
@@ -360,11 +566,44 @@ mod tests {
         let raw = "Checking <tool_call>ls -la</tool_call>";
         let tools = sample_tools();
 
-        // 1. Declared tools non-empty -> malformed text MUST NOT fabricate "daehan_exec"!
+        // 1. Declared tools non-empty -> malformed text MUST NOT fabricate "daehan_exec"
+        //    and preserves raw text verbatim instead of silently swallowing it.
         let (vis_blocked, calls_blocked) =
             parse_structured_tool_calls_with_policy(raw, &tools, &ToolChoicePolicy::Auto);
-        assert_eq!(vis_blocked, "Checking");
+        assert_eq!(vis_blocked, raw);
         assert!(calls_blocked.is_empty());
+
+        // 1b. Empty declared tools MUST NOT fabricate "daehan_exec" or promote quoted XML
+        let (vis_empty, calls_empty) =
+            parse_structured_tool_calls_with_policy(raw, &[], &ToolChoicePolicy::Auto);
+        assert_eq!(vis_empty, raw);
+        assert!(calls_empty.is_empty());
+        let quoted_xml = "Example: <tool_call><function=read_file><parameter=path>a.rs</parameter></function></tool_call>";
+        let (vis_qxml, calls_qxml) =
+            parse_structured_tool_calls_with_policy(quoted_xml, &[], &ToolChoicePolicy::Auto);
+        assert_eq!(vis_qxml, quoted_xml);
+        assert!(calls_qxml.is_empty());
+
+        // 1c. Markdown code fences, inline backticks, blockquotes, and 4-space code blocks are ignored
+        let md_cases = [
+            "```xml\n<tool_call><function=read_file><parameter=path>a.rs</parameter></function></tool_call>\n```",
+            "Run `<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.rs\"}}</tool_call>` carefully.",
+            "> <tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.rs\"}}</tool_call>",
+            "    <tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.rs\"}}</tool_call>",
+        ];
+        for case in md_cases {
+            let (_, calls_md) =
+                parse_structured_tool_calls_with_policy(case, &tools, &ToolChoicePolicy::Auto);
+            assert!(calls_md.is_empty(), "markdown context must not promote: {case}");
+        }
+
+        // 1d. Multi-byte UTF-8 (Hangul + emoji) inside XML parameters never panics
+        let utf8_xml = "<tool_call><function=read_file><parameter=path>\u{C548}\u{B155}\u{D558}\u{C138}\u{C694} \u{2705}</parameter></function></tool_call>";
+        let (vis_u8, calls_u8) =
+            parse_structured_tool_calls_with_policy(utf8_xml, &tools, &ToolChoicePolicy::Auto);
+        assert!(vis_u8.is_empty());
+        assert_eq!(calls_u8.len(), 1);
+        assert!(calls_u8[0].arguments_json.contains("\u{2705}"));
 
         // 2. ToolChoicePolicy::None suppresses all tool-call parsing verbatim
         let xml = "Hi <tool_call><function=read_file><parameter=path>a.rs</parameter></function></tool_call>";

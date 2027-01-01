@@ -68,10 +68,9 @@ use daehan_core::{check_stop_sequences, StopMatchOutcome};
 use daehan_cortex_gpu::{
     open_hot_cortex_with_config, xorshift64star_step, CortexBackendKind, CortexPipelineConfig,
     DeltaNetSlotBStorageMode, GpuParallelSampler, GpuSamplerParams, HotCortexPort,
-    HotGpuModelRuntime, MtpPrefixCompanion, PagedKvDtype, PowerTransitionReport,
-    PrefixStateSnapshot, VisionGpuModelRuntime, DEFAULT_HC4_COUNT, DEFAULT_VQ_CACHE_CHUNK_BYTES,
-    KV_PAGE_TOKENS, MAX_BATCH_M, MAX_LAYER_ACTIVATION_DMA_BYTES, MAX_ROUTER_TOP_K,
-    MIN_LAYER_ACTIVATION_DMA_BYTES, RHT_RUNTIME_FALLBACK_SLOTS,
+    HotGpuModelRuntime, MtpPrefixCompanion, PowerTransitionReport, PrefixStateSnapshot,
+    VisionGpuModelRuntime, DEFAULT_HC4_COUNT, DEFAULT_VQ_CACHE_CHUNK_BYTES, MAX_BATCH_M,
+    MAX_LAYER_ACTIVATION_DMA_BYTES, MAX_ROUTER_TOP_K, MIN_LAYER_ACTIVATION_DMA_BYTES,
 };
 use daehan_gate::{parse_safe_exec_request, ActionPacket, ActionTier, TaintTag};
 use daehan_slab::{
@@ -2431,10 +2430,7 @@ impl HeterogeneousInferenceEngine {
     /// Capture the live GPU KV/DeltaNet/PLE/MTP [`PrefixStateSnapshot`] at `self.pos` when active,
     /// falling back to [`Self::export_prefix_snapshot_for_handoff`] when idle.
     pub fn export_live_prefix_snapshot_for_handoff(&mut self) -> Result<PrefixStateSnapshot, String> {
-        if self.has_image_prefix
-            || self.cached_multimodal_prefix.is_some()
-            || (self.pos > 0 && self.mrope_next_pos != self.pos as u32)
-        {
+        if self.has_image_prefix || (self.pos > 0 && self.mrope_next_pos != self.pos as u32) {
             return Err(
                 "handoff export of image-containing multimodal sessions is not yet supported"
                     .to_owned(),
@@ -2450,17 +2446,10 @@ impl HeterogeneousInferenceEngine {
     }
 
     /// Side-effect-free structural & byte-size validation of a [`PrefixStateSnapshot`] prior to
-    /// mutating `kv_quant_mode` or live session state (`H2`: failed import must leave live session intact).
+    /// mutating `kv_quant_mode` or live session state (`H2`: failed import must leave live session
+    /// intact). Delegates to [`HotGpuModelRuntime::validate_prefix_state_for_mode`] so pre-flight
+    /// and runtime validation cannot diverge.
     fn validate_handoff_snapshot_structure(&self, snap: &PrefixStateSnapshot) -> Result<(), String> {
-        if snap.token_ids.is_empty()
-            || snap.seq_len != snap.token_ids.len()
-            || snap.seq_len > self.gpu.max_seq_len()
-        {
-            return Err("handoff snapshot has invalid seq_len or empty token_ids".to_owned());
-        }
-        if !snap.verify_crc32c() {
-            return Err("handoff snapshot failed CRC32C integrity check".to_owned());
-        }
         if snap.model_fingerprint_crc32c != self.gpu.model_fingerprint_crc32c() {
             return Err(format!(
                 "handoff snapshot model_fingerprint_crc32c mismatch: expected {:#010x}, got {:#010x}",
@@ -2468,208 +2457,12 @@ impl HeterogeneousInferenceEngine {
                 snap.model_fingerprint_crc32c
             ));
         }
-        let hdr = self.gpu.header();
-        let h_dim = hdr.hidden_dim as usize;
-        let h_bytes = h_dim.saturating_mul(4);
-        let hc_count = if self.gpu.is_hc4() {
-            DEFAULT_HC4_COUNT as usize
-        } else {
-            1usize
-        };
-        let hc_flat_bytes = hc_count.saturating_mul(h_bytes);
-        let lh_len = snap.last_hidden_bytes.len();
-        if lh_len != 0 && lh_len != h_bytes && lh_len != hc_flat_bytes {
-            return Err(format!(
-                "handoff snapshot last_hidden_bytes len {lh_len} invalid for hidden_dim {h_dim}"
-            ));
-        }
-
+        self.gpu
+            .validate_prefix_state_for_mode(snap, snap.kv_quant_mode)
+            .map_err(|e| {
+                format!("handoff snapshot structure/shape mismatch rejected by runtime validator: {e:?}")
+            })?;
         let seq_len = snap.seq_len;
-        let gqa_kv_dim = hdr.gqa_kv_dim();
-        let num_kv_heads = hdr.num_kv_heads as usize;
-        let head_dim = hdr.head_dim as usize;
-        let is_rht_family =
-            snap.kv_quant_mode == KvQuantMode::RhtInt8 || snap.kv_quant_mode.is_biphasic();
-        let (kv_prefix_bytes, kv_scales_bytes, kv_fallback_bytes) = if is_rht_family {
-            (
-                seq_len
-                    .checked_mul(gqa_kv_dim)
-                    .ok_or_else(|| "kv_prefix_bytes overflow".to_owned())?,
-                seq_len
-                    .checked_mul(num_kv_heads)
-                    .and_then(|n| n.checked_mul(4))
-                    .ok_or_else(|| "kv_scales_bytes overflow".to_owned())?,
-                RHT_RUNTIME_FALLBACK_SLOTS
-                    .checked_mul(gqa_kv_dim)
-                    .and_then(|n| n.checked_mul(4))
-                    .ok_or_else(|| "kv_fallback_bytes overflow".to_owned())?,
-            )
-        } else {
-            (
-                seq_len
-                    .checked_mul(gqa_kv_dim)
-                    .and_then(|n| n.checked_mul(4))
-                    .ok_or_else(|| "kv_prefix_bytes overflow".to_owned())?,
-                0usize,
-                0usize,
-            )
-        };
-        let conv_state_bytes = (hdr.conv_kernel_dim as usize)
-            .saturating_sub(1)
-            .checked_mul(hdr.delta_conv_dim())
-            .and_then(|n| n.checked_mul(4))
-            .ok_or_else(|| "conv_state_bytes overflow".to_owned())?;
-        let delta_head_dim = hdr.delta_head_dim as usize;
-        let deltanet_state_bytes = (hdr.delta_num_v_heads as usize)
-            .checked_mul(delta_head_dim)
-            .and_then(|n| n.checked_mul(delta_head_dim))
-            .and_then(|n| n.checked_mul(4))
-            .ok_or_else(|| "deltanet_state_bytes overflow".to_owned())?;
-        let ple_state_bytes = if self.gpu.ple_layer_idx().is_some() {
-            let raw = 9usize
-                .checked_mul(hc_flat_bytes)
-                .ok_or_else(|| "ple_state_bytes overflow".to_owned())?;
-            raw.checked_add(63)
-                .map(|n| n & !63usize)
-                .ok_or_else(|| "ple_state_bytes align overflow".to_owned())?
-        } else {
-            0usize
-        };
-        if snap.ple_conv_state.len() != ple_state_bytes {
-            return Err(format!(
-                "handoff snapshot ple_conv_state len {} != expected {ple_state_bytes}",
-                snap.ple_conv_state.len()
-            ));
-        }
-
-        let mut gqa_idx = 0usize;
-        let mut dn_idx = 0usize;
-        for l_idx in 0..(hdr.num_layers as usize) {
-            let expected_layer = u16::try_from(l_idx)
-                .map_err(|_| "layer index overflow".to_owned())?;
-            if hdr.is_deltanet_layer(expected_layer) {
-                let Some((snap_l, conv_bytes, state_bytes)) = snap.deltanet_layers.get(dn_idx)
-                else {
-                    return Err(format!("missing DeltaNet layer {l_idx} in handoff snapshot"));
-                };
-                if *snap_l != expected_layer
-                    || conv_bytes.len() != conv_state_bytes
-                    || state_bytes.len() != deltanet_state_bytes
-                {
-                    return Err(format!(
-                        "handoff DeltaNet layer {l_idx} shape mismatch (conv {} vs {conv_state_bytes}, state {} vs {deltanet_state_bytes})",
-                        conv_bytes.len(),
-                        state_bytes.len()
-                    ));
-                }
-                dn_idx += 1;
-            } else {
-                let Some((snap_l, k_bytes, v_bytes)) = snap.gqa_kv_layers.get(gqa_idx) else {
-                    return Err(format!("missing GQA layer {l_idx} in handoff snapshot"));
-                };
-                if snap.kv_quant_mode.is_biphasic() {
-                    if *snap_l != expected_layer {
-                        return Err(format!(
-                            "handoff GQA layer {l_idx} index mismatch ({snap_l} vs {expected_layer})"
-                        ));
-                    }
-                    // Biphasic snapshots store KV in `biphasic_kv_layers` (no flat int8 duplication).
-                    if !(k_bytes.is_empty() && v_bytes.is_empty())
-                        && (k_bytes.len() != kv_prefix_bytes || v_bytes.len() != kv_prefix_bytes)
-                    {
-                        return Err(format!(
-                            "handoff GQA layer {l_idx} KV shape mismatch (k {} v {} vs 0 or {kv_prefix_bytes})",
-                            k_bytes.len(),
-                            v_bytes.len()
-                        ));
-                    }
-                    let Some(bl) = snap.biphasic_kv_layers.get(gqa_idx) else {
-                        return Err(format!("missing biphasic KV layer {l_idx}"));
-                    };
-                    if bl.layer_idx != expected_layer
-                        || bl.page_dtypes.len() != bl.page_valid_tokens.len()
-                        || bl.page_dtypes.len() != bl.page_payloads.len()
-                    {
-                        return Err(format!(
-                            "handoff biphasic KV metadata mismatch at layer {l_idx}"
-                        ));
-                    }
-                    let mut covered_tokens = 0usize;
-                    for ((&dt_raw, &vt), payload) in bl
-                        .page_dtypes
-                        .iter()
-                        .zip(bl.page_valid_tokens.iter())
-                        .zip(bl.page_payloads.iter())
-                    {
-                        let dt = PagedKvDtype::from_u8(dt_raw)
-                            .ok_or_else(|| format!("invalid biphasic page dtype {dt_raw}"))?;
-                        if usize::from(vt) > KV_PAGE_TOKENS
-                            || payload.len() != dt.page_bytes_per_layer(num_kv_heads, head_dim)
-                        {
-                            return Err(format!(
-                                "handoff biphasic KV page payload mismatch at layer {l_idx}"
-                            ));
-                        }
-                        covered_tokens = covered_tokens.saturating_add(usize::from(vt));
-                    }
-                    if covered_tokens != seq_len {
-                        return Err(format!(
-                            "handoff biphasic KV layer {l_idx} token coverage mismatch ({covered_tokens} vs {seq_len})"
-                        ));
-                    }
-                } else {
-                    if *snap_l != expected_layer
-                        || k_bytes.len() != kv_prefix_bytes
-                        || v_bytes.len() != kv_prefix_bytes
-                    {
-                        return Err(format!(
-                            "handoff GQA layer {l_idx} KV shape mismatch (k {} v {} vs {kv_prefix_bytes})",
-                            k_bytes.len(),
-                            v_bytes.len()
-                        ));
-                    }
-                    if is_rht_family {
-                        let Some((s_l, ks_bytes, vs_bytes)) = snap.gqa_kv_scales.get(gqa_idx)
-                        else {
-                            return Err(format!("missing GQA scales layer {l_idx}"));
-                        };
-                        let Some((f_l, kf_bytes, vf_bytes)) = snap.gqa_kv_fallback.get(gqa_idx)
-                        else {
-                            return Err(format!("missing GQA fallback layer {l_idx}"));
-                        };
-                        if *s_l != expected_layer
-                            || *f_l != expected_layer
-                            || ks_bytes.len() != kv_scales_bytes
-                            || vs_bytes.len() != kv_scales_bytes
-                            || kf_bytes.len() != kv_fallback_bytes
-                            || vf_bytes.len() != kv_fallback_bytes
-                        {
-                            return Err(format!("handoff GQA RHT aux mismatch at layer {l_idx}"));
-                        }
-                    }
-                }
-                gqa_idx += 1;
-            }
-        }
-
-        let expected_rht_aux = if snap.kv_quant_mode == KvQuantMode::RhtInt8 {
-            gqa_idx
-        } else {
-            0
-        };
-        if gqa_idx != snap.gqa_kv_layers.len()
-            || dn_idx != snap.deltanet_layers.len()
-            || snap.gqa_kv_scales.len() != expected_rht_aux
-            || snap.gqa_kv_fallback.len() != expected_rht_aux
-        {
-            return Err("handoff snapshot layer count mismatch".to_owned());
-        }
-        if !snap.kv_quant_mode.is_biphasic() && !snap.biphasic_kv_layers.is_empty() {
-            return Err("non-biphasic handoff snapshot contains biphasic_kv_layers".to_owned());
-        }
-        if snap.kv_quant_mode.is_biphasic() && snap.biphasic_kv_layers.len() != gqa_idx {
-            return Err("handoff snapshot biphasic_kv_layers count mismatch".to_owned());
-        }
         if self.mtp_enabled && self.mtp_gpu.is_some() {
             let has_hc_hidden = !self.gpu.is_hc4() || !snap.last_hidden_bytes.is_empty();
             let mtp_valid = match snap.mtp_companion.as_ref() {
@@ -2736,6 +2529,12 @@ impl HeterogeneousInferenceEngine {
                 .gqa_kv_layers
                 .iter()
                 .map(|(_, k, v)| k.len() + v.len())
+                .sum::<usize>()
+            + snap
+                .biphasic_kv_layers
+                .iter()
+                .flat_map(|bl| bl.page_payloads.iter())
+                .map(Vec::len)
                 .sum::<usize>()
             + snap
                 .deltanet_layers
@@ -5725,6 +5524,12 @@ impl HeterogeneousInferenceEngine {
                 .gqa_kv_layers
                 .iter()
                 .map(|(_, k, v)| k.len() + v.len())
+                .sum::<usize>()
+            + snap
+                .biphasic_kv_layers
+                .iter()
+                .flat_map(|bl| bl.page_payloads.iter())
+                .map(Vec::len)
                 .sum::<usize>()
             + snap
                 .deltanet_layers

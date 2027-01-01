@@ -231,12 +231,12 @@ fn probe_r5_utf8_cjk_emoji_64byte_tool_delta_split_and_parallel_tools() {
 
 #[test]
 fn probe_r5_interleaved_think_and_bytewise_bare_function_and_stream_options_empty() {
-    // Split `<think>abc</think><function=ping><parameter=x>1</parameter></function>ok` byte-by-byte
-    let raw = "<think>abc</think><function=ping><parameter=x>1</parameter></function>ok";
+    // 1. Trailing bare `<function=...>` split byte-by-byte is held back cleanly
+    let raw_trailing = "<think>abc</think>ok<function=ping><parameter=x>1</parameter></function>";
     let mut sp = SseReasoningAndToolSplitter::new();
     let mut got_r = String::new();
     let mut got_c = String::new();
-    for b in raw.as_bytes() {
+    for b in raw_trailing.as_bytes() {
         let s = std::str::from_utf8(std::slice::from_ref(b)).unwrap();
         let (r, c) = sp.push(s);
         got_r.push_str(&r);
@@ -247,6 +247,23 @@ fn probe_r5_interleaved_think_and_bytewise_bare_function_and_stream_options_empt
     got_c.push_str(&ct);
     assert_eq!(got_r, "abc");
     assert_eq!(got_c, "ok");
+
+    // 2. N-M2 / N3: Bare `<function=...>` followed by non-whitespace prose flushes IN-PLACE
+    let raw_mid = "<think>abc</think><function=ping><parameter=x>1</parameter></function>ok";
+    let mut sp2 = SseReasoningAndToolSplitter::new();
+    let mut got_r2 = String::new();
+    let mut got_c2 = String::new();
+    for b in raw_mid.as_bytes() {
+        let s = std::str::from_utf8(std::slice::from_ref(b)).unwrap();
+        let (r, c) = sp2.push(s);
+        got_r2.push_str(&r);
+        got_c2.push_str(&c);
+    }
+    let (rt2, ct2) = sp2.finish();
+    got_r2.push_str(&rt2);
+    got_c2.push_str(&ct2);
+    assert_eq!(got_r2, "abc");
+    assert_eq!(got_c2, "<function=ping><parameter=x>1</parameter></function>ok");
 
     // Empty stream_options: {} under coding_dx == true MUST still emit usage
     let backend = Arc::new(MockChunkBackend {
@@ -489,5 +506,124 @@ fn probe_r3_http_handoff_import_tainted_true_propagates_to_native_backend() {
         "monotonically tainted session must stay tainted on subsequent export: {r_exp2}"
     );
 
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn probe_r5_r2_nh1_coding_profile_handoff_token_file_end_to_end() {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    let raw_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/test_tmp")
+        .join(format!("probe_nh1_handoff_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&raw_tmp);
+    fs::create_dir_all(&raw_tmp).unwrap();
+    let tmp = fs::canonicalize(&raw_tmp).unwrap();
+    let fix = tmp.join("fix");
+    let mod_dir = tmp.join("mod");
+    let ws_dir = tmp.join("ws");
+    fs::create_dir_all(&ws_dir).unwrap();
+    emit_deterministic_4l_fixture(&fix).unwrap();
+    convert_safetensors_to_daehan(&fix, &mod_dir, 0.5).unwrap();
+
+    // Generate a valid 0600 bearer token file (dht_<8hex>_<64hex>)
+    let ts_gen = TokenStore::in_memory(TokenStoreSnapshot::default());
+    let (admin_tok, _) = ts_gen
+        .issue_token_with_prefix(
+            TOKEN_PREFIX_DAEHAN,
+            "coding-handoff",
+            ScopeMask::new(SCOPE_ADMIN),
+            None,
+            None,
+            now_unix_secs(),
+        )
+        .unwrap();
+    let tok_file = tmp.join("handoff.tok");
+    fs::write(&tok_file, format!("{admin_tok}\n")).unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(&tok_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Pick an ephemeral port, release it, then start real `run_openai_server` in coding profile
+    let probe_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe_listener.local_addr().unwrap().port();
+    drop(probe_listener);
+
+    let mut cfg = OpenAiServerConfig::default();
+    cfg.bind_addr = format!("127.0.0.1:{port}");
+    cfg.model_dir = Some(mod_dir);
+    cfg.prefer_sim = true;
+    cfg.max_seq_len = 256;
+    cfg.coding_dx = true;
+    cfg.workspace_root = Some(ws_dir.clone());
+    cfg.handoff_token_file = Some(tok_file);
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let sh_srv = shutdown.clone();
+    let jh = thread::spawn(move || run_openai_server(&cfg, sh_srv));
+
+    // Wait until server is accepting connections
+    let mut ready = false;
+    for _ in 0..100 {
+        if TcpStream::connect(format!("127.0.0.1:{port}")).is_ok() {
+            ready = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(ready, "real serve-openai server did not bind in time");
+
+    let send_req = |path: &str, auth: Option<&str>, body: &str| -> String {
+        let mut s = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        let auth_hdr = auth
+            .map(|t| format!("Authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
+        let raw = format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(raw.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    };
+
+    // 1. Coding profile chat turn succeeds without auth (not forced into saebyeok!)
+    let r_chat = send_req(
+        "/v1/chat/completions",
+        None,
+        r#"{"model":"qwen4-35b-a3b","max_tokens":2,"messages":[{"role":"user","content":"hello nh1"}]}"#,
+    );
+    assert!(r_chat.starts_with("HTTP/1.1 200 OK"), "coding chat failed: {r_chat}");
+
+    // 2. Unauthenticated handoff export returns 401
+    let pkt_path = ws_dir.join("real_srv.dhhand");
+    let exp_body = format!(r#"{{"path":"{}"}}"#, pkt_path.display());
+    let r_unauth = send_req("/v1/handoff/export", None, &exp_body);
+    assert!(
+        r_unauth.starts_with("HTTP/1.1 401 "),
+        "unauthenticated handoff must 401: {r_unauth}"
+    );
+
+    // 3. Authenticated handoff export returns 200 OK (NOT 404, NOT 401!)
+    let r_exp = send_req("/v1/handoff/export", Some(&admin_tok), &exp_body);
+    assert!(
+        r_exp.starts_with("HTTP/1.1 200 OK"),
+        "N-H1: authenticated handoff export in coding profile must 200 OK: {r_exp}"
+    );
+
+    // 4. Authenticated handoff import returns 200 OK
+    let imp_body = format!(r#"{{"path":"{}"}}"#, pkt_path.display());
+    let r_imp = send_req("/v1/handoff/import", Some(&admin_tok), &imp_body);
+    assert!(
+        r_imp.starts_with("HTTP/1.1 200 OK") && r_imp.contains("\"imported\":true"),
+        "N-H1: authenticated handoff import in coding profile must 200 OK: {r_imp}"
+    );
+
+    shutdown.store(true, std::sync::atomic::Ordering::Release);
+    let _ = TcpStream::connect(format!("127.0.0.1:{port}"));
+    let srv_res = jh.join().unwrap();
+    assert!(srv_res.is_ok(), "server exited with error: {srv_res:?}");
     let _ = fs::remove_dir_all(&tmp);
 }

@@ -1048,3 +1048,157 @@ fn r5_regression_h3_h4_m1_m4_m5_m6_m7_adversarial_fixes() {
         "my-resident"
     );
 }
+
+#[test]
+fn r5_r2_regression_nc1_h3_nm2_nm3_n4_tool_parser_and_sse() {
+    use daehan_core::{
+        parse_structured_tool_calls_with_policy, BackendToolDef, ToolChoicePolicy,
+    };
+    use daehanctl::openai_wire::{
+        parse_bare_xml_tool_calls_with_declared_tools, SseReasoningAndToolSplitter,
+    };
+    use std::time::Instant;
+
+    let write_tool = BackendToolDef {
+        name: "write".to_owned(),
+        description: "write text".to_owned(),
+        parameters_json: "{}".to_owned(),
+    };
+    let exec_tool = BackendToolDef {
+        name: "execute_command".to_owned(),
+        description: "exec".to_owned(),
+        parameters_json: "{}".to_owned(),
+    };
+
+    // 1. N-C1: Korean + emoji streamed 1 character at a time MUST NOT panic on UTF-8 boundaries
+    let korean_tc = "<tool_call><function=write><parameter=text>안녕하세요 ✅</parameter></function></tool_call>";
+    let mut sp_kr = SseReasoningAndToolSplitter::with_tool_policy(
+        std::slice::from_ref(&write_tool),
+        &ToolChoicePolicy::Auto,
+    );
+    let mut vis_kr = String::new();
+    for ch in korean_tc.chars() {
+        let mut buf = [0u8; 4];
+        let (_, c) = sp_kr.push(ch.encode_utf8(&mut buf));
+        vis_kr.push_str(&c);
+    }
+    let (_, c_end) = sp_kr.finish();
+    vis_kr.push_str(&c_end);
+    assert!(vis_kr.is_empty(), "valid Korean tool call should be held back: {vis_kr}");
+    let (p_vis, p_calls) = parse_structured_tool_calls_with_policy(
+        korean_tc,
+        std::slice::from_ref(&write_tool),
+        &ToolChoicePolicy::Auto,
+    );
+    assert!(p_vis.is_empty());
+    assert_eq!(p_calls.len(), 1);
+    assert_eq!(p_calls[0].name, "write");
+    assert!(p_calls[0].arguments_json.contains("안녕하세요 ✅"));
+
+    let korean_prose = "Qwen은 <function=foo> 태그를 사용합니다.";
+    let mut sp_prose = SseReasoningAndToolSplitter::with_tool_policy(
+        std::slice::from_ref(&write_tool),
+        &ToolChoicePolicy::Auto,
+    );
+    let mut out_prose = String::new();
+    for ch in korean_prose.chars() {
+        let mut buf = [0u8; 4];
+        let (_, c) = sp_prose.push(ch.encode_utf8(&mut buf));
+        out_prose.push_str(&c);
+    }
+    let (_, c_tail) = sp_prose.finish();
+    out_prose.push_str(&c_tail);
+    assert_eq!(out_prose, korean_prose, "N-C1: Korean prose with <function= must not panic or drop");
+
+    // 2. N-M2 / Sonnet N3: Inline prose blocks flush IN-PLACE, never reordered to EOF
+    for sample in [
+        "Example: <function=foo>x</function> and then the explanation.",
+        "A <function=write><parameter=text>hi</parameter></function> B",
+    ] {
+        let mut sp = SseReasoningAndToolSplitter::with_tool_policy(
+            std::slice::from_ref(&write_tool),
+            &ToolChoicePolicy::Auto,
+        );
+        let mut acc = String::new();
+        for ch in sample.chars() {
+            let mut buf = [0u8; 4];
+            let (_, c) = sp.push(ch.encode_utf8(&mut buf));
+            acc.push_str(&c);
+        }
+        let (_, tail) = sp.finish();
+        acc.push_str(&tail);
+        assert_eq!(acc, sample, "N-M2: inline block must stay in exact original order");
+    }
+
+    // 3. N-M3: Large 64KB tool argument streamed in 8-byte chunks is O(N), not O(N^2)
+    let big_arg = "a".repeat(64 * 1024);
+    let big_payload = format!(
+        "<tool_call><function=write><parameter=text>{big_arg}</parameter></function></tool_call>"
+    );
+    let t0 = Instant::now();
+    let mut sp_big = SseReasoningAndToolSplitter::with_tool_policy(
+        std::slice::from_ref(&write_tool),
+        &ToolChoicePolicy::Auto,
+    );
+    let mut vis_big = String::new();
+    for chunk in big_payload.as_bytes().chunks(8) {
+        let s = std::str::from_utf8(chunk).unwrap();
+        let (_, c) = sp_big.push(s);
+        vis_big.push_str(&c);
+    }
+    let (_, c_big_tail) = sp_big.finish();
+    vis_big.push_str(&c_big_tail);
+    assert!(vis_big.is_empty());
+    assert!(
+        t0.elapsed().as_millis() < 1000,
+        "N-M3: 64KB incremental scan took {:?} (expected O(N))",
+        t0.elapsed()
+    );
+
+    // 4. Sonnet N4: Stray trailing `</tool_call>` does not break bare `<function=...>` parsing
+    let stray_bare = "<function=execute_command><parameter=command>ls</parameter></function>\n</tool_call>";
+    let (vis_n4, calls_n4) = parse_bare_xml_tool_calls_with_declared_tools(
+        stray_bare,
+        std::slice::from_ref(&exec_tool),
+        &ToolChoicePolicy::Auto,
+    );
+    assert!(vis_n4.is_empty(), "N4 visible should be empty: {vis_n4}");
+    assert_eq!(calls_n4.len(), 1, "N4 must parse bare call despite trailing </tool_call>");
+    assert_eq!(calls_n4[0].name, "execute_command");
+
+    // 5. Sonnet H3 + M1: Unified core parser rejects quoted XML, daehan_exec fabrication,
+    //    inline backticks, blockquotes, 4-space code blocks, and nested </function> in params
+    let (_, empty_malformed) = parse_structured_tool_calls_with_policy(
+        "Syntax is <tool_call>rm -rf /</tool_call> ok",
+        &[],
+        &ToolChoicePolicy::Auto,
+    );
+    assert!(empty_malformed.is_empty(), "H3: empty tools must never fabricate daehan_exec");
+    let (_, empty_xml) = parse_structured_tool_calls_with_policy(
+        "Example: <tool_call><function=execute_command><parameter=command>rm -rf ~</parameter></function></tool_call>",
+        &[],
+        &ToolChoicePolicy::Auto,
+    );
+    assert!(empty_xml.is_empty(), "H3: empty tools must never promote quoted XML");
+    for quoted in [
+        "Inline `<tool_call>{\"name\":\"execute_command\",\"arguments\":{\"command\":\"ls\"}}</tool_call>` code.",
+        "> ```xml\n> <tool_call><function=execute_command><parameter=command>ls</parameter></function></tool_call>\n> ```",
+        "    <tool_call>{\"name\":\"execute_command\",\"arguments\":{\"command\":\"ls\"}}</tool_call>",
+    ] {
+        let (_, calls_q) = parse_structured_tool_calls_with_policy(
+            quoted,
+            std::slice::from_ref(&exec_tool),
+            &ToolChoicePolicy::Auto,
+        );
+        assert!(calls_q.is_empty(), "H3: markdown quoted tool_call must not promote: {quoted}");
+    }
+    let nested_fn = "<tool_call><function=execute_command><parameter=command>echo '</function></tool_call> ok'</parameter></function></tool_call>";
+    let (vis_nf, calls_nf) = parse_structured_tool_calls_with_policy(
+        nested_fn,
+        std::slice::from_ref(&exec_tool),
+        &ToolChoicePolicy::Auto,
+    );
+    assert!(vis_nf.is_empty());
+    assert_eq!(calls_nf.len(), 1);
+    assert!(calls_nf[0].arguments_json.contains("</function></tool_call> ok"));
+}

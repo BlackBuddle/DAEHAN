@@ -595,10 +595,17 @@ fn probe_r2_speculative_rejection_truncates_paged_kv_and_keeps_split_kv_active()
     let (cold_toks, hot_toks) = rt.biphasic_partition_tokens(0);
     assert!(cold_toks >= KV_PAGE_TOKENS, "cold demoted pages lost after truncation");
     assert_eq!(cold_toks + hot_toks, 1026);
-    assert_eq!(rt.biphasic_host_roundtrip_count(), 0);
+    // N-M1: host_roundtrip_count increments on demotion, and adds 0 on steady-state non-demotion decode.
+    let rt_before_decode = rt.biphasic_host_roundtrip_count();
+    assert!(rt_before_decode > 0, "expected host_roundtrip_count > 0 after cold page demotions");
 
     let got_next_logits = step_one(&mut sim, &mut rt, 1026, 37);
     assert_eq!(rt.biphasic_seq_len(0), 1027);
+    assert_eq!(
+        rt.biphasic_host_roundtrip_count(),
+        rt_before_decode,
+        "steady-state non-demotion decode must incur 0 host roundtrips"
+    );
     let max_diff = ref_next_logits
         .iter()
         .zip(got_next_logits.iter())
@@ -658,7 +665,10 @@ fn probe_r2_cuda_long_seq_vram_reduction_zero_host_roundtrip_and_snapshot_integr
         logits
     };
 
-    let mut cortex = open_hot_cortex_auto(true, 2).unwrap();
+    // N-M1: run on real CUDA when available (prefer_sim = false); fallback to Sim only if CUDA absent.
+    let mut cortex = open_hot_cortex_auto(false, 2).unwrap_or_else(|_| {
+        Box::new(SimHotCortex::new(2).expect("SimHotCortex"))
+    });
     cortex.wake_p0_if_needed().unwrap();
 
     // Baseline RhtInt8 allocated KV VRAM
@@ -687,10 +697,15 @@ fn probe_r2_cuda_long_seq_vram_reduction_zero_host_roundtrip_and_snapshot_integr
         "H4: BiphasicQ2 KV VRAM ({bi_kv_bytes} B) must be strictly less than RhtInt8 ({i8_kv_bytes} B)"
     );
 
-    // H5: 3 cold pages demoted per layer, 0 per-token host roundtrips
+    // H5 / N-M1: 3 cold pages demoted per layer; demotions increment host_roundtrip_count,
+    // while steady-state non-demotion decode adds 0 host roundtrips.
     assert_eq!(rt_bi.biphasic_cold_page_count(0), 3);
     assert_eq!(rt_bi.biphasic_cold_page_count(1), 3);
-    assert_eq!(rt_bi.biphasic_host_roundtrip_count(), 0);
+    let rt_after_demotions = rt_bi.biphasic_host_roundtrip_count();
+    assert!(
+        rt_after_demotions >= 6,
+        "N-M1: expected host_roundtrip_count >= 6 after 6 cold page demotions, got {rt_after_demotions}"
+    );
 
     // L4: snapshot has 0 flat int8 KV duplication and full biphasic_kv_layers
     let snap = rt_bi
@@ -706,8 +721,13 @@ fn probe_r2_cuda_long_seq_vram_reduction_zero_host_roundtrip_and_snapshot_integr
         assert_eq!(sum_toks, run_tokens);
     }
 
-    // Reference next-token logits before restore
+    // Reference next-token logits before restore (steady-state non-demotion decode -> 0 new roundtrips)
     let ref_next = step_one(cortex.as_mut(), &mut rt_bi, run_tokens, 37);
+    assert_eq!(
+        rt_bi.biphasic_host_roundtrip_count(),
+        rt_after_demotions,
+        "N-M1: steady-state non-demotion decode must incur 0 host roundtrips"
+    );
 
     // H3: empty biphasic_kv_layers must be REJECTED
     let mut empty_snap = snap.clone();
@@ -747,6 +767,31 @@ fn probe_r2_cuda_long_seq_vram_reduction_zero_host_roundtrip_and_snapshot_integr
         max_diff < 1e-4,
         "restored >1024-token demoted biphasic runtime diverged (max_diff={max_diff})"
     );
+
+    // N-M4: restoring a snapshot ending in a partial cold page (valid_tokens < 256), writing more
+    // tokens, and re-exporting must succeed (trailing partial cold page re-promoted to hot RhtInt8).
+    let mut partial_cold_snap = snap.clone();
+    partial_cold_snap.seq_len = 300;
+    partial_cold_snap.token_ids.truncate(300);
+    for bl in &mut partial_cold_snap.biphasic_kv_layers {
+        // Keep page 0 (hot sink, 256) and truncate page 1 (cold PackedQ2) to 44 valid tokens.
+        bl.page_dtypes.truncate(2);
+        bl.page_valid_tokens = vec![256, 44];
+        bl.page_payloads.truncate(2);
+    }
+    partial_cold_snap.snapshot_crc32c = partial_cold_snap.compute_crc32c();
+    rt_restored
+        .restore_prefix_state(cortex.as_mut(), &partial_cold_snap)
+        .expect("N-M4: restore partial trailing cold page must succeed");
+    let _ = step_one(cortex.as_mut(), &mut rt_restored, 300, 19);
+    let mut extended_toks = partial_cold_snap.token_ids.clone();
+    extended_toks.push(19);
+    let reexported = rt_restored
+        .snapshot_prefix_state(cortex.as_mut(), &extended_toks, &[], &[])
+        .expect("N-M4: re-export after writing past partial cold page must succeed");
+    rt_restored
+        .restore_prefix_state(cortex.as_mut(), &reexported)
+        .expect("N-M4: re-restoring re-exported snapshot must succeed");
 
     rt_bi.release(cortex.as_mut()).unwrap();
     rt_restored.release(cortex.as_mut()).unwrap();
