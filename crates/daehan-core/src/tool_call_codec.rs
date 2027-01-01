@@ -176,11 +176,12 @@ impl ProseMarkdownTracker {
             }
             if self.pending_ticks > 0 {
                 // Only treat a backtick run as inline code if it isn't a line-leading fence.
-                let is_fence_prefix = self.line_buf.len() == self.pending_ticks
-                    || self.line_buf[..self.line_buf.len() - self.pending_ticks]
+                let prefix_len = self.line_buf.len().saturating_sub(self.pending_ticks);
+                let is_fence_prefix = self.pending_ticks >= 3
+                    && self.line_buf[..prefix_len]
                         .iter()
                         .all(|&x| x == b' ' || x == b'>');
-                if !(is_fence_prefix && self.pending_ticks >= 3) {
+                if !is_fence_prefix {
                     self.flush_pending_ticks();
                 } else {
                     self.pending_ticks = 0;
@@ -237,7 +238,39 @@ impl ProseMarkdownTracker {
                 self.line_buf.push(b);
             }
         }
+    }
+
+    /// Notify tracker that a non-blank tool-call block was consumed on the current line so
+    /// a following indented tool-call line is not misclassified as preceded by a blank line.
+    pub fn note_tool_call_consumed(&mut self) {
         self.flush_pending_ticks();
+        if self.line_buf.len() < 128 {
+            self.line_buf.push(b'x');
+        }
+    }
+
+    /// Effective unclosed inline backtick count (including any trailing `pending_ticks` run).
+    #[must_use]
+    pub fn effective_inline_backticks(&self) -> Option<usize> {
+        if self.pending_ticks == 0 {
+            return self.inline_backticks;
+        }
+        if self.active_fence.is_some() || self.is_current_line_code_or_quote() {
+            return self.inline_backticks;
+        }
+        let prefix_len = self.line_buf.len().saturating_sub(self.pending_ticks);
+        let is_fence_prefix = self.pending_ticks >= 3
+            && self.line_buf[..prefix_len]
+                .iter()
+                .all(|&x| x == b' ' || x == b'>');
+        if is_fence_prefix {
+            return self.inline_backticks;
+        }
+        match self.inline_backticks {
+            Some(open) if open == self.pending_ticks => None,
+            None => Some(self.pending_ticks),
+            Some(open) => Some(open),
+        }
     }
 
     /// True if the current prose position is inside a fenced code block, blockquote line,
@@ -249,8 +282,8 @@ impl ProseMarkdownTracker {
 
     /// True if prose currently has an unclosed inline backtick span.
     #[must_use]
-    pub const fn has_open_inline_backtick(&self) -> bool {
-        self.inline_backticks.is_some()
+    pub fn has_open_inline_backtick(&self) -> bool {
+        self.effective_inline_backticks().is_some()
     }
 
     /// Non-streaming check at a tool-call opening tag: returns `true` when the tag sits inside
@@ -261,7 +294,7 @@ impl ProseMarkdownTracker {
         if self.is_in_line_code_or_quote() {
             return true;
         }
-        let Some(ticks) = self.inline_backticks else {
+        let Some(ticks) = self.effective_inline_backticks() else {
             return false;
         };
         has_closing_backticks_in_paragraph(after_block, ticks)
@@ -447,7 +480,26 @@ fn parse_structured_tool_calls_inner(
         md_tracker.feed_prose(prose_before);
         visible.push_str(prose_before);
 
+        // N3: Check line-level fence/quote/indented-code BEFORE scanning for closing tag (O(N)).
+        if md_tracker.is_in_line_code_or_quote() {
+            let open_slice = &assistant_text[abs_open..abs_open + open_len];
+            md_tracker.feed_prose(open_slice);
+            visible.push_str(open_slice);
+            cursor = abs_open + open_len;
+            continue;
+        }
+
         let after_open = &assistant_text[abs_open + open_len..];
+        // N1: If an inline backtick span is open and `<tool_call>` is immediately closed by
+        // backticks (e.g., "I will use the `<tool_call>` format.") rather than starting a JSON/XML
+        // tool payload, treat the tag mention as prose so it never swallows a later real call.
+        if md_tracker.has_open_inline_backtick() && after_open.starts_with('`') {
+            let open_slice = &assistant_text[abs_open..abs_open + open_len];
+            md_tracker.feed_prose(open_slice);
+            visible.push_str(open_slice);
+            cursor = abs_open + open_len;
+            continue;
+        }
         let close_tags: &[&str] = if is_xml_tag {
             &[TOOL_CALL_CLOSE, TOOL_CALL_CLOSE_ALT]
         } else {
@@ -490,6 +542,7 @@ fn parse_structured_tool_calls_inner(
                 };
             if allowed {
                 calls.push(call);
+                md_tracker.note_tool_call_consumed();
             } else {
                 let block = &assistant_text[abs_open..block_end];
                 md_tracker.feed_prose(block);

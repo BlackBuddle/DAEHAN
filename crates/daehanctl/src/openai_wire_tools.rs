@@ -507,6 +507,11 @@ pub fn parse_bare_xml_tool_calls_with_declared_tools(
         };
         let abs_open = cursor + rel_open;
         md_tracker.feed_prose(&assistant_text[cursor..abs_open]);
+        if md_tracker.is_in_line_code_or_quote() {
+            md_tracker.feed_prose(&assistant_text[abs_open..abs_open + FUNCTION_OPEN_XML.len()]);
+            cursor = abs_open + FUNCTION_OPEN_XML.len();
+            continue;
+        }
         let after_open = &assistant_text[abs_open..];
         let Some((rel_close, close_len)) =
             find_close_tag_outside_values(after_open, &[FUNCTION_CLOSE_XML])
@@ -531,6 +536,7 @@ pub fn parse_bare_xml_tool_calls_with_declared_tools(
                 };
             if allowed {
                 candidates.push((abs_open, block_end, call));
+                md_tracker.note_tool_call_consumed();
             } else {
                 md_tracker.feed_prose(block);
             }
@@ -598,6 +604,7 @@ pub struct SseReasoningAndToolSplitter {
     allowed_tool_names: Option<Vec<String>>,
     tool_pending: String,
     inside_tool_tag: Option<(ActiveToolTag, usize, CloseTagScanner)>,
+    pending_backtick_block: Option<(usize, ActiveToolTag, String)>,
     pending_bare_closed: String,
     suppressed_blocks: Vec<String>,
     accumulated_reasoning: String,
@@ -628,6 +635,7 @@ impl SseReasoningAndToolSplitter {
             allowed_tool_names: None,
             tool_pending: String::new(),
             inside_tool_tag: None,
+            pending_backtick_block: None,
             pending_bare_closed: String::new(),
             suppressed_blocks: Vec::new(),
             accumulated_reasoning: String::new(),
@@ -688,8 +696,7 @@ impl SseReasoningAndToolSplitter {
     }
 
     fn is_valid_closed_block(&self, tag: ActiveToolTag, raw_block: &str) -> bool {
-        if self.md_tracker.is_in_line_code_or_quote() || self.md_tracker.has_open_inline_backtick()
-        {
+        if self.md_tracker.is_in_line_code_or_quote() {
             return false;
         }
         match tag {
@@ -808,6 +815,19 @@ impl SseReasoningAndToolSplitter {
         }
     }
 
+    fn commit_suppressed_block(&mut self, active_tag: ActiveToolTag, raw_block: String) {
+        self.md_tracker.note_tool_call_consumed();
+        if active_tag == ActiveToolTag::BareFunctionXml {
+            self.pending_bare_closed.push_str(&raw_block);
+        } else {
+            if !self.pending_bare_closed.is_empty() {
+                let bare = std::mem::take(&mut self.pending_bare_closed);
+                self.suppressed_blocks.push(bare);
+            }
+            self.suppressed_blocks.push(raw_block);
+        }
+    }
+
     fn filter_tool_calls(&mut self, text: &str, out_content: &mut String) {
         if text.is_empty() {
             return;
@@ -818,8 +838,41 @@ impl SseReasoningAndToolSplitter {
         }
         self.tool_pending.push_str(text);
         loop {
+            if let Some((open_ticks, active_tag, raw_block)) = self.pending_backtick_block.take() {
+                let pb = self.tool_pending.as_bytes();
+                if pb.is_empty() {
+                    self.pending_backtick_block = Some((open_ticks, active_tag, raw_block));
+                    break;
+                }
+                let lead_ticks = pb.iter().take_while(|&&b| b == b'`').count();
+                if lead_ticks == pb.len() && lead_ticks <= open_ticks {
+                    // Could still be completing a closing backtick run (e.g. 1-byte chunks).
+                    self.pending_backtick_block = Some((open_ticks, active_tag, raw_block));
+                    break;
+                }
+                if lead_ticks == open_ticks {
+                    // Closing backticks matched: this block was inline-code quoted -> flush IN-PLACE.
+                    self.flush_pending_bare_in_place(out_content);
+                    self.emit_visible(&raw_block, out_content);
+                } else {
+                    // Unmatched lone backtick in prose: this block is a real tool call -> suppress.
+                    self.commit_suppressed_block(active_tag, raw_block);
+                }
+                continue;
+            }
+
             if let Some((active_tag, open_len, mut scanner)) = self.inside_tool_tag {
                 let search_bytes = &self.tool_pending.as_bytes()[open_len..];
+                if self.md_tracker.has_open_inline_backtick()
+                    && search_bytes.first() == Some(&b'`')
+                {
+                    let open_txt = self.tool_pending[..open_len].to_owned();
+                    self.tool_pending.drain(..open_len);
+                    self.inside_tool_tag = None;
+                    self.flush_pending_bare_in_place(out_content);
+                    self.emit_visible(&open_txt, out_content);
+                    continue;
+                }
                 if let Some((rel_pos, close_len)) =
                     scanner.scan(search_bytes, active_tag.close_tags_bytes())
                 {
@@ -828,14 +881,10 @@ impl SseReasoningAndToolSplitter {
                     self.tool_pending.drain(..end);
                     self.inside_tool_tag = None;
                     if self.is_valid_closed_block(active_tag, &raw_block) {
-                        if active_tag == ActiveToolTag::BareFunctionXml {
-                            self.pending_bare_closed.push_str(&raw_block);
+                        if let Some(open_ticks) = self.md_tracker.effective_inline_backticks() {
+                            self.pending_backtick_block = Some((open_ticks, active_tag, raw_block));
                         } else {
-                            if !self.pending_bare_closed.is_empty() {
-                                let bare = std::mem::take(&mut self.pending_bare_closed);
-                                self.suppressed_blocks.push(bare);
-                            }
-                            self.suppressed_blocks.push(raw_block);
+                            self.commit_suppressed_block(active_tag, raw_block);
                         }
                     } else {
                         // Invalid / fenced / undeclared block: flush IN-PLACE immediately.
@@ -878,9 +927,7 @@ impl SseReasoningAndToolSplitter {
                 let prefix = self.tool_pending[..pos].to_owned();
                 self.tool_pending.drain(..pos);
                 self.handle_gap_before_emit(&prefix, out_content);
-                if self.md_tracker.is_in_line_code_or_quote()
-                    || self.md_tracker.has_open_inline_backtick()
-                {
+                if self.md_tracker.is_in_line_code_or_quote() {
                     let open_txt = self.tool_pending[..open_len].to_owned();
                     self.tool_pending.drain(..open_len);
                     self.emit_visible(&open_txt, out_content);
@@ -927,6 +974,20 @@ impl SseReasoningAndToolSplitter {
         }
         let mut content = String::new();
         self.filter_tool_calls(&tail.content, &mut content);
+        if let Some((open_ticks, active_tag, raw_block)) = self.pending_backtick_block.take() {
+            let lead_ticks = self
+                .tool_pending
+                .as_bytes()
+                .iter()
+                .take_while(|&&b| b == b'`')
+                .count();
+            if lead_ticks == open_ticks {
+                self.flush_pending_bare_in_place(&mut content);
+                self.emit_visible(&raw_block, &mut content);
+            } else {
+                self.commit_suppressed_block(active_tag, raw_block);
+            }
+        }
         if !self.tool_pending.is_empty() {
             let pending = std::mem::take(&mut self.tool_pending);
             let was_open = self.inside_tool_tag.take().is_some();

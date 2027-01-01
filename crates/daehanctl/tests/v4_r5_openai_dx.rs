@@ -1269,4 +1269,62 @@ fn r5_r3_regression_markdown_args_and_inline_backtick_streaming() {
         out, inline_stream,
         "R3-M1: inline backtick quoted tool_call must stay in-place in streaming"
     );
+
+    // 7. R4 N1: Mentioning `<tool_call>` in prose before a real JSON tool call must not drop it
+    let mention_then_call = "I will use the `<tool_call>` format.\n<tool_call>{\"name\":\"execute_command\",\"arguments\":{\"command\":\"ls\"}}</tool_call>";
+    let (vis_m, calls_m) =
+        parse_structured_tool_calls_with_policy(mention_then_call, &tools, &ToolChoicePolicy::Auto);
+    assert_eq!(vis_m, "I will use the `<tool_call>` format.");
+    assert_eq!(calls_m.len(), 1, "R4-N1: real JSON call after `<tool_call>` mention must parse");
+
+    // 8. R4 N2 / Sonnet A: 129+ consecutive backticks followed by text & tool call must NEVER panic
+    let many_ticks_fence = format!(
+        "{} text\n<tool_call>{{\"name\":\"execute_command\",\"arguments\":{{\"command\":\"ls\"}}}}</tool_call>",
+        "`".repeat(200)
+    );
+    let (_, calls_fence_ticks) =
+        parse_structured_tool_calls_with_policy(&many_ticks_fence, &tools, &ToolChoicePolicy::Auto);
+    assert!(calls_fence_ticks.is_empty(), "R4-N2: 200 leading backticks open a fence without panic");
+    let many_ticks_inline = format!(
+        "x {} text\n<tool_call>{{\"name\":\"execute_command\",\"arguments\":{{\"command\":\"ls\"}}}}</tool_call>",
+        "`".repeat(200)
+    );
+    let (_, calls_ticks) =
+        parse_structured_tool_calls_with_policy(&many_ticks_inline, &tools, &ToolChoicePolicy::Auto);
+    assert_eq!(calls_ticks.len(), 1, "R4-N2: 200 mid-line backticks must not panic or swallow call");
+
+    // 9. R4 N4 / Sonnet B: lone backtick in prose + real tool call in streaming must NOT leak tag
+    let lone_tick_stream = "Check `note\n<tool_call>{\"name\":\"execute_command\",\"arguments\":{\"command\":\"ls\"}}</tool_call>";
+    let mut sp_lone = SseReasoningAndToolSplitter::with_tool_policy(&tools, &ToolChoicePolicy::Auto);
+    let mut out_lone = String::new();
+    for ch in lone_tick_stream.chars() {
+        let mut buf = [0u8; 4];
+        let (_, vis) = sp_lone.push(ch.encode_utf8(&mut buf));
+        out_lone.push_str(&vis);
+    }
+    let (_, tail_lone) = sp_lone.finish();
+    out_lone.push_str(&tail_lone);
+    assert_eq!(
+        out_lone, "Check `note\n",
+        "R4-N4: lone backtick in prose must not leak real tool_call into streamed content"
+    );
+
+    // 10. Double-backtick inline quote streamed 1 char at a time stays in-place (Nit)
+    let dbl_tick_stream = "Use ``<tool_call>{\"name\":\"execute_command\",\"arguments\":{\"command\":\"ls\"}}</tool_call>`` ok.";
+    let mut sp_dbl = SseReasoningAndToolSplitter::with_tool_policy(&tools, &ToolChoicePolicy::Auto);
+    let mut out_dbl = String::new();
+    for ch in dbl_tick_stream.chars() {
+        let mut buf = [0u8; 4];
+        let (_, vis) = sp_dbl.push(ch.encode_utf8(&mut buf));
+        out_dbl.push_str(&vis);
+    }
+    let (_, tail_dbl) = sp_dbl.finish();
+    out_dbl.push_str(&tail_dbl);
+    assert_eq!(out_dbl, dbl_tick_stream, "double-backtick inline quote must stay in-place");
+
+    // 11. Consecutive 4-space indented calls after non-blank line both parse
+    let two_indented = "Running:\n    <tool_call>{\"name\":\"execute_command\",\"arguments\":{\"command\":\"a\"}}</tool_call>\n    <tool_call>{\"name\":\"execute_command\",\"arguments\":{\"command\":\"b\"}}</tool_call>";
+    let (_, c_ind) =
+        parse_structured_tool_calls_with_policy(two_indented, &tools, &ToolChoicePolicy::Auto);
+    assert_eq!(c_ind.len(), 2, "consecutive 4-space indented calls after non-blank line must both parse");
 }
