@@ -6,9 +6,9 @@
   "license_adapters": "Apache-2.0",
   "lineage_id": "HPE-BrainOS/DAEHAN-v3.8-7Crate-DAG",
   "contract_fingerprint_sha256": "11a796e5d52abe66e47b00e9cb0850bb7b8043ab519541b0044b00b0783c601e",
-  "git_head_parent": "814d79f60dfaad9af7f2bdee99cf6b3da3e76ab1",
+  "git_head_parent": "0d1f60c75082583bf6056246f150df6efc3e9c4f",
   "file_count": 367,
-  "merkle_root_sha256": "0edcdb43322a9e60a2834b8fe5854aafef4adf90694ca85341f41db174da897d",
+  "merkle_root_sha256": "d123df8588884f764bea66e1868896ce4d6a0b2dc3ab1f46b110ab7cecc4ec55",
   "binary_watermarks": {
     "iq4_xs_lut_centroids_i8": [
       -127,
@@ -7137,8 +7137,8 @@
     },
     {
       "path": "crates/daehan-cortex-gpu/src/cuda_driver_ffi.rs",
-      "sha256": "f44083f27c91f39d6f71f2e87640a5f6e5dc3faddedb60288c83a2787165a747",
-      "loc": 3518,
+      "sha256": "aed4e40e8ad0550b15f61d4d93f236ef461ee82bd868fe9ae17947f84d86de72",
+      "loc": 3498,
       "structural_shingles": [
         "000400beb2b28ecb",
         "000cea40d9cef822",
