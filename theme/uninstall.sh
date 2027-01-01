@@ -11,7 +11,9 @@ STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/daehan-najeon"
 BACKUP_ENV="$STATE_DIR/backup.env"
 
 BG_DEST_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/backgrounds/daehan-najeon"
+BG_PROPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-background-properties"
 ICON_DEST_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/Daehan-Najeon"
+TERM_DEST_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/daehan-najeon/terminal"
 THEME_DEST_DIR="$HOME/.themes/Daehan-Najeon"
 GTK4_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/gtk-4.0"
 GTK3_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/gtk-3.0"
@@ -193,7 +195,13 @@ restore_gtk_css_pair() {
 # ── Step 3: Remove User Theme Directories ────────────────────────────────────
 remove_user_assets() {
   local target
-  for target in "$ICON_DEST_DIR" "$THEME_DEST_DIR" "$BG_DEST_DIR"; do
+  for target in \
+    "$ICON_DEST_DIR" \
+    "$THEME_DEST_DIR" \
+    "$BG_DEST_DIR" \
+    "$TERM_DEST_DIR" \
+    "$BG_PROPS_DIR/daehan-najeon.xml" \
+    "$BG_PROPS_DIR/daehan-najeon-portrait.xml"; do
     if [[ -e "$target" ]]; then
       if [[ "$DRY_RUN" -eq 1 ]]; then
         log_plan "rm -rf $target"
@@ -203,6 +211,7 @@ remove_user_assets() {
       fi
     fi
   done
+  rmdir "${XDG_DATA_HOME:-$HOME/.local/share}/daehan-najeon" 2>/dev/null || true
 
   if [[ -f "$BACKUP_ENV" ]]; then
     if [[ "$DRY_RUN" -eq 1 ]]; then

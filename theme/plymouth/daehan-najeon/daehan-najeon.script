@@ -1,11 +1,11 @@
 # DAEHAN-NAJEON-THEME: Plymouth Boot Script
-# HPE-BrainOS (DAEHAN v3.6.0) — Obsidian Lacquer & Jade Najeon
+# HPE-BrainOS (DAEHAN v3.7.0) — Couture Ottchil & Optical Nacre
 # Spec: DESIGN.md Section 4 (M-05: static crisp logo, zero alpha-breathing flicker,
-# 2px celadon-to-pale-gold progress bar on #0B0E11 solid obsidian canvas)
+# 2px optical-celadon-to-24K-champagne-gold progress bar on #080B0E abyssal ottchil canvas)
 
-# ── 1. Solid Obsidian Lacquer Canvas (#0B0E11) ───────────────────────────────
-Window.SetBackgroundTopColor(0.0431, 0.0549, 0.0667);
-Window.SetBackgroundBottomColor(0.0431, 0.0549, 0.0667);
+# ── 1. Abyssal Ottchil Lacquer Canvas (#080B0E) ──────────────────────────────
+Window.SetBackgroundTopColor(0.0314, 0.0431, 0.0549);
+Window.SetBackgroundBottomColor(0.0314, 0.0431, 0.0549);
 
 screen_w = Window.GetWidth();
 screen_h = Window.GetHeight();
@@ -76,23 +76,23 @@ if (watermark_raw && watermark_raw.GetWidth() > 0 && watermark_raw.GetHeight() >
     );
 }
 
-# ── 5. Razor-Thin 2px Celadon-to-Pale-Gold Progress Bar ──────────────────────
-# Track: #26323D | Fill: #3EC9B0 | Leading Najeon Gold Tip: #C9B27C
+# ── 5. Razor-Thin 2px Optical-Celadon-to-24K-Champagne-Gold Progress Bar ─────
+# Track: #253240 | Fill: #4FD1BE | Leading Champagne Gold Tip: #D8C292
 bar_w = Math.Int(Math.Min(360, screen_w * 0.28));
 if (bar_w < 160) bar_w = 160;
 bar_h = 2;
 bar_x = screen_x + Math.Int((screen_w - bar_w) / 2);
 bar_y = screen_y + Math.Int(screen_h / 2) + Math.Int(logo_h / 2) + 28;
 
-track_img = make_solid_rect(0.1490, 0.1961, 0.2392, 1.0, bar_w, bar_h);
+track_img = make_solid_rect(0.1451, 0.1961, 0.2510, 1.0, bar_w, bar_h);
 track_sprite = Sprite();
 if (track_img) {
     track_sprite.SetImage(track_img);
     track_sprite.SetPosition(bar_x, bar_y, 20);
 }
 
-jade_unit = make_solid_rect(0.2431, 0.7882, 0.6902, 1.0, 4, bar_h);
-gold_unit = make_solid_rect(0.7882, 0.6980, 0.4863, 1.0, 4, bar_h);
+jade_unit = make_solid_rect(0.3098, 0.8196, 0.7451, 1.0, 4, bar_h);
+gold_unit = make_solid_rect(0.8471, 0.7608, 0.5725, 1.0, 4, bar_h);
 
 progress_jade_sprite = Sprite();
 progress_gold_sprite = Sprite();
@@ -133,7 +133,7 @@ fun progress_callback(duration, progress) {
 
 Plymouth.SetBootProgressFunction(progress_callback);
 
-# ── 6. Subtle Status Message Line (#9AB0AC) ──────────────────────────────────
+# ── 6. Subtle Status Message Line (#9BAAB8) ──────────────────────────────────
 status_sprite = Sprite();
 
 fun message_callback(text) {
@@ -141,7 +141,7 @@ fun message_callback(text) {
         status_sprite.SetOpacity(0);
         return;
     }
-    msg_img = Image.Text(text, 0.6039, 0.6902, 0.6745, 1.0, "Ubuntu Sans 11");
+    msg_img = Image.Text(text, 0.6078, 0.6667, 0.7216, 1.0, "Ubuntu Sans 11");
     if (msg_img && msg_img.GetWidth() > 0) {
         status_sprite.SetImage(msg_img);
         status_sprite.SetPosition(
@@ -155,7 +155,7 @@ fun message_callback(text) {
 
 Plymouth.SetMessageFunction(message_callback);
 
-# ── 7. Clean LUKS Password / Question Dialog (#13181E / #26323D / #E6F2EE) ───
+# ── 7. Couture LUKS Password / Question Dialog (#17202A / #D8C292 / #EFF6F4) ─
 dialog_w = Math.Int(Math.Min(420, screen_w * 0.45));
 if (dialog_w < 280) dialog_w = 280;
 dialog_h = 96;
@@ -163,14 +163,16 @@ dialog_x = screen_x + Math.Int((screen_w - dialog_w) / 2);
 dialog_y = bar_y + 24;
 
 dialog_border_sprite = Sprite();
+dialog_inlay_sprite = Sprite();
 dialog_panel_sprite = Sprite();
 dialog_prompt_sprite = Sprite();
 dialog_entry_sprite = Sprite();
 dialog_bullets_sprite = Sprite();
 
-border_img = make_solid_rect(0.1490, 0.1961, 0.2392, 1.0, dialog_w + 2, dialog_h + 2);
-panel_img = make_solid_rect(0.0745, 0.0941, 0.1176, 1.0, dialog_w, dialog_h);
-entry_img = make_solid_rect(0.0588, 0.0784, 0.1020, 1.0, dialog_w - 32, 30);
+border_img = make_solid_rect(0.1451, 0.1961, 0.2510, 1.0, dialog_w + 2, dialog_h + 2);
+inlay_img = make_solid_rect(0.8471, 0.7608, 0.5725, 1.0, dialog_w + 2, 2);
+panel_img = make_solid_rect(0.0902, 0.1255, 0.1647, 1.0, dialog_w, dialog_h);
+entry_img = make_solid_rect(0.0627, 0.0863, 0.1137, 1.0, dialog_w - 32, 30);
 
 if (border_img) {
     dialog_border_sprite.SetImage(border_img);
@@ -180,13 +182,18 @@ if (panel_img) {
     dialog_panel_sprite.SetImage(panel_img);
     dialog_panel_sprite.SetPosition(dialog_x, dialog_y, 31);
 }
+if (inlay_img) {
+    dialog_inlay_sprite.SetImage(inlay_img);
+    dialog_inlay_sprite.SetPosition(dialog_x - 1, dialog_y - 1, 32);
+}
 if (entry_img) {
     dialog_entry_sprite.SetImage(entry_img);
-    dialog_entry_sprite.SetPosition(dialog_x + 16, dialog_y + 48, 32);
+    dialog_entry_sprite.SetPosition(dialog_x + 16, dialog_y + 48, 33);
 }
 
 fun hide_dialog() {
     dialog_border_sprite.SetOpacity(0);
+    dialog_inlay_sprite.SetOpacity(0);
     dialog_panel_sprite.SetOpacity(0);
     dialog_prompt_sprite.SetOpacity(0);
     dialog_entry_sprite.SetOpacity(0);
@@ -197,6 +204,7 @@ hide_dialog();
 
 fun password_callback(prompt, bullets) {
     dialog_border_sprite.SetOpacity(1);
+    dialog_inlay_sprite.SetOpacity(1);
     dialog_panel_sprite.SetOpacity(1);
     dialog_entry_sprite.SetOpacity(1);
 
@@ -204,10 +212,10 @@ fun password_callback(prompt, bullets) {
     if (!label_text || label_text == "") {
         label_text = "Enter disk passphrase";
     }
-    prompt_img = Image.Text(label_text, 0.9020, 0.9490, 0.9333, 1.0, "Ubuntu Sans 11");
+    prompt_img = Image.Text(label_text, 0.9373, 0.9647, 0.9569, 1.0, "Ubuntu Sans 11");
     if (prompt_img && prompt_img.GetWidth() > 0) {
         dialog_prompt_sprite.SetImage(prompt_img);
-        dialog_prompt_sprite.SetPosition(dialog_x + 16, dialog_y + 16, 33);
+        dialog_prompt_sprite.SetPosition(dialog_x + 16, dialog_y + 16, 34);
         dialog_prompt_sprite.SetOpacity(1);
     }
 
@@ -217,10 +225,10 @@ fun password_callback(prompt, bullets) {
         dots += "• ";
     }
     if (dots != "") {
-        bullets_img = Image.Text(dots, 0.2431, 0.7882, 0.6902, 1.0, "DejaVu Sans 12");
+        bullets_img = Image.Text(dots, 0.3098, 0.8196, 0.7451, 1.0, "DejaVu Sans 12");
         if (bullets_img && bullets_img.GetWidth() > 0) {
             dialog_bullets_sprite.SetImage(bullets_img);
-            dialog_bullets_sprite.SetPosition(dialog_x + 24, dialog_y + 54, 34);
+            dialog_bullets_sprite.SetPosition(dialog_x + 24, dialog_y + 54, 35);
             dialog_bullets_sprite.SetOpacity(1);
         }
     } else {
@@ -230,21 +238,22 @@ fun password_callback(prompt, bullets) {
 
 fun question_callback(prompt, entry_text) {
     dialog_border_sprite.SetOpacity(1);
+    dialog_inlay_sprite.SetOpacity(1);
     dialog_panel_sprite.SetOpacity(1);
     dialog_entry_sprite.SetOpacity(1);
 
-    prompt_img = Image.Text(prompt, 0.9020, 0.9490, 0.9333, 1.0, "Ubuntu Sans 11");
+    prompt_img = Image.Text(prompt, 0.9373, 0.9647, 0.9569, 1.0, "Ubuntu Sans 11");
     if (prompt_img && prompt_img.GetWidth() > 0) {
         dialog_prompt_sprite.SetImage(prompt_img);
-        dialog_prompt_sprite.SetPosition(dialog_x + 16, dialog_y + 16, 33);
+        dialog_prompt_sprite.SetPosition(dialog_x + 16, dialog_y + 16, 34);
         dialog_prompt_sprite.SetOpacity(1);
     }
 
     if (entry_text && entry_text != "") {
-        ans_img = Image.Text(entry_text, 0.9020, 0.9490, 0.9333, 1.0, "Ubuntu Sans 11");
+        ans_img = Image.Text(entry_text, 0.9373, 0.9647, 0.9569, 1.0, "Ubuntu Sans 11");
         if (ans_img && ans_img.GetWidth() > 0) {
             dialog_bullets_sprite.SetImage(ans_img);
-            dialog_bullets_sprite.SetPosition(dialog_x + 24, dialog_y + 54, 34);
+            dialog_bullets_sprite.SetPosition(dialog_x + 24, dialog_y + 54, 35);
             dialog_bullets_sprite.SetOpacity(1);
         }
     } else {

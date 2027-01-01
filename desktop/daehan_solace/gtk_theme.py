@@ -26,8 +26,9 @@ SURFACE_FROST_2 = BG_2  # #151C24
 SURFACE_FROST_3 = BG_3  # #1B2430
 
 # ---------------------------------------------------------------------------
-# DESIGN.md Frosted-Obsidian & Celadon Najeon GTK4 Stylesheet
-# - Mandatory #0B0E11 dark ink on #3EC9B0 / #C9B27C / #E0B866 / #E26D67
+# DESIGN.md Couture Ottchil & Optical Nacre GTK4 Stylesheet
+# - Mandatory #080B0E abyssal ink on #4FD1BE / #D8C292 / #E6BE6A / #E26D67
+# - Specular inset rim `inset 0 1px 0 rgba(239, 246, 244, 0.06)`
 # - Scoped `font-feature-settings: "tnum" 1` ONLY on `.numeric`
 # - ZERO purple/magenta gradients, ZERO neon glows, ZERO emoji icons
 # ---------------------------------------------------------------------------
@@ -41,8 +42,8 @@ window.solace-window {{
 headerbar.solace-header {{
     background-color: {SURFACE_FROST_2};
     color: {FG_1};
-    border-bottom: 1px solid rgba(62, 201, 176, 0.22);
-    box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10);
+    border-bottom: 1px solid rgba(79, 209, 190, 0.24);
+    box-shadow: inset 0 1px 0 {SPECULAR_RIM};
     padding: 6px 10px;
 }}
 
@@ -78,7 +79,7 @@ headerbar.solace-header {{
     background-color: {SURFACE_FROST_1};
     border: 1px solid {BORDER_HAIRLINE};
     border-radius: 10px;
-    box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10);
+    box-shadow: inset 0 1px 0 {SPECULAR_RIM};
     padding: 8px;
 }}
 
@@ -86,11 +87,11 @@ headerbar.solace-header {{
     background-color: {SURFACE_FROST_2};
     border: 1px solid {BORDER_HAIRLINE};
     border-radius: 8px;
-    box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10);
+    box-shadow: inset 0 1px 0 {SPECULAR_RIM};
     padding: 6px 8px;
 }}
 
-.solace-gauge-name {{ color: #93A3B1; font-size: 10.5px; font-weight: 600; }}
+.solace-gauge-name {{ color: {FG_2}; font-size: 10.5px; font-weight: 600; }}
 .solace-gauge-val {{ color: {FG_1}; font-size: 11px; font-weight: 700; }}
 
 .solace-status-pill {{
@@ -117,7 +118,7 @@ headerbar.solace-header {{
     color: {FG_1};
     border: 1px solid {BORDER_HAIRLINE};
     border-radius: 10px;
-    box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10);
+    box-shadow: inset 0 1px 0 {SPECULAR_RIM};
     padding: 12px;
 }}
 .solace-card.state-warn {{ border-color: {STATUS_WARN}; }}
@@ -132,7 +133,7 @@ button.solace-seg {{
     color: {FG_1};
     border: 1px solid {BORDER_INTERACTIVE};
     border-radius: 6px;
-    box-shadow: inset 0 1px 0 rgba(230, 242, 238, 0.10);
+    box-shadow: inset 0 1px 0 {SPECULAR_RIM};
     padding: 6px 10px;
     font-size: 12px;
     transition: background-color 120ms ease-out, border-color 120ms ease-out;
@@ -243,8 +244,9 @@ window.solace-floating-bar {{
 
 .solace-floating-shell {{
     background-color: {SURFACE_FROST_2};
-    border: 1px solid rgba(62, 201, 176, 0.35);
+    border: 1px solid rgba(79, 209, 190, 0.36);
     border-radius: 12px;
+    box-shadow: inset 0 1px 0 {SPECULAR_RIM};
     padding: 6px 10px;
 }}
 

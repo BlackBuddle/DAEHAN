@@ -1,0 +1,62 @@
+# DAEHAN-NAJEON-THEME: Alacritty Terminal Theme (TOML)
+# HPE-BrainOS (DAEHAN v3.7.0) — Couture Ottchil & Optical Nacre
+# Zero purple (HSV 265..335 deg = 0); ANSI Magenta mapped to Dancheong Coral / Rose Gold (Hue < 25 deg).
+# All ANSI foreground colors (1..15) achieve >= 6.31:1 contrast on #080B0E (WCAG AA+/AAA).
+
+[colors.primary]
+background = "#080B0E"
+foreground = "#EFF6F4"
+dim_foreground = "#9BAAB8"
+bright_foreground = "#EFF6F4"
+
+[colors.cursor]
+text = "#080B0E"
+cursor = "#4FD1BE"
+
+[colors.vi_mode_cursor]
+text = "#080B0E"
+cursor = "#D8C292"
+
+[colors.selection]
+text = "#EFF6F4"
+background = "#1D353C"
+
+[colors.search.matches]
+foreground = "#080B0E"
+background = "#D8C292"
+
+[colors.search.focused_match]
+foreground = "#080B0E"
+background = "#4FD1BE"
+
+[colors.hints.start]
+foreground = "#080B0E"
+background = "#4FD1BE"
+
+[colors.hints.end]
+foreground = "#080B0E"
+background = "#D8C292"
+
+[colors.footer_bar]
+foreground = "#EFF6F4"
+background = "#10161D"
+
+[colors.normal]
+black = "#17202A"
+red = "#E5746E"
+green = "#4FD1BE"
+yellow = "#D8C292"
+blue = "#6FAEE8"
+magenta = "#E38C74"
+cyan = "#5AD6D2"
+white = "#D6E2DF"
+
+[colors.bright]
+black = "#8294A3"
+red = "#F0918B"
+green = "#7AE3D3"
+yellow = "#E8D4A8"
+blue = "#92C5F2"
+magenta = "#EEAA95"
+cyan = "#86E5E2"
+white = "#EFF6F4"

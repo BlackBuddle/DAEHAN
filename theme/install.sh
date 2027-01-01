@@ -2,7 +2,8 @@
 set -euo pipefail
 
 # DAEHAN-NAJEON-THEME: Safe Non-Destructive Installer
-# HPE-BrainOS (DAEHAN v3.6.0) — Ubuntu 24.04.5 LTS / GNOME Shell 46.0
+# HPE-BrainOS (DAEHAN v3.7.0) — Couture Ottchil & Optical Nacre
+# Ubuntu 24.04.5 LTS / GNOME Shell 46.0
 # Default mode is --user-only (zero sudo required). System boot/login changes
 # (Plymouth + GDM3) require explicit --with-system opt-in.
 
@@ -13,6 +14,7 @@ BACKUP_ENV="$STATE_DIR/backup.env"
 BG_DEST_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/backgrounds/daehan-najeon"
 BG_PROPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-background-properties"
 ICON_DEST_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/Daehan-Najeon"
+TERM_DEST_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/daehan-najeon/terminal"
 THEME_DEST_DIR="$HOME/.themes/Daehan-Najeon"
 GTK4_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/gtk-4.0"
 GTK3_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/gtk-3.0"
@@ -24,25 +26,27 @@ DRY_RUN=0
 WITH_SYSTEM=0
 DING_TOP_LEFT=0
 PORTRAIT_MODE=0
+APPLY_GNOME_TERMINAL=0
 
 usage() {
   cat <<'EOF'
 Usage: install.sh [OPTIONS]
 
-Installs the DAEHAN-Najeon Obsidian Lacquer & Celadon Najeon desktop theme on
+Installs the DAEHAN-Najeon Couture Ottchil & Optical Nacre desktop theme on
 Ubuntu 24.04 / GNOME Shell 46 safely and idempotently.
 
 Options:
-  --dry-run        Print every planned file copy, symlink, gsettings/dconf change,
-                   and optional system command without modifying the system
-  --user-only      Install user-space assets only (default; no sudo required)
-  --portrait       Set the active GNOME wallpaper to the 9:16 vertical portrait
-                   edition (1080x1920; both landscape & portrait XMLs are installed)
-  --with-system    Opt-in system-level install for Plymouth boot & GDM3 login
-                   (requires sudo; backs up original system files first)
-  --ding-top-left  Also set Ubuntu Desktop Icons NG (DING) start-corner to
-                   'top-left' (default preserves current DING layout)
-  -h, --help       Show this help message
+  --dry-run               Print every planned file copy, symlink, gsettings/dconf change,
+                          and optional system command without modifying the system
+  --user-only             Install user-space assets only (default; no sudo required)
+  --portrait              Set the active GNOME wallpaper to the 9:16 vertical portrait
+                          edition (1080x1920; both landscape & portrait XMLs are installed)
+  --apply-gnome-terminal  Also register the 'DAEHAN Couture' 16-color profile in GNOME Terminal
+  --with-system           Opt-in system-level install for Plymouth boot & GDM3 login
+                          (requires sudo; backs up original system files first)
+  --ding-top-left         Also set Ubuntu Desktop Icons NG (DING) start-corner to
+                          'top-left' (default preserves current DING layout)
+  -h, --help              Show this help message
 EOF
 }
 
@@ -58,6 +62,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --portrait)
       PORTRAIT_MODE=1
+      shift
+      ;;
+    --apply-gnome-terminal)
+      APPLY_GNOME_TERMINAL=1
       shift
       ;;
     --with-system)
@@ -293,8 +301,8 @@ write_gnome_bg_xml() {
     <filename-dark>${esc_img}</filename-dark>
     <options>zoom</options>
     <shade_type>solid</shade_type>
-    <pcolor>#0B0E11</pcolor>
-    <scolor>#0B0E11</scolor>
+    <pcolor>#080B0E</pcolor>
+    <scolor>#080B0E</scolor>
   </wallpaper>
 </wallpapers>
 EOF
@@ -541,13 +549,49 @@ configure_ubuntu_dock() {
   fi
 
   set_gsetting org.gnome.shell.extensions.dash-to-dock custom-background-color "true"
-  set_gsetting org.gnome.shell.extensions.dash-to-dock background-color "'#10151B'"
+  set_gsetting org.gnome.shell.extensions.dash-to-dock background-color "'#10161D'"
   set_gsetting org.gnome.shell.extensions.dash-to-dock transparency-mode "'FIXED'"
-  set_gsetting org.gnome.shell.extensions.dash-to-dock background-opacity "0.86"
-  set_gsetting org.gnome.shell.extensions.dash-to-dock custom-theme-running-dots-color "'#3EC9B0'"
-  set_gsetting org.gnome.shell.extensions.dash-to-dock custom-theme-running-dots-border-color "'#C9B27C'"
+  set_gsetting org.gnome.shell.extensions.dash-to-dock background-opacity "0.88"
+  set_gsetting org.gnome.shell.extensions.dash-to-dock custom-theme-running-dots-color "'#4FD1BE'"
+  set_gsetting org.gnome.shell.extensions.dash-to-dock custom-theme-running-dots-border-color "'#D8C292'"
   if [[ "$DRY_RUN" -eq 0 ]]; then
-    log_ok "Synced Ubuntu Dock colors with DAEHAN-Najeon obsidian palette"
+    log_ok "Synced Ubuntu Dock colors with DAEHAN Couture Ottchil palette"
+  fi
+}
+
+# ── Step 6b: Couture 16-Color Terminal Themes (Ghostty / Kitty / Alacritty / GNOME) ──
+install_terminal_themes() {
+  local term_src_dir="$SCRIPT_DIR/terminal"
+  if [[ ! -d "$term_src_dir" ]]; then
+    log_info "Terminal theme directory not found ($term_src_dir); skipping terminal themes."
+    return 0
+  fi
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    log_plan "Copy terminal theme presets $term_src_dir -> $TERM_DEST_DIR"
+  else
+    mkdir -p "$TERM_DEST_DIR"
+    local tf
+    for tf in \
+      daehan-couture.ghostty \
+      daehan-couture.kitty.conf \
+      daehan-couture.alacritty.toml; do
+      if [[ -f "$term_src_dir/$tf" ]]; then
+        install -m 0644 "$term_src_dir/$tf" "$TERM_DEST_DIR/$tf"
+      fi
+    done
+    if [[ -f "$term_src_dir/apply_gnome_terminal.sh" ]]; then
+      install -m 0755 "$term_src_dir/apply_gnome_terminal.sh" "$TERM_DEST_DIR/apply_gnome_terminal.sh"
+    fi
+    log_ok "Installed Couture terminal presets to $TERM_DEST_DIR"
+  fi
+
+  if [[ "$APPLY_GNOME_TERMINAL" -eq 1 && -f "$term_src_dir/apply_gnome_terminal.sh" ]]; then
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      bash "$term_src_dir/apply_gnome_terminal.sh" --dry-run
+    else
+      bash "$term_src_dir/apply_gnome_terminal.sh"
+    fi
   fi
 }
 
@@ -656,6 +700,7 @@ install_gtk_css_pair "GTK4/libadwaita" "$SCRIPT_DIR/gtk-4.0/gtk.css" "$GTK4_DIR"
 install_gtk_css_pair "GTK3" "$SCRIPT_DIR/gtk-3.0/gtk.css" "$GTK3_DIR" "gtk-3.0.gtk.css.bak"
 install_gnome_shell_theme
 configure_ubuntu_dock
+install_terminal_themes
 configure_ding
 
 if [[ "$WITH_SYSTEM" -eq 1 ]]; then

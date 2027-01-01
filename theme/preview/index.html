@@ -3,537 +3,1926 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>DAEHAN-Najeon — Ubuntu Desktop &amp; Theme Studio</title>
+  <meta name="color-scheme" content="dark">
+  <title>DAEHAN Couture — 흑칠 스모크 글래스 × 광학 자개 테마 쇼케이스</title>
   <link rel="icon" href="../../branding/png/daehan-logo-48.png" type="image/png">
-  <link rel="stylesheet" href="./preview.css">
+  <style>
+    /* ── 토큰: DESIGN.md §1 (Couture Ottchil & Optical Nacre) ── */
+    :root {
+      --bg-0: #080B0E; --bg-1: #10161D; --bg-2: #17202A; --bg-3: #1F2B38; --bg-3h: #273646;
+      --fg-1: #EFF6F4; --fg-2: #9BAAB8;
+      --hair: #253240; --line: #4A5D6E;
+      --jade: #4FD1BE; --jade-h: #68DFCD; --jade-d: #2FA89A;
+      --gold: #D8C292; --ink: #080B0E;
+      --warn: #E6BE6A; --err: #E26D67; --stale: #7D8F9D;
+      --pearl: #EFF6F4;
+      --rim: inset 0 1px 0 rgba(239, 246, 244, 0.06);
+      --sans: "Inter", "Ubuntu Sans", "Noto Sans CJK KR", "Noto Sans KR", system-ui, sans-serif;
+      --mono: "JetBrains Mono", "Ubuntu Sans Mono", "Ubuntu Mono", "Noto Sans Mono CJK KR", monospace;
+      --serif: "Noto Serif CJK KR", "Noto Serif KR", "Source Han Serif K", "Nanum Myeongjo", serif;
+      --ease: cubic-bezier(0.22, 0.61, 0.36, 1);
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    html { scroll-behavior: smooth; scroll-padding-top: 96px; overflow-x: clip; }
+    body {
+      margin: 0; background: var(--bg-0); color: var(--fg-1);
+      font: 400 15px/1.65 var(--sans); word-break: keep-all; overflow-wrap: anywhere;
+      -webkit-font-smoothing: antialiased; overflow-x: clip;
+    }
+    img { display: block; max-width: 100%; }
+    button, input { font: inherit; color: inherit; }
+    button { cursor: pointer; }
+    h1, h2, h3, p, dl, dd, ul, ol { margin: 0; padding: 0; }
+    ul, ol { list-style: none; }
+    code, .mono { font-family: var(--mono); }
+    .num { font-feature-settings: "tnum" 1; font-variant-numeric: tabular-nums; }
+    :focus-visible { outline: 2px solid var(--jade); outline-offset: 2px; border-radius: 6px; }
+    ::selection { background: rgba(79, 209, 190, 0.30); color: var(--fg-1); }
+    .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+    .wrap { width: min(1200px, 100% - 48px); margin-inline: auto; }
+
+    /* ── 흑칠 스모크 글래스 + 금·청옥 스페큘러 베벨 ── */
+    .glass {
+      position: relative;
+      background: linear-gradient(180deg, rgba(23, 32, 42, 0.56), rgba(11, 15, 20, 0.64));
+      -webkit-backdrop-filter: blur(28px) saturate(160%);
+      backdrop-filter: blur(28px) saturate(160%);
+      border-radius: 20px;
+      box-shadow: inset 0 1px 0 rgba(239, 246, 244, 0.07), 0 40px 90px -48px rgba(0, 0, 0, 0.95), 0 2px 8px rgba(0, 0, 0, 0.32);
+    }
+    .glass::before, .bevel::before {
+      content: ""; position: absolute; inset: 0; border-radius: inherit; padding: 1px; pointer-events: none; z-index: 3;
+      background: linear-gradient(138deg, rgba(216, 194, 146, 0.62), rgba(216, 194, 146, 0.10) 20%, rgba(239, 246, 244, 0.05) 50%, rgba(79, 209, 190, 0.10) 80%, rgba(79, 209, 190, 0.52));
+      -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      -webkit-mask-composite: xor; mask-composite: exclude;
+    }
+    .bevel { position: relative; }
+    .rule { height: 1px; border: 0; margin: 0; background: linear-gradient(90deg, rgba(79, 209, 190, 0), rgba(79, 209, 190, 0.7) 28%, rgba(216, 194, 146, 0.85) 68%, rgba(216, 194, 146, 0)); }
+
+    /* ── 페이지 바탕: 자개 코스틱 ── */
+    .ground { position: fixed; inset: 0; z-index: -1; pointer-events: none; overflow: hidden; }
+    .ground i { position: absolute; border-radius: 50%; filter: blur(90px); }
+    .ground i:nth-child(1) { width: 720px; height: 720px; left: -260px; top: 22%; background: rgba(79, 209, 190, 0.075); }
+    .ground i:nth-child(2) { width: 640px; height: 640px; right: -220px; top: 48%; background: rgba(216, 194, 146, 0.06); }
+    .ground i:nth-child(3) { width: 560px; height: 560px; left: 30%; bottom: -260px; background: rgba(79, 209, 190, 0.05); }
+
+    /* ── 상단 내비게이션 ── */
+    .nav { position: fixed; top: 16px; left: 0; right: 0; z-index: 50; pointer-events: none; }
+    .nav-in { pointer-events: auto; display: flex; align-items: center; gap: 20px; height: 52px; padding: 0 8px 0 18px; border-radius: 999px; }
+    .brand { display: flex; align-items: center; gap: 10px; text-decoration: none; color: var(--fg-1); flex: none; }
+    .brand img { width: 20px; height: 20px; }
+    .brand b { font-weight: 600; letter-spacing: 0.2em; font-size: 13px; margin-right: -0.2em; }
+    .brand em { font: italic 500 14px/1 var(--serif); color: var(--gold); }
+    .nav-links { display: flex; gap: 2px; margin-left: auto; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+    .nav-links::-webkit-scrollbar { display: none; }
+    .nav-links a {
+      flex: none; padding: 8px 13px; border-radius: 999px; color: var(--fg-2); text-decoration: none; font-size: 13px;
+      transition: color 150ms ease-out, background-color 150ms ease-out;
+    }
+    .nav-links a:hover { color: var(--fg-1); background: rgba(31, 43, 56, 0.7); }
+    .nav-links a.is-on { color: var(--ink); background: var(--jade); font-weight: 600; }
+    .nav-tag { flex: none; font: 500 11px/1 var(--mono); color: var(--gold); padding: 10px 14px; border-radius: 999px; border: 1px solid rgba(216, 194, 146, 0.28); }
+
+    /* ── 섹션 공통 ── */
+    section { position: relative; padding: 148px 0 0; }
+    .sec-head { display: grid; grid-template-columns: auto minmax(0, 1fr) minmax(0, 380px); gap: 12px 32px; align-items: end; margin-bottom: 56px; }
+    .sec-no { font: 300 76px/0.86 var(--serif); color: transparent; -webkit-text-stroke: 1px rgba(216, 194, 146, 0.72); letter-spacing: -0.02em; }
+    .kicker { font: 500 11px/1 var(--sans); letter-spacing: 0.24em; text-transform: uppercase; color: var(--jade); margin-bottom: 16px; }
+    .sec-title { font: 500 42px/1.24 var(--serif); letter-spacing: -0.015em; text-wrap: balance; }
+    .sec-lede { color: var(--fg-2); font-size: 15px; line-height: 1.75; padding-bottom: 6px; text-wrap: pretty; }
+    .sec-lede b { color: var(--fg-1); font-weight: 500; }
+    .js .rv { opacity: 0; transform: translateY(22px); transition: opacity 620ms var(--ease), transform 620ms var(--ease); }
+    .js .rv.is-in { opacity: 1; transform: none; }
+
+    .seg { display: inline-flex; padding: 4px; gap: 2px; border-radius: 999px; background: rgba(16, 22, 29, 0.72); border: 1px solid var(--hair); box-shadow: var(--rim); }
+    .seg button {
+      border: 0; background: transparent; color: var(--fg-2); padding: 8px 15px; border-radius: 999px; font-size: 13px; line-height: 1.2; white-space: nowrap;
+      transition: color 150ms ease-out, background-color 150ms ease-out;
+    }
+    .seg button:hover { color: var(--fg-1); background: rgba(31, 43, 56, 0.8); }
+    .seg button[aria-pressed="true"], .seg button[aria-selected="true"] { background: var(--jade); color: var(--ink); font-weight: 600; }
+    .seg button small { font: inherit; opacity: 0.7; margin-left: 5px; }
+    .gl { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+
+    /* ── 01 히어로 ── */
+    .hero { padding: 0; min-height: 880px; display: flex; align-items: center; isolation: isolate; }
+    .hero-wall { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: 62% 36%; z-index: -2; }
+    /* 아래 가장자리를 투명하게 풀어 페이지 바탕과 이음매 없이 잇는다 */
+    .hero-wall, .hero::after { -webkit-mask-image: linear-gradient(180deg, #000 74%, transparent 100%); mask-image: linear-gradient(180deg, #000 74%, transparent 100%); }
+    .hero::after {
+      content: ""; position: absolute; inset: 0; z-index: -1;
+      background: linear-gradient(90deg, rgba(8, 11, 14, 0.94) 0%, rgba(8, 11, 14, 0.72) 34%, rgba(8, 11, 14, 0.06) 68%),
+                  linear-gradient(180deg, rgba(8, 11, 14, 0.5) 0%, rgba(8, 11, 14, 0) 22%, rgba(8, 11, 14, 0) 66%, #080B0E 100%);
+    }
+    .hero-grid { display: grid; grid-template-columns: minmax(0, 1fr) 420px; gap: 48px; align-items: center; padding: 150px 0 190px; }
+    .hero-pill { display: inline-flex; align-items: center; gap: 10px; padding: 9px 16px; border-radius: 999px; font-size: 12px; color: var(--fg-1); letter-spacing: 0.04em; }
+    .hero-pill i { width: 6px; height: 6px; border-radius: 50%; background: var(--jade); box-shadow: 0 0 0 4px rgba(79, 209, 190, 0.16); }
+    .hero h1 { font: 500 70px/1.14 var(--serif); letter-spacing: -0.025em; margin: 30px 0 26px; }
+    .hero h1 span { color: var(--gold); }
+    .hero-sub { max-width: 540px; color: var(--fg-2); font-size: 17px; line-height: 1.8; text-wrap: pretty; }
+    .hero-sub b { color: var(--fg-1); font-weight: 500; }
+    .cta-row { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 38px; }
+    .btn {
+      display: inline-flex; align-items: center; gap: 10px; height: 48px; padding: 0 24px; border-radius: 999px; text-decoration: none; font-size: 15px; font-weight: 600;
+      border: 1px solid transparent; transition: background-color 150ms ease-out, border-color 150ms ease-out, transform 150ms ease-out;
+    }
+    .btn:active { transform: translateY(1px); }
+    .btn-jade { background: var(--jade); color: var(--ink); box-shadow: inset 0 1px 0 rgba(239, 246, 244, 0.32), 0 14px 30px -14px rgba(79, 209, 190, 0.6); }
+    .btn-jade:hover { background: var(--jade-h); border-color: var(--gold); }
+    .btn-ghost { color: var(--fg-1); font-weight: 500; background: rgba(16, 22, 29, 0.5); border-color: rgba(74, 93, 110, 0.7); -webkit-backdrop-filter: blur(28px) saturate(160%); backdrop-filter: blur(28px) saturate(160%); }
+    .btn-ghost:hover { border-color: var(--jade); background: rgba(31, 43, 56, 0.7); }
+    .hero-stats { display: flex; gap: 36px; margin-top: 62px; }
+    .hero-stats div { padding-left: 16px; border-left: 1px solid rgba(216, 194, 146, 0.42); }
+    .hero-stats dt { font-size: 12px; color: var(--fg-2); margin-top: 8px; }
+    .hero-stats dd { font: 400 30px/1 var(--serif); letter-spacing: -0.01em; }
+    .hero-stats dd small { font: 500 12px/1 var(--mono); color: var(--jade); margin-left: 6px; letter-spacing: 0; }
+
+    .orbit { position: relative; width: 420px; height: 420px; display: grid; place-items: center; }
+    .orbit::before { content: ""; position: absolute; inset: 0; border-radius: 50%; background: radial-gradient(circle, rgba(8, 11, 14, 0.82) 0%, rgba(8, 11, 14, 0.5) 46%, rgba(8, 11, 14, 0) 70%); }
+    .orbit svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+    .orbit .o-spin { transform-origin: 210px 210px; animation: spin 80s linear infinite; }
+    .orbit .o-spin.rev { animation-duration: 120s; animation-direction: reverse; }
+    .orbit-emblem { position: relative; width: 268px; height: 268px; filter: drop-shadow(0 34px 44px rgba(0, 0, 0, 0.72)); transition: transform 300ms var(--ease); will-change: transform; }
+    .orbit-tag { position: absolute; padding: 8px 13px; border-radius: 999px; font: 500 11px/1 var(--mono); color: var(--fg-1); white-space: nowrap; }
+    .orbit-tag b { color: var(--gold); font-weight: 500; }
+    .orbit-tag.t1 { top: 34px; right: -6px; }
+    .orbit-tag.t2 { bottom: 46px; left: -18px; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    /* 엠블럼 검증 보드 */
+    .board { margin-top: -110px; padding: 14px; border-radius: 28px; }
+    .board-banner { border-radius: 16px; overflow: hidden; position: relative; background: var(--bg-0); }
+    .board-banner img { width: 100%; height: auto; }
+    .board-cap { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 22px; padding: 16px 14px 8px; font-size: 12px; color: var(--fg-2); }
+    .board-cap strong { color: var(--fg-1); font-weight: 600; font-size: 13px; margin-right: auto; }
+    .board-cap span { font-family: var(--mono); font-size: 11px; }
+    .board-cap span::before { content: ""; display: inline-block; width: 5px; height: 5px; border-radius: 50%; background: var(--gold); margin-right: 8px; vertical-align: 2px; }
+    .plates { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 14px; }
+    .plate { border-radius: 16px; padding: 22px 26px 26px; }
+    .plate.dark { background: radial-gradient(120% 90% at 20% 0%, #131B23 0%, #080B0E 70%); border: 1px solid var(--hair); color: var(--fg-1); }
+    .plate.light { background: radial-gradient(120% 90% at 20% 0%, #FFFFFF 0%, #EFF6F4 46%, #DDE7E4 100%); border: 1px solid #D6E2DF; color: var(--ink); }
+    .plate-head { display: flex; justify-content: space-between; align-items: baseline; font-size: 12px; }
+    .plate-head b { font-weight: 600; font-size: 13px; }
+    .plate-head span { font-family: var(--mono); font-size: 11px; opacity: 0.66; }
+    .tiers { display: grid; grid-template-columns: 1.5fr 1fr 1fr; align-items: end; gap: 12px; margin-top: 18px; }
+    .tier { display: grid; justify-items: center; gap: 16px; }
+    .tier-art { height: 176px; display: flex; align-items: center; justify-content: center; gap: 18px; }
+    .tier-art img { flex: none; }
+    .plate.light .sym { filter: brightness(0); }
+    .tier-cap { text-align: center; font-size: 12px; line-height: 1.5; }
+    .tier-cap b { display: block; font-weight: 600; font-size: 13px; }
+    .tier-cap span { font-family: var(--mono); font-size: 11px; opacity: 0.66; white-space: nowrap; }
+    .tier-cap .sz::before { content: " · "; white-space: pre; }
+
+    /* ── 02 로컬 AI 워크스페이스 ── */
+    .ws-stage { position: relative; }
+    .ws-stage > .ws-wall { position: absolute; inset: -40px -60px; width: calc(100% + 120px); height: calc(100% + 80px); object-fit: cover; object-position: 80% 60%; border-radius: 40px; opacity: 0.5; z-index: -1; -webkit-mask-image: radial-gradient(70% 70% at 60% 50%, #000 30%, transparent 100%); mask-image: radial-gradient(70% 70% at 60% 50%, #000 30%, transparent 100%); }
+    .ws { height: 736px; display: grid; grid-template-rows: 52px minmax(0, 1fr); border-radius: 22px; overflow: hidden; }
+    .ws-bar { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; padding: 0 14px 0 18px; border-bottom: 1px solid rgba(79, 209, 190, 0.2); background: rgba(23, 32, 42, 0.42); }
+    .ws-app { display: flex; align-items: center; gap: 10px; font-size: 13px; min-width: 0; }
+    .ws-app img { width: 24px; height: 24px; flex: none; }
+    .ws-app b { font-weight: 600; }
+    .ws-app span { color: var(--fg-2); }
+    .ws-model { display: flex; align-items: center; gap: 9px; height: 30px; padding: 0 14px; border-radius: 999px; background: rgba(8, 11, 14, 0.5); border: 1px solid var(--hair); font-size: 12px; color: var(--fg-1); white-space: nowrap; }
+    .ws-model i { width: 6px; height: 6px; border-radius: 50%; background: var(--jade); }
+    .ws-model span { color: var(--fg-2); }
+    .winctl { display: flex; gap: 8px; justify-self: end; }
+    .winctl span { width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center; background: rgba(239, 246, 244, 0.07); color: var(--fg-1); }
+    .winctl .gl { width: 12px; height: 12px; stroke-width: 1.8; }
+    .ws-body { display: grid; grid-template-columns: 272px minmax(0, 1fr); min-height: 0; }
+    .ws-rail { padding: 16px; display: flex; flex-direction: column; gap: 12px; border-right: 1px solid var(--hair); background: rgba(8, 11, 14, 0.34); min-height: 0; overflow: hidden; }
+    .rc { padding: 14px 14px 15px; border-radius: 14px; background: rgba(23, 32, 42, 0.6); border: 1px solid var(--hair); box-shadow: var(--rim); }
+    .rc-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--fg-2); }
+    .rc-head b { color: var(--fg-1); font-weight: 600; font-size: 13px; display: flex; align-items: center; gap: 8px; }
+    .rc-head b img { width: 14px; height: 14px; }
+    .pill { display: inline-flex; align-items: center; gap: 6px; height: 22px; padding: 0 9px; border-radius: 999px; font-size: 11px; font-weight: 600; line-height: 1; white-space: nowrap; }
+    .pill.ok { background: var(--jade); color: var(--ink); }
+    .pill.quiet { background: rgba(239, 246, 244, 0.07); color: var(--fg-2); font-weight: 500; }
+    .pill.live { background: rgba(79, 209, 190, 0.14); color: var(--jade); }
+    .pill.live::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: currentColor; animation: pulse 1.2s ease-in-out infinite; }
+    @keyframes pulse { 50% { opacity: 0.25; } }
+    .rc-note { font-size: 12px; line-height: 1.55; color: var(--fg-2); margin-top: 9px; }
+    .rc-rows { margin-top: 11px; padding-top: 10px; border-top: 1px solid var(--hair); display: grid; gap: 6px; font-size: 12px; }
+    .rc-rows div { display: flex; justify-content: space-between; color: var(--fg-2); }
+    .rc-rows dd { color: var(--fg-1); font-family: var(--mono); font-size: 11.5px; }
+    .rc-big { display: flex; align-items: baseline; gap: 7px; margin-top: 10px; }
+    .rc-big strong { font: 400 32px/1 var(--serif); letter-spacing: -0.01em; }
+    .rc-big span { font-size: 12px; color: var(--fg-2); }
+    .vbar { position: relative; height: 6px; border-radius: 9px; background: #253240; margin-top: 13px; }
+    .vbar i { position: absolute; inset: 0 auto 0 0; width: 34%; border-radius: 9px; background: linear-gradient(90deg, #2FA89A, #4FD1BE 76%, #D8C292); transition: width 500ms var(--ease); }
+    .vbar u { position: absolute; left: 88%; top: -4px; bottom: -4px; width: 1px; background: var(--gold); }
+    .vbar-cap { display: flex; justify-content: space-between; font-size: 11px; color: var(--fg-2); margin-top: 8px; }
+    .vbar-cap span:last-child { color: var(--gold); }
+    .spark { display: block; width: 100%; height: 34px; margin-top: 10px; overflow: visible; }
+    .spark polyline { fill: none; stroke: var(--jade); stroke-width: 1.5; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+    .spark path { fill: rgba(79, 209, 190, 0.10); }
+    .rail-foot { margin-top: auto; display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--fg-2); padding: 2px 4px; }
+    kbd { font: 500 11px/1 var(--mono); padding: 4px 6px; border-radius: 5px; background: var(--bg-3); border: 1px solid var(--line); color: var(--fg-1); }
+
+    .ws-main { position: relative; min-width: 0; min-height: 0; }
+    .ws-stream { position: absolute; inset: 0; overflow-y: auto; padding: 30px 44px 240px; display: flex; flex-direction: column; gap: 26px; scrollbar-width: thin; scrollbar-color: rgba(155, 170, 184, 0.3) transparent; scroll-behavior: smooth; }
+    .ws-stream > * { flex-shrink: 0; }
+    .msg-u { align-self: flex-end; max-width: 400px; display: grid; gap: 8px; justify-items: end; }
+    .msg-img { position: relative; width: 264px; border-radius: 14px; overflow: hidden; border: 1px solid rgba(74, 93, 110, 0.7); box-shadow: 0 14px 30px -16px rgba(0, 0, 0, 0.8); }
+    .msg-img img { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; }
+    .msg-img span { position: absolute; left: 8px; bottom: 8px; padding: 5px 9px; border-radius: 7px; background: rgba(8, 11, 14, 0.78); font: 500 11px/1 var(--mono); color: var(--fg-1); }
+    .msg-u p { padding: 11px 16px; border-radius: 16px 16px 4px 16px; background: rgba(39, 54, 70, 0.78); border: 1px solid rgba(74, 93, 110, 0.5); box-shadow: var(--rim); font-size: 15px; line-height: 1.6; }
+    .msg-a { display: grid; grid-template-columns: 30px minmax(0, 1fr); gap: 14px; max-width: 640px; }
+    .msg-av { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; background: var(--bg-2); border: 1px solid rgba(216, 194, 146, 0.5); }
+    .msg-av img { width: 16px; height: 16px; }
+    .msg-meta { display: flex; align-items: center; gap: 10px; height: 30px; font-size: 12px; color: var(--fg-2); }
+    .msg-meta b { color: var(--fg-1); font-weight: 600; font-size: 13px; }
+    .msg-body { display: grid; gap: 14px; margin-top: 4px; font-size: 15px; line-height: 1.75; }
+    .msg-body p code { font-size: 13px; padding: 2px 6px; border-radius: 5px; background: rgba(31, 43, 56, 0.9); color: var(--gold); }
+    .caret { display: inline-block; width: 8px; height: 17px; margin-left: 2px; vertical-align: -3px; background: var(--jade); border-radius: 2px; animation: blink 1s steps(2, start) infinite; }
+    @keyframes blink { to { visibility: hidden; } }
+    .think { display: inline-flex; align-items: center; gap: 9px; font-size: 13px; color: var(--fg-2); }
+    .think i { width: 14px; height: 14px; border-radius: 50%; border: 1.5px solid rgba(79, 209, 190, 0.25); border-top-color: var(--jade); animation: spin 0.8s linear infinite; }
+    .sw-card { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+    .sw-card div { display: grid; grid-template-columns: 26px minmax(0, 1fr); gap: 2px 10px; align-items: center; padding: 10px 12px; border-radius: 12px; background: rgba(23, 32, 42, 0.8); border: 1px solid var(--hair); box-shadow: var(--rim); }
+    .sw-card i { grid-row: span 2; width: 26px; height: 26px; border-radius: 50%; box-shadow: inset 0 0 0 1px rgba(239, 246, 244, 0.22); }
+    .sw-card b { font-size: 12px; font-weight: 600; line-height: 1.3; }
+    .sw-card span { font: 400 11px/1.3 var(--mono); color: var(--fg-2); }
+    .pop { animation: pop 420ms var(--ease) both; }
+    @keyframes pop { from { opacity: 0; transform: translateY(8px); } }
+    .msg-list { display: grid; gap: 8px; }
+    .msg-list li { display: grid; grid-template-columns: 18px minmax(0, 1fr); gap: 10px; align-items: start; }
+    .msg-list li img { width: 16px; height: 16px; margin-top: 5px; }
+    .msg-acts { display: flex; gap: 8px; }
+    .chip-btn { display: inline-flex; align-items: center; gap: 7px; height: 32px; padding: 0 13px; border-radius: 999px; font-size: 12.5px; background: rgba(23, 32, 42, 0.8); border: 1px solid var(--line); color: var(--fg-1); box-shadow: var(--rim); transition: border-color 150ms ease-out, background-color 150ms ease-out; }
+    .chip-btn:hover { border-color: var(--jade); background: var(--bg-3); }
+    .chip-btn .gl { width: 14px; height: 14px; }
+    .stop-note { display: inline-flex; align-items: center; gap: 9px; height: 30px; padding: 0 13px 0 11px; border-radius: 999px; justify-self: start; font-size: 12.5px; color: var(--gold); border: 1px solid rgba(216, 194, 146, 0.4); background: rgba(216, 194, 146, 0.07); }
+    .stop-note i { width: 8px; height: 8px; border-radius: 2px; background: var(--gold); }
+
+    .ws-dock { position: absolute; left: 0; right: 0; bottom: 0; padding: 60px 44px 18px; display: grid; gap: 12px; justify-items: center; background: linear-gradient(180deg, rgba(11, 15, 20, 0), #0B0F14 32%); pointer-events: none; }
+    .ws-dock > * { pointer-events: auto; }
+    .sugs { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
+    .pbar { width: min(720px, 100%); display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; align-items: center; gap: 6px; padding: 8px; border-radius: 999px; background: linear-gradient(180deg, rgba(39, 54, 70, 0.62), rgba(23, 32, 42, 0.7)); box-shadow: inset 0 1px 0 rgba(239, 246, 244, 0.1), 0 22px 50px -18px rgba(0, 0, 0, 0.9); transition: box-shadow 150ms ease-out; }
+    .pbar:focus-within { box-shadow: inset 0 1px 0 rgba(239, 246, 244, 0.1), 0 0 0 2px rgba(79, 209, 190, 0.55), 0 22px 50px -18px rgba(0, 0, 0, 0.9); }
+    .pbar input { min-width: 0; height: 40px; border: 0; background: transparent; outline: 0; font-size: 15px; padding: 0 8px; caret-color: var(--jade); }
+    .pbar input::placeholder { color: var(--fg-2); }
+    .rbtn { width: 40px; height: 40px; flex: none; border-radius: 50%; border: 1px solid transparent; display: grid; place-items: center; background: rgba(239, 246, 244, 0.07); color: var(--fg-1); transition: background-color 150ms ease-out, border-color 150ms ease-out, transform 150ms ease-out; }
+    .rbtn:hover { border-color: var(--jade); background: var(--bg-3h); }
+    .rbtn.is-on { background: rgba(79, 209, 190, 0.18); border-color: var(--jade); color: var(--jade); }
+    .rbtn.send { background: var(--jade); color: var(--ink); box-shadow: inset 0 1px 0 rgba(239, 246, 244, 0.32); }
+    .rbtn.send:hover { background: var(--jade-h); border-color: var(--gold); }
+    .rbtn.send .gl { width: 18px; height: 18px; stroke-width: 2; }
+    .rbtn.send .g-stop { display: none; }
+    .rbtn.send[data-mode="stop"] { background: var(--pearl); }
+    .rbtn.send[data-mode="stop"] .g-up { display: none; }
+    .rbtn.send[data-mode="stop"] .g-stop { display: block; width: 13px; height: 13px; border-radius: 3px; background: var(--ink); }
+    .pbar-lock { display: flex; align-items: center; gap: 7px; height: 30px; padding: 0 12px; border-radius: 999px; font-size: 12px; color: var(--jade); background: rgba(79, 209, 190, 0.1); white-space: nowrap; }
+    .pbar-lock img { width: 13px; height: 13px; filter: brightness(0) saturate(100%) invert(74%) sepia(46%) saturate(480%) hue-rotate(121deg) brightness(92%); }
+    .ws-hint { font-size: 12px; color: var(--fg-2); display: flex; gap: 14px; align-items: center; }
+
+    /* ── 03 데스크톱 ── */
+    .fit { position: relative; width: 100%; aspect-ratio: 16 / 9; overflow: hidden; }
+    .fit-in { position: absolute; left: 0; top: 0; transform-origin: 0 0; transform: scale(var(--s, 1)); }
+    /* 좁은 화면: 글자가 뭉개질 만큼 줄이는 대신 옆으로 밀어 본다 */
+    .fit.is-pan { aspect-ratio: auto; height: var(--h); overflow-x: auto; overflow-y: hidden; scrollbar-width: none; overscroll-behavior-x: contain; }
+    .fit.is-pan::-webkit-scrollbar { display: none; }
+    .monitor:has(.fit.is-pan)::after { content: "옆으로 밀어 나머지 화면 보기"; display: block; text-align: center; font-size: 11.5px; color: var(--fg-2); padding: 9px 0 4px; }
+    .monitor { padding: 10px; border-radius: 26px; }
+    .dt-fit { border-radius: 16px; background: var(--bg-0); }
+    .dt { width: 1200px; height: 675px; font-size: 13px; user-select: none; }
+    .dt-wall { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+    .dt-top { position: absolute; inset: 0 0 auto 0; height: 34px; z-index: 20; display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; padding: 0 10px; background: rgba(8, 11, 14, 0.58); -webkit-backdrop-filter: blur(28px) saturate(160%); backdrop-filter: blur(28px) saturate(160%); border-bottom: 1px solid rgba(79, 209, 190, 0.24); box-shadow: var(--rim); }
+    .tb-btn { display: inline-flex; align-items: center; gap: 9px; height: 26px; padding: 0 11px; border: 0; border-radius: 999px; background: transparent; font-size: 13px; transition: background-color 120ms ease-out, box-shadow 120ms ease-out; }
+    .tb-btn:hover { background: rgba(31, 43, 56, 0.9); box-shadow: inset 0 0 0 1px rgba(79, 209, 190, 0.36); }
+    .tb-btn[aria-expanded="true"] { background: rgba(79, 209, 190, 0.2); box-shadow: inset 0 0 0 1px var(--jade); }
+    .tb-btn img { width: 15px; height: 15px; }
+    .tb-ws { display: inline-flex; gap: 5px; align-items: center; }
+    .tb-ws i { width: 6px; height: 6px; border-radius: 9px; background: var(--fg-2); }
+    .tb-ws i:first-child { width: 22px; background: var(--jade); }
+    .dt-top .tb-r { justify-self: end; }
+    .dt-top .tb-c { font-weight: 500; }
+    .dt-top .tb-app { color: var(--fg-2); font-size: 12.5px; margin-left: 4px; }
+
+    .win { position: absolute; z-index: 5; display: grid; grid-template-rows: 40px minmax(0, 1fr); border-radius: 13px; overflow: hidden; border: 1px solid rgba(74, 93, 110, 0.55); box-shadow: inset 0 1px 0 rgba(239, 246, 244, 0.07), 0 26px 60px -18px rgba(0, 0, 0, 0.85); transition: opacity 220ms var(--ease), transform 220ms var(--ease), box-shadow 150ms ease-out; }
+    .win.is-front { z-index: 8; box-shadow: inset 0 1px 0 rgba(239, 246, 244, 0.08), 0 0 0 1px rgba(216, 194, 146, 0.22), 0 34px 70px -18px rgba(0, 0, 0, 0.95); }
+    .win.is-min { opacity: 0; transform: translateY(120px) scale(0.5); pointer-events: none; }
+    .win-bar { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; padding: 0 9px 0 12px; background: rgba(23, 32, 42, 0.86); border-bottom: 1px solid rgba(79, 209, 190, 0.22); cursor: grab; touch-action: none; -webkit-backdrop-filter: blur(28px) saturate(160%); backdrop-filter: blur(28px) saturate(160%); }
+    .win-bar:active { cursor: grabbing; }
+    .win-bar b { font-weight: 600; font-size: 13px; }
+    .win-bar .wl { display: flex; align-items: center; gap: 8px; color: var(--fg-2); font-size: 12px; }
+    .win-bar .wl img { width: 15px; height: 15px; }
+    .win-bar .winctl button { width: 22px; height: 22px; border: 0; border-radius: 50%; display: grid; place-items: center; background: rgba(239, 246, 244, 0.08); color: var(--fg-1); padding: 0; transition: background-color 120ms ease-out; }
+    .win-bar .winctl button:hover { background: rgba(239, 246, 244, 0.18); }
+    .win-bar .winctl .gl { width: 11px; height: 11px; stroke-width: 1.8; }
+    .term-body { background: rgba(8, 11, 14, 0.84); -webkit-backdrop-filter: blur(28px) saturate(160%); backdrop-filter: blur(28px) saturate(160%); padding: 14px 16px; font: 400 12.5px/1.72 var(--mono); overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end; }
+    .term-body div { white-space: pre-wrap; }
+    .cur { display: inline-block; width: 8px; height: 15px; vertical-align: -2px; background: var(--jade); animation: blink 1.1s steps(2, start) infinite; }
+    .c1 { color: #E5746E; } .c2 { color: #4FD1BE; } .c3 { color: #D8C292; } .c4 { color: #6FAEE8; } .c5 { color: #E38C74; } .c6 { color: #5AD6D2; } .c7 { color: #D6E2DF; }
+    .c8 { color: #8294A3; } .c9 { color: #F0918B; } .c10 { color: #7AE3D3; } .c11 { color: #E8D4A8; } .c12 { color: #92C5F2; } .c13 { color: #EEAA95; } .c14 { color: #86E5E2; } .c15 { color: #EFF6F4; }
+    .files-body { display: grid; grid-template-columns: 148px minmax(0, 1fr); background: rgba(16, 22, 29, 0.9); -webkit-backdrop-filter: blur(28px) saturate(160%); backdrop-filter: blur(28px) saturate(160%); }
+    .files-side { padding: 10px 8px; border-right: 1px solid var(--hair); background: rgba(8, 11, 14, 0.3); display: grid; gap: 2px; align-content: start; }
+    .files-side div { display: flex; align-items: center; gap: 10px; height: 32px; padding: 0 10px; border-radius: 8px; font-size: 12.5px; }
+    .files-side div.is-sel { background: rgba(79, 209, 190, 0.14); box-shadow: inset 3px 0 0 var(--jade); }
+    .files-side img { width: 18px; height: 18px; }
+    .files-grid { padding: 18px 14px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px 4px; align-content: start; }
+    .files-grid div { display: grid; justify-items: center; gap: 6px; font-size: 12px; padding: 8px 0; border-radius: 10px; transition: background-color 120ms ease-out; }
+    .files-grid div:hover { background: rgba(31, 43, 56, 0.8); }
+    .files-grid img { width: 52px; height: 52px; }
+
+    .qs { position: absolute; z-index: 30; top: 42px; right: 10px; width: 344px; padding: 16px; border-radius: 18px; display: grid; gap: 14px; transform-origin: 90% 0; transition: opacity 180ms var(--ease), transform 180ms var(--ease), visibility 180ms; }
+    .qs[hidden] { display: grid; opacity: 0; visibility: hidden; transform: translateY(-8px) scale(0.97); }
+    .qs-head { display: flex; align-items: center; gap: 8px; font-size: 12.5px; }
+    .qs-head .bat { display: flex; align-items: center; gap: 8px; margin-right: auto; color: var(--fg-1); }
+    .qs-head img { width: 15px; height: 15px; }
+    .qs-ib { width: 32px; height: 32px; border-radius: 50%; display: grid; place-items: center; background: var(--bg-3); border: 1px solid var(--line); box-shadow: var(--rim); padding: 0; transition: border-color 120ms ease-out, background-color 120ms ease-out; }
+    .qs-ib:hover { border-color: var(--jade); background: var(--bg-3h); }
+    .qs-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .qt { display: grid; grid-template-columns: 18px minmax(0, 1fr); gap: 1px 11px; align-items: center; text-align: left; height: 52px; padding: 0 14px; border-radius: 999px; background: var(--bg-3); border: 1px solid var(--line); box-shadow: var(--rim); transition: background-color 120ms ease-out, border-color 120ms ease-out, color 120ms ease-out; }
+    .qt img { grid-row: span 2; width: 16px; height: 16px; }
+    .qt b { font-size: 12.5px; font-weight: 600; line-height: 1.25; align-self: end; }
+    .qt span { font-size: 11px; color: var(--fg-2); line-height: 1.25; align-self: start; }
+    .qt:hover { background: var(--bg-3h); border-color: var(--jade); }
+    .qt[aria-pressed="true"] { background: var(--jade); border-color: var(--jade); color: var(--ink); }
+    .qt[aria-pressed="true"] span { color: var(--ink); }
+    .qt[aria-pressed="true"] img { filter: brightness(0); }
+    .qs-sl { display: grid; grid-template-columns: 26px minmax(0, 1fr); gap: 10px; align-items: center; padding: 0 4px; }
+    .qs-sl img { width: 16px; height: 16px; justify-self: center; }
+    .qs-sl em { font: normal 11px/1 var(--sans); color: var(--fg-2); white-space: nowrap; text-align: center; }
+    input[type="range"].rng { -webkit-appearance: none; appearance: none; width: 100%; height: 4px; border-radius: 9px; margin: 8px 0; background: linear-gradient(90deg, #2FA89A, #4FD1BE var(--v, 60%), #253240 var(--v, 60%)); outline-offset: 6px; }
+    input[type="range"].rng::-webkit-slider-thumb { -webkit-appearance: none; width: 15px; height: 15px; border-radius: 50%; background: var(--pearl); border: 1px solid var(--jade); box-shadow: 0 2px 6px rgba(0, 0, 0, 0.5); cursor: grab; }
+    input[type="range"].rng::-moz-range-thumb { width: 15px; height: 15px; border-radius: 50%; background: var(--pearl); border: 1px solid var(--jade); }
+    .qs-vram { padding: 12px 14px; border-radius: 12px; background: rgba(8, 11, 14, 0.42); border: 1px solid var(--hair); }
+    .qs-vram div { display: flex; justify-content: space-between; font-size: 12px; color: var(--fg-2); }
+    .qs-vram div b { color: var(--fg-1); font-weight: 500; }
+
+    .toast { position: absolute; z-index: 25; top: 44px; left: 50%; width: 380px; margin-left: -190px; display: grid; grid-template-columns: 36px minmax(0, 1fr); gap: 12px; align-items: center; padding: 12px 16px 12px 12px; border-radius: 16px; transition: opacity 260ms var(--ease), transform 260ms var(--ease), visibility 260ms; }
+    .toast[hidden] { display: grid; opacity: 0; visibility: hidden; transform: translateY(-14px); }
+    .toast img { width: 36px; height: 36px; }
+    .toast b { display: block; font-size: 13px; font-weight: 600; line-height: 1.35; }
+    .toast span { display: block; font-size: 12px; color: var(--fg-2); line-height: 1.4; }
+
+    .dock { position: absolute; z-index: 20; left: 50%; bottom: 12px; transform: translateX(-50%); display: flex; align-items: flex-end; gap: 4px; padding: 7px 9px 9px; border-radius: 22px; background: rgba(16, 22, 29, 0.56); }
+    .dk { position: relative; width: 52px; height: 52px; padding: 4px; border: 0; background: transparent; border-radius: 13px; transition: transform 150ms ease-out, background-color 120ms ease-out, box-shadow 120ms ease-out; }
+    .dk img { width: 44px; height: 44px; }
+    .dk:hover { transform: translateY(-5px) scale(1.07); background: rgba(31, 43, 56, 0.7); box-shadow: inset 0 0 0 1px rgba(79, 209, 190, 0.48); }
+    .dk.is-run::after { content: ""; position: absolute; left: 50%; bottom: -5px; width: 5px; height: 5px; margin-left: -2.5px; border-radius: 9px; background: var(--jade); }
+    .dk.is-focus::after { width: 14px; margin-left: -7px; }
+    .dk.bounce { animation: bounce 420ms var(--ease); }
+    @keyframes bounce { 40% { transform: translateY(-12px); } }
+    .dock-sep { width: 1px; height: 40px; margin: 0 5px 6px; background: rgba(155, 170, 184, 0.28); }
+    .dt-foot { display: flex; flex-wrap: wrap; gap: 10px 28px; justify-content: center; margin-top: 26px; font-size: 13px; color: var(--fg-2); }
+    .dt-foot span { display: inline-flex; align-items: center; gap: 9px; }
+    .dt-foot i { width: 5px; height: 5px; border-radius: 50%; background: var(--gold); }
+
+    /* ── 04 아이콘 매트릭스 ── */
+    .ic-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 20px; }
+    .ic-search { display: flex; align-items: center; gap: 9px; height: 42px; padding: 0 16px; border-radius: 999px; background: rgba(16, 22, 29, 0.72); border: 1px solid var(--hair); box-shadow: var(--rim); color: var(--fg-2); margin-left: auto; transition: border-color 150ms ease-out; }
+    .ic-search:focus-within { border-color: var(--jade); }
+    .ic-search input { width: 196px; border: 0; outline: 0; background: transparent; font-size: 13px; color: var(--fg-1); }
+    .ic-search input::placeholder { color: var(--fg-2); }
+    .ic-layout { display: grid; grid-template-columns: minmax(0, 1fr) 316px; gap: 20px; align-items: start; }
+    .ic-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 10px; padding: 14px; border-radius: 22px; }
+    .ic { --sz: 48px; display: grid; justify-items: center; gap: 3px; padding: 10px 6px 12px; border-radius: 14px; border: 1px solid transparent; background: transparent; text-align: center; min-width: 0; transition: background-color 150ms ease-out, border-color 150ms ease-out, transform 150ms ease-out; }
+    .ic[hidden] { display: none; }
+    .ic:hover { background: rgba(31, 43, 56, 0.72); border-color: rgba(74, 93, 110, 0.6); transform: translateY(-2px); }
+    .ic[aria-pressed="true"] { background: rgba(79, 209, 190, 0.12); border-color: rgba(216, 194, 146, 0.6); box-shadow: var(--rim); }
+    .ic-box { width: 72px; height: 72px; display: grid; place-items: center; }
+    .ic-box img { width: var(--sz); height: var(--sz); transition: width 180ms var(--ease), height 180ms var(--ease); }
+    .ic b { font-size: 12.5px; font-weight: 500; line-height: 1.3; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .ic span { font: 400 10.5px/1.3 var(--mono); color: var(--fg-2); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .ic-empty { grid-column: 1 / -1; padding: 60px 0; text-align: center; color: var(--fg-2); font-size: 14px; }
+    .insp { position: sticky; top: 92px; padding: 14px; border-radius: 22px; display: grid; gap: 12px; }
+    .insp-plate { border-radius: 14px; padding: 16px 14px 12px; display: grid; grid-template-columns: repeat(4, 1fr); align-items: end; justify-items: center; gap: 4px; }
+    .insp-plate.dark { background: radial-gradient(120% 100% at 20% 0%, #131B23, #080B0E 72%); border: 1px solid var(--hair); }
+    .insp-plate.light { background: radial-gradient(120% 100% at 20% 0%, #FFFFFF, #EFF6F4 50%, #DDE7E4); border: 1px solid #D6E2DF; color: var(--ink); }
+    .insp-plate figure { margin: 0; display: grid; justify-items: center; gap: 8px; }
+    .insp-plate figure div { height: 64px; display: grid; place-items: center; }
+    .insp-plate figcaption { font: 400 10.5px/1 var(--mono); opacity: 0.62; }
+    .insp.is-sym .insp-plate.light img { filter: brightness(0); }
+    .insp-info { padding: 6px 6px 4px; display: grid; gap: 4px; }
+    .insp-info h3 { font: 500 22px/1.3 var(--serif); }
+    .insp-info p { font: 400 11.5px/1.6 var(--mono); color: var(--fg-2); overflow-wrap: anywhere; }
+    .insp-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 6px 4px; }
+
+    /* ── 05 터미널 · GTK · WCAG ── */
+    .tm-layout { display: grid; grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr); gap: 20px; align-items: stretch; }
+    .tm-win { border-radius: 20px; overflow: hidden; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; }
+    .tm-tabs { display: flex; align-items: center; gap: 2px; padding: 8px 10px 0; background: rgba(23, 32, 42, 0.5); border-bottom: 1px solid rgba(79, 209, 190, 0.2); overflow-x: auto; scrollbar-width: none; }
+    .tm-tabs button { flex: none; border: 0; background: transparent; color: var(--fg-2); font-size: 13px; padding: 10px 16px 11px; border-radius: 10px 10px 0 0; transition: color 150ms ease-out, background-color 150ms ease-out, box-shadow 150ms ease-out; }
+    .tm-tabs button:hover { color: var(--fg-1); box-shadow: inset 0 -1px 0 rgba(216, 194, 146, 0.6); }
+    .tm-tabs button[aria-selected="true"] { color: var(--fg-1); font-weight: 600; background: rgba(31, 43, 56, 0.9); box-shadow: inset 0 1px 0 rgba(239, 246, 244, 0.06), inset 0 -2px 0 var(--jade); }
+    .tm-out { padding: 20px 22px; background: rgba(8, 11, 14, 0.78); font: 400 13px/1.78 var(--mono); white-space: pre-wrap; min-height: 250px; }
+    .tm-out span { transition: opacity 150ms ease-out; }
+    .tm-out.hl span[class] { opacity: 0.24; }
+    .tm-out.hl span.is-hl { opacity: 1; }
+    .tm-out b { font-weight: 600; }
+    .tm-conf { border-top: 1px solid var(--hair); background: rgba(16, 22, 29, 0.74); }
+    .tm-file { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 11px 22px; font: 500 11.5px/1 var(--mono); color: var(--gold); border-bottom: 1px solid var(--hair); }
+    .tm-file span { color: var(--fg-2); font-family: var(--sans); font-size: 12px; }
+    .tm-conf pre { margin: 0; padding: 14px 22px 18px; font: 400 12.5px/1.75 var(--mono); white-space: pre-wrap; min-height: 172px; }
+    .tm-pal { padding: 18px; border-radius: 20px; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; gap: 14px; }
+    .tm-pal-head { display: flex; justify-content: space-between; align-items: baseline; padding: 2px 4px; font-size: 12px; color: var(--fg-2); }
+    .tm-pal-head b { color: var(--fg-1); font-size: 14px; font-weight: 600; }
+    .sw-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; align-content: start; }
+    .sw { display: grid; gap: 1px; padding: 0 0 9px; border: 1px solid var(--hair); border-radius: 12px; overflow: hidden; background: rgba(16, 22, 29, 0.7); text-align: left; transition: border-color 150ms ease-out, transform 150ms ease-out; }
+    .sw:hover, .sw:focus-visible { border-color: var(--gold); transform: translateY(-2px); }
+    .sw i { display: flex; align-items: flex-start; justify-content: space-between; height: 46px; padding: 7px 9px; font: normal 600 11px/1 var(--mono); color: var(--ink); background: var(--c); box-shadow: inset 0 1px 0 rgba(239, 246, 244, 0.25); margin-bottom: 7px; }
+    .sw i.on-dark { color: var(--fg-1); }
+    .sw b { font-size: 12px; font-weight: 600; padding: 0 9px; line-height: 1.35; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .sw span { font: 400 10.5px/1.4 var(--mono); color: var(--fg-2); padding: 0 9px; }
+    .sw em { font: normal 600 10.5px/1.4 var(--mono); color: var(--jade); padding: 0 9px; }
+    .sw em.aa { color: var(--gold); }
+    .sw em.na { color: var(--fg-2); font-weight: 400; }
+    .tm-note { font-size: 12.5px; line-height: 1.6; color: var(--fg-2); padding: 12px 14px; border-radius: 12px; background: rgba(8, 11, 14, 0.4); border: 1px solid var(--hair); }
+    .tm-note b { color: var(--fg-1); font-weight: 500; }
+
+    .sub-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 18px; margin: 84px 0 22px; }
+    .sub-head h3 { font: 500 28px/1.3 var(--serif); letter-spacing: -0.01em; }
+    .sub-head p { color: var(--fg-2); font-size: 14px; }
+    .gk { border-radius: 20px; overflow: hidden; }
+    .gk-bar { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; height: 46px; padding: 0 12px 0 18px; background: rgba(23, 32, 42, 0.8); border-bottom: 1px solid rgba(79, 209, 190, 0.24); box-shadow: var(--rim); font-size: 13px; }
+    .gk-bar b { font-weight: 600; }
+    .gk-bar span { color: var(--fg-2); font-size: 12px; }
+    .gk-body { display: grid; grid-template-columns: 132px repeat(5, minmax(0, 1fr)); background: rgba(8, 11, 14, 0.56); }
+    .gk-labels, .gk-col { display: grid; grid-template-rows: 52px repeat(5, 76px); }
+    .gk-labels div { display: flex; align-items: center; padding-left: 20px; font-size: 13px; color: var(--fg-2); border-top: 1px solid var(--hair); }
+    .gk-labels div:first-child, .gk-col .gk-st { border-top: 0; }
+    .gk-col { border-left: 1px solid var(--hair); }
+    .gk-st { display: flex; align-items: center; justify-content: center; gap: 9px; font-size: 13px; font-weight: 600; }
+    .gk-st small { font: 400 11px/1 var(--mono); color: var(--fg-2); }
+    .gk-cell { display: grid; place-items: center; border-top: 1px solid var(--hair); padding: 0 12px; }
+    .gk-cell::before { content: attr(data-w); display: none; font-size: 12px; color: var(--fg-2); }
+    .g-btn { display: inline-flex; align-items: center; justify-content: center; height: 36px; padding: 0 18px; border-radius: 8px; font-size: 13.5px; background: var(--bg-2); color: var(--fg-1); border: 1px solid var(--line); box-shadow: var(--rim); transition: background-color 120ms ease-out, border-color 120ms ease-out; white-space: nowrap; }
+    .g-btn.s-hover, .gk-col.live .g-btn:not(.sug):hover { border-color: var(--jade); background: var(--bg-3); box-shadow: inset 0 1px 0 rgba(239, 246, 244, 0.09); }
+    .s-focus { outline: 2px solid var(--jade); outline-offset: 2px; }
+    .g-btn.s-active, .gk-col.live .g-btn:not(.sug):active { border-color: var(--jade); background: rgba(79, 209, 190, 0.16); box-shadow: inset 0 1px 0 rgba(79, 209, 190, 0.22); }
+    .g-btn.s-dis { background: var(--bg-1); border-color: var(--hair); color: var(--stale); box-shadow: none; cursor: default; }
+    .g-btn.sug { background: var(--jade); color: var(--ink); border-color: var(--jade); font-weight: 600; box-shadow: inset 0 1px 0 rgba(239, 246, 244, 0.3); }
+    .g-btn.sug.s-hover, .gk-col.live .g-btn.sug:hover { background: var(--jade-h); border-color: var(--gold); }
+    .g-btn.sug.s-active, .gk-col.live .g-btn.sug:active { background: var(--jade-d); border-color: var(--jade-d); box-shadow: none; }
+    .g-btn.sug.s-dis { background: rgba(79, 209, 190, 0.22); color: var(--stale); border-color: var(--hair); box-shadow: none; }
+    .g-ent { width: min(148px, 100%); height: 36px; padding: 0 12px; border-radius: 8px; font-size: 13.5px; background: var(--bg-1); color: var(--fg-1); border: 1px solid var(--line); box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.28); caret-color: var(--jade); transition: border-color 120ms ease-out, background-color 120ms ease-out; }
+    .g-ent::placeholder { color: var(--fg-2); }
+    .g-ent.s-hover, .gk-col.live .g-ent:hover { border-color: var(--jade); background: var(--bg-2); }
+    .g-ent.s-active, .gk-col.live .g-ent:focus { border-color: var(--jade); background: var(--bg-2); box-shadow: inset 0 0 0 1px rgba(79, 209, 190, 0.36); }
+    .g-ent.s-dis { background: var(--bg-0); border-color: var(--hair); color: var(--stale); box-shadow: none; }
+    .g-sw { position: relative; width: 48px; height: 26px; padding: 0; border-radius: 999px; background: var(--bg-3); border: 1px solid var(--line); box-shadow: var(--rim); transition: background-color 120ms ease-out, border-color 120ms ease-out; }
+    .g-sw::after { content: ""; position: absolute; top: 2px; left: 2px; width: 20px; height: 20px; border-radius: 50%; background: var(--pearl); transition: transform 150ms ease-out, background-color 120ms ease-out; }
+    .g-sw.s-hover, .gk-col.live .g-sw:hover { border-color: var(--jade); }
+    .g-sw.s-active, .g-sw[aria-checked="true"] { background: var(--jade); border-color: var(--jade); }
+    .g-sw.s-active::after, .g-sw[aria-checked="true"]::after { transform: translateX(22px); background: var(--ink); }
+    .g-sw.s-dis { background: var(--bg-1); border-color: var(--hair); box-shadow: none; cursor: default; }
+    .g-sw.s-dis::after { background: var(--stale); }
+    .g-ck { display: inline-flex; align-items: center; gap: 10px; font-size: 13.5px; border: 0; background: transparent; padding: 4px 6px; border-radius: 6px; }
+    .g-ck i { width: 20px; height: 20px; border-radius: 5px; display: grid; place-items: center; background: var(--bg-1); border: 1px solid var(--line); color: transparent; transition: background-color 120ms ease-out, border-color 120ms ease-out; }
+    .g-ck .gl { width: 13px; height: 13px; stroke-width: 2.2; }
+    .g-ck.s-hover i, .gk-col.live .g-ck:hover i { border-color: var(--jade); }
+    .g-ck.s-active i, .g-ck[aria-checked="true"] i { background: var(--jade); border-color: var(--jade); color: var(--ink); }
+    .g-ck.s-dis { color: var(--stale); cursor: default; }
+    .g-ck.s-dis i { background: var(--bg-0); border-color: var(--hair); }
+
+    .wc-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+    .wc { display: grid; grid-template-columns: 56px minmax(0, 1fr) auto; gap: 14px; align-items: center; padding: 12px 18px 12px 12px; border-radius: 16px; }
+    .wc-sample { width: 56px; height: 56px; border-radius: 11px; display: grid; place-items: center; font: 600 17px/1 var(--sans); box-shadow: inset 0 0 0 1px rgba(239, 246, 244, 0.1); }
+    .wc b { display: block; font-size: 13.5px; font-weight: 600; line-height: 1.35; }
+    .wc span { display: block; font: 400 11px/1.5 var(--mono); color: var(--fg-2); white-space: nowrap; }
+    .wc-val { text-align: right; display: grid; gap: 6px; justify-items: end; }
+    .wc-val strong { font: 400 24px/1 var(--serif); letter-spacing: -0.01em; }
+    .grade { display: inline-flex; align-items: center; height: 20px; padding: 0 8px; border-radius: 999px; font: 600 10.5px/1 var(--mono); letter-spacing: 0.06em; }
+    .grade.aaa { background: var(--jade); color: var(--ink); }
+    .grade.aa { color: var(--gold); box-shadow: inset 0 0 0 1px rgba(216, 194, 146, 0.7); }
+    .grade.fail { color: var(--err); box-shadow: inset 0 0 0 1px var(--err); }
+
+    /* ── 06 부팅 · 로그인 ── */
+    .bt-layout { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 20px; align-items: stretch; }
+    .bt-fit { border-radius: 16px; background: var(--bg-0); }
+    /* 화면 틀이 옆 패널 높이에 끌려 늘어나면 스테이지 아래에 빈 띠가 생긴다 */
+    .bt-layout > .monitor { align-self: start; }
+    .bt { width: 960px; height: 540px; background: var(--bg-0); }
+    .bt-layer { position: absolute; inset: 0; opacity: 0; visibility: hidden; transition: opacity 520ms ease-in-out, visibility 520ms; }
+    .bt[data-phase="ply"] .ply, .bt[data-phase="gdm"] .gdm, .bt[data-phase="ses"] .ses { opacity: 1; visibility: visible; }
+    .ply { display: grid; place-items: center; }
+    .ply-in { display: grid; justify-items: center; margin-top: -24px; }
+    .ply-in img { width: 168px; height: 168px; }
+    .ply-bar { position: relative; width: 264px; height: 2px; margin-top: 28px; background: #253240; }
+    .ply-bar i { position: absolute; inset: 0 auto 0 0; width: calc(var(--p, 0) * 1%); background: var(--jade); }
+    .ply-bar i::after { content: ""; position: absolute; right: 0; top: 0; bottom: 0; width: min(26px, 100%); background: var(--gold); }
+    .ply-msg { margin-top: 16px; font-size: 12px; color: var(--fg-2); height: 18px; }
+    .gdm-bg, .ses-bg { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+    .gdm-clock { position: absolute; left: 0; right: 0; top: 58px; text-align: center; }
+    .gdm-clock strong { display: block; font: 300 68px/1 var(--sans); letter-spacing: -0.02em; }
+    .gdm-clock span { display: block; margin-top: 12px; font-size: 15px; color: var(--fg-2); }
+    .gdm-card { position: absolute; left: 50%; top: 218px; width: 328px; margin-left: -164px; padding: 26px 24px 22px; border-radius: 16px; display: grid; justify-items: center; gap: 12px; background: rgba(23, 32, 42, 0.62); -webkit-backdrop-filter: blur(28px) saturate(160%); backdrop-filter: blur(28px) saturate(160%); box-shadow: inset 0 2px 0 var(--gold), inset 0 3px 0 rgba(239, 246, 244, 0.06), 0 26px 60px -20px rgba(0, 0, 0, 0.9); transition: transform 300ms var(--ease), opacity 300ms var(--ease); }
+    .gdm-card.shake { animation: shake 320ms ease-in-out; }
+    @keyframes shake { 25% { transform: translateX(-7px); } 75% { transform: translateX(7px); } }
+    .gdm-av { width: 68px; height: 68px; border-radius: 50%; padding: 6px; background: var(--bg-1); border: 1px solid rgba(216, 194, 146, 0.5); }
+    .gdm-card b { font-size: 16px; font-weight: 600; }
+    .gdm-ent { width: 100%; height: 40px; padding: 0 14px; border-radius: 8px; background: var(--bg-1); border: 1px solid var(--line); font-size: 15px; letter-spacing: 0.3em; caret-color: var(--jade); outline: 0; transition: border-color 120ms ease-out, background-color 120ms ease-out; }
+    .gdm-ent::placeholder { letter-spacing: 0; color: var(--fg-2); font-size: 13.5px; }
+    .gdm-ent:hover { border-color: var(--jade); background: var(--bg-2); }
+    .gdm-ent:focus { border-color: var(--jade); box-shadow: inset 0 0 0 1px var(--jade); background: var(--bg-2); }
+    .gdm-go { width: 100%; height: 40px; border-radius: 8px; border: 1px solid var(--jade); background: var(--jade); color: var(--ink); font-weight: 600; font-size: 14px; box-shadow: inset 0 1px 0 rgba(239, 246, 244, 0.3); transition: background-color 120ms ease-out, border-color 120ms ease-out; }
+    .gdm-go:hover { background: var(--jade-h); border-color: var(--gold); }
+    .gdm-tip { font-size: 12px; color: var(--fg-2); }
+    .gdm-pow { position: absolute; right: 18px; bottom: 16px; display: flex; gap: 8px; }
+    .gdm-pow span { width: 34px; height: 34px; border-radius: 50%; display: grid; place-items: center; background: rgba(23, 32, 42, 0.7); border: 1px solid var(--hair); }
+    .gdm-pow img { width: 15px; height: 15px; }
+    .ses-top { position: absolute; inset: 0 0 auto 0; height: 28px; display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; padding: 0 12px; font-size: 12px; background: rgba(8, 11, 14, 0.58); -webkit-backdrop-filter: blur(28px) saturate(160%); backdrop-filter: blur(28px) saturate(160%); border-bottom: 1px solid rgba(79, 209, 190, 0.24); }
+    .ses-top img { width: 13px; height: 13px; }
+    .ses-top div:last-child { justify-self: end; display: flex; gap: 10px; }
+    .ses-hello { position: absolute; left: 56px; bottom: 60px; }
+    .ses-hello strong { display: block; font: 500 36px/1.3 var(--serif); }
+    .ses-hello span { display: block; margin-top: 8px; color: var(--fg-2); font-size: 14px; }
+    .ses-lock { position: absolute; right: 22px; bottom: 20px; }
+
+    .bt-side { padding: 22px 20px 20px; border-radius: 22px; display: flex; flex-direction: column; gap: 6px; }
+    .bt-step { position: relative; display: grid; grid-template-columns: 30px minmax(0, 1fr); gap: 2px 14px; padding: 14px 12px 16px; border-radius: 14px; border: 1px solid transparent; background: transparent; text-align: left; transition: background-color 150ms ease-out, border-color 150ms ease-out; }
+    .bt-step:hover { background: rgba(31, 43, 56, 0.5); }
+    .bt-step[aria-pressed="true"] { background: rgba(31, 43, 56, 0.78); border-color: rgba(216, 194, 146, 0.42); box-shadow: var(--rim); }
+    .bt-step i { grid-row: span 2; width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; font: normal 500 12px/1 var(--mono); color: var(--fg-2); border: 1px solid var(--line); }
+    .bt-step[aria-pressed="true"] i { background: var(--jade); border-color: var(--jade); color: var(--ink); font-weight: 600; }
+    .bt-step b { font-size: 14.5px; font-weight: 600; line-height: 30px; }
+    .bt-step span { font-size: 12.5px; line-height: 1.6; color: var(--fg-2); }
+    .bt-side .chip-btn { margin-top: auto; align-self: flex-start; height: 38px; padding: 0 16px; font-size: 13px; }
+
+    /* ── 검증 게이트 & 푸터 ── */
+    .gate { margin-top: 160px; padding: 44px 48px; border-radius: 28px; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); gap: 48px; align-items: center; }
+    .gate h2 { font: 500 34px/1.3 var(--serif); letter-spacing: -0.01em; margin-bottom: 14px; }
+    .gate p { color: var(--fg-2); font-size: 14.5px; line-height: 1.75; }
+    .cmd { margin-top: 24px; display: flex; align-items: center; gap: 12px; padding: 6px 6px 6px 18px; border-radius: 12px; background: rgba(8, 11, 14, 0.66); border: 1px solid var(--hair); font: 400 13px/1.5 var(--mono); }
+    .cmd code { flex: 1; min-width: 0; overflow-x: auto; white-space: nowrap; scrollbar-width: none; }
+    .cmd code::before { content: "$ "; color: var(--gold); }
+    .gate ol { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 22px; counter-reset: g; }
+    .gate li { counter-increment: g; display: grid; grid-template-columns: 26px minmax(0, 1fr); gap: 10px; align-items: baseline; padding: 10px 0; border-top: 1px solid var(--hair); font-size: 13.5px; }
+    .gate li::before { content: counter(g, decimal-leading-zero); font: 500 11px/1 var(--mono); color: var(--gold); }
+    .gate li em { display: block; font-style: normal; font-size: 12px; color: var(--fg-2); margin-top: 2px; }
+    footer { margin-top: 72px; padding: 28px 0 44px; }
+    .foot { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px 24px; padding-top: 26px; font-size: 12.5px; color: var(--fg-2); }
+    .foot b { color: var(--fg-1); font-weight: 500; }
+
+    /* ── 반응형 ── */
+    @media (max-width: 1080px) {
+      .hero-grid { grid-template-columns: minmax(0, 1fr) 340px; }
+      .orbit { width: 340px; height: 340px; }
+      .orbit-emblem { width: 216px; height: 216px; }
+      .hero h1 { font-size: 56px; }
+      .ic-layout, .bt-layout, .tm-layout, .gate { grid-template-columns: minmax(0, 1fr); }
+      .insp { position: static; order: -1; grid-template-columns: 1fr 1fr; align-items: center; }
+      .insp-info, .insp-row { grid-column: 1 / -1; }
+      .wc-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .sw-grid { grid-template-columns: repeat(8, minmax(0, 1fr)); }
+    }
+    @media (max-width: 860px) {
+      .wrap { width: calc(100% - 32px); }
+      section { padding-top: 104px; }
+      .nav { top: 10px; }
+      .nav-in { gap: 10px; padding: 0 6px 0 14px; height: 48px; }
+      .nav-tag, .brand em { display: none; }
+      .nav-links { -webkit-mask-image: linear-gradient(90deg, transparent, #000 14px, #000 calc(100% - 22px), transparent); mask-image: linear-gradient(90deg, transparent, #000 14px, #000 calc(100% - 22px), transparent); padding: 0 10px; }
+      .nav-links a { padding: 7px 11px; }
+      .sec-head { grid-template-columns: minmax(0, 1fr); gap: 0; margin-bottom: 32px; }
+      .sec-no { font-size: 52px; margin-bottom: 18px; }
+      .sec-title { font-size: 30px; }
+      .sec-lede { margin-top: 16px; font-size: 14.5px; }
+      .hero { min-height: 0; }
+      .hero-wall { object-position: 74% 30%; }
+      .hero::after { background: linear-gradient(180deg, rgba(8, 11, 14, 0.62) 0%, rgba(8, 11, 14, 0.2) 30%, rgba(8, 11, 14, 0.82) 58%, #080B0E 100%); }
+      .hero-grid { grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 96px 0 150px; }
+      .orbit { order: -1; width: 236px; height: 236px; margin: 0 auto; }
+      .orbit svg { display: none; }
+      .orbit-emblem { width: 168px; height: 168px; }
+      .orbit-tag { display: none; }
+      .hero h1 { font-size: 40px; margin: 22px 0 18px; }
+      .hero-sub { font-size: 15.5px; }
+      .cta-row { margin-top: 28px; }
+      .btn { height: 46px; padding: 0 20px; font-size: 14.5px; }
+      .hero-stats { display: grid; grid-template-columns: 1fr 1fr; gap: 22px 12px; margin-top: 40px; }
+      .hero-stats dd { font-size: 26px; }
+      .board { margin-top: -96px; padding: 10px; border-radius: 22px; }
+      .board-cap { padding: 12px 8px 6px; }
+      .plates { grid-template-columns: minmax(0, 1fr); gap: 10px; margin-top: 10px; }
+      .plate { padding: 18px 14px 20px; }
+      .tiers { grid-template-columns: 1.25fr 1fr 1fr; gap: 6px; }
+      .tier-art { height: 128px; gap: 10px; }
+      .tier-art .t-hero { width: 104px; height: 104px; }
+      .tier-art .t-96 { display: none; }
+      .tier-cap span { display: block; }
+      .tier-cap .sz::before { content: none; }
+      .ws-stage > .ws-wall { inset: -20px -16px; width: calc(100% + 32px); height: calc(100% + 40px); }
+      .ws { height: auto; grid-template-rows: 48px auto; }
+      .ws-bar { grid-template-columns: minmax(0, 1fr) auto; padding: 0 10px 0 12px; }
+      .ws-bar .winctl, .ws-app span { display: none; }
+      .ws-model span { display: none; }
+      .ws-body { grid-template-columns: minmax(0, 1fr); }
+      .ws-rail { flex-direction: row; padding: 10px; gap: 8px; border-right: 0; border-bottom: 1px solid var(--hair); }
+      .ws-rail .rc { flex: 1 1 0; min-width: 0; padding: 10px 11px 11px; }
+      .ws-rail .rc-more, .rail-foot, .rc-head .pill, .rc-head > span { display: none; }
+      .rc-head b { font-size: 12px; gap: 6px; }
+      .rc-big { margin-top: 6px; flex-wrap: wrap; gap: 2px 5px; }
+      .rc-big strong { font-size: 22px; }
+      .rc-big span { font-size: 11px; }
+      .rc-mini { display: block; }
+      .ws-main { height: 560px; }
+      .ws-stream { padding: 20px 16px 190px; gap: 22px; }
+      .msg-a { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+      .msg-av { display: none; }
+      .msg-img { width: 216px; }
+      .sw-card { grid-template-columns: 1fr 1fr; }
+      .ws-dock { padding: 50px 12px 12px; }
+      .sugs { flex-wrap: nowrap; justify-content: flex-start; overflow-x: auto; width: 100%; scrollbar-width: none; }
+      .sugs .chip-btn { flex: none; }
+      .pbar-lock, .ws-hint { display: none; }
+      .pbar { grid-template-columns: auto minmax(0, 1fr) auto; }
+      .monitor { padding: 6px; border-radius: 16px; }
+      .dt-fit, .bt-fit { border-radius: 11px; }
+      .ic-search { margin-left: 0; flex: 1 1 100%; }
+      .ic-search input { width: 100%; }
+      .ic-tools .seg { max-width: 100%; overflow-x: auto; scrollbar-width: none; }
+      .ic-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); padding: 8px; gap: 4px; border-radius: 18px; }
+      .insp { grid-template-columns: minmax(0, 1fr); border-radius: 18px; }
+      .insp-plate.light { display: none; }
+      .tm-out { padding: 16px 14px; font-size: 11.5px; min-height: 0; }
+      .tm-conf pre { padding: 12px 14px 16px; font-size: 11.5px; min-height: 150px; }
+      .tm-file { padding: 10px 14px; }
+      .tm-file span { display: none; }
+      .tm-pal { padding: 12px; }
+      .sw-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+      .sw i { height: 36px; padding: 6px 7px; }
+      .sw b { font-size: 11px; padding: 0 7px; }
+      .sw span, .sw em { padding: 0 7px; font-size: 10px; }
+      .sub-head { margin: 60px 0 18px; }
+      .sub-head h3 { font-size: 24px; }
+      .gk-bar { grid-template-columns: minmax(0, 1fr) auto; }
+      .gk-bar .winctl { display: none; }
+      .gk-body { grid-template-columns: minmax(0, 1fr); }
+      .gk-labels { display: none; }
+      .gk-col { border-left: 0; border-top: 1px solid var(--hair); grid-template-rows: auto; grid-template-columns: 1fr 1fr; padding: 14px 14px 18px; gap: 16px 10px; }
+      .gk-col:first-of-type { border-top: 0; }
+      .gk-st { grid-column: 1 / -1; justify-content: flex-start; }
+      .gk-cell { border-top: 0; padding: 0; justify-items: start; gap: 8px; place-items: start; }
+      .gk-cell::before { display: block; }
+      .wc-grid { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+      .bt-side { padding: 12px; }
+      .gate { margin-top: 110px; padding: 28px 20px; gap: 28px; border-radius: 22px; }
+      .gate h2 { font-size: 26px; }
+      .gate ol { grid-template-columns: minmax(0, 1fr); }
+      .cmd { font-size: 11px; padding-left: 14px; gap: 8px; }
+      .cmd .chip-btn { padding: 0 10px; }
+      .cmd .chip-btn span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+      .dt-foot { flex-direction: column; align-items: flex-start; gap: 8px; margin-top: 18px; padding: 0 6px; }
+      .dt-foot span { display: block; position: relative; padding-left: 15px; line-height: 1.6; }
+      .dt-foot i { position: absolute; left: 0; top: 0.68em; }
+      .sugs { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 30px), transparent); mask-image: linear-gradient(90deg, #000 calc(100% - 30px), transparent); }
+    }
+    .rc-mini { display: none; font-size: 11px; color: var(--fg-2); margin-top: 3px; }
+    .still *, .still *::before, .still *::after { transition: none !important; scroll-behavior: auto !important; }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 1ms !important; scroll-behavior: auto !important; }
+      .js .rv { opacity: 1; transform: none; }
+    }
+  </style>
 </head>
 <body>
-  <header class="studio-header">
-    <div class="header-inner">
-      <div class="brand-mark">
-        <img src="../../branding/png/daehan-logo-128.png" alt="DAEHAN v3.6.0 마스터 엠블럼">
-        <div>
-          <div class="brand-title">DAEHAN-Najeon Ubuntu Desktop &amp; Theme Studio</div>
-          <div class="brand-sub">HPE-BrainOS v3.6.0 · Obsidian Glass &amp; Celadon Najeon · Ubuntu 24.04.5 LTS / GNOME Shell 46</div>
+  <!-- 인라인 글리프: 창 컨트롤·전송 등 기하 기호만. 제품 아이콘은 전부 Daehan-Najeon 팩에서 가져온다. -->
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <symbol id="g-close" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></symbol>
+    <symbol id="g-min" viewBox="0 0 16 16"><path d="M4 8h8"/></symbol>
+    <symbol id="g-max" viewBox="0 0 16 16"><rect x="4" y="4" width="8" height="8" rx="1.5"/></symbol>
+    <symbol id="g-up" viewBox="0 0 16 16"><path d="M8 13V3M3.5 7.5L8 3l4.5 4.5"/></symbol>
+    <symbol id="g-plus" viewBox="0 0 16 16"><path d="M8 3v10M3 8h10"/></symbol>
+    <symbol id="g-check" viewBox="0 0 16 16"><path d="M3.5 8.5l3 3 6-7"/></symbol>
+    <symbol id="g-copy" viewBox="0 0 16 16"><rect x="5.5" y="5.5" width="8" height="8" rx="2"/><path d="M10.5 5.5v-1a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v4a2 2 0 0 0 2 2h1"/></symbol>
+    <symbol id="g-play" viewBox="0 0 16 16"><path d="M5.5 3.5v9l7-4.5z"/></symbol>
+    <symbol id="g-search" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.2"/><path d="M10.2 10.2L13.5 13.5"/></symbol>
+    <symbol id="g-arrow" viewBox="0 0 16 16"><path d="M3 8h10M9 4l4 4-4 4"/></symbol>
+  </svg>
+
+  <div class="ground" aria-hidden="true"><i></i><i></i><i></i></div>
+
+  <nav class="nav" aria-label="쇼케이스 섹션">
+    <div class="wrap">
+      <div class="nav-in glass">
+        <a class="brand" href="#sec-emblem" aria-label="DAEHAN Couture 처음으로">
+          <img src="../../branding/svg/daehan-logo-symbolic.svg" alt="">
+          <b>DAEHAN</b><em>Couture</em>
+        </a>
+        <div class="nav-links" id="nav-links">
+          <a href="#sec-emblem">엠블럼</a>
+          <a href="#sec-solace">AI 워크스페이스</a>
+          <a href="#sec-desktop">데스크톱</a>
+          <a href="#sec-icons">아이콘</a>
+          <a href="#sec-terminal">터미널 · GTK</a>
+          <a href="#sec-boot">부팅 · 로그인</a>
         </div>
+        <span class="nav-tag">Ubuntu 24.04 · GNOME 46</span>
       </div>
-      <nav class="nav-links" aria-label="스튜디오 섹션 이동">
-        <a href="#sec-desktop">1. 데스크톱 스튜디오</a>
-        <a href="#sec-emblem">2. 엠블럼</a>
-        <a href="#sec-boot">3. GDM3·Plymouth</a>
-        <a href="#sec-gtk4">4. GTK4 5-State</a>
-        <a href="#sec-icons">5. 아이콘 52종</a>
-        <a href="#sec-solace">6. Solace v3.6</a>
-      </nav>
     </div>
-  </header>
+  </nav>
 
   <main>
-    <!-- Section 1: Interactive Ubuntu Desktop Studio (16:9 / 9:16 / Dual-Monitor) -->
-    <section id="sec-desktop">
-      <div class="section-head">
+    <!-- ═════════ 01 히어로 & 마스터 엠블럼 3단 스케일 검증 ═════════ -->
+    <section class="hero" id="sec-emblem" data-spy>
+      <img class="hero-wall" src="../wallpapers/daehan-najeon-dark-1920x1080.png" alt="">
+      <div class="wrap hero-grid">
         <div>
-          <div class="section-kicker">Section 01 · Interactive GNOME Shell 46 Studio</div>
-          <h1 class="section-title">라이브 모니터 스위처 &amp; 인터랙티브 데스크톱</h1>
+          <span class="hero-pill glass"><i></i>쿠튀르 흑칠 × 광학 자개 에디션</span>
+          <h1>칠흑의 깊이,<br>자개의 <span>빛</span>.<br>곁에 두는 로컬 AI.</h1>
+          <p class="hero-sub">대한(DAEHAN) 쿠튀르 테마는 <b>흑칠 스모크 글래스</b> 위에 <b>청옥 자개</b>와 <b>24K 샴페인 골드</b>를 세공한 Ubuntu 데스크톱 한 벌입니다. 엠블럼부터 부팅 화면까지 같은 손길로 맞췄습니다.</p>
+          <div class="cta-row">
+            <a class="btn btn-jade" href="#sec-solace">워크스페이스 시연 보기<svg class="gl"><use href="#g-arrow"/></svg></a>
+            <a class="btn btn-ghost" href="#sec-icons">아이콘 52종 둘러보기</a>
+          </div>
+          <dl class="hero-stats">
+            <div><dd class="num">49</dd><dt>리눅스 아이콘</dt></div>
+            <div><dd class="num">16</dd><dt>터미널 ANSI 색</dt></div>
+            <div><dd class="num"><span data-ratio="#EFF6F4,#080B0E">18.00</span><small>AAA</small></dd><dt>본문 명암비</dt></div>
+            <div><dd class="num">0</dd><dt>보라색 픽셀</dt></div>
+          </dl>
         </div>
-        <div class="section-meta tnum" id="monitor-layout-meta">16:9 Landscape · 1920x1080 Dithered PNG · DING Safe (&le; 75)</div>
+        <div class="orbit" id="orbit">
+          <svg viewBox="0 0 420 420" aria-hidden="true">
+            <circle cx="210" cy="210" r="206" fill="none" stroke="rgba(216,194,146,0.42)" stroke-width="1"/>
+            <g class="o-spin">
+              <circle cx="210" cy="210" r="186" fill="none" stroke="rgba(79,209,190,0.6)" stroke-width="1" stroke-dasharray="210 959" stroke-linecap="round"/>
+              <circle cx="396" cy="210" r="3.5" fill="#4FD1BE"/>
+            </g>
+            <g class="o-spin rev">
+              <circle cx="210" cy="210" r="166" fill="none" stroke="rgba(216,194,146,0.5)" stroke-width="1" stroke-dasharray="2 12"/>
+              <circle cx="210" cy="44" r="3" fill="#D8C292"/>
+            </g>
+          </svg>
+          <img class="orbit-emblem" id="orbit-emblem" src="../../branding/png/daehan-logo-512.png" width="268" height="268" alt="DAEHAN 마스터 엠블럼: 흑칠 판 위 청옥 자개 날개와 태극 구체">
+          <span class="orbit-tag glass t1"><b>512 px</b> 마스터 · RGBA</span>
+          <span class="orbit-tag glass t2">모서리 알파 <b>0</b> · 보라 <b>0 px</b></span>
+        </div>
       </div>
+    </section>
 
-      <div class="toolbar">
-        <div class="btn-group" role="group" aria-label="모니터 레이아웃 전환">
-          <button type="button" class="studio-btn is-active" data-layout-btn="landscape" aria-pressed="true">16:9 Landscape</button>
-          <button type="button" class="studio-btn" data-layout-btn="portrait" aria-pressed="false">9:16 Vertical Portrait</button>
-          <button type="button" class="studio-btn" data-layout-btn="dual" aria-pressed="false">Dual-Monitor (9:16 + 16:9)</button>
+    <div class="wrap">
+      <div class="board glass rv">
+        <div class="board-banner"><img src="../../branding/svg/daehan-readme-banner.svg" width="1200" height="260" alt="DAEHAN README 배너: 흑칠 캔버스 위 자개 리본과 엠블럼"></div>
+        <div class="board-cap">
+          <strong>README 배너와 엠블럼 3단 스케일</strong>
+          <span>daehan-readme-banner.svg</span><span>1200 × 260</span><span>포토리얼 렌더 내장 · 필터 0</span>
         </div>
-        <div class="btn-group">
-          <button type="button" class="studio-btn is-gold" id="trigger-toast-btn">알림 토스트 발송</button>
-        </div>
-      </div>
-
-      <div class="monitor-stage" id="monitor-stage" data-layout="landscape">
-        <!-- 9:16 Vertical Portrait Monitor -->
-        <div class="desktop-frame portrait-screen" aria-label="9:16 세로 모니터 미리보기">
-          <img class="desktop-wallpaper" src="../wallpapers/daehan-najeon-dark-portrait-1080x1920.png" alt="DAEHAN-Najeon 9:16 세로 다크 바탕화면">
-          <div class="gnome-topbar">
-            <div class="topbar-left">
-              <span class="topbar-btn"><img class="symbolic-img" src="../icons/Daehan-Najeon/symbolic/apps/distributor-logo-symbolic.svg" alt=""><span>DP-4 · 9:16</span></span>
-            </div>
-            <div class="tnum">1080&times;1920</div>
-          </div>
-          <div class="desktop-workspace">
-            <div class="portrait-hud">
-              <div class="qs-metric-row"><span>세로 보조 모니터</span><span class="qs-metric-val tnum">9:16 Portrait</span></div>
-              <div class="qs-metric-row" style="margin-top:4px;"><span>DING 안전 영역</span><span class="qs-metric-val tnum">Max Lum &le; 70</span></div>
-            </div>
-          </div>
-        </div>
-
-        <!-- 16:9 Landscape Primary Monitor -->
-        <div class="desktop-frame primary-screen" aria-label="16:9 기본 모니터 미리보기">
-          <img class="desktop-wallpaper" src="../wallpapers/daehan-najeon-dark-1920x1080.png" alt="DAEHAN-Najeon 16:9 다크 바탕화면">
-
-          <div class="gnome-topbar">
-            <div class="topbar-left">
-              <button type="button" class="topbar-btn" id="topbar-activities-btn">
-                <img class="symbolic-img" src="../icons/Daehan-Najeon/symbolic/apps/distributor-logo-symbolic.svg" alt="DAEHAN">
-                <span>DAEHAN</span>
-              </button>
-              <span id="active-app-label" style="color:var(--fg-2);font-size:12px;">Terminal</span>
-            </div>
-            <button type="button" class="topbar-btn tnum" id="topbar-clock-btn">12월 30일 (수) 16:58</button>
-            <div class="topbar-right">
-              <button type="button" class="topbar-btn is-open" id="topbar-qs-btn" aria-label="Quick Settings 열기">
-                <img class="symbolic-img" src="../icons/Daehan-Najeon/symbolic/status/network-wireless-signal-excellent-symbolic.svg" alt="네트워크">
-                <img class="symbolic-img" src="../icons/Daehan-Najeon/symbolic/status/audio-volume-high-symbolic.svg" alt="오디오">
-                <img class="symbolic-img" src="../icons/Daehan-Najeon/symbolic/status/battery-level-90-symbolic.svg" alt="전원">
-                <img class="symbolic-img" src="../icons/Daehan-Najeon/symbolic/status/system-shutdown-symbolic.svg" alt="시스템">
-              </button>
-            </div>
-          </div>
-
-          <div class="shell-toast" id="shell-toast" role="status" aria-live="polite">
-            <div>
-              <div class="toast-title" id="toast-title">DAEHAN Solace · Guard Active</div>
-              <div class="toast-body tnum" id="toast-body">10 ms PSI 1.4% · Idle VRAM 66.4% free</div>
-            </div>
-            <button type="button" class="studio-btn" id="toast-dismiss-btn" style="padding:5px 11px;min-height:28px;font-size:12px;">닫기</button>
-          </div>
-
-          <div class="calendar-popover" id="calendar-popover" hidden>
-            <div class="qs-header"><span class="qs-host">2026년 12월</span><span class="tnum">Air-Gapped</span></div>
-            <div class="cal-grid tnum">
-              <span class="cal-day is-dim">27</span><span class="cal-day is-dim">28</span><span class="cal-day">29</span>
-              <span class="cal-day is-today">30</span><span class="cal-day">31</span><span class="cal-day is-dim">1</span><span class="cal-day is-dim">2</span>
-            </div>
-          </div>
-
-          <div class="desktop-workspace">
-            <div class="ubuntu-dock" role="toolbar" aria-label="Ubuntu Dock 앱 런처">
-              <button type="button" class="dock-btn is-active" data-app="Terminal" title="Terminal">
-                <img src="../icons/Daehan-Najeon/256x256/apps/org.gnome.Terminal.png" alt="Terminal">
-              </button>
-              <button type="button" class="dock-btn" data-app="DAEHAN Solace" title="DAEHAN Solace">
-                <img src="../../desktop/assets/daehan-solace.png" alt="DAEHAN Solace">
-              </button>
-              <button type="button" class="dock-btn" data-app="Files (Nautilus)" title="Files">
-                <img src="../icons/Daehan-Najeon/256x256/apps/org.gnome.Nautilus.png" alt="Files">
-              </button>
-              <button type="button" class="dock-btn" data-app="Firefox" title="Firefox">
-                <img src="../icons/Daehan-Najeon/256x256/apps/firefox.png" alt="Firefox">
-              </button>
-              <button type="button" class="dock-btn" data-app="VS Code" title="VS Code">
-                <img src="../icons/Daehan-Najeon/256x256/apps/code.png" alt="VS Code">
-              </button>
-              <button type="button" class="dock-btn" data-app="System Monitor" title="System Monitor">
-                <img src="../icons/Daehan-Najeon/256x256/apps/org.gnome.SystemMonitor.png" alt="System Monitor">
-              </button>
-              <div class="dock-sep"></div>
-              <button type="button" class="dock-btn" data-app="App Grid" title="App Grid">
-                <img src="../icons/Daehan-Najeon/256x256/apps/view-app-grid.png" alt="App Grid">
-              </button>
-            </div>
-
-            <aside class="quick-settings" id="qs-panel" aria-label="GNOME Quick Settings 패널">
-              <div class="qs-header">
-                <span class="qs-host">DAEHAN v3.6.0 · Quick Settings</span>
-                <span class="tnum" style="color:var(--accent-jade);">LIVE</span>
+        <div class="plates">
+          <div class="plate dark">
+            <div class="plate-head"><b>다크 · 흑칠</b><span>#080B0E</span></div>
+            <div class="tiers">
+              <div class="tier">
+                <div class="tier-art"><img class="t-hero" src="../../branding/svg/daehan-logo-hero.svg" width="160" height="160" alt="히어로 엠블럼, 다크 배경"></div>
+                <div class="tier-cap"><b>히어로</b><span>logo-hero.svg</span><span class="sz">160</span></div>
               </div>
-              <div class="qs-toggles">
-                <button type="button" class="qs-tile is-on" aria-pressed="true">
-                  <img class="symbolic-img-dark" src="../icons/Daehan-Najeon/symbolic/status/network-wireless-signal-excellent-symbolic.svg" alt="">
-                  <span>Air-Gap OK</span>
-                </button>
-                <button type="button" class="qs-tile is-on" aria-pressed="true">
-                  <img class="symbolic-img-dark" src="../icons/Daehan-Najeon/symbolic/status/emblem-ok-symbolic.svg" alt="">
-                  <span>Najeon Dark</span>
-                </button>
-                <button type="button" class="qs-tile" aria-pressed="false">
-                  <img class="symbolic-img" src="../icons/Daehan-Najeon/symbolic/status/preferences-system-notifications-symbolic.svg" alt="">
-                  <span>방해 금지</span>
-                </button>
-                <button type="button" class="qs-tile" aria-pressed="false">
-                  <img class="symbolic-img" src="../icons/Daehan-Najeon/symbolic/status/system-lock-screen-symbolic.svg" alt="">
-                  <span>화면 잠금</span>
+              <div class="tier">
+                <div class="tier-art"><img class="t-96" src="../../branding/svg/daehan-logo-48.svg" width="96" height="96" alt="런처 엠블럼 2배, 다크 배경"><img src="../../branding/svg/daehan-logo-48.svg" width="48" height="48" alt="런처 엠블럼 48px, 다크 배경"></div>
+                <div class="tier-cap"><b>런처</b><span>logo-48.svg</span><span class="sz">96 / 48</span></div>
+              </div>
+              <div class="tier">
+                <div class="tier-art"><img class="sym" src="../../branding/svg/daehan-logo-symbolic.svg" width="32" height="32" alt="심볼릭 32px, 다크 배경"><img class="sym" src="../../branding/svg/daehan-logo-symbolic.svg" width="24" height="24" alt="심볼릭 24px, 다크 배경"><img class="sym" src="../../branding/svg/daehan-logo-symbolic.svg" width="16" height="16" alt="심볼릭 16px, 다크 배경"></div>
+                <div class="tier-cap"><b>심볼릭</b><span>symbolic</span><span class="sz">32/24/16</span></div>
+              </div>
+            </div>
+          </div>
+          <div class="plate light">
+            <div class="plate-head"><b>라이트 · 자개 백</b><span>#EFF6F4</span></div>
+            <div class="tiers">
+              <div class="tier">
+                <div class="tier-art"><img class="t-hero" src="../../branding/svg/daehan-logo-hero.svg" width="160" height="160" alt="히어로 엠블럼, 라이트 배경"></div>
+                <div class="tier-cap"><b>히어로</b><span>logo-hero.svg</span><span class="sz">160</span></div>
+              </div>
+              <div class="tier">
+                <div class="tier-art"><img class="t-96" src="../../branding/svg/daehan-logo-48.svg" width="96" height="96" alt="런처 엠블럼 2배, 라이트 배경"><img src="../../branding/svg/daehan-logo-48.svg" width="48" height="48" alt="런처 엠블럼 48px, 라이트 배경"></div>
+                <div class="tier-cap"><b>런처</b><span>logo-48.svg</span><span class="sz">96 / 48</span></div>
+              </div>
+              <div class="tier">
+                <div class="tier-art"><img class="sym" src="../../branding/svg/daehan-logo-symbolic.svg" width="32" height="32" alt="심볼릭 32px, 라이트 배경"><img class="sym" src="../../branding/svg/daehan-logo-symbolic.svg" width="24" height="24" alt="심볼릭 24px, 라이트 배경"><img class="sym" src="../../branding/svg/daehan-logo-symbolic.svg" width="16" height="16" alt="심볼릭 16px, 라이트 배경"></div>
+                <div class="tier-cap"><b>심볼릭</b><span>symbolic</span><span class="sz">32/24/16</span></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ═════════ 02 로컬 AI 워크스페이스 콘솔 ═════════ -->
+    <section id="sec-solace" data-spy>
+      <div class="wrap">
+        <header class="sec-head rv">
+          <div class="sec-no">02</div>
+          <div>
+            <p class="kicker">Local AI Workspace</p>
+            <h2 class="sec-title">밖으로 나가지 않는 대화,<br>손끝에서 멈추는 응답</h2>
+          </div>
+          <p class="sec-lede">질문을 직접 입력해 보세요. 답은 이 기기에서 바로 흘러나오고, <b>Esc</b> 한 번이면 그 자리에서 멈춥니다. 왼쪽 레일은 VRAM과 에어갭 상태를 실시간으로 보여 줍니다.</p>
+        </header>
+
+        <div class="ws-stage rv">
+          <img class="ws-wall" src="../wallpapers/daehan-najeon-gdm-blur-1920x1080.png" alt="">
+          <div class="ws glass" id="ws">
+            <div class="ws-bar">
+              <div class="ws-app"><img src="../../branding/svg/daehan-logo-48.svg" alt=""><b>DAEHAN Solace</b><span>로컬 워크스페이스</span></div>
+              <div class="ws-model"><i></i>Qwen3.6-35B<span>· 4-bit · 이 기기에서 실행</span></div>
+              <div class="winctl" aria-hidden="true"><span><svg class="gl"><use href="#g-min"/></svg></span><span><svg class="gl"><use href="#g-max"/></svg></span><span><svg class="gl"><use href="#g-close"/></svg></span></div>
+            </div>
+            <div class="ws-body">
+              <aside class="ws-rail" aria-label="실시간 상태">
+                <div class="rc">
+                  <div class="rc-head"><b><img src="../icons/Daehan-Najeon/symbolic/status/system-lock-screen-symbolic.svg" alt="">에어갭</b><span class="pill ok">안전</span></div>
+                  <div class="rc-big rc-mini-only" hidden></div>
+                  <p class="rc-mini">외부 전송 0 B</p>
+                  <p class="rc-note rc-more">대화와 이미지는 이 기기 밖으로 나가지 않습니다.</p>
+                  <dl class="rc-rows rc-more">
+                    <div><dt>외부 전송</dt><dd class="num">0 B</dd></div>
+                    <div><dt>연결 방식</dt><dd>AF_UNIX 전용</dd></div>
+                    <div><dt>격리</dt><dd>Landlock</dd></div>
+                  </dl>
+                </div>
+                <div class="rc">
+                  <div class="rc-head"><b>VRAM 여유</b><span class="num" id="ws-vram-used">4.0 / 12.0 GiB</span></div>
+                  <div class="rc-big"><strong class="num" id="ws-vram-free">66.4%</strong><span>남음</span></div>
+                  <div class="vbar rc-more" aria-hidden="true"><i id="ws-vram-bar"></i><u></u></div>
+                  <div class="vbar-cap rc-more"><span>사용 중</span><span>예비 12% 유지</span></div>
+                  <svg class="spark rc-more" id="ws-spark-vram" viewBox="0 0 120 34" preserveAspectRatio="none" aria-hidden="true"><path/><polyline/></svg>
+                </div>
+                <div class="rc">
+                  <div class="rc-head"><b>생성 속도</b><span class="pill quiet" id="ws-state">대기</span></div>
+                  <div class="rc-big"><strong class="num" id="ws-tps">0.0</strong><span>tok/s</span></div>
+                  <dl class="rc-rows rc-more">
+                    <div><dt>첫 토큰</dt><dd class="num">682 ms</dd></div>
+                    <div><dt>이번 응답</dt><dd class="num" id="ws-tok">0 토큰</dd></div>
+                  </dl>
+                </div>
+                <div class="rail-foot"><kbd>Esc</kbd> 누르면 즉시 중단</div>
+              </aside>
+
+              <div class="ws-main">
+                <div class="ws-stream" id="ws-stream">
+                  <div class="msg-u">
+                    <div class="msg-img"><img src="../wallpapers/daehan-najeon-dark-1920x1080.png" alt="첨부한 배경화면 이미지"><span>배경화면.png</span></div>
+                    <p>이 배경화면 분위기에 맞는 터미널 색을 골라 줘.</p>
+                  </div>
+                  <div class="msg-a">
+                    <div class="msg-av"><img src="../../branding/svg/daehan-logo-symbolic.svg" alt=""></div>
+                    <div>
+                      <div class="msg-meta"><b>Solace</b><span>이미지를 확인했어요 · 27L ViT</span></div>
+                      <div class="msg-body">
+                        <p>깊은 흑칠 바탕 위로 청옥 자개 띠와 금선이 흐르네요. 이 세 가지 결을 터미널 16색의 축으로 삼았어요.</p>
+                        <div class="sw-card">
+                          <div><i style="background:#080B0E"></i><b>흑칠</b><span>#080B0E</span></div>
+                          <div><i style="background:#4FD1BE"></i><b>청옥</b><span>#4FD1BE</span></div>
+                          <div><i style="background:#D8C292"></i><b>샴페인 골드</b><span>#D8C292</span></div>
+                          <div><i style="background:#EFF6F4"></i><b>자개 백</b><span>#EFF6F4</span></div>
+                        </div>
+                        <p>보라 대신 <code>단청 코랄</code>로 마젠타 자리를 채워서, 어두운 바탕에서도 글자가 또렷해요.</p>
+                        <div class="msg-acts">
+                          <button type="button" class="chip-btn" data-jump="#sec-terminal">터미널 16색 보기<svg class="gl"><use href="#g-arrow"/></svg></button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="ws-dock">
+                  <div class="sugs" id="ws-sugs">
+                    <button type="button" class="chip-btn" data-sug="log">빌드 로그 요약해 줘</button>
+                    <button type="button" class="chip-btn" data-sug="image">이 화면 설명해 줘</button>
+                    <button type="button" class="chip-btn" data-sug="plan">오늘 할 일 정리해 줘</button>
+                  </div>
+                  <form class="pbar glass" id="ws-form" autocomplete="off">
+                    <button type="button" class="rbtn" id="ws-attach" aria-pressed="false" aria-label="배경화면 이미지 첨부"><svg class="gl"><use href="#g-plus"/></svg></button>
+                    <input type="text" id="ws-input" placeholder="무엇이든 물어보세요" aria-label="메시지 입력">
+                    <span class="pbar-lock"><img src="../icons/Daehan-Najeon/symbolic/status/system-lock-screen-symbolic.svg" alt="">오프라인</span>
+                    <button type="submit" class="rbtn send" id="ws-send" data-mode="send" aria-label="보내기"><svg class="gl g-up"><use href="#g-up"/></svg><i class="g-stop"></i></button>
+                  </form>
+                  <div class="ws-hint"><span><kbd>Enter</kbd> 보내기</span><span><kbd>Esc</kbd> 즉시 중단</span><span class="sr" id="ws-live" role="status" aria-live="polite"></span></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ═════════ 03 16:9 GNOME Shell 46 데스크톱 ═════════ -->
+    <section id="sec-desktop" data-spy>
+      <div class="wrap">
+        <header class="sec-head rv">
+          <div class="sec-no">03</div>
+          <div>
+            <p class="kicker">Ubuntu 24.04 · GNOME Shell 46</p>
+            <h2 class="sec-title">배경이 비치는 흑칠 유리,<br>매일 쓰는 데스크톱</h2>
+          </div>
+          <p class="sec-lede">창 제목 막대를 끌어 옮기고, 독 아이콘을 눌러 창을 접었다 펴 보세요. 오른쪽 위 상태 영역을 누르면 <b>프로스티드 제어 센터</b>가 열립니다.</p>
+        </header>
+
+        <div class="monitor glass rv">
+          <div class="fit dt-fit" data-fit="1200" data-fit-min="0.6">
+            <div class="fit-in dt" id="dt">
+              <img class="dt-wall" src="../wallpapers/daehan-najeon-dark-1920x1080.png" alt="DAEHAN 나전 다크 배경화면 16:9" draggable="false">
+
+              <div class="dt-top">
+                <div>
+                  <button type="button" class="tb-btn" aria-label="활동 개요"><img src="../icons/Daehan-Najeon/symbolic/apps/distributor-logo-symbolic.svg" alt=""><span class="tb-ws"><i></i><i></i><i></i></span></button>
+                  <span class="tb-app" id="dt-app">터미널</span>
+                </div>
+                <button type="button" class="tb-btn tb-c num" id="dt-clock" aria-label="알림 다시 보기">12월 31일 (목) 15:42</button>
+                <button type="button" class="tb-btn tb-r" id="dt-qs-btn" aria-expanded="true" aria-controls="dt-qs" aria-label="제어 센터 열기/닫기">
+                  <img src="../icons/Daehan-Najeon/symbolic/status/network-wireless-signal-excellent-symbolic.svg" alt="">
+                  <img src="../icons/Daehan-Najeon/symbolic/status/audio-volume-high-symbolic.svg" alt="">
+                  <img src="../icons/Daehan-Najeon/symbolic/status/battery-level-90-symbolic.svg" alt="">
+                  <img src="../icons/Daehan-Najeon/symbolic/status/system-shutdown-symbolic.svg" alt="">
                 </button>
               </div>
-              <div>
-                <div class="qs-metric-row"><span>Idle VRAM Free (12 GiB)</span><span class="qs-metric-val tnum">66.4% · 3,718 MiB</span></div>
-                <div class="najeon-bar-track"><div class="najeon-bar-fill" style="width: 66.4%;"></div></div>
+
+              <div class="toast glass" id="dt-toast" hidden role="status">
+                <img src="../icons/Daehan-Najeon/128x128/status/security-high.png" alt="">
+                <div><b>에어갭 보호 중</b><span>외부 전송 0 B · 모든 추론이 이 기기에서 실행됩니다</span></div>
               </div>
-              <div>
-                <div class="qs-metric-row"><span>32K RHT_INT8 KV Reserve</span><span class="qs-metric-val tnum">74.6% Saved</span></div>
-                <div class="najeon-bar-track"><div class="najeon-bar-fill" style="width: 74.6%;"></div></div>
+
+              <div class="win" id="dt-files" data-app="파일" style="left:380px;top:300px;width:452px;height:286px">
+                <div class="win-bar">
+                  <div class="wl"><img src="../icons/Daehan-Najeon/symbolic/apps/org.gnome.Nautilus-symbolic.svg" alt="">홈</div>
+                  <b>theme</b>
+                  <div class="winctl"><button type="button" data-min aria-label="파일 창 최소화"><svg class="gl"><use href="#g-min"/></svg></button><button type="button" aria-label="최대화" tabindex="-1"><svg class="gl"><use href="#g-max"/></svg></button><button type="button" data-min aria-label="파일 창 닫기"><svg class="gl"><use href="#g-close"/></svg></button></div>
+                </div>
+                <div class="files-body">
+                  <div class="files-side">
+                    <div><img src="../icons/Daehan-Najeon/128x128/places/user-home.png" alt="">홈</div>
+                    <div class="is-sel"><img src="../icons/Daehan-Najeon/128x128/places/folder.png" alt="">theme</div>
+                    <div><img src="../icons/Daehan-Najeon/128x128/places/folder-documents.png" alt="">문서</div>
+                    <div><img src="../icons/Daehan-Najeon/128x128/places/folder-download.png" alt="">다운로드</div>
+                    <div><img src="../icons/Daehan-Najeon/128x128/places/user-trash.png" alt="">휴지통</div>
+                  </div>
+                  <div class="files-grid">
+                    <div><img src="../icons/Daehan-Najeon/128x128/places/folder.png" alt="">icons</div>
+                    <div><img src="../icons/Daehan-Najeon/128x128/places/folder-pictures.png" alt="">wallpapers</div>
+                    <div><img src="../icons/Daehan-Najeon/128x128/places/folder.png" alt="">terminal</div>
+                    <div><img src="../icons/Daehan-Najeon/128x128/places/folder.png" alt="">gtk-4.0</div>
+                    <div><img src="../icons/Daehan-Najeon/128x128/places/folder.png" alt="">gnome-shell</div>
+                    <div><img src="../icons/Daehan-Najeon/128x128/places/user-desktop.png" alt="">preview</div>
+                  </div>
+                </div>
               </div>
-            </aside>
+
+              <div class="win is-front" id="dt-term" data-app="터미널" style="left:52px;top:64px;width:520px;height:262px">
+                <div class="win-bar">
+                  <div class="wl"><img src="../icons/Daehan-Najeon/symbolic/apps/org.gnome.Terminal-symbolic.svg" alt="">DAEHAN Couture</div>
+                  <b>터미널</b>
+                  <div class="winctl"><button type="button" data-min aria-label="터미널 창 최소화"><svg class="gl"><use href="#g-min"/></svg></button><button type="button" aria-label="최대화" tabindex="-1"><svg class="gl"><use href="#g-max"/></svg></button><button type="button" data-min aria-label="터미널 창 닫기"><svg class="gl"><use href="#g-close"/></svg></button></div>
+                </div>
+                <div class="term-body" id="dt-term-body"><div><span class="c6">~/daehan</span> <span class="c3">$</span> daehanctl status</div><div><span class="c2">●</span> daehand 실행 중 · <span class="c6">AF_UNIX 전용</span></div><div>  모델   <span class="c3">Qwen3.6-35B-A3B</span> · 4-bit</div><div>  VRAM   <span class="c2">66.4% 여유</span> · 예비 12% 유지</div><div>  네트워크 <span class="c10">에어갭</span> · 외부 전송 0 B</div><div><span class="c6">~/daehan</span> <span class="c3">$</span> <span class="cur"></span></div></div>
+              </div>
+
+              <div class="qs glass" id="dt-qs">
+                <div class="qs-head">
+                  <span class="bat num"><img src="../icons/Daehan-Najeon/symbolic/status/battery-level-90-symbolic.svg" alt="">90%</span>
+                  <button type="button" class="qs-ib" aria-label="설정"><img src="../icons/Daehan-Najeon/symbolic/apps/org.gnome.Settings-symbolic.svg" alt=""></button>
+                  <button type="button" class="qs-ib" aria-label="화면 잠금"><img src="../icons/Daehan-Najeon/symbolic/status/system-lock-screen-symbolic.svg" alt=""></button>
+                  <button type="button" class="qs-ib" aria-label="전원"><img src="../icons/Daehan-Najeon/symbolic/status/system-shutdown-symbolic.svg" alt=""></button>
+                </div>
+                <div class="qs-grid">
+                  <button type="button" class="qt" aria-pressed="true"><img src="../icons/Daehan-Najeon/symbolic/status/network-wireless-signal-excellent-symbolic.svg" alt=""><b>에어갭</b><span>외부 전송 차단</span></button>
+                  <button type="button" class="qt" aria-pressed="true"><img src="../icons/Daehan-Najeon/symbolic/status/emblem-ok-symbolic.svg" alt=""><b>다크 스타일</b><span>흑칠 쿠튀르</span></button>
+                  <button type="button" class="qt" aria-pressed="false"><img src="../icons/Daehan-Najeon/symbolic/status/preferences-system-notifications-symbolic.svg" alt=""><b>방해 금지</b><span>꺼짐</span></button>
+                  <button type="button" class="qt" aria-pressed="false"><img src="../icons/Daehan-Najeon/symbolic/apps/view-app-grid-symbolic.svg" alt=""><b>Solace 가이드</b><span>보기만</span></button>
+                </div>
+                <label class="qs-sl"><img src="../icons/Daehan-Najeon/symbolic/status/audio-volume-high-symbolic.svg" alt="음량"><input class="rng" type="range" min="0" max="100" value="64" aria-label="음량"></label>
+                <label class="qs-sl"><em>밝기</em><input class="rng" type="range" min="0" max="100" value="82" aria-label="밝기"></label>
+                <div class="qs-vram">
+                  <div><span>VRAM 여유</span><b class="num">66.4% · 예비 12% 유지</b></div>
+                  <div class="vbar" aria-hidden="true"><i></i><u></u></div>
+                </div>
+              </div>
+
+              <div class="dock glass" role="toolbar" aria-label="독">
+                <button type="button" class="dk is-run" data-win="dt-files" aria-label="파일"><img src="../icons/Daehan-Najeon/128x128/apps/org.gnome.Nautilus.png" alt=""></button>
+                <button type="button" class="dk is-run is-focus" data-win="dt-term" aria-label="터미널"><img src="../icons/Daehan-Najeon/128x128/apps/org.gnome.Terminal.png" alt=""></button>
+                <button type="button" class="dk" data-app="Firefox" aria-label="Firefox"><img src="../icons/Daehan-Najeon/128x128/apps/firefox.png" alt=""></button>
+                <button type="button" class="dk" data-app="Chrome" aria-label="Chrome"><img src="../icons/Daehan-Najeon/128x128/apps/google-chrome.png" alt=""></button>
+                <button type="button" class="dk" data-app="VS Code" aria-label="VS Code"><img src="../icons/Daehan-Najeon/128x128/apps/code.png" alt=""></button>
+                <button type="button" class="dk" data-app="설정" aria-label="설정"><img src="../icons/Daehan-Najeon/128x128/apps/org.gnome.Settings.png" alt=""></button>
+                <button type="button" class="dk" data-app="시스템 감시" aria-label="시스템 감시"><img src="../icons/Daehan-Najeon/128x128/apps/org.gnome.SystemMonitor.png" alt=""></button>
+                <span class="dock-sep"></span>
+                <button type="button" class="dk" data-app="앱 표시" aria-label="앱 표시"><img src="../icons/Daehan-Najeon/128x128/apps/view-app-grid.png" alt=""></button>
+              </div>
+            </div>
           </div>
+        </div>
+        <div class="dt-foot rv">
+          <span><i></i>상단바 · 독 · 제어 센터 모두 <code>blur(28px) saturate(160%)</code></span>
+          <span><i></i>오른쪽 아래 바탕화면 아이콘 영역은 밝기 75 이하로 유지</span>
+          <span><i></i>실행 중 표시는 청옥 점 6 px</span>
         </div>
       </div>
     </section>
 
-    <!-- Section 2: Master Emblem Scale Verification -->
-    <section id="sec-emblem">
-      <div class="section-head">
+    <!-- ═════════ 04 아이콘 52종 매트릭스 ═════════ -->
+    <section id="sec-icons" data-spy>
+      <div class="wrap">
+        <header class="sec-head rv">
+          <div class="sec-no">04</div>
+          <div>
+            <p class="kicker">Daehan-Najeon Icon Theme</p>
+            <h2 class="sec-title">흑칠 판에 새긴<br>쉰두 개의 아이콘</h2>
+          </div>
+          <p class="sec-lede">분류로 거르고, 크기를 바꿔 가며 <b>16 px에서도 읽히는지</b> 확인해 보세요. 아이콘을 누르면 오른쪽에서 네 가지 크기와 밝은 배경 대조를 함께 볼 수 있습니다.</p>
+        </header>
+
+        <div class="ic-tools rv">
+          <div class="seg" role="group" aria-label="아이콘 분류" id="ic-filter">
+            <button type="button" data-cat="all" aria-pressed="true">전체<small class="num"></small></button>
+            <button type="button" data-cat="apps" aria-pressed="false">앱<small class="num"></small></button>
+            <button type="button" data-cat="places" aria-pressed="false">폴더<small class="num"></small></button>
+            <button type="button" data-cat="status" aria-pressed="false">상태<small class="num"></small></button>
+            <button type="button" data-cat="symbolic" aria-pressed="false">심볼릭<small class="num"></small></button>
+          </div>
+          <div class="seg" role="group" aria-label="아이콘 크기" id="ic-size">
+            <button type="button" class="num" data-size="16" aria-pressed="false">16</button>
+            <button type="button" class="num" data-size="24" aria-pressed="false">24</button>
+            <button type="button" class="num" data-size="48" aria-pressed="true">48</button>
+            <button type="button" class="num" data-size="64" aria-pressed="false">64</button>
+          </div>
+          <label class="ic-search"><svg class="gl"><use href="#g-search"/></svg><input type="search" id="ic-q" placeholder="이름으로 찾기 (예: chrome)" aria-label="아이콘 이름 검색"></label>
+        </div>
+
+        <div class="ic-layout rv">
+          <div class="ic-grid glass" id="ic-grid">
+            <button type="button" class="ic" data-cat="apps" data-file="128x128/apps/daehan-brainos.png" aria-pressed="true"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/apps/daehan-brainos.png" alt=""></span><b>DAEHAN BrainOS</b><span>daehan-brainos</span></button>
+            <button type="button" class="ic" data-cat="apps" data-file="128x128/apps/daehan-solace.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/apps/daehan-solace.png" alt=""></span><b>DAEHAN Solace</b><i>daehan-solace</i></button>
+            <button type="button" class="ic" data-cat="apps" data-file="128x128/apps/stm32cubeide.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/apps/stm32cubeide.png" alt=""></span><b>STM32CubeIDE</b><i>stm32cubeide</i></button>
+            <button type="button" class="ic" data-cat="apps" data-file="128x128/apps/stm32cubemx.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/apps/stm32cubemx.png" alt=""></span><b>STM32CubeMX</b><i>stm32cubemx</i></button>
+            <button type="button" class="ic" data-cat="apps" data-file="128x128/apps/google-chrome.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/apps/google-chrome.png" alt=""></span><b>Chrome</b><span>google-chrome</span></button>
+            <button type="button" class="ic" data-cat="apps" data-file="128x128/apps/firefox.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/apps/firefox.png" alt=""></span><b>Firefox</b><span>firefox</span></button>
+            <button type="button" class="ic" data-cat="apps" data-file="128x128/apps/org.gnome.Terminal.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/apps/org.gnome.Terminal.png" alt=""></span><b>터미널</b><span>org.gnome.Terminal</span></button>
+            <button type="button" class="ic" data-cat="apps" data-file="128x128/apps/org.gnome.Nautilus.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/apps/org.gnome.Nautilus.png" alt=""></span><b>파일</b><span>org.gnome.Nautilus</span></button>
+            <button type="button" class="ic" data-cat="apps" data-file="128x128/apps/org.gnome.Settings.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/apps/org.gnome.Settings.png" alt=""></span><b>설정</b><span>org.gnome.Settings</span></button>
+            <button type="button" class="ic" data-cat="apps" data-file="128x128/apps/code.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/apps/code.png" alt=""></span><b>VS Code</b><span>code</span></button>
+            <button type="button" class="ic" data-cat="apps" data-file="128x128/apps/org.gnome.SystemMonitor.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/apps/org.gnome.SystemMonitor.png" alt=""></span><b>시스템 감시</b><span>org.gnome.SystemMonitor</span></button>
+            <button type="button" class="ic" data-cat="apps" data-file="128x128/apps/org.gnome.TextEditor.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/apps/org.gnome.TextEditor.png" alt=""></span><b>텍스트 편집기</b><span>org.gnome.TextEditor</span></button>
+            <button type="button" class="ic" data-cat="apps" data-file="128x128/apps/libreoffice-writer.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/apps/libreoffice-writer.png" alt=""></span><b>Writer</b><span>libreoffice-writer</span></button>
+            <button type="button" class="ic" data-cat="apps" data-file="128x128/apps/org.gnome.Calculator.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/apps/org.gnome.Calculator.png" alt=""></span><b>계산기</b><span>org.gnome.Calculator</span></button>
+            <button type="button" class="ic" data-cat="apps" data-file="128x128/apps/org.gnome.Calendar.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/apps/org.gnome.Calendar.png" alt=""></span><b>캘린더</b><span>org.gnome.Calendar</span></button>
+            <button type="button" class="ic" data-cat="apps" data-file="128x128/apps/org.gnome.Evolution.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/apps/org.gnome.Evolution.png" alt=""></span><b>메일</b><span>org.gnome.Evolution</span></button>
+            <button type="button" class="ic" data-cat="apps" data-file="128x128/apps/org.gnome.Loupe.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/apps/org.gnome.Loupe.png" alt=""></span><b>이미지 보기</b><span>org.gnome.Loupe</span></button>
+            <button type="button" class="ic" data-cat="apps" data-file="128x128/apps/org.gnome.Snapshot.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/apps/org.gnome.Snapshot.png" alt=""></span><b>카메라</b><span>org.gnome.Snapshot</span></button>
+            <button type="button" class="ic" data-cat="apps" data-file="128x128/apps/org.gnome.Rhythmbox3.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/apps/org.gnome.Rhythmbox3.png" alt=""></span><b>음악</b><span>org.gnome.Rhythmbox3</span></button>
+            <button type="button" class="ic" data-cat="apps" data-file="128x128/apps/org.gnome.Totem.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/apps/org.gnome.Totem.png" alt=""></span><b>동영상</b><span>org.gnome.Totem</span></button>
+            <button type="button" class="ic" data-cat="apps" data-file="128x128/apps/org.gnome.FileRoller.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/apps/org.gnome.FileRoller.png" alt=""></span><b>압축 관리자</b><span>org.gnome.FileRoller</span></button>
+            <button type="button" class="ic" data-cat="apps" data-file="128x128/apps/org.gnome.DiskUtility.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/apps/org.gnome.DiskUtility.png" alt=""></span><b>디스크</b><span>org.gnome.DiskUtility</span></button>
+            <button type="button" class="ic" data-cat="apps" data-file="128x128/apps/org.gnome.Logs.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/apps/org.gnome.Logs.png" alt=""></span><b>로그</b><span>org.gnome.Logs</span></button>
+            <button type="button" class="ic" data-cat="apps" data-file="128x128/apps/org.gnome.tweaks.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/apps/org.gnome.tweaks.png" alt=""></span><b>기능 개선</b><span>org.gnome.tweaks</span></button>
+            <button type="button" class="ic" data-cat="apps" data-file="128x128/apps/remmina.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/apps/remmina.png" alt=""></span><b>원격 데스크톱</b><span>remmina</span></button>
+            <button type="button" class="ic" data-cat="apps" data-file="128x128/apps/snap-store.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/apps/snap-store.png" alt=""></span><b>앱 센터</b><span>snap-store</span></button>
+            <button type="button" class="ic" data-cat="apps" data-file="128x128/apps/yelp.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/apps/yelp.png" alt=""></span><b>도움말</b><span>yelp</span></button>
+            <button type="button" class="ic" data-cat="apps" data-file="128x128/apps/view-app-grid.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/apps/view-app-grid.png" alt=""></span><b>앱 표시</b><span>view-app-grid</span></button>
+            <button type="button" class="ic" data-cat="places" data-file="128x128/places/folder.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/places/folder.png" alt=""></span><b>폴더</b><span>folder</span></button>
+            <button type="button" class="ic" data-cat="places" data-file="128x128/places/folder-documents.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/places/folder-documents.png" alt=""></span><b>문서</b><span>folder-documents</span></button>
+            <button type="button" class="ic" data-cat="places" data-file="128x128/places/folder-download.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/places/folder-download.png" alt=""></span><b>다운로드</b><span>folder-download</span></button>
+            <button type="button" class="ic" data-cat="places" data-file="128x128/places/folder-pictures.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/places/folder-pictures.png" alt=""></span><b>사진</b><span>folder-pictures</span></button>
+            <button type="button" class="ic" data-cat="places" data-file="128x128/places/user-home.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/places/user-home.png" alt=""></span><b>홈</b><span>user-home</span></button>
+            <button type="button" class="ic" data-cat="places" data-file="128x128/places/user-desktop.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/places/user-desktop.png" alt=""></span><b>바탕 화면</b><span>user-desktop</span></button>
+            <button type="button" class="ic" data-cat="places" data-file="128x128/places/user-trash.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/places/user-trash.png" alt=""></span><b>휴지통</b><span>user-trash</span></button>
+            <button type="button" class="ic" data-cat="places" data-file="128x128/places/user-trash-full.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/places/user-trash-full.png" alt=""></span><b>휴지통 (참)</b><span>user-trash-full</span></button>
+            <button type="button" class="ic" data-cat="status" data-file="128x128/status/dialog-information.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/status/dialog-information.png" alt=""></span><b>정보</b><span>dialog-information</span></button>
+            <button type="button" class="ic" data-cat="status" data-file="128x128/status/dialog-warning.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/status/dialog-warning.png" alt=""></span><b>경고</b><span>dialog-warning</span></button>
+            <button type="button" class="ic" data-cat="status" data-file="128x128/status/dialog-error.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/status/dialog-error.png" alt=""></span><b>오류</b><span>dialog-error</span></button>
+            <button type="button" class="ic" data-cat="status" data-file="128x128/status/security-high.png" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/128x128/status/security-high.png" alt=""></span><b>보안 높음</b><span>security-high</span></button>
+            <button type="button" class="ic" data-cat="symbolic" data-file="symbolic/apps/distributor-logo-symbolic.svg" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/symbolic/apps/distributor-logo-symbolic.svg" alt=""></span><b>배포판 로고</b><span>distributor-logo-symbolic</span></button>
+            <button type="button" class="ic" data-cat="symbolic" data-file="symbolic/apps/org.gnome.Nautilus-symbolic.svg" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/symbolic/apps/org.gnome.Nautilus-symbolic.svg" alt=""></span><b>파일</b><span>org.gnome.Nautilus-symbolic</span></button>
+            <button type="button" class="ic" data-cat="symbolic" data-file="symbolic/apps/org.gnome.Settings-symbolic.svg" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/symbolic/apps/org.gnome.Settings-symbolic.svg" alt=""></span><b>설정</b><span>org.gnome.Settings-symbolic</span></button>
+            <button type="button" class="ic" data-cat="symbolic" data-file="symbolic/apps/org.gnome.Terminal-symbolic.svg" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/symbolic/apps/org.gnome.Terminal-symbolic.svg" alt=""></span><b>터미널</b><span>org.gnome.Terminal-symbolic</span></button>
+            <button type="button" class="ic" data-cat="symbolic" data-file="symbolic/apps/view-app-grid-symbolic.svg" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/symbolic/apps/view-app-grid-symbolic.svg" alt=""></span><b>앱 표시</b><span>view-app-grid-symbolic</span></button>
+            <button type="button" class="ic" data-cat="symbolic" data-file="symbolic/status/network-wireless-signal-excellent-symbolic.svg" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/symbolic/status/network-wireless-signal-excellent-symbolic.svg" alt=""></span><b>무선 신호</b><span>network-wireless-signal-excellent-symbolic</span></button>
+            <button type="button" class="ic" data-cat="symbolic" data-file="symbolic/status/audio-volume-high-symbolic.svg" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/symbolic/status/audio-volume-high-symbolic.svg" alt=""></span><b>음량</b><span>audio-volume-high-symbolic</span></button>
+            <button type="button" class="ic" data-cat="symbolic" data-file="symbolic/status/battery-level-90-symbolic.svg" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/symbolic/status/battery-level-90-symbolic.svg" alt=""></span><b>배터리 90%</b><span>battery-level-90-symbolic</span></button>
+            <button type="button" class="ic" data-cat="symbolic" data-file="symbolic/status/emblem-ok-symbolic.svg" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/symbolic/status/emblem-ok-symbolic.svg" alt=""></span><b>확인</b><span>emblem-ok-symbolic</span></button>
+            <button type="button" class="ic" data-cat="symbolic" data-file="symbolic/status/preferences-system-notifications-symbolic.svg" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/symbolic/status/preferences-system-notifications-symbolic.svg" alt=""></span><b>알림</b><span>preferences-system-notifications-symbolic</span></button>
+            <button type="button" class="ic" data-cat="symbolic" data-file="symbolic/status/system-lock-screen-symbolic.svg" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/symbolic/status/system-lock-screen-symbolic.svg" alt=""></span><b>화면 잠금</b><span>system-lock-screen-symbolic</span></button>
+            <button type="button" class="ic" data-cat="symbolic" data-file="symbolic/status/system-shutdown-symbolic.svg" aria-pressed="false"><span class="ic-box"><img src="../icons/Daehan-Najeon/symbolic/status/system-shutdown-symbolic.svg" alt=""></span><b>전원</b><span>system-shutdown-symbolic</span></button>
+            <p class="ic-empty" id="ic-empty" hidden>찾는 이름의 아이콘이 없습니다. 다른 낱말로 찾아보세요.</p>
+          </div>
+
+          <aside class="insp glass" id="ic-insp" aria-label="선택한 아이콘 자세히 보기" aria-live="polite">
+            <div class="insp-plate dark">
+              <figure><div><img src="../icons/Daehan-Najeon/128x128/apps/daehan-brainos.png" width="64" height="64" alt=""></div><figcaption>64</figcaption></figure>
+              <figure><div><img src="../icons/Daehan-Najeon/128x128/apps/daehan-brainos.png" width="48" height="48" alt=""></div><figcaption>48</figcaption></figure>
+              <figure><div><img src="../icons/Daehan-Najeon/128x128/apps/daehan-brainos.png" width="24" height="24" alt=""></div><figcaption>24</figcaption></figure>
+              <figure><div><img src="../icons/Daehan-Najeon/128x128/apps/daehan-brainos.png" width="16" height="16" alt=""></div><figcaption>16</figcaption></figure>
+            </div>
+            <div class="insp-plate light">
+              <figure><div><img src="../icons/Daehan-Najeon/128x128/apps/daehan-brainos.png" width="64" height="64" alt=""></div><figcaption>64</figcaption></figure>
+              <figure><div><img src="../icons/Daehan-Najeon/128x128/apps/daehan-brainos.png" width="48" height="48" alt=""></div><figcaption>48</figcaption></figure>
+              <figure><div><img src="../icons/Daehan-Najeon/128x128/apps/daehan-brainos.png" width="24" height="24" alt=""></div><figcaption>24</figcaption></figure>
+              <figure><div><img src="../icons/Daehan-Najeon/128x128/apps/daehan-brainos.png" width="16" height="16" alt=""></div><figcaption>16</figcaption></figure>
+            </div>
+            <div class="insp-info">
+              <h3 id="ic-insp-name">DAEHAN BrainOS</h3>
+              <p id="ic-insp-path">Daehan-Najeon/128x128/apps/daehan-brainos.png</p>
+            </div>
+            <div class="insp-row">
+              <span class="pill quiet" id="ic-insp-cat">앱</span>
+              <button type="button" class="chip-btn" id="ic-copy"><svg class="gl"><use href="#g-copy"/></svg><span>이름 복사</span></button>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </section>
+
+    <!-- ═════════ 05 터미널 16색 · GTK4 5-상태 · WCAG 실측 ═════════ -->
+    <section id="sec-terminal" data-spy>
+      <div class="wrap">
+        <header class="sec-head rv">
+          <div class="sec-no">05</div>
+          <div>
+            <p class="kicker">Terminal · GTK4 / libadwaita · WCAG</p>
+            <h2 class="sec-title">열여섯 색의 단청,<br>다섯 상태의 규율</h2>
+          </div>
+          <p class="sec-lede">네 가지 터미널이 같은 16색을 씁니다. 오른쪽 색 견본에 포인터를 올리면 그 색이 쓰인 글자만 밝아집니다. 명암비는 <b>이 페이지가 직접 계산한 값</b>입니다.</p>
+        </header>
+
+        <div class="tm-layout rv">
+          <div class="tm-win glass">
+            <div class="tm-tabs" role="tablist" aria-label="터미널 프로파일" id="tm-tabs">
+              <button type="button" role="tab" aria-selected="true" data-tm="ghostty">Ghostty</button>
+              <button type="button" role="tab" aria-selected="false" data-tm="kitty">Kitty</button>
+              <button type="button" role="tab" aria-selected="false" data-tm="alacritty">Alacritty</button>
+              <button type="button" role="tab" aria-selected="false" data-tm="gnome">GNOME 터미널</button>
+            </div>
+            <div class="tm-out" id="tm-out"><span class="c6" data-a="6">~/daehan</span> <span class="c3" data-a="3">$</span> ls --color
+<b class="c4" data-a="4">branding/</b>  <b class="c4" data-a="4">desktop/</b>  <b class="c4" data-a="4">theme/</b>  <span class="c10" data-a="10">install.sh*</span>  <span class="c7" data-a="7">DESIGN.md</span>  <span class="c14" data-a="14">preview@</span>
+<span class="c6" data-a="6">~/daehan</span> <span class="c3" data-a="3">$</span> git status -sb
+<span class="c8" data-a="8">##</span> <span class="c2" data-a="2">feat/couture</span><span class="c8" data-a="8">...</span><span class="c12" data-a="12">origin/main</span> [<span class="c11" data-a="11">ahead 2</span>]
+<span class="c1" data-a="1"> M</span> theme/gtk-4.0/gtk.css
+<span class="c2" data-a="2">A </span> theme/terminal/daehan-couture.ghostty
+<span class="c5" data-a="5">??</span> <span class="c13" data-a="13">theme/preview/notes.md</span>
+<span class="c6" data-a="6">~/daehan</span> <span class="c3" data-a="3">$</span> python3 scripts/verify_theme.py
+<span class="c9" data-a="9">warn</span> <span class="c8" data-a="8"># 보라색 0건, 마젠타 자리는 단청 코랄</span>
+<span class="c15" data-a="15">ALL CHECKS PASSED</span> <span class="c2" data-a="2">(0 failures)</span></div>
+            <div class="tm-conf">
+              <div class="tm-file"><code id="tm-file">theme/terminal/daehan-couture.ghostty</code><span id="tm-how">테마 폴더에 복사해 theme = daehan-couture 로 지정</span></div>
+              <pre id="tm-pre" aria-live="polite"></pre>
+            </div>
+          </div>
+
+          <div class="tm-pal glass">
+            <div class="tm-pal-head"><b>쿠튀르 ANSI 16색</b><span>바탕 #080B0E 대비 실측</span></div>
+            <div class="sw-grid" id="tm-sw">
+              <button type="button" class="sw" data-a="0" data-hex="#17202A"><i class="on-dark" style="--c:#17202A"><span>0</span></i><b>스모크 글래스</b><span>#17202A</span><em></em></button>
+              <button type="button" class="sw" data-a="1" data-hex="#E5746E"><i style="--c:#E5746E"><span>1</span></i><b>단청 주홍</b><span>#E5746E</span><em></em></button>
+              <button type="button" class="sw" data-a="2" data-hex="#4FD1BE"><i style="--c:#4FD1BE"><span>2</span></i><b>청옥</b><span>#4FD1BE</span><em></em></button>
+              <button type="button" class="sw" data-a="3" data-hex="#D8C292"><i style="--c:#D8C292"><span>3</span></i><b>샴페인 골드</b><span>#D8C292</span><em></em></button>
+              <button type="button" class="sw" data-a="4" data-hex="#6FAEE8"><i style="--c:#6FAEE8"><span>4</span></i><b>태극 청</b><span>#6FAEE8</span><em></em></button>
+              <button type="button" class="sw" data-a="5" data-hex="#E38C74"><i style="--c:#E38C74"><span>5</span></i><b>단청 코랄</b><span>#E38C74</span><em></em></button>
+              <button type="button" class="sw" data-a="6" data-hex="#5AD6D2"><i style="--c:#5AD6D2"><span>6</span></i><b>자개 청록</b><span>#5AD6D2</span><em></em></button>
+              <button type="button" class="sw" data-a="7" data-hex="#D6E2DF"><i style="--c:#D6E2DF"><span>7</span></i><b>진주 안개</b><span>#D6E2DF</span><em></em></button>
+              <button type="button" class="sw" data-a="8" data-hex="#8294A3"><i style="--c:#8294A3"><span>8</span></i><b>청자 먹</b><span>#8294A3</span><em></em></button>
+              <button type="button" class="sw" data-a="9" data-hex="#F0918B"><i style="--c:#F0918B"><span>9</span></i><b>밝은 주홍</b><span>#F0918B</span><em></em></button>
+              <button type="button" class="sw" data-a="10" data-hex="#7AE3D3"><i style="--c:#7AE3D3"><span>10</span></i><b>밝은 청옥</b><span>#7AE3D3</span><em></em></button>
+              <button type="button" class="sw" data-a="11" data-hex="#E8D4A8"><i style="--c:#E8D4A8"><span>11</span></i><b>밝은 골드</b><span>#E8D4A8</span><em></em></button>
+              <button type="button" class="sw" data-a="12" data-hex="#92C5F2"><i style="--c:#92C5F2"><span>12</span></i><b>밝은 청</b><span>#92C5F2</span><em></em></button>
+              <button type="button" class="sw" data-a="13" data-hex="#EEAA95"><i style="--c:#EEAA95"><span>13</span></i><b>로즈 골드</b><span>#EEAA95</span><em></em></button>
+              <button type="button" class="sw" data-a="14" data-hex="#86E5E2"><i style="--c:#86E5E2"><span>14</span></i><b>밝은 청록</b><span>#86E5E2</span><em></em></button>
+              <button type="button" class="sw" data-a="15" data-hex="#EFF6F4"><i style="--c:#EFF6F4"><span>15</span></i><b>자개 백</b><span>#EFF6F4</span><em></em></button>
+            </div>
+            <p class="tm-note"><b>보라색은 한 칸도 없습니다.</b> 마젠타 자리인 5번과 13번은 단청 코랄과 로즈 골드(색상각 13°·14°)가 대신합니다.</p>
+          </div>
+        </div>
+
+        <div class="sub-head rv" id="sec-gtk4">
+          <h3>GTK4 · libadwaita 위젯의 다섯 상태</h3>
+          <p>첫 열은 실제로 반응합니다. 포인터를 올리고, Tab으로 옮기고, 눌러 보세요.</p>
+        </div>
+        <div class="gk glass rv">
+          <div class="gk-bar"><span>libadwaita 1.5</span><b>위젯 갤러리</b><div class="winctl" aria-hidden="true"><span><svg class="gl"><use href="#g-min"/></svg></span><span><svg class="gl"><use href="#g-max"/></svg></span><span><svg class="gl"><use href="#g-close"/></svg></span></div></div>
+          <div class="gk-body">
+            <div class="gk-labels" aria-hidden="true"><div></div><div>버튼</div><div>강조 버튼</div><div>입력란</div><div>스위치</div><div>체크박스</div></div>
+            <div class="gk-col live">
+              <div class="gk-st">기본<small>직접 눌러 보기</small></div>
+              <div class="gk-cell" data-w="버튼"><button type="button" class="g-btn">취소</button></div>
+              <div class="gk-cell" data-w="강조 버튼"><button type="button" class="g-btn sug">적용</button></div>
+              <div class="gk-cell" data-w="입력란"><input class="g-ent" type="text" placeholder="프로파일 이름" aria-label="프로파일 이름 (기본 상태)"></div>
+              <div class="gk-cell" data-w="스위치"><button type="button" class="g-sw" role="switch" aria-checked="false" aria-label="스위치 (기본 상태)"></button></div>
+              <div class="gk-cell" data-w="체크박스"><button type="button" class="g-ck" role="checkbox" aria-checked="false"><i><svg class="gl"><use href="#g-check"/></svg></i>에어갭 유지</button></div>
+            </div>
+            <div class="gk-col" aria-label="호버 상태 견본">
+              <div class="gk-st">호버</div>
+              <div class="gk-cell" data-w="버튼"><span class="g-btn s-hover">취소</span></div>
+              <div class="gk-cell" data-w="강조 버튼"><span class="g-btn sug s-hover">적용</span></div>
+              <div class="gk-cell" data-w="입력란"><span class="g-ent s-hover" style="display:flex;align-items:center;color:var(--fg-2)">프로파일 이름</span></div>
+              <div class="gk-cell" data-w="스위치"><span class="g-sw s-hover"></span></div>
+              <div class="gk-cell" data-w="체크박스"><span class="g-ck s-hover"><i></i>에어갭 유지</span></div>
+            </div>
+            <div class="gk-col" aria-label="포커스 상태 견본">
+              <div class="gk-st">포커스</div>
+              <div class="gk-cell" data-w="버튼"><span class="g-btn s-focus">취소</span></div>
+              <div class="gk-cell" data-w="강조 버튼"><span class="g-btn sug s-focus">적용</span></div>
+              <div class="gk-cell" data-w="입력란"><span class="g-ent s-active s-focus" style="display:flex;align-items:center;color:var(--fg-2)">프로파일 이름</span></div>
+              <div class="gk-cell" data-w="스위치"><span class="g-sw s-focus"></span></div>
+              <div class="gk-cell" data-w="체크박스"><span class="g-ck s-focus"><i></i>에어갭 유지</span></div>
+            </div>
+            <div class="gk-col" aria-label="활성 상태 견본">
+              <div class="gk-st">활성</div>
+              <div class="gk-cell" data-w="버튼"><span class="g-btn s-active">취소</span></div>
+              <div class="gk-cell" data-w="강조 버튼"><span class="g-btn sug s-active">적용</span></div>
+              <div class="gk-cell" data-w="입력란"><span class="g-ent s-active" style="display:flex;align-items:center">DAEHAN Couture</span></div>
+              <div class="gk-cell" data-w="스위치"><span class="g-sw s-active"></span></div>
+              <div class="gk-cell" data-w="체크박스"><span class="g-ck s-active"><i><svg class="gl"><use href="#g-check"/></svg></i>에어갭 유지</span></div>
+            </div>
+            <div class="gk-col" aria-label="비활성 상태 견본">
+              <div class="gk-st">비활성</div>
+              <div class="gk-cell" data-w="버튼"><span class="g-btn s-dis">취소</span></div>
+              <div class="gk-cell" data-w="강조 버튼"><span class="g-btn sug s-dis">적용</span></div>
+              <div class="gk-cell" data-w="입력란"><span class="g-ent s-dis" style="display:flex;align-items:center">프로파일 이름</span></div>
+              <div class="gk-cell" data-w="스위치"><span class="g-sw s-dis"></span></div>
+              <div class="gk-cell" data-w="체크박스"><span class="g-ck s-dis"><i></i>에어갭 유지</span></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="sub-head rv">
+          <h3>명암비 실측 배지</h3>
+          <p>WCAG 2.2 기준. 7:1 이상은 AAA, 4.5:1 이상은 AA로 표시합니다.</p>
+        </div>
+        <div class="wc-grid rv" id="wc-grid">
+          <div class="wc glass" data-fg="#EFF6F4" data-bg="#080B0E"><div class="wc-sample">가Aa</div><div><b>본문 · 흑칠 바탕</b><span>#EFF6F4 / #080B0E</span></div><div class="wc-val"><strong class="num"></strong><i class="grade"></i></div></div>
+          <div class="wc glass" data-fg="#EFF6F4" data-bg="#10161D"><div class="wc-sample">가Aa</div><div><b>본문 · 칠 표면 1</b><span>#EFF6F4 / #10161D</span></div><div class="wc-val"><strong class="num"></strong><i class="grade"></i></div></div>
+          <div class="wc glass" data-fg="#EFF6F4" data-bg="#17202A"><div class="wc-sample">가Aa</div><div><b>본문 · 스모크 글래스</b><span>#EFF6F4 / #17202A</span></div><div class="wc-val"><strong class="num"></strong><i class="grade"></i></div></div>
+          <div class="wc glass" data-fg="#EFF6F4" data-bg="#1F2B38"><div class="wc-sample">가Aa</div><div><b>본문 · 떠 있는 판</b><span>#EFF6F4 / #1F2B38</span></div><div class="wc-val"><strong class="num"></strong><i class="grade"></i></div></div>
+          <div class="wc glass" data-fg="#9BAAB8" data-bg="#10161D"><div class="wc-sample">가Aa</div><div><b>보조 글자 · 칠 표면 1</b><span>#9BAAB8 / #10161D</span></div><div class="wc-val"><strong class="num"></strong><i class="grade"></i></div></div>
+          <div class="wc glass" data-fg="#9BAAB8" data-bg="#17202A"><div class="wc-sample">가Aa</div><div><b>보조 글자 · 스모크 글래스</b><span>#9BAAB8 / #17202A</span></div><div class="wc-val"><strong class="num"></strong><i class="grade"></i></div></div>
+          <div class="wc glass" data-fg="#080B0E" data-bg="#4FD1BE"><div class="wc-sample">가Aa</div><div><b>청옥 채움 위 먹 글자</b><span>#080B0E / #4FD1BE</span></div><div class="wc-val"><strong class="num"></strong><i class="grade"></i></div></div>
+          <div class="wc glass" data-fg="#080B0E" data-bg="#D8C292"><div class="wc-sample">가Aa</div><div><b>골드 채움 위 먹 글자</b><span>#080B0E / #D8C292</span></div><div class="wc-val"><strong class="num"></strong><i class="grade"></i></div></div>
+          <div class="wc glass" data-fg="#4FD1BE" data-bg="#17202A"><div class="wc-sample">가Aa</div><div><b>청옥 강조 · 스모크 글래스</b><span>#4FD1BE / #17202A</span></div><div class="wc-val"><strong class="num"></strong><i class="grade"></i></div></div>
+          <div class="wc glass" data-fg="#D8C292" data-bg="#17202A"><div class="wc-sample">가Aa</div><div><b>골드 강조 · 스모크 글래스</b><span>#D8C292 / #17202A</span></div><div class="wc-val"><strong class="num"></strong><i class="grade"></i></div></div>
+          <div class="wc glass" data-fg="#E6BE6A" data-bg="#17202A"><div class="wc-sample">가Aa</div><div><b>경고 · 스모크 글래스</b><span>#E6BE6A / #17202A</span></div><div class="wc-val"><strong class="num"></strong><i class="grade"></i></div></div>
+          <div class="wc glass" data-fg="#E26D67" data-bg="#17202A"><div class="wc-sample">가Aa</div><div><b>오류 · 스모크 글래스</b><span>#E26D67 / #17202A</span></div><div class="wc-val"><strong class="num"></strong><i class="grade"></i></div></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ═════════ 06 Plymouth 부팅 & GDM3 로그인 ═════════ -->
+    <section id="sec-boot" data-spy>
+      <div class="wrap">
+        <header class="sec-head rv">
+          <div class="sec-no">06</div>
+          <div>
+            <p class="kicker">Plymouth · GDM3</p>
+            <h2 class="sec-title">전원을 켠 순간부터<br>깜빡임 없이 한 장면으로</h2>
+          </div>
+          <p class="sec-lede">부팅 화면과 로그인 화면이 <b>같은 흑칠 바탕</b>을 이어 씁니다. 화면이 바뀌어도 번쩍임이 없습니다. 아무 글자나 입력하고 Enter를 눌러 세션으로 들어가 보세요.</p>
+        </header>
+
+        <div class="bt-layout rv">
+          <div class="monitor glass">
+            <div class="fit bt-fit" data-fit="960" data-fit-min="0.66" data-fit-pan="0.5">
+              <div class="fit-in bt" id="bt" data-phase="gdm">
+                <div class="bt-layer ply">
+                  <div class="ply-in">
+                    <img src="../plymouth/daehan-najeon/daehan-logo.png" alt="Plymouth 부팅 엠블럼">
+                    <div class="ply-bar" role="progressbar" aria-label="부팅 진행률" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="bt-bar"><i></i></div>
+                    <div class="ply-msg" id="bt-msg">파일 시스템 확인 중</div>
+                  </div>
+                </div>
+                <div class="bt-layer gdm">
+                  <img class="gdm-bg" src="../wallpapers/daehan-najeon-gdm-blur-1920x1080.png" alt="GDM3 블러 배경">
+                  <div class="gdm-clock"><strong class="num" id="bt-time">15:42</strong><span id="bt-date">12월 31일 목요일</span></div>
+                  <form class="gdm-card" id="bt-card" autocomplete="off">
+                    <img class="gdm-av" src="../plymouth/daehan-najeon/watermark.png" alt="">
+                    <b>운영자</b>
+                    <input class="gdm-ent" id="bt-pass" type="password" placeholder="비밀번호" aria-label="비밀번호 (시연용, 아무 글자나 입력)">
+                    <button type="submit" class="gdm-go">잠금 해제</button>
+                    <span class="gdm-tip" id="bt-tip">시연용 화면입니다. 입력한 글자는 어디에도 저장되지 않습니다.</span>
+                  </form>
+                  <div class="gdm-pow" aria-hidden="true">
+                    <span><img src="../icons/Daehan-Najeon/symbolic/apps/org.gnome.Settings-symbolic.svg" alt=""></span>
+                    <span><img src="../icons/Daehan-Najeon/symbolic/status/system-shutdown-symbolic.svg" alt=""></span>
+                  </div>
+                </div>
+                <div class="bt-layer ses">
+                  <img class="ses-bg" src="../wallpapers/daehan-najeon-dark-1920x1080.png" alt="세션 배경화면">
+                  <div class="ses-top"><div><img src="../icons/Daehan-Najeon/symbolic/apps/distributor-logo-symbolic.svg" alt=""></div><span class="num" id="bt-ses-time">15:42</span><div><img src="../icons/Daehan-Najeon/symbolic/status/network-wireless-signal-excellent-symbolic.svg" alt=""><img src="../icons/Daehan-Najeon/symbolic/status/battery-level-90-symbolic.svg" alt=""></div></div>
+                  <div class="ses-hello"><strong>어서 오세요.</strong><span>에어갭 보호 중 · 모든 준비가 끝났습니다</span></div>
+                  <button type="button" class="chip-btn ses-lock" id="bt-lock"><img src="../icons/Daehan-Najeon/symbolic/status/system-lock-screen-symbolic.svg" width="14" height="14" alt="">다시 잠그기</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="bt-side glass">
+            <button type="button" class="bt-step" data-phase="ply" aria-pressed="false"><i>1</i><b>Plymouth 부팅</b><span>고정 엠블럼과 2 px 진행선. 청옥이 차오르고 끝에는 금빛이 맺힙니다.</span></button>
+            <button type="button" class="bt-step" data-phase="gdm" aria-pressed="true"><i>2</i><b>GDM3 로그인</b><span>블러 배경 위 프로스티드 카드. 위쪽 2 px 금선이 왕관처럼 얹힙니다.</span></button>
+            <button type="button" class="bt-step" data-phase="ses" aria-pressed="false"><i>3</i><b>세션 진입</b><span>같은 배경화면이 선명해지며 데스크톱으로 이어집니다.</span></button>
+            <button type="button" class="chip-btn" id="bt-play"><svg class="gl"><use href="#g-play"/></svg>처음부터 재생</button>
+          </div>
+        </div>
+        <div class="dt-foot rv">
+          <span><i></i>부팅 바탕은 <code>#080B0E</code> 단색</span>
+          <span><i></i>단계 사이 알파 깜빡임 0</span>
+          <span><i></i>시스템 적용은 <code>--with-system</code>을 줄 때만</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- ═════════ 검증 게이트 ═════════ -->
+    <div class="wrap">
+      <div class="gate glass rv">
         <div>
-          <div class="section-kicker">Section 02 · Master Sculptural Emblem</div>
-          <h2 class="section-title">마스터 OS 엠블럼 3단 스케일 검증</h2>
+          <p class="kicker">Verification Gate</p>
+          <h2>보이는 그대로,<br>검증된 그대로.</h2>
+          <p>이 페이지가 쓰는 모든 그림과 색은 저장소의 검증 게이트를 통과한 자산입니다. 아래 명령 하나로 여덟 가지 계약을 다시 확인할 수 있습니다.</p>
+          <div class="cmd"><code id="gate-cmd">python3 scripts/verify_theme.py</code><button type="button" class="chip-btn" data-copy="#gate-cmd"><svg class="gl"><use href="#g-copy"/></svg><span>복사</span></button></div>
         </div>
-        <div class="section-meta tnum">512px Master RGBA · 48px Launcher · 16px Symbolic</div>
+        <ol>
+          <li><div>브랜드 SVG<em>viewBox · 용량 · 필터 0</em></div></li>
+          <li><div>아이콘 테마<em>49종 · 별칭 연결</em></div></li>
+          <li><div>배경화면 · 엠블럼 PNG<em>보라색 픽셀 0</em></div></li>
+          <li><div>CSS와 명암비<em>WCAG 2.2 AA 이상</em></div></li>
+          <li><div>Plymouth · 셸 스크립트<em>LF · bash -n</em></div></li>
+          <li><div>미리보기 링크<em>모든 경로 실재 · 아이콘 전수 노출</em></div></li>
+          <li><div>터미널 16색<em>4종 일치 · 보라 0 · 대비</em></div></li>
+          <li><div>내장 PNG 화소<em>SVG 안 렌더까지 보라 0</em></div></li>
+        </ol>
       </div>
-
-      <div class="emblem-grid">
-        <article class="emblem-card">
-          <div class="emblem-stage">
-            <div class="emblem-sample">
-              <img src="../../branding/png/daehan-logo-512.png" width="200" height="200" alt="DAEHAN 마스터 엠블럼 512px">
-              <span class="tnum">512px PNG (alpha=0 corners)</span>
-            </div>
-            <div class="emblem-sample">
-              <img src="../../branding/svg/daehan-logo-hero.svg" width="88" height="88" alt="DAEHAN 히어로 SVG">
-              <span class="tnum">Hero SVG</span>
-            </div>
-          </div>
-          <h3>Obsidian Glass &amp; Celadon S-Ribbon Master</h3>
-          <p>클리어코트 흑요석 유리 S-리본, 청옥 자개 광택, 새틴 진홍·남청 태극 구체 중심 정렬.</p>
-        </article>
-
-        <article class="emblem-card">
-          <div class="emblem-stage">
-            <div class="emblem-sample">
-              <img src="../../branding/png/daehan-logo-48.png" width="48" height="48" alt="DAEHAN 48px PNG">
-              <span class="tnum">48px (1x)</span>
-            </div>
-            <div class="emblem-sample">
-              <img src="../../branding/svg/daehan-logo-48.svg" width="96" height="96" alt="DAEHAN 48px SVG 2x">
-              <span class="tnum">96px (2x)</span>
-            </div>
-          </div>
-          <h3>Dock &amp; Launcher Emblem</h3>
-          <p>프리멀티플라이 Lanczos 축소로 독·헤더바·앱 서랍에서 경계 번짐 없이 선명하게 유지.</p>
-        </article>
-
-        <article class="emblem-card">
-          <div class="emblem-stage">
-            <div class="emblem-sample">
-              <img class="symbolic-img" src="../../branding/svg/daehan-logo-symbolic.svg" width="24" height="24" alt="심볼릭 24px">
-              <span class="tnum">24px</span>
-            </div>
-            <div class="emblem-sample">
-              <img class="symbolic-img" src="../../branding/svg/daehan-logo-symbolic.svg" width="16" height="16" alt="심볼릭 16px">
-              <span class="tnum">16px</span>
-            </div>
-          </div>
-          <h3>Monochrome Symbolic (`currentColor`)</h3>
-          <p>S-리본 2호 + 중앙 이중 태극 실루엣. 상단 패널 및 트레이 16px 렌더링 최적화.</p>
-        </article>
-      </div>
-    </section>
-
-    <!-- Section 3: GDM3 Lock-Screen & Plymouth Boot-Splash Preview Tabs -->
-    <section id="sec-boot">
-      <div class="section-head">
-        <div>
-          <div class="section-kicker">Section 03 · Display Manager &amp; Boot Splash</div>
-          <h2 class="section-title">GDM3 잠금 화면 &amp; Plymouth 부트 스플래시 탭</h2>
-        </div>
-        <div class="section-meta tnum">Static Zero-Flicker Boot · Opt-in --with-system</div>
-      </div>
-
-      <div class="toolbar">
-        <div class="btn-group" role="tablist" aria-label="부트 및 로그인 미리보기 전환">
-          <button type="button" class="studio-btn is-active" role="tab" aria-selected="true" data-boot-tab="gdm3">GDM3 Lock &amp; Login</button>
-          <button type="button" class="studio-btn" role="tab" aria-selected="false" data-boot-tab="plymouth">Plymouth Boot Splash</button>
-        </div>
-      </div>
-
-      <div class="boot-panel" data-boot-panel="gdm3">
-        <div class="boot-stage">
-          <img class="gdm-bg" src="../wallpapers/daehan-najeon-gdm-blur-1920x1080.png" alt="GDM3 블러 흑칠 배경">
-          <div class="gdm-card">
-            <img class="gdm-avatar" src="../plymouth/daehan-najeon/watermark.png" alt="GDM3 워터마크">
-            <div style="font-weight:700;">daehan-operator</div>
-            <div class="gdm-pass tnum">&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;</div>
-            <button type="button" class="gdm-submit">잠금 해제</button>
-          </div>
-        </div>
-      </div>
-
-      <div class="boot-panel" data-boot-panel="plymouth" hidden>
-        <div class="boot-stage">
-          <img class="plymouth-logo" src="../plymouth/daehan-najeon/daehan-logo.png" alt="Plymouth 256px 엠블럼">
-          <div class="plymouth-bar" role="progressbar" aria-valuenow="72" aria-valuemin="0" aria-valuemax="100" aria-label="부트 진행률">
-            <div class="plymouth-bar-fill"></div>
-          </div>
-          <div class="tnum" style="font-size:12px;color:var(--fg-2);letter-spacing:0.1em;">HPE-BrainOS · DAEHAN v3.6.0</div>
-        </div>
-      </div>
-    </section>
-
-    <!-- Section 4: GTK4 5-State Widget Playground & Live WCAG Contrast Readout -->
-    <section id="sec-gtk4">
-      <div class="section-head">
-        <div>
-          <div class="section-kicker">Section 04 · GTK4 / libadwaita 1.5 Playground</div>
-          <h2 class="section-title">GTK4 5-상태 위젯 플레이그라운드 &amp; WCAG 2.2 AA 검증</h2>
-        </div>
-        <div class="section-meta tnum" id="gtk-playground-status">위젯을 클릭해 상태를 점검하십시오 · Zero Purple Policy</div>
-      </div>
-
-      <div class="widget-grid">
-        <div class="state-card">
-          <div class="state-label">1. Default</div>
-          <button type="button" class="gtk-btn" data-gtk-demo="Default (#1B2430 / #4A5D6E)">기본 버튼</button>
-          <input class="gtk-input" type="text" value="daehan-najeon" aria-label="Default 입력">
-          <p class="state-note">상단 `rgba(230,242,238,0.10)` 미세 림.</p>
-        </div>
-        <div class="state-card">
-          <div class="state-label">2. Hover</div>
-          <button type="button" class="gtk-btn gtk-btn-hover" data-gtk-demo="Hover (#222E3D / #3EC9B0)">호버 상태</button>
-          <input class="gtk-input" style="border-color:var(--accent-jade);" type="text" value="hover-border" aria-label="Hover 입력">
-          <p class="state-note">청옥 `#3EC9B0` 경계 전환 (`120 ms`).</p>
-        </div>
-        <div class="state-card">
-          <div class="state-label">3. Focus</div>
-          <button type="button" class="gtk-btn gtk-btn-focus" data-gtk-demo="Focus (2px #3EC9B0 outline)">포커스 링</button>
-          <input class="gtk-input gtk-input-focus" type="text" value="focus-visible" aria-label="Focus 입력">
-          <p class="state-note">키보드 탐색용 `2px` 청옥 포커스 링.</p>
-        </div>
-        <div class="state-card">
-          <div class="state-label">4. Active</div>
-          <button type="button" class="gtk-btn gtk-btn-active" data-gtk-demo="Active (#3EC9B0 fill / #0B0E11 ink)">선택 완료</button>
-          <button type="button" class="gtk-btn gtk-btn-active" style="background:var(--accent-gold);border-color:var(--accent-gold);" data-gtk-demo="Gold Accent (#C9B27C / #0B0E11)">금선 강조</button>
-          <p class="state-note">필수 `#0B0E11` 흑칠 잉크 (`9.39:1`).</p>
-        </div>
-        <div class="state-card">
-          <div class="state-label">5. Disabled</div>
-          <button type="button" class="gtk-btn gtk-btn-disabled" disabled>비활성 버튼</button>
-          <input class="gtk-input" style="color:var(--status-stale);border-style:dashed;" value="비활성 입력" aria-label="Disabled 입력" disabled>
-          <p class="state-note">`#7E919B` 음소거 상태로 명확히 분리.</p>
-        </div>
-      </div>
-
-      <div class="wcag-panel">
-        <div class="qs-header">
-          <span class="qs-host">라이브 WCAG 2.2 AA / AAA 명도 대비 계산기</span>
-          <span class="tnum" style="color:var(--accent-jade);">All Pairs &ge; 4.5:1</span>
-        </div>
-        <div class="token-badges">
-          <div class="contrast-badge" data-fg="#E6F2EE" data-bg="#0B0E11" style="background:#0B0E11;color:#E6F2EE;"><span>#E6F2EE / #0B0E11</span><span class="tnum ratio-val"></span></div>
-          <div class="contrast-badge" data-fg="#E6F2EE" data-bg="#10151B" style="background:#10151B;color:#E6F2EE;"><span>#E6F2EE / #10151B</span><span class="tnum ratio-val"></span></div>
-          <div class="contrast-badge" data-fg="#E6F2EE" data-bg="#151C24" style="background:#151C24;color:#E6F2EE;"><span>#E6F2EE / #151C24</span><span class="tnum ratio-val"></span></div>
-          <div class="contrast-badge" data-fg="#E6F2EE" data-bg="#1B2430" style="background:#1B2430;color:#E6F2EE;"><span>#E6F2EE / #1B2430</span><span class="tnum ratio-val"></span></div>
-          <div class="contrast-badge" data-fg="#93A3B1" data-bg="#10151B" style="background:#10151B;color:#93A3B1;"><span>#93A3B1 / #10151B</span><span class="tnum ratio-val"></span></div>
-          <div class="contrast-badge" data-fg="#0B0E11" data-bg="#3EC9B0" style="background:#3EC9B0;color:#0B0E11;"><span>#0B0E11 / #3EC9B0</span><span class="tnum ratio-val"></span></div>
-          <div class="contrast-badge" data-fg="#0B0E11" data-bg="#C9B27C" style="background:#C9B27C;color:#0B0E11;"><span>#0B0E11 / #C9B27C</span><span class="tnum ratio-val"></span></div>
-          <div class="contrast-badge" data-fg="#E26D67" data-bg="#10151B" style="background:#10151B;color:#E26D67;"><span>#E26D67 / #10151B</span><span class="tnum ratio-val"></span></div>
-        </div>
-      </div>
-    </section>
-
-    <!-- Section 5: 52-Icon Pack Matrix (40 3D RGBA PNG + 12 Symbolic SVG) -->
-    <section id="sec-icons">
-      <div class="section-head">
-        <div>
-          <div class="section-kicker">Section 05 · FreeDesktop Icon Theme (3D RGBA PNG + Symbolic SVG)</div>
-          <h2 class="section-title">리눅스 기본 아이콘 팩 매트릭스 (52종)</h2>
-        </div>
-        <div class="section-meta tnum" id="icon-count-label">표시 중: 52 / 52 Icons · 크기 48px</div>
-      </div>
-
-      <div class="toolbar">
-        <div class="btn-group" role="tablist" aria-label="아이콘 카테고리 필터">
-          <button type="button" class="studio-btn filter-btn is-active" data-filter="all">전체 (52)</button>
-          <button type="button" class="studio-btn filter-btn" data-filter="apps">Apps (28)</button>
-          <button type="button" class="studio-btn filter-btn" data-filter="places">Places (8)</button>
-          <button type="button" class="studio-btn filter-btn" data-filter="status">Status (4)</button>
-          <button type="button" class="studio-btn filter-btn" data-filter="symbolic">Symbolic (12)</button>
-        </div>
-        <div class="btn-group" role="group" aria-label="아이콘 크기">
-          <button type="button" class="studio-btn size-btn tnum" data-size="16">16px</button>
-          <button type="button" class="studio-btn size-btn tnum" data-size="24">24px</button>
-          <button type="button" class="studio-btn size-btn tnum is-active" data-size="48">48px</button>
-          <button type="button" class="studio-btn size-btn tnum" data-size="64">64px</button>
-        </div>
-      </div>
-
-      <div class="icon-grid" id="icon-grid">
-        <div class="icon-tile" data-cat="apps"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/apps/daehan-brainos.png" alt="daehan-brainos"></div><div class="icon-name">daehan-brainos</div><div class="icon-cat">256x256/apps</div></div>
-        <div class="icon-tile" data-cat="apps"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/apps/daehan-solace.png" alt="daehan-solace"></div><div class="icon-name">daehan-solace</div><div class="icon-cat">256x256/apps</div></div>
-        <div class="icon-tile" data-cat="apps"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/apps/org.gnome.Terminal.png" alt="Terminal"></div><div class="icon-name">org.gnome.Terminal</div><div class="icon-cat">256x256/apps</div></div>
-        <div class="icon-tile" data-cat="apps"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/apps/org.gnome.Nautilus.png" alt="Nautilus"></div><div class="icon-name">org.gnome.Nautilus</div><div class="icon-cat">256x256/apps</div></div>
-        <div class="icon-tile" data-cat="apps"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/apps/google-chrome.png" alt="google-chrome"></div><div class="icon-name">google-chrome</div><div class="icon-cat">256x256/apps</div></div>
-        <div class="icon-tile" data-cat="apps"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/apps/firefox.png" alt="firefox"></div><div class="icon-name">firefox</div><div class="icon-cat">256x256/apps</div></div>
-        <div class="icon-tile" data-cat="apps"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/apps/code.png" alt="code"></div><div class="icon-name">code</div><div class="icon-cat">256x256/apps</div></div>
-        <div class="icon-tile" data-cat="apps"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/apps/org.gnome.Settings.png" alt="Settings"></div><div class="icon-name">org.gnome.Settings</div><div class="icon-cat">256x256/apps</div></div>
-        <div class="icon-tile" data-cat="apps"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/apps/view-app-grid.png" alt="view-app-grid"></div><div class="icon-name">view-app-grid</div><div class="icon-cat">256x256/apps</div></div>
-        <div class="icon-tile" data-cat="apps"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/apps/stm32cubeide.png" alt="stm32cubeide"></div><div class="icon-name">stm32cubeide</div><div class="icon-cat">256x256/apps</div></div>
-        <div class="icon-tile" data-cat="apps"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/apps/stm32cubemx.png" alt="stm32cubemx"></div><div class="icon-name">stm32cubemx</div><div class="icon-cat">256x256/apps</div></div>
-        <div class="icon-tile" data-cat="apps"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/apps/org.gnome.SystemMonitor.png" alt="SystemMonitor"></div><div class="icon-name">SystemMonitor</div><div class="icon-cat">256x256/apps</div></div>
-        <div class="icon-tile" data-cat="apps"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/apps/org.gnome.DiskUtility.png" alt="DiskUtility"></div><div class="icon-name">DiskUtility</div><div class="icon-cat">256x256/apps</div></div>
-        <div class="icon-tile" data-cat="apps"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/apps/org.gnome.Logs.png" alt="Logs"></div><div class="icon-name">org.gnome.Logs</div><div class="icon-cat">256x256/apps</div></div>
-        <div class="icon-tile" data-cat="apps"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/apps/org.gnome.TextEditor.png" alt="TextEditor"></div><div class="icon-name">TextEditor</div><div class="icon-cat">256x256/apps</div></div>
-        <div class="icon-tile" data-cat="apps"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/apps/libreoffice-writer.png" alt="libreoffice-writer"></div><div class="icon-name">libreoffice-writer</div><div class="icon-cat">256x256/apps</div></div>
-        <div class="icon-tile" data-cat="apps"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/apps/org.gnome.Calculator.png" alt="Calculator"></div><div class="icon-name">Calculator</div><div class="icon-cat">256x256/apps</div></div>
-        <div class="icon-tile" data-cat="apps"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/apps/org.gnome.Calendar.png" alt="Calendar"></div><div class="icon-name">Calendar</div><div class="icon-cat">256x256/apps</div></div>
-        <div class="icon-tile" data-cat="apps"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/apps/yelp.png" alt="yelp"></div><div class="icon-name">yelp</div><div class="icon-cat">256x256/apps</div></div>
-        <div class="icon-tile" data-cat="apps"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/apps/snap-store.png" alt="snap-store"></div><div class="icon-name">snap-store</div><div class="icon-cat">256x256/apps</div></div>
-        <div class="icon-tile" data-cat="apps"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/apps/org.gnome.FileRoller.png" alt="FileRoller"></div><div class="icon-name">FileRoller</div><div class="icon-cat">256x256/apps</div></div>
-        <div class="icon-tile" data-cat="apps"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/apps/org.gnome.Loupe.png" alt="Loupe"></div><div class="icon-name">Loupe</div><div class="icon-cat">256x256/apps</div></div>
-        <div class="icon-tile" data-cat="apps"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/apps/org.gnome.tweaks.png" alt="tweaks"></div><div class="icon-name">org.gnome.tweaks</div><div class="icon-cat">256x256/apps</div></div>
-        <div class="icon-tile" data-cat="apps"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/apps/org.gnome.Evolution.png" alt="Evolution"></div><div class="icon-name">Evolution</div><div class="icon-cat">256x256/apps</div></div>
-        <div class="icon-tile" data-cat="apps"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/apps/remmina.png" alt="remmina"></div><div class="icon-name">remmina</div><div class="icon-cat">256x256/apps</div></div>
-        <div class="icon-tile" data-cat="apps"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/apps/org.gnome.Rhythmbox3.png" alt="Rhythmbox3"></div><div class="icon-name">Rhythmbox3</div><div class="icon-cat">256x256/apps</div></div>
-        <div class="icon-tile" data-cat="apps"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/apps/org.gnome.Totem.png" alt="Totem"></div><div class="icon-name">org.gnome.Totem</div><div class="icon-cat">256x256/apps</div></div>
-        <div class="icon-tile" data-cat="apps"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/apps/org.gnome.Snapshot.png" alt="Snapshot"></div><div class="icon-name">Snapshot</div><div class="icon-cat">256x256/apps</div></div>
-        <div class="icon-tile" data-cat="places"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/places/folder.png" alt="folder"></div><div class="icon-name">folder</div><div class="icon-cat">256x256/places</div></div>
-        <div class="icon-tile" data-cat="places"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/places/folder-documents.png" alt="folder-documents"></div><div class="icon-name">folder-documents</div><div class="icon-cat">256x256/places</div></div>
-        <div class="icon-tile" data-cat="places"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/places/folder-download.png" alt="folder-download"></div><div class="icon-name">folder-download</div><div class="icon-cat">256x256/places</div></div>
-        <div class="icon-tile" data-cat="places"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/places/folder-pictures.png" alt="folder-pictures"></div><div class="icon-name">folder-pictures</div><div class="icon-cat">256x256/places</div></div>
-        <div class="icon-tile" data-cat="places"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/places/user-home.png" alt="user-home"></div><div class="icon-name">user-home</div><div class="icon-cat">256x256/places</div></div>
-        <div class="icon-tile" data-cat="places"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/places/user-desktop.png" alt="user-desktop"></div><div class="icon-name">user-desktop</div><div class="icon-cat">256x256/places</div></div>
-        <div class="icon-tile" data-cat="places"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/places/user-trash.png" alt="user-trash"></div><div class="icon-name">user-trash</div><div class="icon-cat">256x256/places</div></div>
-        <div class="icon-tile" data-cat="places"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/places/user-trash-full.png" alt="user-trash-full"></div><div class="icon-name">user-trash-full</div><div class="icon-cat">256x256/places</div></div>
-        <div class="icon-tile" data-cat="status"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/status/dialog-information.png" alt="information"></div><div class="icon-name">dialog-information</div><div class="icon-cat">256x256/status</div></div>
-        <div class="icon-tile" data-cat="status"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/status/dialog-warning.png" alt="warning"></div><div class="icon-name">dialog-warning</div><div class="icon-cat">256x256/status</div></div>
-        <div class="icon-tile" data-cat="status"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/status/dialog-error.png" alt="error"></div><div class="icon-name">dialog-error</div><div class="icon-cat">256x256/status</div></div>
-        <div class="icon-tile" data-cat="status"><div class="icon-box"><img src="../icons/Daehan-Najeon/256x256/status/security-high.png" alt="security-high"></div><div class="icon-name">security-high</div><div class="icon-cat">256x256/status</div></div>
-        <div class="icon-tile" data-cat="symbolic"><div class="icon-box"><img class="symbolic-img" src="../icons/Daehan-Najeon/symbolic/apps/distributor-logo-symbolic.svg" alt="distributor"></div><div class="icon-name">distributor-logo</div><div class="icon-cat">symbolic/apps</div></div>
-        <div class="icon-tile" data-cat="symbolic"><div class="icon-box"><img class="symbolic-img" src="../icons/Daehan-Najeon/symbolic/apps/org.gnome.Nautilus-symbolic.svg" alt="Nautilus"></div><div class="icon-name">Nautilus-symbolic</div><div class="icon-cat">symbolic/apps</div></div>
-        <div class="icon-tile" data-cat="symbolic"><div class="icon-box"><img class="symbolic-img" src="../icons/Daehan-Najeon/symbolic/apps/org.gnome.Settings-symbolic.svg" alt="Settings"></div><div class="icon-name">Settings-symbolic</div><div class="icon-cat">symbolic/apps</div></div>
-        <div class="icon-tile" data-cat="symbolic"><div class="icon-box"><img class="symbolic-img" src="../icons/Daehan-Najeon/symbolic/apps/org.gnome.Terminal-symbolic.svg" alt="Terminal"></div><div class="icon-name">Terminal-symbolic</div><div class="icon-cat">symbolic/apps</div></div>
-        <div class="icon-tile" data-cat="symbolic"><div class="icon-box"><img class="symbolic-img" src="../icons/Daehan-Najeon/symbolic/apps/view-app-grid-symbolic.svg" alt="app-grid"></div><div class="icon-name">view-app-grid</div><div class="icon-cat">symbolic/apps</div></div>
-        <div class="icon-tile" data-cat="symbolic"><div class="icon-box"><img class="symbolic-img" src="../icons/Daehan-Najeon/symbolic/status/audio-volume-high-symbolic.svg" alt="audio"></div><div class="icon-name">audio-volume-high</div><div class="icon-cat">symbolic/status</div></div>
-        <div class="icon-tile" data-cat="symbolic"><div class="icon-box"><img class="symbolic-img" src="../icons/Daehan-Najeon/symbolic/status/battery-level-90-symbolic.svg" alt="battery"></div><div class="icon-name">battery-level-90</div><div class="icon-cat">symbolic/status</div></div>
-        <div class="icon-tile" data-cat="symbolic"><div class="icon-box"><img class="symbolic-img" src="../icons/Daehan-Najeon/symbolic/status/emblem-ok-symbolic.svg" alt="ok"></div><div class="icon-name">emblem-ok</div><div class="icon-cat">symbolic/status</div></div>
-        <div class="icon-tile" data-cat="symbolic"><div class="icon-box"><img class="symbolic-img" src="../icons/Daehan-Najeon/symbolic/status/network-wireless-signal-excellent-symbolic.svg" alt="network"></div><div class="icon-name">network-wireless</div><div class="icon-cat">symbolic/status</div></div>
-        <div class="icon-tile" data-cat="symbolic"><div class="icon-box"><img class="symbolic-img" src="../icons/Daehan-Najeon/symbolic/status/preferences-system-notifications-symbolic.svg" alt="notifications"></div><div class="icon-name">notifications</div><div class="icon-cat">symbolic/status</div></div>
-        <div class="icon-tile" data-cat="symbolic"><div class="icon-box"><img class="symbolic-img" src="../icons/Daehan-Najeon/symbolic/status/system-lock-screen-symbolic.svg" alt="lock"></div><div class="icon-name">system-lock-screen</div><div class="icon-cat">symbolic/status</div></div>
-        <div class="icon-tile" data-cat="symbolic"><div class="icon-box"><img class="symbolic-img" src="../icons/Daehan-Najeon/symbolic/status/system-shutdown-symbolic.svg" alt="shutdown"></div><div class="icon-name">system-shutdown</div><div class="icon-cat">symbolic/status</div></div>
-      </div>
-    </section>
-
-    <!-- Section 6: DAEHAN Solace v3.6.0 Companion & 60 Hz Optical Reticle Studio -->
-    <section id="sec-solace">
-      <div class="section-head">
-        <div>
-          <div class="section-kicker">Section 06 · DAEHAN Solace v3.6.0 Companion &amp; 60 Hz Optical Reticle Studio</div>
-          <h2 class="section-title">DAEHAN Solace v3.6.0 컴패니언 &amp; 60 Hz 광학 리티클 스튜디오</h2>
-        </div>
-        <div class="section-meta tnum" id="solace-studio-meta">v3.6.0 · Qwen3.6-35B-A3B · 27L ViT + AT-SPI2 Hybrid · 0600 HMAC</div>
-      </div>
-
-      <div class="toolbar">
-        <div class="btn-group" role="group" aria-label="Solace 실시간 텔레메트리 시나리오">
-          <button type="button" class="studio-btn is-active" data-solace-scenario="idle" aria-pressed="true">유휴 공존</button>
-          <button type="button" class="studio-btn" data-solace-scenario="spec" aria-pressed="false">SPEC 추론</button>
-          <button type="button" class="studio-btn" data-solace-scenario="psi" aria-pressed="false">PSI 10ms 양보</button>
-          <button type="button" class="studio-btn" data-solace-scenario="sensitive" aria-pressed="false">비밀번호 화면 차단</button>
-        </div>
-        <div class="btn-group">
-          <span class="solace-pill tnum sev-ok" id="solace-live-pill">AIR-GAP OK · v3.6.0</span>
-        </div>
-      </div>
-
-      <div class="solace-studio-grid">
-        <!-- Left Column: Interactive DAEHAN Solace v3.6.0 GTK4 Companion Mockup -->
-        <div class="solace-mockup" aria-label="DAEHAN Solace v3.6.0 GTK4 컴패니언 미리보기">
-          <div class="solace-win-header">
-            <div class="solace-win-brand">
-              <img src="../../desktop/assets/daehan-solace.png" width="24" height="24" alt="DAEHAN Solace 아이콘">
-              <span class="solace-win-title">DAEHAN Solace</span>
-              <span class="solace-hanja">撫民</span>
-            </div>
-            <span class="solace-win-model tnum" id="solace-model-pill">Qwen3.6-35B-A3B · v3.6.0</span>
-          </div>
-
-          <div class="solace-deck" aria-label="실시간 4-게이지 텔레메트리 덱">
-            <div class="solace-gauge" data-gauge-card="vram">
-              <div class="solace-gauge-head"><span>VRAM Reserve (&ge;12%)</span><span class="solace-gauge-val tnum" id="sg-val-vram">66.4%</span></div>
-              <div class="solace-segs" id="sg-segs-vram" aria-hidden="true"></div>
-              <svg class="solace-spark" id="sg-spark-vram" viewBox="0 0 140 24" preserveAspectRatio="none" aria-hidden="true"></svg>
-            </div>
-            <div class="solace-gauge" data-gauge-card="psi">
-              <div class="solace-gauge-head"><span>10 ms PSI</span><span class="solace-gauge-val tnum" id="sg-val-psi">1.8%</span></div>
-              <div class="solace-segs" id="sg-segs-psi" aria-hidden="true"></div>
-              <svg class="solace-spark" id="sg-spark-psi" viewBox="0 0 140 24" preserveAspectRatio="none" aria-hidden="true"></svg>
-            </div>
-            <div class="solace-gauge" data-gauge-card="kv">
-              <div class="solace-gauge-head"><span>32K RHT_INT8 KV Free</span><span class="solace-gauge-val tnum" id="sg-val-kv">94.2%</span></div>
-              <div class="solace-segs" id="sg-segs-kv" aria-hidden="true"></div>
-              <svg class="solace-spark" id="sg-spark-kv" viewBox="0 0 140 24" preserveAspectRatio="none" aria-hidden="true"></svg>
-            </div>
-            <div class="solace-gauge" data-gauge-card="tps">
-              <div class="solace-gauge-head"><span>SPEC Throughput</span><span class="solace-gauge-val tnum" id="sg-val-tps">124.9 tok/s</span></div>
-              <div class="solace-segs" id="sg-segs-tps" aria-hidden="true"></div>
-              <svg class="solace-spark" id="sg-spark-tps" viewBox="0 0 140 24" preserveAspectRatio="none" aria-hidden="true"></svg>
-            </div>
-          </div>
-
-          <div class="solace-mode-row" role="group" aria-label="Solace 제어 모드">
-            <button type="button" class="solace-seg-btn" data-solace-mode="GuideOnly" aria-pressed="false">보기만 (GuideOnly)</button>
-            <button type="button" class="solace-seg-btn is-active" data-solace-mode="CoPilot" aria-pressed="true">승인 후 실행 (CoPilot)</button>
-            <button type="button" class="solace-seg-btn" data-solace-mode="Autonomous" aria-pressed="false">자율 (Autonomous)</button>
-          </div>
-
-          <div class="solace-vlm-bar">
-            <button type="button" class="solace-vlm-btn is-active" id="solace-vlm-toggle" aria-pressed="true">27L ViT 시각 그라운딩</button>
-            <span class="solace-vlm-note tnum" id="solace-vlm-note">BMP 0-Disk · sensory://screen 대기</span>
-          </div>
-
-          <div class="solace-hmac-card" id="solace-hmac-card">
-            <div class="solace-hmac-head">
-              <span class="solace-badge-warn tnum" id="solace-hmac-digest">0600 HMAC · SHA256 7f4a9c2e</span>
-              <span class="solace-hmac-key tnum">gate_hmac.key (0600)</span>
-            </div>
-            <div class="solace-think-box" id="solace-think-text">&lt;think&gt; Set-of-Mark [1] 디스플레이 해상도 버튼과 27L ViT 좌표 [771, 302] 일치 확인. CoPilot 인간 클릭 승인 대기.</div>
-            <div class="solace-hmac-actions">
-              <button type="button" class="solace-act-primary" id="solace-approve-btn">인간 클릭 승인 실행</button>
-              <button type="button" class="solace-act-secondary" id="solace-reject-btn">거절</button>
-            </div>
-            <div class="solace-feedback tnum" id="solace-feedback" role="status" aria-live="polite">대기 중 · 물리적 인간 클릭으로만 0600 HMAC 서명이 수행됩니다.</div>
-          </div>
-
-          <div class="solace-safety-row">
-            <button type="button" class="solace-estop-btn" id="solace-estop-btn">Esc&times;2 즉시 중단</button>
-            <button type="button" class="solace-act-secondary" id="solace-rollback-btn">20.6 ms 롤백</button>
-          </div>
-        </div>
-
-        <!-- Right Column: Interactive 60 Hz Optical Reticle & Set-of-Mark + VLM [0..1000] Stage -->
-        <div class="reticle-panel">
-          <div class="reticle-hud-bar">
-            <div class="reticle-coord-group tnum">
-              <span class="reticle-chip" id="reticle-vlm-coord">VLM [771, 302]</span>
-              <span class="reticle-chip" id="reticle-px-coord">1480, 326 px</span>
-              <span class="reticle-chip is-gold" id="reticle-target-label">[1] 디스플레이 해상도</span>
-            </div>
-            <span class="reticle-hz tnum" id="reticle-hz-label">60 Hz Optical Reticle</span>
-          </div>
-
-          <div class="reticle-stage" id="reticle-stage">
-            <img class="desktop-wallpaper" src="../wallpapers/daehan-najeon-dark-1920x1080.png" alt="DAEHAN-Najeon 16:9 나전 배경">
-            <canvas id="solace-reticle-canvas" aria-label="60 Hz 광학 리티클 및 Set-of-Mark VLM 0..1000 그라운딩 캔버스"></canvas>
-          </div>
-
-          <div class="reticle-controls">
-            <div class="btn-group" role="group" aria-label="Set-of-Mark 대상 빠른 선택">
-              <button type="button" class="studio-btn is-active" data-som-id="1">[1] 디스플레이 해상도</button>
-              <button type="button" class="studio-btn" data-som-id="2">[2] 문서 폴더 열기</button>
-              <button type="button" class="studio-btn" data-som-id="3">[3] Firefox 주소창</button>
-              <button type="button" class="studio-btn" data-som-id="4">[4] 비밀번호 입력창</button>
-            </div>
-            <span class="section-meta tnum" id="reticle-hint">포인터 이동: 광학 리티클 추적 · 클릭: 이중 스프링 리플 &amp; [0..1000] 매핑</span>
-          </div>
-        </div>
-      </div>
-    </section>
+    </div>
   </main>
 
-  <footer class="studio-footer">
-    <span>DAEHAN-Najeon Ubuntu Desktop &amp; Theme Studio · Pure Visual Layer (Zero Rust Runtime Edits)</span>
-    <span class="tnum">DESIGN.md · docs/INVARIANTS.md · PolyForm-Noncommercial-1.0.0</span>
+  <footer>
+    <div class="wrap">
+      <hr class="rule">
+      <div class="foot">
+        <span><b>DAEHAN Couture</b> · HPE-BrainOS v3.7.0 시각 계층 미리보기</span>
+        <span>Ubuntu 24.04 LTS · GNOME Shell 46 · PolyForm-Noncommercial-1.0.0</span>
+      </div>
+    </div>
   </footer>
 
-  <script src="./preview.js" defer></script>
-  <script src="./solace_studio.js" defer></script>
+  <script>
+  (() => {
+    "use strict";
+    document.documentElement.classList.add("js");
+    const $ = (s, r = document) => r.querySelector(s);
+    const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
+    const params = new URLSearchParams(location.search);
+    const STILL = params.has("still") || matchMedia("(prefers-reduced-motion: reduce)").matches;
+    /* 정지 화면 촬영용: 전환을 끄면 누른 직후의 최종 상태가 그대로 찍힌다 */
+    if (params.has("still")) document.documentElement.classList.add("still");
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+    /* ── WCAG 2.2 명암비: scripts/verify_theme.py 와 같은 식 ── */
+    const lum = (hex) => {
+      const n = parseInt(hex.slice(1), 16);
+      const ch = [n >> 16 & 255, n >> 8 & 255, n & 255].map((v) => {
+        const s = v / 255;
+        return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+      });
+      return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2];
+    };
+    const ratio = (a, b) => {
+      const l1 = lum(a), l2 = lum(b);
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    };
+    const grade = (r) => (r >= 7 ? "AAA" : r >= 4.5 ? "AA" : "미달");
+    $$("[data-ratio]").forEach((el) => {
+      const [fg, bg] = el.dataset.ratio.split(",");
+      el.textContent = ratio(fg, bg).toFixed(2);
+    });
+
+    /* ── 등장 효과와 내비게이션 현재 위치 ── */
+    const rvIO = new IntersectionObserver((es) => es.forEach((e) => {
+      if (e.isIntersecting) { e.target.classList.add("is-in"); rvIO.unobserve(e.target); }
+    }), { rootMargin: "0px 0px -8% 0px" });
+    $$(".rv").forEach((el) => (STILL ? el.classList.add("is-in") : rvIO.observe(el)));
+    const links = $$("#nav-links a");
+    const spyIO = new IntersectionObserver((es) => es.forEach((e) => {
+      if (!e.isIntersecting) return;
+      links.forEach((a) => a.classList.toggle("is-on", a.getAttribute("href") === "#" + e.target.id));
+    }), { rootMargin: "-45% 0px -50% 0px" });
+    $$("[data-spy]").forEach((el) => spyIO.observe(el));
+
+    /* 화면에 처음 들어올 때 한 번 실행 */
+    const onceVisible = (el, fn) => {
+      const io = new IntersectionObserver((es) => {
+        if (es.some((e) => e.isIntersecting)) { io.disconnect(); fn(); }
+      }, { threshold: 0.35 });
+      io.observe(el);
+    };
+
+    /* ── 고정 설계 크기 무대를 컨테이너 폭에 맞춘다 ── */
+    const fits = $$(".fit[data-fit]");
+    const scaleOf = (fit) => Math.max(fit.clientWidth / Number(fit.dataset.fit), Number(fit.dataset.fitMin || 0));
+    const refit = () => fits.forEach((f) => {
+      const s = scaleOf(f), w = s * Number(f.dataset.fit), pan = w > f.clientWidth + 1;
+      f.style.setProperty("--s", s.toFixed(4));
+      f.style.setProperty("--h", Math.round(w * 9 / 16) + "px");
+      f.classList.toggle("is-pan", pan);
+      /* 사용자가 직접 밀기 전까지는 폭이 바뀔 때마다 기본 위치를 다시 잡는다 */
+      if (pan && !f.dataset.touched) f.scrollLeft = (f.scrollWidth - f.clientWidth) * Number(f.dataset.fitPan || 0);
+    });
+    fits.forEach((f) => ["pointerdown", "touchstart", "wheel"].forEach((ev) =>
+      f.addEventListener(ev, () => { f.dataset.touched = "1"; }, { passive: true })));
+    new ResizeObserver(refit).observe(document.body);
+    refit();
+
+    /* ── 복사 버튼 ── */
+    const flash = (btn, text) => {
+      const label = $("span", btn);
+      if (!label) return;
+      const old = label.textContent;
+      label.textContent = text;
+      setTimeout(() => { label.textContent = old; }, 1400);
+    };
+    const copyText = (text, btn) => {
+      const done = () => flash(btn, "복사됨");
+      if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(done, done);
+      else {
+        const ta = document.createElement("textarea");
+        ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+        document.body.appendChild(ta); ta.select();
+        try { document.execCommand("copy"); } catch (e) { /* 복사 불가 환경에서는 표시만 바꾼다 */ }
+        ta.remove(); done();
+      }
+    };
+    $$("[data-copy]").forEach((b) => b.addEventListener("click", () => copyText($(b.dataset.copy).textContent, b)));
+    $$("[data-jump]").forEach((b) => b.addEventListener("click", () => $(b.dataset.jump).scrollIntoView()));
+
+    /* ── 01 히어로: 엠블럼이 포인터를 따라 살짝 기운다 ── */
+    const orbit = $("#orbit"), emblem = $("#orbit-emblem");
+    if (!STILL && matchMedia("(hover: hover)").matches) {
+      const hero = $("#sec-emblem");
+      hero.addEventListener("pointermove", (e) => {
+        const r = orbit.getBoundingClientRect();
+        const dx = (e.clientX - (r.left + r.width / 2)) / innerWidth;
+        const dy = (e.clientY - (r.top + r.height / 2)) / innerHeight;
+        emblem.style.transform = "perspective(900px) rotateY(" + (dx * 14).toFixed(2) + "deg) rotateX(" + (-dy * 14).toFixed(2) + "deg)";
+      });
+      hero.addEventListener("pointerleave", () => { emblem.style.transform = ""; });
+    }
+
+    /* ── 02 로컬 AI 워크스페이스 ── */
+    (() => {
+      const stream = $("#ws-stream"), form = $("#ws-form"), input = $("#ws-input"), send = $("#ws-send");
+      const attach = $("#ws-attach"), live = $("#ws-live"), root = $("#ws");
+      const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
+      const toBottom = () => { stream.scrollTop = stream.scrollHeight; };
+      /* 폭이 바뀌어 줄바꿈이 달라져도 마지막 답이 입력창 뒤로 숨지 않게 한다 */
+      window.addEventListener("resize", toBottom, { passive: true });
+      const first = $(".msg-u", stream), firstImg = $(".msg-img", first), avatar = $(".msg-av", stream);
+      const okIcon = "../icons/Daehan-Najeon/symbolic/status/emblem-ok-symbolic.svg";
+
+      const SCRIPTS = {
+        log: {
+          ask: "방금 빌드 로그 요약해 줘.", meta: "로그 412줄을 읽었어요",
+          parts: [
+            ["p", "빌드는 성공했고, 눈여겨볼 건 세 가지예요."],
+            ["list", ["검증 게이트가 실패 0건으로 통과했어요.", "아이콘 52종과 배경화면이 사용자 영역에 설치됐어요.", "경고 1건: 터미널 프로파일은 창을 새로 열어야 적용돼요."]],
+            ["p", "새 터미널 창을 하나 열어 색이 바뀌었는지만 확인하면 끝이에요."],
+          ],
+        },
+        image: {
+          ask: "이 화면 설명해 줘.", image: true, meta: "이미지를 확인했어요 · 27L ViT",
+          parts: [
+            ["p", "어두운 흑칠 바탕 위로 투명한 유리 띠가 물결치듯 지나가요. 띠 안쪽에는 청옥빛 자개와 흰 자개가 번갈아 박혀 있고, 가장자리마다 가는 금선이 흐릅니다."],
+            ["p", "오른쪽 아래는 일부러 어둡게 비워 뒀어요. 바탕화면 아이콘을 올려도 글자가 묻히지 않게 하려는 배려예요."],
+          ],
+        },
+        plan: {
+          ask: "오늘 할 일 정리해 줘.", meta: "메모 3건을 참고했어요",
+          parts: [
+            ["p", "급한 순서대로 세 가지로 묶었어요."],
+            ["list", ["오전: 테마 검증 게이트 다시 돌리기", "오후: 로그인 화면 대비 확인하기", "저녁: 터미널 프로파일 팀에 공유하기"]],
+            ["p", "첫 번째 일부터 시작할까요? 필요한 명령을 바로 준비해 둘게요."],
+          ],
+        },
+      };
+      const freeform = (text) => ({
+        ask: text, meta: "시연용 응답",
+        parts: [
+          ["p", "이 페이지는 미리보기라서 실제 모델과 이어져 있지는 않아요. 대신 방금 보낸 말이 어떻게 처리되는지 그대로 보여 드릴게요."],
+          ["p", "실제 환경에서는 이 자리에 답이 글자 단위로 흘러나오고, 보내기 버튼은 지금처럼 중단 버튼으로 바뀝니다. 멈추고 싶은 순간에 Esc를 눌러 보세요. 응답은 그 글자에서 바로 멈추고, VRAM도 곧바로 되돌아옵니다."],
+        ],
+      });
+
+      /* 레일 시뮬레이션: 생성 중에는 VRAM 여유가 줄고 속도가 오른다 */
+      const sim = { free: 66.4, tps: 0, busy: false, tokens: 0, hist: Array.from({ length: 40 }, (_, i) => 66.4 - 24 * Math.exp(-Math.pow((i - 15) / 5, 2))) };
+      const vFree = $("#ws-vram-free"), vUsed = $("#ws-vram-used"), vBar = $("#ws-vram-bar"), tpsEl = $("#ws-tps"), tokEl = $("#ws-tok"), stEl = $("#ws-state");
+      const sparkLine = $("#ws-spark-vram polyline"), sparkArea = $("#ws-spark-vram path");
+      const drawRail = () => {
+        vFree.textContent = sim.free.toFixed(1) + "%";
+        vUsed.textContent = (12 * (1 - sim.free / 100)).toFixed(1) + " / 12.0 GiB";
+        vBar.style.width = (100 - sim.free).toFixed(1) + "%";
+        tpsEl.textContent = sim.tps.toFixed(1);
+        tokEl.textContent = sim.tokens + " 토큰";
+        const pts = sim.hist.map((v, i) => (i * 120 / (sim.hist.length - 1)).toFixed(1) + "," + (32 - (100 - v) / 100 * 30).toFixed(1));
+        sparkLine.setAttribute("points", pts.join(" "));
+        sparkArea.setAttribute("d", "M0,34 L" + pts.join(" L") + " L120,34 Z");
+      };
+      const tick = () => {
+        const freeTo = sim.busy ? 15.2 : 66.4, tpsTo = sim.busy ? 118 : 0;
+        sim.free += (freeTo - sim.free) * 0.22 + (sim.busy ? (Math.random() - 0.5) * 1.6 : 0);
+        sim.free = Math.max(12.2, Math.min(66.4, sim.free));
+        sim.tps += (tpsTo - sim.tps) * 0.35 + (sim.busy ? (Math.random() - 0.5) * 9 : 0);
+        sim.tps = Math.max(0, Math.min(124.9, sim.tps));
+        if (!sim.busy && sim.tps < 0.5) sim.tps = 0;
+        sim.hist.push(sim.free); sim.hist.shift();
+        drawRail();
+      };
+      drawRail();
+      if (!STILL) setInterval(tick, 320);
+
+      let job = null;
+      const setBusy = (on) => {
+        sim.busy = on;
+        send.dataset.mode = on ? "stop" : "send";
+        send.setAttribute("aria-label", on ? "즉시 중단" : "보내기");
+        input.placeholder = on ? "답하는 중… Esc로 즉시 중단" : "무엇이든 물어보세요";
+        stEl.textContent = on ? "생성 중" : "대기";
+        stEl.className = on ? "pill live" : "pill quiet";
+      };
+      const addUser = (text, withImage) => {
+        const box = el("div", "msg-u pop");
+        if (withImage) box.appendChild(firstImg.cloneNode(true));
+        box.appendChild(el("p", "", text));
+        stream.appendChild(box);
+      };
+      const addAssistant = (meta) => {
+        const row = el("div", "msg-a pop"), col = el("div");
+        const head = el("div", "msg-meta"), body = el("div", "msg-body");
+        head.appendChild(el("b", "", "Solace"));
+        const note = el("span", "think"); note.appendChild(el("i")); note.appendChild(document.createTextNode("생각하는 중"));
+        head.appendChild(note);
+        col.appendChild(head); col.appendChild(body);
+        row.appendChild(avatar.cloneNode(true)); row.appendChild(col);
+        stream.appendChild(row);
+        return { body, done: () => { note.className = ""; note.textContent = meta; } };
+      };
+      const type = async (node, text, j) => {
+        const tn = document.createTextNode(""), caret = el("span", "caret");
+        node.appendChild(tn); node.appendChild(caret);
+        for (let i = 0; i < text.length;) {
+          if (j.stop) { caret.remove(); return false; }
+          const n = 1 + (Math.random() * 3 | 0);
+          tn.data += text.slice(i, i + n); i += n;
+          sim.tokens += 1;
+          toBottom();
+          await sleep(STILL ? 0 : 18 + Math.random() * 30);
+        }
+        caret.remove();
+        return true;
+      };
+      const run = async (script) => {
+        if (job) return;
+        const j = job = { stop: false };
+        sim.tokens = 0;
+        addUser(script.ask, script.image);
+        toBottom();
+        setBusy(true);
+        live.textContent = "응답 생성 중";
+        const a = addAssistant(script.meta);
+        toBottom();
+        await sleep(STILL ? 0 : 900);
+        a.done();
+        let finished = !j.stop;
+        for (const [kind, val] of script.parts) {
+          if (j.stop) { finished = false; break; }
+          if (kind === "p") {
+            const p = el("p"); a.body.appendChild(p);
+            if (!(await type(p, val, j))) { finished = false; break; }
+          } else {
+            const ul = el("ul", "msg-list"); a.body.appendChild(ul);
+            for (const item of val) {
+              const li = el("li"), mark = el("img"), txt = el("span");
+              mark.setAttribute("src", okIcon); mark.alt = "";
+              li.appendChild(mark); li.appendChild(txt); ul.appendChild(li);
+              if (!(await type(txt, item, j))) { finished = false; break; }
+            }
+            if (!finished || j.stop) { finished = false; break; }
+          }
+          await sleep(STILL ? 0 : 160);
+        }
+        if (!finished) {
+          const note = el("span", "stop-note pop");
+          note.appendChild(el("i"));
+          note.appendChild(document.createTextNode("즉시 중단됨 · " + sim.tokens + " 토큰에서 정지"));
+          a.body.appendChild(note);
+        }
+        live.textContent = finished ? "응답 완료" : "응답이 중단되었습니다";
+        setBusy(false);
+        toBottom();
+        job = null;
+      };
+      const stop = () => { if (job) job.stop = true; };
+
+      form.addEventListener("submit", (e) => {
+        e.preventDefault();
+        if (job) { stop(); return; }
+        const text = input.value.trim();
+        if (!text) { input.focus(); return; }
+        input.value = "";
+        const withImage = attach.getAttribute("aria-pressed") === "true";
+        attach.setAttribute("aria-pressed", "false"); attach.classList.remove("is-on");
+        const s = freeform(text); s.image = withImage;
+        if (withImage) s.parts = SCRIPTS.image.parts, s.meta = SCRIPTS.image.meta;
+        run(s);
+      });
+      attach.addEventListener("click", () => {
+        const on = attach.getAttribute("aria-pressed") !== "true";
+        attach.setAttribute("aria-pressed", String(on)); attach.classList.toggle("is-on", on);
+        input.placeholder = on ? "배경화면.png 첨부됨 · 질문을 입력하세요" : "무엇이든 물어보세요";
+        input.focus();
+      });
+      $("#ws-sugs").addEventListener("click", (e) => {
+        const b = e.target.closest("[data-sug]");
+        if (b) run(SCRIPTS[b.dataset.sug]);
+      });
+      root.addEventListener("keydown", (e) => { if (e.key === "Escape") stop(); });
+
+      /* 처음 보일 때 한 번: 입력창에 질문이 타이핑되고 전송된다 */
+      if (!STILL) onceVisible(root, async () => {
+        await sleep(1100);
+        if (job || document.activeElement === input || input.value) return;
+        const q = SCRIPTS.log.ask;
+        for (let i = 1; i <= q.length; i++) {
+          if (job || document.activeElement === input) { input.value = ""; return; }
+          input.value = q.slice(0, i);
+          await sleep(46);
+        }
+        await sleep(380);
+        if (job || document.activeElement === input) return;
+        input.value = "";
+        run(SCRIPTS.log);
+      });
+    })();
+
+    /* ── 03 데스크톱 ── */
+    (() => {
+      const dt = $("#dt"), fit = dt.parentElement, appLabel = $("#dt-app");
+      const wins = $$(".win", dt), qs = $("#dt-qs"), qsBtn = $("#dt-qs-btn"), toast = $("#dt-toast");
+      const dockFor = (win) => $('.dk[data-win="' + win.id + '"]', dt);
+
+      const focusWin = (win) => {
+        wins.forEach((w) => w.classList.toggle("is-front", w === win));
+        $$(".dk", dt).forEach((d) => d.classList.remove("is-focus"));
+        if (win) { dockFor(win).classList.add("is-focus"); appLabel.textContent = win.dataset.app; }
+      };
+      const setMin = (win, min) => {
+        win.classList.toggle("is-min", min);
+        if (min) {
+          const next = wins.find((w) => w !== win && !w.classList.contains("is-min"));
+          focusWin(next || null);
+          if (!next) appLabel.textContent = "바탕 화면";
+        } else focusWin(win);
+      };
+      wins.forEach((win) => {
+        win.addEventListener("pointerdown", () => focusWin(win));
+        $$("[data-min]", win).forEach((b) => b.addEventListener("click", (e) => { e.stopPropagation(); setMin(win, true); }));
+        const bar = $(".win-bar", win);
+        let drag = null;
+        bar.addEventListener("pointerdown", (e) => {
+          if (e.target.closest("button")) return;
+          drag = { x: e.clientX, y: e.clientY, l: win.offsetLeft, t: win.offsetTop };
+          bar.setPointerCapture(e.pointerId);
+        });
+        bar.addEventListener("pointermove", (e) => {
+          if (!drag) return;
+          const s = scaleOf(fit);
+          const l = drag.l + (e.clientX - drag.x) / s, t = drag.t + (e.clientY - drag.y) / s;
+          win.style.left = Math.max(-win.offsetWidth + 120, Math.min(1200 - 120, l)) + "px";
+          win.style.top = Math.max(34, Math.min(675 - 110, t)) + "px";
+        });
+        const end = () => { drag = null; };
+        bar.addEventListener("pointerup", end);
+        bar.addEventListener("pointercancel", end);
+      });
+      $$(".dk", dt).forEach((d) => d.addEventListener("click", () => {
+        d.classList.remove("bounce"); void d.offsetWidth; d.classList.add("bounce");
+        if (d.dataset.win) {
+          const win = $("#" + d.dataset.win);
+          if (win.classList.contains("is-min")) setMin(win, false);
+          else if (win.classList.contains("is-front")) setMin(win, true);
+          else focusWin(win);
+        } else {
+          d.classList.toggle("is-run");
+        }
+      }));
+
+      const setQs = (open) => { qs.hidden = !open; qsBtn.setAttribute("aria-expanded", String(open)); };
+      qsBtn.addEventListener("click", () => setQs(qs.hidden));
+      $$(".qt", qs).forEach((t) => t.addEventListener("click", () => t.setAttribute("aria-pressed", String(t.getAttribute("aria-pressed") !== "true"))));
+      $$(".rng", qs).forEach((r) => {
+        const paint = () => r.style.setProperty("--v", r.value + "%");
+        r.addEventListener("input", paint); paint();
+      });
+
+      let toastTimer = 0;
+      const showToast = () => {
+        toast.hidden = false;
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => { toast.hidden = true; }, 5200);
+      };
+      $("#dt-clock").addEventListener("click", showToast);
+
+      /* 시계: 상단바와 로그인 화면이 같은 시각을 쓴다 */
+      const DAYS = ["일", "월", "화", "수", "목", "금", "토"];
+      const pad = (n) => String(n).padStart(2, "0");
+      const clock = () => {
+        const d = new Date(), hm = pad(d.getHours()) + ":" + pad(d.getMinutes());
+        $("#dt-clock").textContent = (d.getMonth() + 1) + "월 " + d.getDate() + "일 (" + DAYS[d.getDay()] + ") " + hm;
+        $("#bt-time").textContent = hm; $("#bt-ses-time").textContent = hm;
+        $("#bt-date").textContent = (d.getMonth() + 1) + "월 " + d.getDate() + "일 " + DAYS[d.getDay()] + "요일";
+      };
+      if (!STILL) { clock(); setInterval(clock, 15000); }
+
+      /* 터미널: 명령이 타이핑되고 결과가 쌓인다 */
+      const body = $("#dt-term-body");
+      const PROMPT = '<span class="c6">~/daehan</span> <span class="c3">$</span> ';
+      const LINES = [
+        { cmd: "bash theme/install.sh --user-only", out: ['<span class="c4">[INFO]</span> Daehan-Najeon 테마를 사용자 영역에 설치합니다', '<span class="c2">[OK]</span> 아이콘 52종 · 배경화면 16:9 / 9:16', '<span class="c2">[OK]</span> 터미널 16색 · sudo 없이 완료'] },
+        { cmd: "python3 scripts/verify_theme.py", out: ["=== DAEHAN-Najeon Theme Verification ===", '<span class="c10">ALL CHECKS PASSED (0 failures).</span>'] },
+        { cmd: "daehanctl status", out: ['<span class="c2">●</span> daehand 실행 중 · <span class="c6">AF_UNIX 전용</span>', '  모델   <span class="c3">Qwen3.6-35B-A3B</span> · 4-bit', '  VRAM   <span class="c2">66.4% 여유</span> · 예비 12% 유지', '  네트워크 <span class="c10">에어갭</span> · 외부 전송 0 B'] },
+      ];
+      const addLine = (html) => { const d = document.createElement("div"); d.innerHTML = html; body.appendChild(d); while (body.children.length > 13) body.firstChild.remove(); return d; };
+      const termLoop = async () => {
+        for (let k = 0; ; k = (k + 1) % LINES.length) {
+          await sleep(2600);
+          const step = LINES[k];
+          const line = body.lastElementChild;
+          const cur = $(".cur", line);
+          for (let i = 1; i <= step.cmd.length; i++) {
+            line.innerHTML = PROMPT + step.cmd.slice(0, i) + '<span class="cur"></span>';
+            await sleep(34 + Math.random() * 40);
+          }
+          await sleep(320);
+          if (cur) line.innerHTML = PROMPT + step.cmd;
+          for (const o of step.out) { addLine(o); await sleep(180); }
+          addLine(PROMPT + '<span class="cur"></span>');
+        }
+      };
+      if (!STILL) {
+        onceVisible(fit, () => { termLoop(); setTimeout(showToast, 1800); });
+      }
+    })();
+
+    /* ── 04 아이콘 매트릭스 ── */
+    (() => {
+      const grid = $("#ic-grid"), tiles = $$(".ic", grid), empty = $("#ic-empty"), q = $("#ic-q");
+      const insp = $("#ic-insp"), inspImgs = $$("img", insp);
+      const CAT = { apps: "앱", places: "폴더 · 장소", status: "상태", symbolic: "심볼릭" };
+      const state = { cat: "all", q: "" };
+      $$("#ic-filter button").forEach((b) => {
+        const n = b.dataset.cat === "all" ? tiles.length : tiles.filter((t) => t.dataset.cat === b.dataset.cat).length;
+        $("small", b).textContent = n;
+      });
+      const apply = () => {
+        let shown = 0;
+        tiles.forEach((t) => {
+          const hay = (t.dataset.file + " " + $("b", t).textContent).toLowerCase();
+          const ok = (state.cat === "all" || t.dataset.cat === state.cat) && hay.includes(state.q);
+          t.hidden = !ok;
+          if (ok) shown++;
+        });
+        empty.hidden = shown > 0;
+      };
+      const press = (group, btn) => $$("button", group).forEach((b) => b.setAttribute("aria-pressed", String(b === btn)));
+      $("#ic-filter").addEventListener("click", (e) => {
+        const b = e.target.closest("button"); if (!b) return;
+        press($("#ic-filter"), b); state.cat = b.dataset.cat; apply();
+      });
+      $("#ic-size").addEventListener("click", (e) => {
+        const b = e.target.closest("button"); if (!b) return;
+        press($("#ic-size"), b);
+        tiles.forEach((t) => t.style.setProperty("--sz", b.dataset.size + "px"));
+      });
+      q.addEventListener("input", () => { state.q = q.value.trim().toLowerCase(); apply(); });
+      const select = (tile) => {
+        tiles.forEach((t) => t.setAttribute("aria-pressed", String(t === tile)));
+        const path = $("img", tile).getAttribute("src");
+        inspImgs.forEach((im) => im.setAttribute("src", path));
+        insp.classList.toggle("is-sym", tile.dataset.cat === "symbolic");
+        $("#ic-insp-name").textContent = $("b", tile).textContent;
+        $("#ic-insp-path").textContent = "Daehan-Najeon/" + tile.dataset.file;
+        $("#ic-insp-cat").textContent = CAT[tile.dataset.cat];
+      };
+      grid.addEventListener("click", (e) => { const t = e.target.closest(".ic"); if (t) select(t); });
+      $("#ic-copy").addEventListener("click", (e) => {
+        const cur = tiles.find((t) => t.getAttribute("aria-pressed") === "true");
+        copyText(cur.dataset.file.split("/").pop().replace(".svg", ""), e.currentTarget);
+      });
+    })();
+
+    /* ── 05 터미널 프로파일 · 색 견본 · 명암비 ── */
+    (() => {
+      const BG = "#080B0E";
+      const k = (s) => '<span class="c8">' + s + "</span>";
+      const v = (hex, cls) => '<span class="' + (cls || "c3") + '">' + hex + "</span>";
+      const CONF = {
+        ghostty: {
+          file: "theme/terminal/daehan-couture.ghostty", how: "테마 폴더에 복사해 theme = daehan-couture 로 지정",
+          text: [k("# Normal 0..7 · Bright 8..15"), "background = " + v("#080B0E", "c7"), "foreground = " + v("#EFF6F4", "c15"), "cursor-color = " + v("#4FD1BE", "c2"), "selection-background = " + v("#1D353C", "c6"), "palette = 5=" + v("#E38C74", "c5"), "palette = 13=" + v("#EEAA95", "c13")],
+        },
+        kitty: {
+          file: "theme/terminal/daehan-couture.kitty.conf", how: "kitty.conf 에서 include 로 불러오기",
+          text: [k("# Base surfaces & ink"), "foreground   " + v("#EFF6F4", "c15"), "background   " + v("#080B0E", "c7"), "cursor       " + v("#4FD1BE", "c2"), "url_color    " + v("#D8C292", "c3"), "color5       " + v("#E38C74", "c5"), "color13      " + v("#EEAA95", "c13")],
+        },
+        alacritty: {
+          file: "theme/terminal/daehan-couture.alacritty.toml", how: "alacritty.toml 의 import 목록에 추가",
+          text: ['<span class="c4">[colors.primary]</span>', "background = " + v('"#080B0E"', "c7"), "foreground = " + v('"#EFF6F4"', "c15"), '<span class="c4">[colors.normal]</span>', "magenta = " + v('"#E38C74"', "c5"), '<span class="c4">[colors.bright]</span>', "magenta = " + v('"#EEAA95"', "c13")],
+        },
+        gnome: {
+          file: "theme/terminal/apply_gnome_terminal.sh", how: "--dry-run 으로 먼저 확인한 뒤 적용",
+          text: ['<span class="c3">$</span> bash theme/terminal/apply_gnome_terminal.sh --dry-run', '<span class="c4">[INFO]</span> Configuring GNOME Terminal profile ' + v("'DAEHAN Couture'", "c3"), k("[DRY-RUN]") + " dconf write …/background-color " + v("'#080B0E'", "c7"), k("[DRY-RUN]") + " dconf write …/foreground-color " + v("'#EFF6F4'", "c15"), k("[DRY-RUN]") + " dconf write …/palette " + v("[16색]", "c5"), '<span class="c2">[OK]</span> Dry-run complete. Zero settings were modified.'],
+        },
+      };
+      const tabs = $$("#tm-tabs button"), pre = $("#tm-pre");
+      const show = (name) => {
+        const c = CONF[name];
+        tabs.forEach((t) => t.setAttribute("aria-selected", String(t.dataset.tm === name)));
+        $("#tm-file").textContent = c.file; $("#tm-how").textContent = c.how;
+        pre.innerHTML = c.text.join("\n");
+      };
+      tabs.forEach((t) => t.addEventListener("click", () => show(t.dataset.tm)));
+      show("ghostty");
+
+      const out = $("#tm-out"), spans = $$("span[data-a], b[data-a]", out);
+      const hl = (slot) => {
+        out.classList.toggle("hl", slot != null);
+        spans.forEach((s) => s.classList.toggle("is-hl", s.dataset.a === slot));
+      };
+      $$("#tm-sw .sw").forEach((sw) => {
+        const r = ratio(sw.dataset.hex, BG), em = $("em", sw);
+        if (sw.dataset.a === "0") { em.textContent = r.toFixed(2) + " 표면"; em.className = "na"; }
+        else { em.textContent = r.toFixed(2) + " " + grade(r); if (r < 7) em.className = "aa"; }
+        sw.addEventListener("pointerenter", () => hl(sw.dataset.a));
+        sw.addEventListener("pointerleave", () => hl(null));
+        sw.addEventListener("focus", () => hl(sw.dataset.a));
+        sw.addEventListener("blur", () => hl(null));
+      });
+
+      $$("#wc-grid .wc").forEach((w) => {
+        const fg = w.dataset.fg, bg = w.dataset.bg, r = ratio(fg, bg), g = grade(r);
+        const sample = $(".wc-sample", w);
+        sample.style.background = bg; sample.style.color = fg;
+        $("strong", w).textContent = r.toFixed(2);
+        const badge = $(".grade", w);
+        badge.textContent = g; badge.classList.add(g === "AAA" ? "aaa" : g === "AA" ? "aa" : "fail");
+      });
+
+      $$(".gk-col.live [role='switch'], .gk-col.live [role='checkbox']").forEach((b) =>
+        b.addEventListener("click", () => b.setAttribute("aria-checked", String(b.getAttribute("aria-checked") !== "true"))));
+    })();
+
+    /* ── 06 부팅 시퀀스 ── */
+    (() => {
+      const bt = $("#bt"), bar = $("#bt-bar"), msg = $("#bt-msg"), card = $("#bt-card"), pass = $("#bt-pass"), tip = $("#bt-tip");
+      const steps = $$(".bt-step");
+      const MSGS = ["파일 시스템 확인 중", "에어갭 컴퓨트 엔진 시작 중", "그래픽 세션 준비 중"];
+      let seq = 0;
+      const setPhase = (p) => {
+        bt.dataset.phase = p;
+        steps.forEach((s) => s.setAttribute("aria-pressed", String(s.dataset.phase === p)));
+      };
+      const setProgress = (p) => {
+        bar.style.setProperty("--p", p.toFixed(1)); bar.setAttribute("aria-valuenow", String(Math.round(p)));
+        msg.textContent = MSGS[Math.min(MSGS.length - 1, p / 100 * MSGS.length | 0)];
+      };
+      const play = async () => {
+        const id = ++seq;
+        setProgress(0); setPhase("ply");
+        const t0 = performance.now(), dur = 3200;
+        while (id === seq) {
+          const p = Math.min(1, (performance.now() - t0) / dur);
+          setProgress(100 * (1 - Math.pow(1 - p, 2.2)));
+          if (p >= 1) break;
+          await sleep(40);
+        }
+        if (id !== seq) return;
+        await sleep(350);
+        if (id === seq) setPhase("gdm");
+      };
+      steps.forEach((s) => s.addEventListener("click", () => {
+        seq++;
+        if (s.dataset.phase === "ply") setProgress(72);
+        setPhase(s.dataset.phase);
+      }));
+      $("#bt-play").addEventListener("click", play);
+      card.addEventListener("submit", (e) => {
+        e.preventDefault();
+        if (!pass.value) {
+          card.classList.remove("shake"); void card.offsetWidth; card.classList.add("shake");
+          tip.textContent = "아무 글자나 입력한 뒤 Enter를 눌러 보세요.";
+          pass.focus();
+          return;
+        }
+        pass.value = ""; seq++; setPhase("ses");
+      });
+      $("#bt-lock").addEventListener("click", () => { seq++; setPhase("gdm"); });
+      setProgress(72);
+      if (!STILL) onceVisible(bt.parentElement, play);
+      if (params.get("boot")) { seq++; setPhase(params.get("boot")); }
+    })();
+
+    /* 시연 깊은 링크: ?press=a,b 로 지정한 요소(id 또는 CSS 선택자)를 차례로 누른다 */
+    (params.get("press") || "").split(",").filter(Boolean).forEach((key) => {
+      let target = document.getElementById(key);
+      try { target = target || document.querySelector(key); } catch (e) { /* 선택자가 아니면 건너뛴다 */ }
+      if (target) target.click();
+    });
+  })();
+  </script>
 </body>
 </html>

@@ -7,22 +7,32 @@ Verifies all visual and desktop theme contracts in DESIGN.md:
   3. Landscape + Portrait Wallpapers, Master Emblem PNGs & Plymouth PNGs (zero purple pixels)
   4. CSS & Theme Files + WCAG 2.2 AA Contrast Ratios (zero purple/magenta hexes)
   5. Plymouth & Shell Scripts (LF, set -euo pipefail, no GTK_THEME hack, --portrait, bash -n)
-  6. Preview HTML asset link integrity (theme/preview/index.html)
+  6. Preview HTML asset link integrity (theme/preview/index.html) + full icon-pack coverage
+  7. Terminal 16-color profiles (theme/terminal/): Ghostty, Kitty, Alacritty, GNOME Terminal
+     exist, agree with each other, contain zero purple, and meet background contrast floors
+
+Photoreal brand and color-icon SVGs may embed a lossless RGBA PNG
+(<image href="data:image/png;base64,...">). Every embedded PNG is decoded and must
+contain zero purple pixels. Symbolic SVGs stay pure currentColor vectors.
 
 Exit code: 0 on full pass, 1 on any failure.
 """
 
 from __future__ import annotations
 
+import base64
+import binascii
 import colorsys
 import configparser
+import io
 import re
 import shutil
 import subprocess
 import sys
+import tomllib
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import List, Tuple
+from typing import Dict, List, Tuple
 
 import numpy as np
 from PIL import Image
@@ -32,6 +42,10 @@ ROOT = Path(__file__).resolve().parent.parent
 HEX_RE = re.compile(r"#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b")
 CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 SRC_ATTR_RE = re.compile(r"""\bsrc\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
+DATA_PNG_RE = re.compile(r"data:image/png;base64,([A-Za-z0-9+/=\s]+)")
+RASTER_REF_RE = re.compile(r"<image\b|data:image/", re.IGNORECASE)
+STYLE_BLOCK_RE = re.compile(r"<style\b[^>]*>(.*?)</style>", re.DOTALL | re.IGNORECASE)
+HEX6_RE = re.compile(r"#[0-9a-fA-F]{6}\b")
 
 EXPLICIT_BANNED_HEX = {
     "#8b5cf6", "#a855f7", "#9333ea", "#7c3aed", "#6d28d9",
@@ -150,12 +164,34 @@ def validate_svg(path: Path) -> Tuple[bool, str, ET.Element | None, str]:
     return True, "", root, text
 
 
+def embedded_png_purple(svg_text: str) -> Tuple[int, int, str]:
+    """Decode every base64 PNG embedded in an SVG.
+
+    Returns (embedded PNG count, total banned purple pixels, first decode error).
+    """
+    count = 0
+    purple = 0
+    for m in DATA_PNG_RE.finditer(svg_text):
+        count += 1
+        try:
+            raw = base64.b64decode("".join(m.group(1).split()), validate=True)
+            with Image.open(io.BytesIO(raw)) as img:
+                img.load()
+                if img.format != "PNG":
+                    return count, purple, f"embedded image #{count} is {img.format}, not PNG"
+                purple += count_banned_purple_pixels(img)
+        except (binascii.Error, OSError, ValueError) as exc:
+            return count, purple, f"embedded PNG #{count} unreadable: {exc}"
+    return count, purple, ""
+
+
 def check_brand_svgs(c: Checker) -> None:
+    # Caps allow one embedded photoreal RGBA PNG; the symbolic mark stays a tiny pure vector.
     specs = [
-        ("branding/svg/daehan-logo-hero.svg", 220 * 1024, None, None),
-        ("branding/svg/daehan-logo-48.svg", 40 * 1024, False, None),
+        ("branding/svg/daehan-logo-hero.svg", 260 * 1024, None, None),
+        ("branding/svg/daehan-logo-48.svg", 64 * 1024, False, None),
         ("branding/svg/daehan-logo-symbolic.svg", 3 * 1024, None, True),
-        ("branding/svg/daehan-readme-banner.svg", 16 * 1024, False, None),
+        ("branding/svg/daehan-readme-banner.svg", 320 * 1024, False, None),
     ]
     for rel, max_bytes, allow_filter, require_current_color in specs:
         p = ROOT / rel
@@ -169,6 +205,17 @@ def check_brand_svgs(c: Checker) -> None:
             c.check("<filter" not in text.lower(), f"Brand SVG no <filter: {rel}", "found <filter element")
         if require_current_color is True:
             c.check("currentColor" in text, f"Brand SVG uses currentColor: {rel}", "currentColor missing")
+            c.check(
+                not RASTER_REF_RE.search(text),
+                f"Brand SVG is pure vector (no embedded raster): {rel}",
+                "found <image or data:image",
+            )
+        n_png, purple_px, png_err = embedded_png_purple(text)
+        c.check(
+            not png_err and purple_px == 0,
+            f"Brand SVG embedded PNG zero purple/magenta pixels ({n_png} embedded): {rel}",
+            png_err or f"purple_px={purple_px}",
+        )
 
 
 def check_icon_theme(c: Checker) -> None:
@@ -309,7 +356,6 @@ def check_pngs(c: Checker) -> None:
         ("branding/png/daehan-logo-48.png", (48, 48), "RGBA", False, True),
         ("theme/plymouth/daehan-najeon/daehan-logo.png", (256, 256), "RGBA", False, True),
         ("theme/plymouth/daehan-najeon/watermark.png", (128, 128), "RGBA", False, True),
-        ("desktop/assets/daehan-solace.png", (256, 256), "RGBA", False, True),
     ]
     for rel, expected_size, expected_mode, check_ding, check_corners in png_specs:
         p = ROOT / rel
@@ -404,6 +450,27 @@ def check_css_and_contrast(c: Checker) -> None:
         ratio = contrast_ratio(fg, bg)
         c.check(ratio >= 4.5, f"WCAG 2.2 AA contrast >= 4.5:1 ({fg} on {bg})", f"{ratio:.2f}:1")
 
+    # Couture Ottchil & Optical Nacre tokens (DESIGN.md section 1); body ink must reach AAA.
+    couture_pairs = [
+        ("#EFF6F4", "#080B0E", 7.0),
+        ("#EFF6F4", "#10161D", 7.0),
+        ("#EFF6F4", "#17202A", 7.0),
+        ("#EFF6F4", "#1F2B38", 7.0),
+        ("#9BAAB8", "#10161D", 4.5),
+        ("#9BAAB8", "#17202A", 4.5),
+        ("#9BAAB8", "#1F2B38", 4.5),
+        ("#080B0E", "#4FD1BE", 7.0),
+        ("#080B0E", "#D8C292", 7.0),
+        ("#4FD1BE", "#17202A", 4.5),
+        ("#D8C292", "#17202A", 4.5),
+        ("#E6BE6A", "#17202A", 4.5),
+        ("#E26D67", "#17202A", 4.5),
+        ("#7D8F9D", "#10161D", 4.5),
+    ]
+    for fg, bg, floor in couture_pairs:
+        ratio = contrast_ratio(fg, bg)
+        c.check(ratio >= floor, f"Couture contrast >= {floor:.1f}:1 ({fg} on {bg})", f"{ratio:.2f}:1")
+
 
 def check_plymouth_and_scripts(c: Checker) -> None:
     sh_files = [
@@ -411,7 +478,6 @@ def check_plymouth_and_scripts(c: Checker) -> None:
         "theme/uninstall.sh",
         "theme/gdm3/apply_gdm3.sh",
         "theme/gdm3/restore_gdm3.sh",
-        "scripts/install_daehan_solace.sh",
     ]
     bash_path = shutil.which("bash")
     for rel in sh_files:
@@ -467,6 +533,214 @@ def check_preview_html(c: Checker) -> None:
             missing.append(s)
     c.check(not missing, f"All {len(rel_srcs)} relative src paths in preview/index.html exist", ", ".join(missing))
 
+    # The showcase must present the whole icon pack, so a new icon cannot ship unseen.
+    icon_base = ROOT / "theme/icons/Daehan-Najeon"
+    referenced = {(html.parent / s.split("?", 1)[0].split("#", 1)[0]).resolve() for s in rel_srcs}
+    all_icons = sorted(icon_base.rglob("*.svg"))
+    unseen = [str(p.relative_to(icon_base)) for p in all_icons if p.resolve() not in referenced]
+    c.check(
+        len(all_icons) > 0 and not unseen,
+        f"Preview HTML shows every icon in Daehan-Najeon ({len(all_icons)} SVGs)",
+        ", ".join(unseen),
+    )
+
+    for i, block in enumerate(STYLE_BLOCK_RE.findall(text), start=1):
+        stripped = CSS_COMMENT_RE.sub("", block)
+        depth = 0
+        min_depth = 0
+        for ch in stripped:
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                min_depth = min(min_depth, depth)
+        c.check(depth == 0 and min_depth == 0, f"Preview HTML inline <style> #{i} balanced braces", f"final_depth={depth}, min_depth={min_depth}")
+
+
+TERMINAL_FIELDS = ("background", "foreground", "cursor", "cursor_text", "selection_bg", "selection_fg")
+ANSI_NAMES = ("black", "red", "green", "yellow", "blue", "magenta", "cyan", "white")
+
+
+def _hex6(value: object) -> str:
+    """Return the first #RRGGBB in value, upper-cased, or '' when there is none."""
+    m = HEX6_RE.search(str(value))
+    return m.group(0).upper() if m else ""
+
+
+def _new_profile() -> Dict[str, object]:
+    return {"palette": {}}
+
+
+def parse_ghostty(text: str) -> Dict[str, object]:
+    keymap = {
+        "background": "background", "foreground": "foreground",
+        "cursor-color": "cursor", "cursor-text": "cursor_text",
+        "selection-background": "selection_bg", "selection-foreground": "selection_fg",
+    }
+    prof = _new_profile()
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        key = key.strip()
+        if key == "palette":
+            slot, _, color = val.partition("=")
+            if slot.strip().isdigit() and _hex6(color):
+                prof["palette"][int(slot.strip())] = _hex6(color)
+        elif key in keymap and _hex6(val):
+            prof[keymap[key]] = _hex6(val)
+    return prof
+
+
+def parse_kitty(text: str) -> Dict[str, object]:
+    keymap = {
+        "background": "background", "foreground": "foreground",
+        "cursor": "cursor", "cursor_text_color": "cursor_text",
+        "selection_background": "selection_bg", "selection_foreground": "selection_fg",
+    }
+    prof = _new_profile()
+    for raw in text.splitlines():
+        parts = raw.strip().split(None, 1)
+        if len(parts) != 2 or parts[0].startswith("#"):
+            continue
+        key, val = parts
+        slot = re.fullmatch(r"color(\d+)", key)
+        if slot and _hex6(val):
+            prof["palette"][int(slot.group(1))] = _hex6(val)
+        elif key in keymap and _hex6(val):
+            prof[keymap[key]] = _hex6(val)
+    return prof
+
+
+def parse_alacritty(text: str) -> Dict[str, object]:
+    colors = tomllib.loads(text).get("colors", {})
+    prof = _new_profile()
+    sources = {
+        "background": ("primary", "background"), "foreground": ("primary", "foreground"),
+        "cursor": ("cursor", "cursor"), "cursor_text": ("cursor", "text"),
+        "selection_bg": ("selection", "background"), "selection_fg": ("selection", "text"),
+    }
+    for field, (table, key) in sources.items():
+        color = _hex6(colors.get(table, {}).get(key, ""))
+        if color:
+            prof[field] = color
+    for offset, table in ((0, "normal"), (8, "bright")):
+        for i, name in enumerate(ANSI_NAMES):
+            color = _hex6(colors.get(table, {}).get(name, ""))
+            if color:
+                prof["palette"][offset + i] = color
+    return prof
+
+
+def parse_gnome_terminal(text: str) -> Dict[str, object]:
+    varmap = {
+        "BG_COLOR": "background", "FG_COLOR": "foreground",
+        "CURSOR_BG": "cursor", "CURSOR_FG": "cursor_text",
+        "HIGHLIGHT_BG": "selection_bg", "HIGHLIGHT_FG": "selection_fg",
+    }
+    prof = _new_profile()
+    for var, field in varmap.items():
+        m = re.search(rf"^{var}=(.+)$", text, re.MULTILINE)
+        if m and _hex6(m.group(1)):
+            prof[field] = _hex6(m.group(1))
+    m = re.search(r"^PALETTE=(.+)$", text, re.MULTILINE)
+    if m:
+        for i, color in enumerate(HEX6_RE.findall(m.group(1))):
+            prof["palette"][i] = color.upper()
+    return prof
+
+
+def hue_degrees(hex_str: str) -> float:
+    r, g, b = hex_to_rgb(hex_str)
+    return colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)[0] * 360.0
+
+
+def check_terminal_profiles(c: Checker) -> None:
+    profiles = [
+        ("Ghostty", "theme/terminal/daehan-couture.ghostty", parse_ghostty),
+        ("Kitty", "theme/terminal/daehan-couture.kitty.conf", parse_kitty),
+        ("Alacritty", "theme/terminal/daehan-couture.alacritty.toml", parse_alacritty),
+        ("GNOME Terminal", "theme/terminal/apply_gnome_terminal.sh", parse_gnome_terminal),
+    ]
+    parsed: List[Tuple[str, Dict[str, object]]] = []
+    for name, rel, parser in profiles:
+        p = ROOT / rel
+        if not c.check(p.is_file(), f"Terminal profile exists: {rel}", "file missing"):
+            continue
+        text = p.read_text(encoding="utf-8")
+        banned = find_banned_colors(text)
+        c.check(not banned, f"Terminal profile zero banned purple/magenta colors: {rel}", str(banned))
+        try:
+            prof = parser(text)
+        except (tomllib.TOMLDecodeError, ValueError) as exc:
+            c.check(False, f"Terminal profile parses: {rel}", str(exc))
+            continue
+
+        palette: Dict[int, str] = prof["palette"]  # type: ignore[assignment]
+        missing_fields = [f for f in TERMINAL_FIELDS if f not in prof]
+        missing_slots = [i for i in range(16) if i not in palette]
+        complete = not missing_fields and not missing_slots and len(palette) == 16
+        c.check(
+            complete,
+            f"{name} defines background/foreground/cursor/selection + ANSI 0..15",
+            f"missing fields={missing_fields}, missing slots={missing_slots}, slots={sorted(palette)}",
+        )
+        if not complete:
+            continue
+        parsed.append((name, prof))
+
+        bg = str(prof["background"])
+        fg_ratio = contrast_ratio(str(prof["foreground"]), bg)
+        c.check(fg_ratio >= 7.0, f"{name} foreground on background >= 7.0:1 (AAA)", f"{fg_ratio:.2f}:1")
+
+        ansi = {i: contrast_ratio(palette[i], bg) for i in range(1, 16)}
+        low = {i: round(r, 2) for i, r in ansi.items() if r < 4.8}
+        worst = min(ansi, key=ansi.get)
+        c.check(
+            not low,
+            f"{name} ANSI 1..15 on background >= 4.8:1 (min slot {worst} = {ansi[worst]:.2f}:1)",
+            f"below floor: {low}",
+        )
+
+        cursor_ratio = contrast_ratio(str(prof["cursor"]), bg)
+        c.check(cursor_ratio >= 3.0, f"{name} cursor on background >= 3.0:1", f"{cursor_ratio:.2f}:1")
+        ctext_ratio = contrast_ratio(str(prof["cursor_text"]), str(prof["cursor"]))
+        c.check(ctext_ratio >= 4.5, f"{name} cursor text on cursor >= 4.5:1", f"{ctext_ratio:.2f}:1")
+        sel_ratio = contrast_ratio(str(prof["selection_fg"]), str(prof["selection_bg"]))
+        c.check(sel_ratio >= 4.5, f"{name} selection text on selection >= 4.5:1", f"{sel_ratio:.2f}:1")
+
+        # ANSI magenta slots must be the warm Dancheong Coral / Rose Gold, never a purple.
+        hues = {i: hue_degrees(palette[i]) for i in (5, 13)}
+        c.check(
+            all(h < 25.0 for h in hues.values()),
+            f"{name} ANSI magenta slots 5/13 are warm coral (hue < 25 deg)",
+            ", ".join(f"slot {i}={palette[i]} hue={h:.1f}" for i, h in hues.items()),
+        )
+
+    c.check(len(parsed) == len(profiles), "All 4 terminal profiles parsed completely", f"parsed={[n for n, _ in parsed]}")
+    if len(parsed) >= 2:
+        ref_name, ref = parsed[0]
+        for name, prof in parsed[1:]:
+            diffs = [f for f in TERMINAL_FIELDS if prof[f] != ref[f]]
+            diffs += [f"ansi{i}" for i in range(16) if prof["palette"][i] != ref["palette"][i]]  # type: ignore[index]
+            c.check(not diffs, f"{name} palette identical to {ref_name}", ", ".join(diffs))
+
+    gnome_sh = ROOT / "theme/terminal/apply_gnome_terminal.sh"
+    if gnome_sh.is_file():
+        rel = "theme/terminal/apply_gnome_terminal.sh"
+        raw = gnome_sh.read_bytes()
+        text = raw.decode("utf-8")
+        c.check(b"\r\n" not in raw, f"Shell script uses LF (no CRLF): {rel}", "found CRLF")
+        c.check("set -euo pipefail" in text, f"Shell script has 'set -euo pipefail': {rel}")
+        c.check("--dry-run" in text, f"Shell script supports --dry-run: {rel}")
+        bash_path = shutil.which("bash")
+        if bash_path:
+            proc = subprocess.run([bash_path, "-n"], input=raw, capture_output=True)
+            c.check(proc.returncode == 0, f"bash -n syntax check: {rel}", proc.stderr.decode("utf-8", errors="replace").strip())
+        else:
+            c.note(f"bash not on PATH; skipped bash -n for {rel}")
+
 
 def main() -> int:
     c = Checker()
@@ -476,6 +750,7 @@ def main() -> int:
     check_css_and_contrast(c)
     check_plymouth_and_scripts(c)
     check_preview_html(c)
+    check_terminal_profiles(c)
 
     print("=== DAEHAN-Najeon Theme Verification ===")
     print(f"Passed: {len(c.passed)} | Failed: {len(c.failed)}")
