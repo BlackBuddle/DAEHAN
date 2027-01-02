@@ -23,6 +23,7 @@ pub mod gbnf_pda;
 pub mod general_90tps;
 pub mod host_planner;
 pub mod hybrid_radix;
+pub mod idle_budget;
 pub mod image_codec;
 pub mod jpeg_codec;
 pub mod json_mini;
@@ -57,6 +58,12 @@ pub use arbiter::{
     ArbiterPolicyOverride, ArbiterTelemetryInput, ResourceArbiter, ARBITER_CHUNK_BYTES,
     ARBITER_CHUNK_MIB, DEFAULT_EXTERNAL_VRAM_TRIGGER_MIB, DEFAULT_HARD_FLOOR_VRAM_FREE_RATIO,
     DEFAULT_HYSTERESIS_MS, DEFAULT_SOFT_VRAM_FREE_RATIO,
+};
+pub use idle_budget::{
+    compute_coupled_idle_tier_plan, format_user_idle_budget_json, parse_user_idle_budget_json,
+    CoupledTierInput, CoupledTierPlan, UserIdleBudget, DEFAULT_IDLE_TIMEOUT_SECS,
+    DEFAULT_USER_RESERVE_PCT, MAX_IDLE_TIMEOUT_SECS, MAX_USER_RESERVE_PCT,
+    MIN_IDLE_TIMEOUT_SECS, MIN_USER_RESERVE_PCT,
 };
 pub use backend_port::{
     BackendCapabilities, BackendChatMessage, BackendChatRole, BackendError, BackendFinishReason,

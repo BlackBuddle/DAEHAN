@@ -13,8 +13,9 @@ use daehan_contract::{
     FLAG_RT_ROBOT_ACTIVE, FLAG_SEAT0_HUMAN_ACTIVE,
 };
 use daehan_core::{
-    parse_arbiter_policy_json, ArbiterActionKind, ArbiterConfig, ArbiterTelemetryInput,
-    LyapunovDeficitQueues, ResourceArbiter,
+    compute_coupled_idle_tier_plan, format_user_idle_budget_json, parse_arbiter_policy_json,
+    parse_user_idle_budget_json, ArbiterActionKind, ArbiterConfig, ArbiterTelemetryInput,
+    CoupledTierInput, LyapunovDeficitQueues, ResourceArbiter, UserIdleBudget,
 };
 use daehan_cortex_gpu::hot_kernels::{
     compute_damped_evict_count, reload_cost_score, select_coldest_chunks_cost_aware,
@@ -492,4 +493,69 @@ fn test_w8a_11_idle_12_34_pct_headroom_and_150mib_chrome_zero_eviction() {
         assert_eq!(dec.vram_target_delta_chunks, 0);
         assert_eq!(dec.evicted_bytes_last_tick, 0);
     }
+}
+
+#[test]
+fn test_w8a_12_coupled_user_idle_dial_monotonic_vram_ram_ssd_and_wake_restore() {
+    let base_input = |is_idle_expired: bool| CoupledTierInput {
+        vram_total_mib: 12_282.0,
+        current_vram_free_mib: 1_515.0,
+        current_vq_chunks: 100,
+        max_vq_chunks: 100,
+        max_ple_mib: 2_048.0,
+        is_idle_expired,
+    };
+
+    let b12 = UserIdleBudget::clamped(12.0, 180);
+    let b35 = UserIdleBudget::clamped(35.0, 120);
+    let b65 = UserIdleBudget::clamped(65.0, 60);
+
+    // JSON round-trip verification for idle_budget.json wire format.
+    for &b in &[b12, b35, b65] {
+        let raw = format_user_idle_budget_json(b);
+        let parsed = parse_user_idle_budget_json(&raw).expect("idle_budget json round-trip");
+        assert!((parsed.reserve_pct - b.reserve_pct).abs() < 1e-6);
+        assert_eq!(parsed.idle_timeout_secs, b.idle_timeout_secs);
+    }
+
+    let p12 = compute_coupled_idle_tier_plan(b12, base_input(false));
+    let p35 = compute_coupled_idle_tier_plan(b35, base_input(false));
+    let p65 = compute_coupled_idle_tier_plan(b65, base_input(false));
+    let p_exp = compute_coupled_idle_tier_plan(b12, base_input(true));
+    let p_wake = compute_coupled_idle_tier_plan(b12, base_input(false));
+
+    // Monotonic descent across 12% -> 35% -> 65% -> idle_expired.
+    assert!(p12.target_vq_chunks > p35.target_vq_chunks);
+    assert!(p35.target_vq_chunks > p65.target_vq_chunks);
+    assert_eq!(p_exp.target_vq_chunks, 0);
+
+    assert!(!p12.target_ram_slab_reclaim);
+    assert!(!p35.target_ram_slab_reclaim);
+    assert!(p65.target_ram_slab_reclaim);
+    assert!(p_exp.target_ram_slab_reclaim);
+
+    assert_eq!(p12.target_ple_budget_mib, 2_048.0);
+    assert_eq!(p35.target_ple_budget_mib, 2_048.0);
+    assert!(p65.target_ple_budget_mib < p35.target_ple_budget_mib);
+    assert_eq!(p_exp.target_ple_budget_mib, 0.0);
+
+    assert!(!p12.ssd_tier3_prefetch_active);
+    assert!(!p35.ssd_tier3_prefetch_active);
+    assert!(p65.ssd_tier3_prefetch_active);
+    assert_eq!(p65.ssd_lookahead_layers, 4);
+    assert!(p_exp.ssd_tier3_prefetch_active);
+    assert_eq!(p_exp.ssd_lookahead_layers, 3);
+
+    assert!(p12.cpu_ai_core_pct > p35.cpu_ai_core_pct);
+    assert!(p35.cpu_ai_core_pct > p65.cpu_ai_core_pct);
+    assert!(p65.cpu_ai_core_pct > p_exp.cpu_ai_core_pct);
+    assert_eq!(p_exp.cpu_ai_core_pct, 15);
+
+    assert!(p12.estimated_speed_ratio > p35.estimated_speed_ratio);
+    assert!(p35.estimated_speed_ratio > p65.estimated_speed_ratio);
+    assert!(p65.estimated_speed_ratio > p_exp.estimated_speed_ratio);
+    assert_eq!(p_exp.estimated_speed_ratio, 0.0);
+
+    // Wake back to 12% restores exact pre-expiry full-speed allocation.
+    assert_eq!(p_wake, p12);
 }

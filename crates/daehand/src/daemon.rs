@@ -25,16 +25,19 @@ use daehan_contract::{
     IpcFramePacket, IpcLargePromptPayload, IpcLargeResponsePayload, IpcPromptPacket,
     IpcResponsePacket, IpcStreamDeltaPacket, KvQuantMode, MotorSurfaceMode, ProviderOrigin,
     TaintLevel, TurnTimingsReport, DAEHAN_VIRTUAL_INPUT_PID, DAEHAN_VIRTUAL_INPUT_VID,
-    DEFAULT_SLEEP_MICRO_RANK, IPC_CONTROL_MAGIC, IPC_FRAME_FLAG_CANCELLED, IPC_FRAME_FLAG_ERROR,
+    DEFAULT_SLEEP_MICRO_RANK, FLAG_HARD_FLOOR, FLAG_LEASE_PINNED, FLAG_RT_ROBOT_ACTIVE,
+    IPC_CONTROL_MAGIC,
+    IPC_FRAME_FLAG_CANCELLED, IPC_FRAME_FLAG_ERROR,
     IPC_FRAME_FLAG_HAS_TOOL_CALL, IPC_FRAME_FLAG_TAINTED, IPC_FRAME_MAGIC, IPC_PACKET_MAX_BYTES,
     IPC_PROMPT_MAGIC, IPC_STREAM_CHUNK_MAGIC, IPC_STREAM_DELTA_MAX_BYTES, MAX_SLEEP_MICRO_EXPERTS,
 };
 use daehan_core::{
-    evaluate_motor_reflex_step, json_escape_str, parse_json,
-    parse_structured_tool_calls_with_policy, split_thinking_and_content, BackendFinishReason,
-    BackendToolCall, BackendToolDef, BackgroundReclaimPolicy, JsonValue, LyapunovDeficitQueues,
-    ReclaimSignals, RgbImage, ToolChoicePolicy, DEFAULT_VRAM_HEADROOM_PCT, MAX_VRAM_HEADROOM_PCT,
-    MIN_VRAM_HEADROOM_PCT,
+    compute_coupled_idle_tier_plan, evaluate_motor_reflex_step, json_escape_str, parse_json,
+    parse_structured_tool_calls_with_policy, parse_user_idle_budget_json,
+    split_thinking_and_content, BackendFinishReason, BackendToolCall, BackendToolDef,
+    BackgroundReclaimPolicy, CoupledTierInput, CoupledTierPlan, JsonValue, LyapunovDeficitQueues,
+    ReclaimSignals, RgbImage, ToolChoicePolicy, UserIdleBudget, DEFAULT_VRAM_HEADROOM_PCT,
+    MAX_VRAM_HEADROOM_PCT, MIN_USER_RESERVE_PCT, MIN_VRAM_HEADROOM_PCT,
 };
 use daehan_gate::{
     parse_safe_exec_request, sd_notify_state, to_hex, ActionPacket, ActionTier, FileMutationOp,
@@ -1154,6 +1157,60 @@ fn run_unified_turn(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn write_v42_telemetry_json(
+    path: &Path,
+    fovea_tile_size: u32,
+    dmabuf_cuda_supported: bool,
+    kv_hub_clients: usize,
+    budget: UserIdleBudget,
+    plan: &CoupledTierPlan,
+    live_vram_free_mib: f64,
+    live_vram_total_mib: f64,
+    active_vq_chunks: usize,
+    tier3_attached: bool,
+    tier3_requests_submitted: u64,
+    tier3_cache_hits: u64,
+) {
+    let eff_ssd_active = plan.ssd_tier3_prefetch_active && tier3_attached;
+    let eff_lookahead = if eff_ssd_active { plan.ssd_lookahead_layers } else { 0 };
+    let payload = format!(
+        "{{\"fovea_tile_size\":{},\"fovea_savings_pct\":0.0,\"dmabuf_cuda_supported\":{},\"kv_hub_clients\":{},\"tier3_attached\":{},\"tier3_requests_submitted\":{},\"tier3_cache_hits\":{},\"reserve_pct\":{:.1},\"idle_timeout_secs\":{},\"is_idle_expired\":{},\"target_vram_free_mib\":{:.1},\"live_vram_free_mib\":{:.1},\"live_vram_total_mib\":{:.1},\"active_vq_chunks\":{},\"target_vq_chunks\":{},\"target_ram_slab_reclaim\":{},\"target_ple_budget_mib\":{:.1},\"ssd_tier3_prefetch_active\":{},\"ssd_lookahead_layers\":{},\"cpu_ai_core_pct\":{},\"estimated_speed_ratio\":{:.3}}}",
+        fovea_tile_size,
+        dmabuf_cuda_supported,
+        kv_hub_clients,
+        tier3_attached,
+        tier3_requests_submitted,
+        tier3_cache_hits,
+        budget.reserve_pct,
+        budget.idle_timeout_secs,
+        plan.is_idle_expired,
+        plan.target_vram_free_mib,
+        live_vram_free_mib,
+        live_vram_total_mib,
+        active_vq_chunks,
+        plan.target_vq_chunks,
+        plan.target_ram_slab_reclaim,
+        plan.target_ple_budget_mib,
+        eff_ssd_active,
+        eff_lookahead,
+        plan.cpu_ai_core_pct,
+        plan.estimated_speed_ratio,
+    );
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    if fs::write(&tmp_path, &payload).is_ok() {
+        if fs::rename(&tmp_path, path).is_err() {
+            let _ = fs::write(path, &payload);
+            let _ = fs::remove_file(&tmp_path);
+        }
+    } else {
+        let _ = fs::write(path, &payload);
+    }
+}
+
 /// Run the unified air-gapped resident `daehand` service loop, loading model weights ONCE and
 /// servicing cross-process `MAP_SHARED` `SharedIpcRing` requests (legacy `<= 4 KiB` + framed
 /// `<= 4 MiB` + true per-token `DHST` streaming), `10 ms` PSI/endocrine ticks, `500 ms` periodic
@@ -1256,6 +1313,33 @@ pub fn run_resident_daemon(
         Some(dir) if !dir.is_empty() => PathBuf::from(dir).join("daehan").join("v42_telemetry.json"),
         _ => PathBuf::from(".tmp").join("daehan").join("v42_telemetry.json"),
     };
+    let idle_budget_path = match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir).join("daehan").join("idle_budget.json"),
+        _ => PathBuf::from(".tmp").join("daehan").join("idle_budget.json"),
+    };
+    let mut active_idle_budget = UserIdleBudget::default();
+    let mut last_applied_reserve_pct: f64 = active_idle_budget.reserve_pct;
+    let mut last_applied_idle_timeout_secs: u64 = active_idle_budget.idle_timeout_secs;
+    let mut last_idle_expired = false;
+    let mut coupled_plan_initialized = false;
+    let mut last_coupled_plan = compute_coupled_idle_tier_plan(
+        active_idle_budget,
+        CoupledTierInput {
+            vram_total_mib: 0.0,
+            current_vram_free_mib: 0.0,
+            current_vq_chunks: 0,
+            max_vq_chunks: 0,
+            max_ple_mib: 0.0,
+            is_idle_expired: false,
+        },
+    );
+    last_coupled_plan.cpu_ai_core_pct = ArbiterConfig::default().base_cpu_ai_core_pct;
+    let mut last_live_vram_free_mib: f64 = 0.0;
+    let mut last_live_vram_total_mib: f64 = 0.0;
+    let mut last_active_vq_chunks: usize = 0;
+    let mut last_tier3_attached = false;
+    let mut last_tier3_requests_submitted: u64 = 0;
+    let mut last_tier3_cache_hits: u64 = 0;
     let mut v42_telemetry_published = false;
     let mut queues = LyapunovDeficitQueues::default();
     let mut resource_arbiter = ResourceArbiter::new(ArbiterConfig::default());
@@ -1400,16 +1484,34 @@ pub fn run_resident_daemon(
             let tau_ret = action.tau_ret.clamp(0.05, 0.95);
 
             // Step v4.2 3-tier causal ResourceArbiter and publish 64-byte DHARB001 SHM frame.
-            if gpu_loaded && baseline_vram_free_mib <= 0.0 {
-                baseline_vram_free_mib = vram_free_mib;
+            // Measure recoverable VRAM (`free + elastic_vq_chunks * 64 MiB`) so DAEHAN's own
+            // reserve-dial shrink/restore transitions NEVER masquerade as external contention.
+            if let DaemonRuntimeSlot::Loaded { ref engine, .. } = slot {
+                if let Some(hetero) = engine.as_heterogeneous() {
+                    last_active_vq_chunks = hetero.vq_cache_active_chunks();
+                    last_tier3_attached = hetero.tier3_prefetcher().is_some();
+                    if let Some(pf) = hetero.tier3_prefetcher() {
+                        let t = pf.telemetry();
+                        last_tier3_requests_submitted = t.requests_submitted;
+                        last_tier3_cache_hits = t.cache_hits;
+                    }
+                }
             }
-            let external_vram_delta_mib = if gpu_loaded && baseline_vram_free_mib > 0.0 {
-                (baseline_vram_free_mib - vram_free_mib).max(0.0)
+            let recoverable_vram_free_mib = if gpu_loaded {
+                vram_free_mib + (last_active_vq_chunks as f64) * 64.0
             } else {
                 0.0
             };
-            if gpu_loaded && vram_free_mib > baseline_vram_free_mib {
-                baseline_vram_free_mib = vram_free_mib;
+            if gpu_loaded && baseline_vram_free_mib <= 0.0 {
+                baseline_vram_free_mib = recoverable_vram_free_mib;
+            }
+            let external_vram_delta_mib = if gpu_loaded && baseline_vram_free_mib > 0.0 {
+                (baseline_vram_free_mib - recoverable_vram_free_mib).max(0.0)
+            } else {
+                0.0
+            };
+            if gpu_loaded && recoverable_vram_free_mib > baseline_vram_free_mib {
+                baseline_vram_free_mib = recoverable_vram_free_mib;
             }
             let current_resident_chunks = if gpu_loaded && vram_total_mib > vram_free_mib {
                 (((vram_total_mib - vram_free_mib) / 64.0).floor() as usize).max(1)
@@ -1428,7 +1530,7 @@ pub fn run_resident_daemon(
                 refreshed.rt_robot_active = arbiter_lease.rt_robot_active;
                 arbiter_lease = refreshed;
             }
-            let (arb_dec, _arb_frame) = step_arbiter_tick(
+            let (arb_dec, mut arb_frame) = step_arbiter_tick(
                 &mut resource_arbiter,
                 &EndocrineLiveSample {
                     cpu_psi_pct,
@@ -1458,8 +1560,20 @@ pub fn run_resident_daemon(
                     power_state: power_fsm_telemetry.current_state,
                 },
                 None,
-                arbiter_shm_writer.as_mut(),
+                None,
             );
+            if coupled_plan_initialized
+                && (active_idle_budget.reserve_pct > MIN_USER_RESERVE_PCT || last_idle_expired)
+                && (arb_frame.flags
+                    & (FLAG_HARD_FLOOR | FLAG_LEASE_PINNED | FLAG_RT_ROBOT_ACTIVE))
+                    == 0
+            {
+                arb_frame.cpu_ai_core_pct =
+                    arb_frame.cpu_ai_core_pct.min(last_coupled_plan.cpu_ai_core_pct);
+            }
+            if let Some(ref mut writer) = arbiter_shm_writer {
+                let _ = writer.write_frame(&arb_frame);
+            }
             let damped_evict = daehan_cortex_gpu::hot_kernels::compute_damped_evict_count(
                 arb_dec.vram_target_delta_chunks,
                 current_resident_chunks,
@@ -1474,20 +1588,28 @@ pub fn run_resident_daemon(
                 last_arbiter_evicted_chunks =
                     last_arbiter_evicted_chunks.saturating_add(damped_evict);
             }
+            if gpu_loaded {
+                last_live_vram_free_mib = vram_free_mib;
+                last_live_vram_total_mib = vram_total_mib;
+            }
             if !v42_telemetry_published || delta_requests > 0 {
                 v42_telemetry_published = true;
                 let kv_tel = shared_kv_hub.telemetry();
                 let fovea_cfg = fovea_selector.config();
-                let payload = format!(
-                    "{{\"fovea_tile_size\":{},\"fovea_savings_pct\":0.0,\"dmabuf_cuda_supported\":{},\"kv_hub_clients\":{},\"tier3_requests_submitted\":0,\"tier3_cache_hits\":0}}",
+                write_v42_telemetry_json(
+                    &v42_telemetry_path,
                     fovea_cfg.tile_size,
                     dmabuf_importer.supports_zero_copy(),
                     kv_tel.registered_clients,
+                    active_idle_budget,
+                    &last_coupled_plan,
+                    last_live_vram_free_mib,
+                    last_live_vram_total_mib,
+                    last_active_vq_chunks,
+                    last_tier3_attached,
+                    last_tier3_requests_submitted,
+                    last_tier3_cache_hits,
                 );
-                if let Some(parent) = v42_telemetry_path.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                let _ = fs::write(&v42_telemetry_path, payload);
             }
 
             let idle_sec = now.duration_since(last_activity).as_secs_f64();
@@ -1591,15 +1713,98 @@ pub fn run_resident_daemon(
             last_reclaim_check = now;
             let _ = ipc_frame_state.evict_expired(now);
             let idle_secs = now.duration_since(last_activity).as_secs_f64();
+
+            // Poll runtime coupled user idle/reserve dial file (`idle_budget.json`) directly
+            // to avoid coarse tmpfs mtime collisions on rapid slider updates.
+            if let Ok(raw) = fs::read_to_string(&idle_budget_path) {
+                if let Ok(parsed) = parse_user_idle_budget_json(&raw) {
+                    active_idle_budget = parsed;
+                }
+            }
+            let is_idle_expired = idle_secs >= active_idle_budget.idle_timeout_secs as f64;
+            let dial_changed = !coupled_plan_initialized
+                || (active_idle_budget.reserve_pct - last_applied_reserve_pct).abs() > 1e-6
+                || active_idle_budget.idle_timeout_secs != last_applied_idle_timeout_secs
+                || is_idle_expired != last_idle_expired;
+            if dial_changed {
+                if let DaemonRuntimeSlot::Loaded { ref mut engine, .. } = slot {
+                    if let Some(hetero) = engine.as_heterogeneous_mut() {
+                        let input = hetero.coupled_tier_input(is_idle_expired);
+                        let vq_before = input.current_vq_chunks;
+                        let plan = compute_coupled_idle_tier_plan(active_idle_budget, input);
+                        match hetero.apply_coupled_tier_plan(&plan) {
+                            Ok(rep) => {
+                                eprintln!(
+                                    "daehand idle-dial: reserve={:.1}% expired={} vq={}->{}/{} vram_free={:.0}MiB ple={:.0}MiB ssd_tier3={} speed_est={:.2}",
+                                    plan.effective_reserve_pct,
+                                    plan.is_idle_expired,
+                                    vq_before,
+                                    rep.active_vq_chunks,
+                                    input.max_vq_chunks,
+                                    rep.vram_free_mib,
+                                    plan.target_ple_budget_mib,
+                                    rep.ssd_tier3_active,
+                                    plan.estimated_speed_ratio,
+                                );
+                                last_applied_reserve_pct = active_idle_budget.reserve_pct;
+                                last_applied_idle_timeout_secs =
+                                    active_idle_budget.idle_timeout_secs;
+                                last_idle_expired = is_idle_expired;
+                                coupled_plan_initialized = true;
+                                last_coupled_plan = plan;
+                                last_live_vram_free_mib = rep.vram_free_mib;
+                                last_live_vram_total_mib = rep.vram_total_mib;
+                                last_active_vq_chunks = rep.active_vq_chunks;
+                                last_tier3_attached = rep.ssd_tier3_attached;
+                                baseline_vram_free_mib =
+                                    rep.vram_free_mib + (rep.active_vq_chunks as f64) * 64.0;
+                                let kv_tel = shared_kv_hub.telemetry();
+                                write_v42_telemetry_json(
+                                    &v42_telemetry_path,
+                                    fovea_selector.config().tile_size,
+                                    dmabuf_importer.supports_zero_copy(),
+                                    kv_tel.registered_clients,
+                                    active_idle_budget,
+                                    &last_coupled_plan,
+                                    last_live_vram_free_mib,
+                                    last_live_vram_total_mib,
+                                    last_active_vq_chunks,
+                                    last_tier3_attached,
+                                    last_tier3_requests_submitted,
+                                    last_tier3_cache_hits,
+                                );
+                                v42_telemetry_published = true;
+                            }
+                            Err(err) => {
+                                eprintln!("daehand warn: apply_coupled_tier_plan failed: {err}");
+                            }
+                        }
+                    }
+                }
+            }
+
+            let coupled_dial_managing =
+                active_idle_budget.reserve_pct > MIN_USER_RESERVE_PCT || is_idle_expired;
             match slot {
                 DaemonRuntimeSlot::Loaded { ref mut engine, .. } => {
                     if let Some(hetero) = engine.as_heterogeneous_mut() {
                         let dec =
                             hetero.evaluate_resident_background_reclaim(&reclaim_policy, idle_secs, 0);
                         let is_idle_slab = dec.reason == "idle_slab_reclaim";
-                        let should_run = dec.release_vram_chunks
-                            || (dec.reason != "healthy_steady_state"
-                                && (!is_idle_slab || !already_idle_reclaimed));
+                        let is_emergency_ram = matches!(
+                            dec.reason,
+                            "non_finite_telemetry_fail_closed"
+                                | "psi_critical_clamp"
+                                | "host_ram_and_vram_pressure"
+                                | "host_ram_psi_or_low_memavailable"
+                        );
+                        let should_run = if coupled_dial_managing {
+                            is_emergency_ram
+                        } else {
+                            dec.release_vram_chunks
+                                || (dec.reason != "healthy_steady_state"
+                                    && (!is_idle_slab || !already_idle_reclaimed))
+                        };
                         if should_run {
                             let rep_res = if is_idle_slab {
                                 hetero.reclaim_cold_slab_pages()
@@ -1670,6 +1875,10 @@ pub fn run_resident_daemon(
                 if resets_idle {
                     last_activity = Instant::now();
                     already_idle_reclaimed = false;
+                    if last_idle_expired {
+                        last_idle_expired = false;
+                        last_coupled_plan.is_idle_expired = false;
+                    }
                     if power_fsm_telemetry.p0_kick_armed {
                         if let DaemonRuntimeSlot::Loaded { ref mut engine, .. } = slot {
                             if let Some(hetero) = engine.as_heterogeneous_mut() {

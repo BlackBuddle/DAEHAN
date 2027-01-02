@@ -489,4 +489,50 @@ fn e2_radix_store_integration_and_inference_none_fast_path_non_regression() {
         hook_tel.requests_submitted
     );
     assert!(hook_tel.bytes_prefetched >= (stride * 3) as u64);
+
+    // 3. Coupled idle/reserve dial engine state-transition verification (Blocker 2 + Major 1):
+    //    60% active -> idle_expired (80% standby) -> prepare_for_turn_wake() must restore 60%
+    //    (never stuck at 80%), and <50% dial must gate tier3_prefetcher off honestly.
+    let b60 = daehan_core::UserIdleBudget::clamped(60.0, 60);
+    let p60 = daehan_core::compute_coupled_idle_tier_plan(b60, eng_hook.coupled_tier_input(false));
+    let rep60 = eng_hook.apply_coupled_tier_plan(&p60).expect("apply 60%");
+    assert!(rep60.ssd_tier3_attached);
+    assert!(rep60.ssd_tier3_active);
+    assert!((eng_hook.vram_headroom_pct() - 60.0).abs() < 1e-6);
+
+    let p_exp = daehan_core::compute_coupled_idle_tier_plan(b60, eng_hook.coupled_tier_input(true));
+    let _ = eng_hook.apply_coupled_tier_plan(&p_exp).expect("apply expired");
+    assert!((eng_hook.vram_headroom_pct() - 80.0).abs() < 1e-6);
+
+    eng_hook.prepare_for_turn_wake().expect("wake from expired");
+    assert!(
+        (eng_hook.vram_headroom_pct() - 60.0).abs() < 1e-6,
+        "wake must restore active 60% reserve instead of staying stuck at 80%, got {}",
+        eng_hook.vram_headroom_pct()
+    );
+
+    let b20 = daehan_core::UserIdleBudget::clamped(20.0, 180);
+    let p20 = daehan_core::compute_coupled_idle_tier_plan(b20, eng_hook.coupled_tier_input(false));
+    let rep20 = eng_hook.apply_coupled_tier_plan(&p20).expect("apply 20%");
+    assert!(!rep20.ssd_tier3_active);
+    let reqs_before = eng_hook.tier3_prefetcher().unwrap().telemetry().requests_submitted;
+    let _ = eng_hook
+        .run_prompt_turn_with_options(
+            Some("System prompt"),
+            "Hello Gated",
+            None,
+            2,
+            0.0,
+            false,
+            &PromptTurnOptions::default(),
+            None,
+        )
+        .expect("gated turn");
+    let reqs_after = eng_hook.tier3_prefetcher().unwrap().telemetry().requests_submitted;
+    assert_eq!(reqs_after, reqs_before, "20% dial must genuinely gate off tier3 prefetch");
+
+    // Verify unattached prefetcher reports ssd_tier3_attached=false & ssd_tier3_active=false.
+    let rep_unattached = eng_none.apply_coupled_tier_plan(&p60).expect("apply 60% unattached");
+    assert!(!rep_unattached.ssd_tier3_attached);
+    assert!(!rep_unattached.ssd_tier3_active);
 }

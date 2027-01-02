@@ -15,13 +15,19 @@ use daehan_contract::{
     ParallelWorkspaceId, ParallelWorkspaceSpec, ParallelWorkspaceStatus, WorkspaceBackendKind,
     MAX_PARALLEL_WORKSPACES,
 };
-use daehan_core::{json_escape_str, parse_json, JsonValue};
+use daehan_core::{
+    compute_coupled_idle_tier_plan, json_escape_str, parse_json, JsonValue, UserIdleBudget,
+};
 use daehan_gate::{GateSocketClient, GuardHarness, OsPortController, ParallelWorkspacePool};
 
-use crate::os_bus_http_v42::{handle_os_bus_v42_route, OsBusV42State};
+use crate::os_bus_http_v42::{
+    default_12gb_preview_input, format_coupled_idle_telemetry_fields, handle_os_bus_v42_route,
+    idle_budget_file_path, load_user_idle_budget_from_path, sync_coupled_idle_post_to_path,
+    OsBusV42State,
+};
 
 /// Shared runtime snapshot for `/v1/os/arbiter` (wired to live `daehand` telemetry by coordinator).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OsArbiterSnapshot {
     pub lease_pinned: bool,
     pub lease_ttl_ms: u32,
@@ -33,6 +39,7 @@ pub struct OsArbiterSnapshot {
     pub vram_target_delta_chunks: i16,
     pub evicted_bytes_last_tick: u64,
     pub pin_reason: String,
+    pub idle_budget: UserIdleBudget,
 }
 
 impl Default for OsArbiterSnapshot {
@@ -48,6 +55,7 @@ impl Default for OsArbiterSnapshot {
             vram_target_delta_chunks: 0,
             evicted_bytes_last_tick: 0,
             pin_reason: String::new(),
+            idle_budget: UserIdleBudget::default(),
         }
     }
 }
@@ -58,6 +66,7 @@ pub struct OsBusState {
     pub ports: Mutex<OsPortController>,
     pub guard: Mutex<GuardHarness>,
     pub arbiter: Arc<Mutex<OsArbiterSnapshot>>,
+    pub idle_budget_path: PathBuf,
     pub gate_agent_sock: Option<PathBuf>,
     pub gate_approve_sock: Option<PathBuf>,
     pub v42: OsBusV42State,
@@ -76,11 +85,17 @@ impl OsBusState {
         let gate_approve_sock = std::env::var_os("DAEHAN_GATE_APPROVE_SOCK")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
+        let budget_path = idle_budget_file_path();
+        let initial_snap = OsArbiterSnapshot {
+            idle_budget: load_user_idle_budget_from_path(&budget_path),
+            ..OsArbiterSnapshot::default()
+        };
         Self {
             workspaces: Mutex::new(pool),
             ports: Mutex::new(OsPortController::new()),
             guard: Mutex::new(GuardHarness::new(profile, mode)),
-            arbiter: Arc::new(Mutex::new(OsArbiterSnapshot::default())),
+            arbiter: Arc::new(Mutex::new(initial_snap)),
+            idle_budget_path: budget_path,
             gate_agent_sock,
             gate_approve_sock,
             v42: OsBusV42State::new(),
@@ -224,8 +239,9 @@ fn format_audit_event_json(ev: &GuardAuditEvent) -> String {
 }
 
 fn format_arbiter_snapshot_json(snap: &OsArbiterSnapshot) -> String {
+    let coupled = format_coupled_idle_telemetry_fields(snap.idle_budget);
     format!(
-        "{{\"lease_pinned\":{},\"lease_ttl_ms\":{},\"seat0_human_active\":{},\"rt_robot_active\":{},\"hard_floor_active\":{},\"policy_override_active\":{},\"cpu_ai_core_pct\":{},\"vram_target_delta_chunks\":{},\"evicted_bytes_last_tick\":{},\"pin_reason\":{}}}",
+        "{{\"lease_pinned\":{},\"lease_ttl_ms\":{},\"seat0_human_active\":{},\"rt_robot_active\":{},\"hard_floor_active\":{},\"policy_override_active\":{},\"cpu_ai_core_pct\":{},\"vram_target_delta_chunks\":{},\"evicted_bytes_last_tick\":{},\"pin_reason\":{}{}}}",
         snap.lease_pinned,
         snap.lease_ttl_ms,
         snap.seat0_human_active,
@@ -236,6 +252,7 @@ fn format_arbiter_snapshot_json(snap: &OsArbiterSnapshot) -> String {
         snap.vram_target_delta_chunks,
         snap.evicted_bytes_last_tick,
         json_escape_str(&snap.pin_reason),
+        coupled,
     )
 }
 
@@ -533,12 +550,24 @@ fn handle_arbiter(state: &OsBusState, method: &str, body: &str) -> (u16, String)
             };
             let obj = val.as_object().expect("checked object");
             let mut snap = state.arbiter.lock().unwrap_or_else(|e| e.into_inner());
+            let mut next_budget = snap.idle_budget;
+            let idle_updated =
+                match sync_coupled_idle_post_to_path(&val, &mut next_budget, &state.idle_budget_path)
+                {
+                    Ok(u) => u,
+                    Err(e) => return e,
+                };
+            snap.idle_budget = next_budget;
             if let Some(JsonValue::Bool(b)) = obj.get("lease_pinned") { snap.lease_pinned = *b; }
             if let Some(v) = obj.get("lease_ttl_ms").and_then(JsonValue::as_u64) { snap.lease_ttl_ms = v.min(u64::from(u32::MAX)) as u32; }
             if let Some(JsonValue::Bool(b)) = obj.get("seat0_human_active") { snap.seat0_human_active = *b; }
             if let Some(JsonValue::Bool(b)) = obj.get("rt_robot_active") { snap.rt_robot_active = *b; }
             if let Some(JsonValue::Bool(b)) = obj.get("policy_override_active") { snap.policy_override_active = *b; }
-            if let Some(v) = obj.get("cpu_ai_core_pct").and_then(JsonValue::as_u64) { snap.cpu_ai_core_pct = v.min(100) as u8; }
+            if let Some(v) = obj.get("cpu_ai_core_pct").and_then(JsonValue::as_u64) {
+                snap.cpu_ai_core_pct = v.min(100) as u8;
+            } else if idle_updated {
+                snap.cpu_ai_core_pct = compute_coupled_idle_tier_plan(snap.idle_budget, default_12gb_preview_input()).cpu_ai_core_pct;
+            }
             if let Some(s) = obj.get("pin_reason").and_then(JsonValue::as_str) { snap.pin_reason = s.to_owned(); }
             (200, format_arbiter_snapshot_json(&snap))
         }
@@ -652,5 +681,35 @@ mod tests {
         let (code, body) = handle_os_bus_http_request(&state, "GET", "/v1/os/apps", "").unwrap();
         assert_eq!(code, 200);
         assert!(body.contains("\"surfaces\":"));
+    }
+
+    #[test]
+    fn test_os_bus_arbiter_coupled_idle_dial_and_validation() {
+        let mut state = OsBusState::desktop_default();
+        let tmp_path = std::path::PathBuf::from(".tmp").join(format!("test_idle_budget_{}.json", std::process::id()));
+        state.idle_budget_path = tmp_path.clone();
+        let _ = std::fs::remove_file(&tmp_path);
+        let (code, body45) = handle_os_bus_http_request(&state, "POST", "/v1/os/arbiter", r#"{"reserve_pct":45.0,"idle_timeout_secs":60}"#).unwrap();
+        assert_eq!(code, 200);
+        let j45 = parse_json(&body45).unwrap();
+        assert!((j45.get("reserve_pct").and_then(JsonValue::as_f64).unwrap() - 45.0).abs() < 1e-6);
+        assert_eq!(j45.get("ssd_tier3_prefetch_active"), Some(&JsonValue::Bool(false)));
+        let vq45 = j45.get("target_vq_chunks").and_then(JsonValue::as_u64).unwrap();
+        let spd45 = j45.get("estimated_speed_ratio").and_then(JsonValue::as_f64).unwrap();
+        let (code, body65) = handle_os_bus_http_request(&state, "POST", "/v1/os/arbiter", r#"{"reserve_pct":65.0}"#).unwrap();
+        assert_eq!(code, 200);
+        let j65 = parse_json(&body65).unwrap();
+        assert_eq!(j65.get("ssd_tier3_prefetch_active"), Some(&JsonValue::Bool(true)));
+        assert!(j65.get("target_vq_chunks").and_then(JsonValue::as_u64).unwrap() < vq45);
+        assert!(j65.get("estimated_speed_ratio").and_then(JsonValue::as_f64).unwrap() < spd45);
+        for (body, key) in [(r#"{"reserve_pct":5.0}"#, "invalid_reserve_pct"), (r#"{"reserve_pct":95.0}"#, "invalid_reserve_pct"), (r#"{"idle_timeout_secs":1}"#, "invalid_idle_timeout_secs")] {
+            let (code, err) = handle_os_bus_http_request(&state, "POST", "/v1/os/arbiter", body).unwrap();
+            assert_eq!(code, 422);
+            assert!(err.contains(key));
+        }
+        let reloaded = load_user_idle_budget_from_path(&tmp_path);
+        assert!((reloaded.reserve_pct - 65.0).abs() < 1e-6);
+        assert_eq!(reloaded.idle_timeout_secs, 60);
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }

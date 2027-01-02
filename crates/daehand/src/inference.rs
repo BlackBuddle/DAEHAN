@@ -49,7 +49,8 @@ use daehan_core::{
         sam_peak_prob_allows_draft, softmax_probs_top_p_f64, DEFAULT_SAM_T_GT_0_MIN_PEAK_PROB,
     },
     static_hot_experts_dynamic, wtinylfu_should_admit, BackgroundReclaimPolicy,
-    CausalOnlineRidgeGate, CausalSuffixAutomatonDrafter, CheckpointIdentity, ElasticVramPlanInput,
+    CausalOnlineRidgeGate, CausalSuffixAutomatonDrafter, CheckpointIdentity, CoupledTierInput,
+    CoupledTierPlan, ElasticVramPlanInput,
     ExtendedSamplingParams, GbnfGrammar, GbnfPdaState, GlobalWTinyLfuTracker,
     HybridConversationPark, HybridRadixManager,
     HybridSamMtpGate, LyapunovDeficitQueues, OnlineCostRatioSpecGate, ParkConfig, ParkDecision,
@@ -146,6 +147,18 @@ pub struct BackgroundReclaimReport {
     pub ple_bytes_after: usize,
     pub vram_free_mib: f64,
     pub mem_available_mib: f64,
+}
+
+/// Result returned by [`HeterogeneousInferenceEngine::apply_coupled_tier_plan`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CoupledTierApplyReport {
+    pub active_vq_chunks: usize,
+    pub vram_free_mib: f64,
+    pub vram_total_mib: f64,
+    pub ple_bytes_after: u64,
+    pub slab_reclaimed: bool,
+    pub ssd_tier3_active: bool,
+    pub ssd_tier3_attached: bool,
 }
 
 /// Optional sampling, stop-sequence, and per-token streaming parameters for
@@ -1108,10 +1121,13 @@ pub struct HeterogeneousInferenceEngine {
     // Clause 8–10 & Clause 13–14 pre-allocated runtime state (`0 B` hot-loop heap allocations).
     vq_max_chunks_cap: usize,
     vram_headroom_pct: f64,
+    active_user_reserve_pct: f64,
     vq_slot_bytes: usize,
     vq_plan_bytes_per_expert: usize,
     was_idle_reclaimed: bool,
     ple_needs_wake_expand: bool,
+    coupled_ple_budget_cap_mib: Option<f64>,
+    coupled_ssd_tier3_gate: Option<bool>,
     radix_cache: HybridRadixManager<PrefixStateSnapshot>,
     conversation_park: HybridConversationPark<PrefixStateSnapshot>,
     last_main_turn_checkpoint: Option<ActiveMainTurnCheckpoint>,
@@ -2021,10 +2037,13 @@ impl HeterogeneousInferenceEngine {
             staging_ring,
             vq_max_chunks_cap,
             vram_headroom_pct,
+            active_user_reserve_pct: vram_headroom_pct,
             vq_slot_bytes: slot_stride,
             vq_plan_bytes_per_expert,
             was_idle_reclaimed: false,
             ple_needs_wake_expand: false,
+            coupled_ple_budget_cap_mib: None,
+            coupled_ssd_tier3_gate: None,
             radix_cache: HybridRadixManager::new(DEFAULT_MAX_RAM_CHECKPOINTS),
             conversation_park: HybridConversationPark::with_defaults(),
             last_main_turn_checkpoint: None,
@@ -3503,25 +3522,144 @@ impl HeterogeneousInferenceEngine {
         self.apply_background_reclaim(&dec)
     }
 
+    /// Build a live [`CoupledTierInput`] snapshot for [`daehan_core::compute_coupled_idle_tier_plan`].
+    #[must_use]
+    pub fn coupled_tier_input(&mut self, is_idle_expired: bool) -> CoupledTierInput {
+        let (vram_total_mib, current_vram_free_mib, _) = self.query_effective_free_vram_mib();
+        let current_vq_chunks = self.gpu.vq_cache_active_chunks();
+        let max_vq_chunks = self.vq_max_chunks_cap;
+        let max_ple_mib = if let Some(ref w) = self.ple_worker {
+            let (ram_total_mib, ram_avail_mib) = read_host_meminfo_mib();
+            let allocated_ple_mib = w
+                .with_store(PleDirectStore::allocated_cache_bytes)
+                .unwrap_or(0) as f64
+                / (1024.0 * 1024.0);
+            let recoverable_avail_mib = (ram_avail_mib + allocated_ple_mib).min(ram_total_mib);
+            let fixed_rss_mib = 1024.0;
+            let used_other_mib = (ram_total_mib - recoverable_avail_mib - fixed_rss_mib).max(0.0);
+            PleRamCachePolicy::compute_budget(ram_total_mib, fixed_rss_mib, used_other_mib)
+                .budget_mib
+        } else {
+            0.0
+        };
+        CoupledTierInput {
+            vram_total_mib,
+            current_vram_free_mib,
+            current_vq_chunks,
+            max_vq_chunks,
+            max_ple_mib,
+            is_idle_expired,
+        }
+    }
+
+    /// Apply a coupled VRAM/RAM/SSD/CPU tier plan atomically across GPU VQ chunks, cold RAM slab
+    /// pages, `PleDirectStore`, and Tier-3 SSD lookahead gate (`0` raw block-device writes).
+    /// Preserves the active user reserve target (`active_user_reserve_pct` and
+    /// `coupled_ple_budget_cap_mib`) across idle expiry so wake turns restore the user's exact
+    /// configured tier budget instead of getting stuck at `80%` or over-allocating to `12%`.
+    pub fn apply_coupled_tier_plan(
+        &mut self,
+        plan: &CoupledTierPlan,
+    ) -> Result<CoupledTierApplyReport, String> {
+        let eff_reserve = clamp_vram_headroom_pct(plan.effective_reserve_pct);
+        self.set_vram_headroom_pct(eff_reserve);
+        if !plan.is_idle_expired {
+            self.active_user_reserve_pct = eff_reserve;
+            self.coupled_ple_budget_cap_mib = Some(plan.target_ple_budget_mib);
+        }
+        let cur_vq = self.gpu.vq_cache_active_chunks();
+        if plan.target_vq_chunks != cur_vq {
+            let _ = self.resize_vq_cache_chunks(plan.target_vq_chunks)?;
+            if plan.target_vq_chunks < cur_vq {
+                self.h_gpu_ema = 0.50;
+            }
+        }
+        if plan.is_idle_expired {
+            if let Some(mtp) = self.mtp_gpu.as_mut() {
+                if mtp.vq_cache_active_chunks() > 0 {
+                    let _ = mtp.resize_vq_expert_cache_chunks(&mut *self.cortex, 0);
+                }
+            }
+            self.was_idle_reclaimed = true;
+        }
+        let mut slab_reclaimed = false;
+        if plan.target_ram_slab_reclaim {
+            slab_reclaimed = self
+                .slab_store
+                .reclaim_active_cold_pages()
+                .map_err(|e| format!("coupled reclaim_active_cold_pages failed: {e}"))?;
+            if let Some(ref m_store) = self._mtp_slab_store {
+                let _ = m_store.reclaim_active_cold_pages();
+            }
+            let _ = self.soft_reclaim_prefix_cache();
+        }
+        if let Some(ref mut worker) = self.ple_worker {
+            if let Some(res) = worker.with_store_mut(|ple| {
+                ple.resize_to_budget_mib(plan.target_ple_budget_mib).map_err(|e| {
+                    format!(
+                        "coupled PleDirectStore::resize_to_budget_mib({:.1}) failed: {e}",
+                        plan.target_ple_budget_mib
+                    )
+                })
+            }) {
+                let _ = res?;
+            }
+            self.ple_needs_wake_expand = plan.is_idle_expired;
+        }
+        self.coupled_ssd_tier3_gate = Some(plan.ssd_tier3_prefetch_active);
+        let ssd_tier3_attached = self.tier3_prefetcher.is_some();
+        let (vram_total_mib, vram_free_mib, floor_mib) = self.query_effective_free_vram_mib();
+        self.last_vram_free_mib = vram_free_mib;
+        self.last_vram_floor_mib = floor_mib;
+        let ple_bytes_after = self
+            .ple_worker
+            .as_ref()
+            .and_then(|w| w.with_store(PleDirectStore::allocated_cache_bytes))
+            .unwrap_or(0) as u64;
+        Ok(CoupledTierApplyReport {
+            active_vq_chunks: self.gpu.vq_cache_active_chunks(),
+            vram_free_mib,
+            vram_total_mib,
+            ple_bytes_after,
+            slab_reclaimed,
+            ssd_tier3_active: plan.ssd_tier3_prefetch_active && ssd_tier3_attached,
+            ssd_tier3_attached,
+        })
+    }
+
     /// Wake recovery executed at turn entry BEFORE entering the zero-alloc token hot loop:
-    /// re-expands `PleDirectStore` to its active RAM budget and restores idle-reclaimed GPU VQ chunks
-    /// so `Qwen3.6` and `Qwen4` recover full `90+ tok/s` throughput cleanly (`0` OOM).
+    /// restores the user's active reserve ceiling (`active_user_reserve_pct`), re-expands
+    /// `PleDirectStore` up to `coupled_ple_budget_cap_mib`, and restores idle-reclaimed GPU VQ
+    /// chunks cleanly (`0` OOM, no stuck `80%` standby floor on wake turns).
     pub fn prepare_for_turn_wake(&mut self) -> Result<(), String> {
+        let restore_pct = clamp_vram_headroom_pct(self.active_user_reserve_pct);
+        if self.vram_headroom_pct > restore_pct {
+            self.set_vram_headroom_pct(restore_pct);
+        }
         if self.ple_needs_wake_expand {
             if let Some(ref mut worker) = self.ple_worker {
                 let (ram_total_mib, ram_avail_mib) = read_host_meminfo_mib();
+                let allocated_ple_mib = worker
+                    .with_store(PleDirectStore::allocated_cache_bytes)
+                    .unwrap_or(0) as f64
+                    / (1024.0 * 1024.0);
+                let recoverable_avail_mib =
+                    (ram_avail_mib + allocated_ple_mib).min(ram_total_mib);
                 let fixed_rss_mib = 1024.0;
-                let used_other_mib = (ram_total_mib - ram_avail_mib - fixed_rss_mib).max(0.0);
+                let used_other_mib =
+                    (ram_total_mib - recoverable_avail_mib - fixed_rss_mib).max(0.0);
                 let dec = PleRamCachePolicy::compute_budget(
                     ram_total_mib,
                     fixed_rss_mib,
                     used_other_mib,
                 );
+                let target_ple_mib = dec
+                    .budget_mib
+                    .min(self.coupled_ple_budget_cap_mib.unwrap_or(dec.budget_mib));
                 if let Some(res) = worker.with_store_mut(|ple| {
-                    ple.resize_to_budget_mib(dec.budget_mib).map_err(|e| {
+                    ple.resize_to_budget_mib(target_ple_mib).map_err(|e| {
                         format!(
-                            "PleDirectStore wake resize_to_budget_mib({:.1}) failed: {e}",
-                            dec.budget_mib
+                            "PleDirectStore wake resize_to_budget_mib({target_ple_mib:.1}) failed: {e}"
                         )
                     })
                 }) {
@@ -4424,12 +4562,14 @@ impl HeterogeneousInferenceEngine {
         let ple_sp_copy = self.ple_seg_pos;
 
         for l in 0..num_layers {
-            if let Some(ref prefetcher) = self.tier3_prefetcher {
-                let hints = self
-                    .last_layer_cold_experts
-                    .get(l + 1)
-                    .map_or(&[][..], Vec::as_slice);
-                let _ = prefetcher.prefetch_ahead(l, hints);
+            if self.coupled_ssd_tier3_gate != Some(false) {
+                if let Some(ref prefetcher) = self.tier3_prefetcher {
+                    let hints = self
+                        .last_layer_cold_experts
+                        .get(l + 1)
+                        .map_or(&[][..], Vec::as_slice);
+                    let _ = prefetcher.prefetch_ahead(l, hints);
+                }
             }
             if self.gpu.ple_layer_idx() == Some(l) {
                 if self.ple_worker.is_some() {

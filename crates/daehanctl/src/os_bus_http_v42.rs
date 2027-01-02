@@ -6,11 +6,14 @@
 //! - `GET /v1/os/vision/fovea` (`FoveaTileSelector` + `DmabufZeroCopyImporter` telemetry)
 //! - `GET /v1/os/tier3` (`Tier3PrefetchTelemetry` + raw hippocampus readiness)
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use daehan_core::{
-    json_escape_str, parse_json, BlockKey, FoveaConfig, FoveaTileSelector, JsonValue, SharedKvHub,
+    compute_coupled_idle_tier_plan, format_user_idle_budget_json, json_escape_str, parse_json,
+    parse_user_idle_budget_json, BlockKey, CoupledTierInput, FoveaConfig, FoveaTileSelector,
+    JsonValue, SharedKvHub, UserIdleBudget, MAX_IDLE_TIMEOUT_SECS, MAX_USER_RESERVE_PCT,
+    MIN_IDLE_TIMEOUT_SECS, MIN_USER_RESERVE_PCT,
 };
 use daehan_cortex_gpu::DmabufZeroCopyImporter;
 use daehan_slab::Tier3PrefetchTelemetry;
@@ -68,6 +71,21 @@ fn parse_u32_vec(val: &JsonValue) -> Result<Vec<u32>, (u16, String)> {
         out.push(n.min(u64::from(u32::MAX)) as u32);
     }
     Ok(out)
+}
+
+fn parse_u64_exact(val: Option<&JsonValue>) -> u64 {
+    let Some(v) = val else {
+        return 0;
+    };
+    if let Some(s) = v.as_str() {
+        if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+            u64::from_str_radix(hex, 16).unwrap_or(0)
+        } else {
+            s.parse::<u64>().unwrap_or(0)
+        }
+    } else {
+        v.as_u64().unwrap_or(0)
+    }
 }
 
 fn handle_kv_hub(state: &OsBusV42State, method: &str) -> (u16, String) {
@@ -132,9 +150,11 @@ fn handle_kv_hub_branch(state: &OsBusV42State, method: &str, body: &str) -> (u16
                     (
                         200,
                         format!(
-                            "{{\"client_id\":{},\"attached_blocks\":{},\"tip_hi\":{},\"tip_lo\":{},\"shared_hits\":{},\"duplicate_blocks\":{}}}",
+                            "{{\"client_id\":{},\"attached_blocks\":{},\"tip_hi\":{},\"tip_lo\":{},\"tip_hi_hex\":\"0x{:016x}\",\"tip_lo_hex\":\"0x{:016x}\",\"shared_hits\":{},\"duplicate_blocks\":{}}}",
                             json_escape_str(client_id),
                             keys.len(),
+                            last.0,
+                            last.1,
                             last.0,
                             last.1,
                             t.shared_hits,
@@ -156,8 +176,8 @@ fn handle_kv_hub_branch(state: &OsBusV42State, method: &str, body: &str) -> (u16
                 .and_then(JsonValue::as_u64)
                 .unwrap_or(2) as usize;
             let parent_key = BlockKey(
-                val.get("parent_hi").and_then(JsonValue::as_u64).unwrap_or(0),
-                val.get("parent_lo").and_then(JsonValue::as_u64).unwrap_or(0),
+                parse_u64_exact(val.get("parent_hi_hex").or_else(|| val.get("parent_hi"))),
+                parse_u64_exact(val.get("parent_lo_hex").or_else(|| val.get("parent_lo"))),
             );
             match hub.fork_branches(client_id, parent_key, branch_count) {
                 Ok(handles) => {
@@ -223,11 +243,212 @@ fn handle_kv_hub_branch(state: &OsBusV42State, method: &str, body: &str) -> (u16
 
 fn read_daemon_v42_telemetry_json() -> Option<JsonValue> {
     let p = match std::env::var_os("XDG_RUNTIME_DIR") {
-        Some(dir) if !dir.is_empty() => std::path::PathBuf::from(dir).join("daehan").join("v42_telemetry.json"),
-        _ => std::path::PathBuf::from(".tmp").join("daehan").join("v42_telemetry.json"),
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir).join("daehan").join("v42_telemetry.json"),
+        _ => PathBuf::from(".tmp").join("daehan").join("v42_telemetry.json"),
     };
     let raw = std::fs::read_to_string(p).ok()?;
     parse_json(&raw).ok()
+}
+
+/// Load persisted [`UserIdleBudget`] from `path`, defaulting cleanly on missing or invalid data.
+#[must_use]
+pub fn load_user_idle_budget_from_path(path: &Path) -> UserIdleBudget {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| parse_user_idle_budget_json(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// Runtime path for the coupled user idle/reserve dial JSON (`idle_budget.json`).
+#[must_use]
+pub fn idle_budget_file_path() -> PathBuf {
+    match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir).join("daehan").join("idle_budget.json"),
+        _ => PathBuf::from(".tmp").join("daehan").join("idle_budget.json"),
+    }
+}
+
+/// Baseline 12 GiB preview telemetry input used when `daehand` is offline or has not yet applied a
+/// newly posted coupled dial update.
+#[must_use]
+pub const fn default_12gb_preview_input() -> CoupledTierInput {
+    CoupledTierInput {
+        vram_total_mib: 12_282.0,
+        current_vram_free_mib: 1_515.0,
+        current_vq_chunks: 64,
+        max_vq_chunks: 100,
+        max_ple_mib: 2_048.0,
+        is_idle_expired: false,
+    }
+}
+
+/// Validate optional `reserve_pct` / `idle_timeout_secs` fields on `POST /v1/os/arbiter` and
+/// atomically persist `$XDG_RUNTIME_DIR/daehan/idle_budget.json` when updated.
+pub fn sync_coupled_idle_post(
+    val: &JsonValue,
+    current: &mut UserIdleBudget,
+) -> Result<bool, (u16, String)> {
+    sync_coupled_idle_post_to_path(val, current, &idle_budget_file_path())
+}
+
+/// Validate optional `reserve_pct` / `idle_timeout_secs` fields on `POST /v1/os/arbiter` and
+/// atomically persist `path` when updated.
+pub fn sync_coupled_idle_post_to_path(
+    val: &JsonValue,
+    current: &mut UserIdleBudget,
+    path: &Path,
+) -> Result<bool, (u16, String)> {
+    let mut updated = false;
+    let mut next = *current;
+    if let Some(rp_val) = val.get("reserve_pct") {
+        let Some(rp) = rp_val
+            .as_f64()
+            .filter(|v| v.is_finite() && *v >= MIN_USER_RESERVE_PCT && *v <= MAX_USER_RESERVE_PCT)
+        else {
+            return Err(err_resp(
+                422,
+                "invalid_reserve_pct",
+                "reserve_pct must be a finite number in 12.0..=80.0",
+            ));
+        };
+        next.reserve_pct = rp;
+        updated = true;
+    }
+    if let Some(to_val) = val.get("idle_timeout_secs") {
+        let Some(to) = to_val
+            .as_u64()
+            .filter(|v| (MIN_IDLE_TIMEOUT_SECS..=MAX_IDLE_TIMEOUT_SECS).contains(v))
+        else {
+            return Err(err_resp(
+                422,
+                "invalid_idle_timeout_secs",
+                "idle_timeout_secs must be an integer in 5..=86400",
+            ));
+        };
+        next.idle_timeout_secs = to;
+        updated = true;
+    }
+    if updated {
+        *current = next;
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let payload = format_user_idle_budget_json(next);
+        let tmp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
+        if std::fs::write(&tmp_path, &payload).is_ok() {
+            if std::fs::rename(&tmp_path, &path).is_err() {
+                let _ = std::fs::write(&path, &payload);
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+        } else {
+            let _ = std::fs::write(&path, &payload);
+        }
+    }
+    Ok(updated)
+}
+
+/// Format leading-comma coupled idle-dial telemetry fields for `GET/POST /v1/os/arbiter`.
+#[must_use]
+pub fn format_coupled_idle_telemetry_fields(budget: UserIdleBudget) -> String {
+    let budget = budget.sanitized();
+    let preview = compute_coupled_idle_tier_plan(budget, default_12gb_preview_input());
+    let live = read_daemon_v42_telemetry_json();
+    let live_vram_free_mib = live
+        .as_ref()
+        .and_then(|j| j.get("live_vram_free_mib"))
+        .and_then(JsonValue::as_f64)
+        .unwrap_or(1_515.0);
+    let active_vq_chunks = live
+        .as_ref()
+        .and_then(|j| j.get("active_vq_chunks"))
+        .and_then(JsonValue::as_u64)
+        .map_or(preview.target_vq_chunks, |v| v as usize);
+    let telemetry_matches = live.as_ref().is_some_and(|j| {
+        let rp_ok = j
+            .get("reserve_pct")
+            .and_then(JsonValue::as_f64)
+            .is_some_and(|rp| (rp - budget.reserve_pct).abs() <= 0.1);
+        let to_ok = j
+            .get("idle_timeout_secs")
+            .and_then(JsonValue::as_u64)
+            .is_some_and(|to| to == budget.idle_timeout_secs);
+        rp_ok && to_ok
+    });
+    let tier3_attached = live
+        .as_ref()
+        .and_then(|j| match j.get("tier3_attached") {
+            Some(JsonValue::Bool(b)) => Some(*b),
+            _ => None,
+        })
+        .unwrap_or(false);
+
+    let (
+        is_idle_expired,
+        target_vram_free_mib,
+        target_vq_chunks,
+        target_ram_slab_reclaim,
+        target_ple_budget_mib,
+        ssd_tier3_prefetch_active,
+        ssd_lookahead_layers,
+        estimated_speed_ratio,
+    ) = if telemetry_matches {
+        let j = live.as_ref().expect("checked");
+        let bool_or = |k: &str, d: bool| match j.get(k) {
+            Some(JsonValue::Bool(b)) => *b,
+            _ => d,
+        };
+        (
+            bool_or("is_idle_expired", preview.is_idle_expired),
+            j.get("target_vram_free_mib")
+                .and_then(JsonValue::as_f64)
+                .unwrap_or(preview.target_vram_free_mib),
+            j.get("target_vq_chunks")
+                .and_then(JsonValue::as_u64)
+                .map_or(preview.target_vq_chunks, |v| v as usize),
+            bool_or("target_ram_slab_reclaim", preview.target_ram_slab_reclaim),
+            j.get("target_ple_budget_mib")
+                .and_then(JsonValue::as_f64)
+                .unwrap_or(preview.target_ple_budget_mib),
+            bool_or(
+                "ssd_tier3_prefetch_active",
+                preview.ssd_tier3_prefetch_active,
+            ),
+            j.get("ssd_lookahead_layers")
+                .and_then(JsonValue::as_u64)
+                .map_or(preview.ssd_lookahead_layers, |v| v as usize),
+            j.get("estimated_speed_ratio")
+                .and_then(JsonValue::as_f64)
+                .map_or(preview.estimated_speed_ratio, |v| v as f32),
+        )
+    } else {
+        (
+            preview.is_idle_expired,
+            preview.target_vram_free_mib,
+            preview.target_vq_chunks,
+            preview.target_ram_slab_reclaim,
+            preview.target_ple_budget_mib,
+            preview.ssd_tier3_prefetch_active,
+            preview.ssd_lookahead_layers,
+            preview.estimated_speed_ratio,
+        )
+    };
+
+    format!(
+        ",\"reserve_pct\":{:.1},\"idle_timeout_secs\":{},\"is_idle_expired\":{},\"target_vram_free_mib\":{:.1},\"live_vram_free_mib\":{:.1},\"active_vq_chunks\":{},\"target_vq_chunks\":{},\"target_ram_slab_reclaim\":{},\"target_ple_budget_mib\":{:.1},\"ssd_tier3_prefetch_active\":{},\"ssd_tier3_attached\":{},\"ssd_lookahead_layers\":{},\"estimated_speed_ratio\":{:.3}",
+        budget.reserve_pct,
+        budget.idle_timeout_secs,
+        is_idle_expired,
+        target_vram_free_mib,
+        live_vram_free_mib,
+        active_vq_chunks,
+        target_vq_chunks,
+        target_ram_slab_reclaim,
+        target_ple_budget_mib,
+        ssd_tier3_prefetch_active,
+        tier3_attached,
+        ssd_lookahead_layers,
+        estimated_speed_ratio,
+    )
 }
 
 fn handle_vision_fovea(state: &OsBusV42State, method: &str) -> (u16, String) {
@@ -292,11 +513,25 @@ fn handle_tier3(state: &OsBusV42State, method: &str) -> (u16, String) {
         .and_then(|j| j.get("tier3_cache_hits"))
         .and_then(JsonValue::as_u64)
         .unwrap_or(tel.cache_hits);
+    let live_lookahead = live
+        .as_ref()
+        .and_then(|j| j.get("ssd_lookahead_layers"))
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(0);
+    let tier3_attached = live
+        .as_ref()
+        .and_then(|j| match j.get("tier3_attached") {
+            Some(JsonValue::Bool(b)) => Some(*b),
+            _ => None,
+        })
+        .unwrap_or(false);
     (
         200,
         format!(
-            "{{\"raw_partlabel_present\":{},\"lookahead_layers\":3,\"requests_submitted\":{},\"cache_hits\":{},\"cache_misses\":{},\"sync_fallbacks\":{},\"crc_failures\":{},\"bytes_prefetched\":{},\"last_prefetch_us\":{}}}",
+            "{{\"raw_partlabel_present\":{},\"attached\":{},\"lookahead_layers\":{},\"requests_submitted\":{},\"cache_hits\":{},\"cache_misses\":{},\"sync_fallbacks\":{},\"crc_failures\":{},\"bytes_prefetched\":{},\"last_prefetch_us\":{}}}",
             partlabel_present,
+            tier3_attached,
+            live_lookahead,
             live_requests,
             live_hits,
             tel.cache_misses,

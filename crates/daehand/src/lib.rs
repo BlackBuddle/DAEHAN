@@ -74,8 +74,8 @@ pub use hippocampus::{
 pub use inference::{
     active_ple_overlap_worker_count, read_host_meminfo_mib, serve_ipc_ring_turn,
     submit_prompt_over_ipc_ring, validate_tool_calls_in_text, BackgroundReclaimReport,
-    HeterogeneousInferenceEngine, IncrementalUtf8StreamDecoder, InferenceTurnReport,
-    PromptTurnOptions, SleepBankTelemetry, TurnPhaseTimings,
+    CoupledTierApplyReport, HeterogeneousInferenceEngine, IncrementalUtf8StreamDecoder,
+    InferenceTurnReport, PromptTurnOptions, SleepBankTelemetry, TurnPhaseTimings,
 };
 pub use ipc_ring::{
     next_logical_ipc_client_id, pack_state_epoch, shared_ipc_ring_byte_len, unpack_state_epoch,
