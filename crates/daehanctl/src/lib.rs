@@ -23,6 +23,7 @@ pub mod openai_wire;
 pub mod openai_wire_tools;
 pub mod os_bus_http;
 pub mod os_bus_http_v42;
+pub mod os_comp_http;
 pub mod os_events_http;
 pub mod os_fs_browse_http;
 pub mod os_model_delete;

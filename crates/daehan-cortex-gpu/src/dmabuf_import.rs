@@ -8,6 +8,12 @@
 
 use core::fmt;
 
+use daehan_contract::os_bus::{ParallelWorkspaceId, MAX_PARALLEL_WORKSPACES};
+use daehan_core::fovea_tiles::{ActionRoiHint, TileRect};
+use daehan_core::multiws_fovea_sched::{
+    MultiWsFoveaScheduler, MultiWsTickReport, WsFrameInput,
+};
+
 use crate::cuda_driver_ffi::{CudaDriverApi, CudaImportedExternalMemory};
 
 /// Maximum validated frame dimension (`16,384` px) to prevent integer overflow / absurd allocations.
@@ -292,6 +298,211 @@ impl DmabufZeroCopyImporter {
             Err(validation_err) => Err(validation_err),
         }
     }
+
+    /// Batch-import up to `MAX_PARALLEL_WORKSPACES` (`WS1..WS8`) DMA-BUF descriptors safely.
+    ///
+    /// Every valid descriptor delegates to [`Self::import_frame_or_fallback`], preserving the
+    /// safe `dup(fd)` invariant inside `cuda_driver_ffi.rs` (`0` `unsafe` in this module).
+    /// Invalid descriptors are rejected fail-closed into `rejected` without aborting healthy slots.
+    #[must_use]
+    pub fn import_multiws_batch(
+        &mut self,
+        batch: &MultiWsFrameBatch<'_>,
+    ) -> (
+        Vec<MultiWsImportedSlot>,
+        Vec<(ParallelWorkspaceId, DmabufImportError)>,
+    ) {
+        let mut imported = Vec::with_capacity(batch.slots.len());
+        let mut rejected = Vec::new();
+        for slot in &batch.slots {
+            match self.import_frame_or_fallback(&slot.desc) {
+                Ok(frame) => imported.push(MultiWsImportedSlot {
+                    ws_id: slot.ws_id,
+                    frame,
+                }),
+                Err(err) => rejected.push((slot.ws_id, err)),
+            }
+        }
+        (imported, rejected)
+    }
+
+    /// Import a multi-workspace (`WS1..WS8`) DMA-BUF batch and schedule `27L ViT` fovea tiles via
+    /// [`MultiWsFoveaScheduler`] (`0` `unsafe`, safe `dup(fd)` invariant preserved).
+    ///
+    /// When `scheduler.is_quiesced()` is true (Game Mode or fullscreen `WS0`), skips CUDA external
+    /// memory import (`0` GPU ViT work, `0` silent model unload) while still validating descriptors
+    /// fail-closed.
+    #[must_use]
+    pub fn schedule_multiws_fovea(
+        &mut self,
+        scheduler: &mut MultiWsFoveaScheduler,
+        batch: &MultiWsFrameBatch<'_>,
+    ) -> MultiWsScheduledBatch {
+        if scheduler.is_quiesced() {
+            let mut rejected_slots = Vec::new();
+            for slot in &batch.slots {
+                if let Err(err) = Self::validate_desc(&slot.desc) {
+                    rejected_slots.push((slot.ws_id, err));
+                }
+            }
+            let schedule = scheduler.schedule_tick(batch.now_ms, &[]);
+            return MultiWsScheduledBatch {
+                imported_slots: Vec::new(),
+                rejected_slots,
+                schedule,
+            };
+        }
+
+        let mut imported_slots = Vec::with_capacity(batch.slots.len());
+        let mut rejected_slots = Vec::new();
+        let mut ws_inputs = Vec::with_capacity(batch.slots.len());
+        for slot in &batch.slots {
+            match self.import_frame_or_fallback(&slot.desc) {
+                Ok(frame) => {
+                    ws_inputs.push(WsFrameInput {
+                        ws_id: slot.ws_id,
+                        width: frame.desc.width,
+                        height: frame.desc.height,
+                        luma: slot.luma,
+                        fovea_roi: slot.fovea_roi,
+                        expected_actions: slot.expected_actions,
+                        focus_prior: slot.focus_prior,
+                        modal_alert_hint: slot.modal_alert_hint,
+                    });
+                    imported_slots.push(MultiWsImportedSlot {
+                        ws_id: slot.ws_id,
+                        frame,
+                    });
+                }
+                Err(err) => rejected_slots.push((slot.ws_id, err)),
+            }
+        }
+        let schedule = scheduler.schedule_tick(batch.now_ms, &ws_inputs);
+        MultiWsScheduledBatch {
+            imported_slots,
+            rejected_slots,
+            schedule,
+        }
+    }
+}
+
+/// One workspace slot (`WS1..WS8`) inside a [`MultiWsFrameBatch`].
+#[derive(Debug, Clone)]
+pub struct MultiWsFrameSlot<'a> {
+    pub ws_id: ParallelWorkspaceId,
+    pub desc: DmabufFrameDesc,
+    pub luma: &'a [u8],
+    pub fovea_roi: Option<TileRect>,
+    pub expected_actions: &'a [ActionRoiHint],
+    pub focus_prior: f64,
+    pub modal_alert_hint: bool,
+}
+
+/// Validated multi-workspace (`WS1..WS8`) DMA-BUF frame batch for fovea scheduling (`0` unsafe).
+#[derive(Debug, Clone)]
+pub struct MultiWsFrameBatch<'a> {
+    pub now_ms: u64,
+    pub slots: Vec<MultiWsFrameSlot<'a>>,
+}
+
+impl<'a> MultiWsFrameBatch<'a> {
+    #[must_use]
+    pub fn new(now_ms: u64) -> Self {
+        Self {
+            now_ms,
+            slots: Vec::with_capacity(MAX_PARALLEL_WORKSPACES),
+        }
+    }
+
+    /// Construct a batch validating `ws_id in 1..=8`, uniqueness, and `<= 8` slot ceiling.
+    pub fn with_slots(
+        now_ms: u64,
+        slots: Vec<MultiWsFrameSlot<'a>>,
+    ) -> Result<Self, DmabufImportError> {
+        let mut batch = Self::new(now_ms);
+        for slot in slots {
+            batch.push_slot(slot)?;
+        }
+        Ok(batch)
+    }
+
+    /// Append one workspace slot, rejecting invalid/duplicate `ws_id` or `> 8` slots fail-closed.
+    pub fn push_slot(&mut self, slot: MultiWsFrameSlot<'a>) -> Result<(), DmabufImportError> {
+        if !slot.ws_id.is_valid()
+            || self.slots.len() >= MAX_PARALLEL_WORKSPACES
+            || self.slots.iter().any(|s| s.ws_id == slot.ws_id)
+        {
+            return Err(DmabufImportError::InvalidDimensions {
+                width: u32::from(slot.ws_id.get()),
+                height: 0,
+            });
+        }
+        self.slots.push(slot);
+        Ok(())
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+}
+
+/// Imported DMA-BUF slot paired with its owning [`ParallelWorkspaceId`].
+#[derive(Debug)]
+pub struct MultiWsImportedSlot {
+    pub ws_id: ParallelWorkspaceId,
+    pub frame: DmabufImportedFrame,
+}
+
+/// Combined result of multi-WS DMA-BUF batch import and Whittle-AoII fovea scheduling.
+#[derive(Debug)]
+pub struct MultiWsScheduledBatch {
+    pub imported_slots: Vec<MultiWsImportedSlot>,
+    pub rejected_slots: Vec<(ParallelWorkspaceId, DmabufImportError)>,
+    pub schedule: MultiWsTickReport,
+}
+
+impl MultiWsScheduledBatch {
+    #[inline]
+    #[must_use]
+    pub fn zero_copy_slot_count(&self) -> usize {
+        self.imported_slots
+            .iter()
+            .filter(|s| s.frame.is_zero_copy())
+            .count()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn cpu_fallback_slot_count(&self) -> usize {
+        self.imported_slots
+            .iter()
+            .filter(|s| matches!(s.frame.mode(), DmabufImportMode::CpuFallback))
+            .count()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn all_slots_valid(&self) -> bool {
+        self.rejected_slots.is_empty()
+    }
+}
+
+/// Safe free-function entry point wiring [`DmabufZeroCopyImporter`] and [`MultiWsFoveaScheduler`].
+#[must_use]
+pub fn schedule_multiws_fovea(
+    importer: &mut DmabufZeroCopyImporter,
+    scheduler: &mut MultiWsFoveaScheduler,
+    batch: &MultiWsFrameBatch<'_>,
+) -> MultiWsScheduledBatch {
+    importer.schedule_multiws_fovea(scheduler, batch)
 }
 
 #[cfg(test)]
@@ -351,5 +562,42 @@ mod tests {
         assert_eq!(imp.telemetry().zero_copy_succeeded, 0);
         assert_eq!(imp.telemetry().fallback_count, 1);
         assert!(imp.telemetry().last_error.is_some());
+    }
+
+    #[test]
+    fn test_multiws_batch_bounds_and_quiesce_wiring() {
+        let mut imp = DmabufZeroCopyImporter::with_api(CudaDriverApi::unavailable());
+        let mut sched = MultiWsFoveaScheduler::default();
+        let luma = vec![42u8; 256 * 128];
+        let desc = DmabufFrameDesc {
+            fd: 9,
+            width: 256,
+            height: 128,
+            stride_bytes: 256 * 4,
+            size_bytes: 256 * 4 * 128,
+            offset_bytes: 0,
+            fourcc: DRM_FORMAT_XRGB8888,
+        };
+        let mut batch = MultiWsFrameBatch::new(100);
+        let ws1 = ParallelWorkspaceId::new(1).unwrap();
+        let slot = MultiWsFrameSlot {
+            ws_id: ws1,
+            desc,
+            luma: &luma,
+            fovea_roi: None,
+            expected_actions: &[],
+            focus_prior: 1.0,
+            modal_alert_hint: false,
+        };
+        batch.push_slot(slot.clone()).expect("ws1 ok");
+        assert!(batch.push_slot(slot).is_err(), "duplicate ws_id rejected");
+
+        let out = schedule_multiws_fovea(&mut imp, &mut sched, &batch);
+        assert!(out.all_slots_valid() && out.cpu_fallback_slot_count() == 1);
+        assert!(out.schedule.conservation_ok && !out.schedule.quiesced);
+
+        sched.set_game_mode_active(true);
+        let q = imp.schedule_multiws_fovea(&mut sched, &batch);
+        assert!(q.schedule.quiesced && q.schedule.gpu_share_pct == 0.0 && q.imported_slots.is_empty());
     }
 }

@@ -6,6 +6,7 @@ members = [
     "crates/daehan-slab",
     "crates/daehan-cortex-gpu",
     "crates/daehan-gate",
+    "crates/daehan-comp",
     "crates/daehand",
     "crates/daehanctl",
 ]

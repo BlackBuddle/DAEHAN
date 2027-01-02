@@ -26,6 +26,7 @@ pub mod gguf_import;
 pub mod gsq_iq;
 pub mod nocow_arena;
 pub mod nvme_tier3_prefetch;
+pub mod pack_slab;
 pub mod ple_store;
 pub mod residency_guard;
 pub mod reuse_artifacts;

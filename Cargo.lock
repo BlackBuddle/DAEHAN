@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "daehan-comp"
+version = "0.3.1"
+dependencies = [
+ "daehan-contract",
+ "daehan-core",
+]
+
+[[package]]
 name = "daehan-contract"
 version = "0.3.1"
 

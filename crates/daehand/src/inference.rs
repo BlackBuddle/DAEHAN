@@ -1128,6 +1128,7 @@ pub struct HeterogeneousInferenceEngine {
     ple_needs_wake_expand: bool,
     coupled_ple_budget_cap_mib: Option<f64>,
     coupled_ssd_tier3_gate: Option<bool>,
+    game_mode_active: bool,
     radix_cache: HybridRadixManager<PrefixStateSnapshot>,
     conversation_park: HybridConversationPark<PrefixStateSnapshot>,
     last_main_turn_checkpoint: Option<ActiveMainTurnCheckpoint>,
@@ -2044,6 +2045,7 @@ impl HeterogeneousInferenceEngine {
             ple_needs_wake_expand: false,
             coupled_ple_budget_cap_mib: None,
             coupled_ssd_tier3_gate: None,
+            game_mode_active: false,
             radix_cache: HybridRadixManager::new(DEFAULT_MAX_RAM_CHECKPOINTS),
             conversation_park: HybridConversationPark::with_defaults(),
             last_main_turn_checkpoint: None,
@@ -3283,6 +3285,9 @@ impl HeterogeneousInferenceEngine {
 
     /// Attach or clear an optional Tier-3 NVMe lookahead prefetcher (`None` = zero-cost fast path).
     pub fn set_tier3_prefetcher(&mut self, prefetcher: Option<Tier3NvmePrefetcher>) {
+        if let Some(ref pf) = prefetcher {
+            pf.set_game_mode_active(self.game_mode_active);
+        }
         self.tier3_prefetcher = prefetcher;
     }
 
@@ -3295,6 +3300,26 @@ impl HeterogeneousInferenceEngine {
     /// Mutably borrow the optional Tier-3 NVMe lookahead prefetcher.
     pub fn tier3_prefetcher_mut(&mut self) -> Option<&mut Tier3NvmePrefetcher> {
         self.tier3_prefetcher.as_mut()
+    }
+
+    /// Returns `true` when no Tier-3 prefetcher is attached (`None` zero-cost path for resident models).
+    #[must_use]
+    pub const fn is_tier3_zero_cost_resident_path(&self) -> bool {
+        self.tier3_prefetcher.is_none()
+    }
+
+    /// Toggle Game Mode (`true` immediately pauses speculative Tier-3 NVMe prefetching).
+    pub fn set_game_mode_active(&mut self, active: bool) {
+        self.game_mode_active = active;
+        if let Some(ref pf) = self.tier3_prefetcher {
+            pf.set_game_mode_active(active);
+        }
+    }
+
+    /// Returns `true` when Game Mode has paused speculative Tier-3 NVMe prefetching.
+    #[must_use]
+    pub const fn is_game_mode_active(&self) -> bool {
+        self.game_mode_active
     }
 
     /// Persist the deepest `pinned_immutable_root` checkpoint to `<dir>/.dh_root.bin` (`M24`).
@@ -3622,7 +3647,9 @@ impl HeterogeneousInferenceEngine {
             vram_total_mib,
             ple_bytes_after,
             slab_reclaimed,
-            ssd_tier3_active: plan.ssd_tier3_prefetch_active && ssd_tier3_attached,
+            ssd_tier3_active: !self.game_mode_active
+                && plan.ssd_tier3_prefetch_active
+                && ssd_tier3_attached,
             ssd_tier3_attached,
         })
     }
@@ -4562,13 +4589,18 @@ impl HeterogeneousInferenceEngine {
         let ple_sp_copy = self.ple_seg_pos;
 
         for l in 0..num_layers {
-            if self.coupled_ssd_tier3_gate != Some(false) {
+            if !self.game_mode_active && self.coupled_ssd_tier3_gate != Some(false) {
                 if let Some(ref prefetcher) = self.tier3_prefetcher {
-                    let hints = self
-                        .last_layer_cold_experts
-                        .get(l + 1)
-                        .map_or(&[][..], Vec::as_slice);
-                    let _ = prefetcher.prefetch_ahead(l, hints);
+                    if !prefetcher
+                        .lookahead_telemetry()
+                        .is_some_and(|t| t.fallback_active || t.predictions_issued > 0)
+                    {
+                        let hints = self
+                            .last_layer_cold_experts
+                            .get(l + 1)
+                            .map_or(&[][..], Vec::as_slice);
+                        let _ = prefetcher.prefetch_ahead(l, hints);
+                    }
                 }
             }
             if self.gpu.ple_layer_idx() == Some(l) {
@@ -4841,6 +4873,13 @@ impl HeterogeneousInferenceEngine {
             }
             self.route_predictor
                 .commit_layer_step(l, &routed_stack[..routed_n]);
+            if !self.game_mode_active && self.coupled_ssd_tier3_gate != Some(false) {
+                if let Some(ref prefetcher) = self.tier3_prefetcher {
+                    if prefetcher.has_lookahead_predictor() {
+                        let _ = prefetcher.prefetch_layer_lookahead(l, &routed_stack[..routed_n]);
+                    }
+                }
+            }
             for m in 0..m_width {
                 step_cold_misses =
                     step_cold_misses.saturating_add(self.cold_experts_batch[m].len() as u32);

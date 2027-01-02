@@ -9,7 +9,9 @@ pub const WORKSPACE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod arbiter_shm;
 pub mod arch_spec;
+pub mod comp_wire;
 pub mod crypto;
+pub mod tier3_pack;
 pub mod gguf;
 pub mod guard_harness;
 pub mod host_profile;

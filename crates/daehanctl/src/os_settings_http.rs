@@ -535,7 +535,7 @@ pub fn is_ui_console_path(path: &str) -> bool {
         || clean.starts_with("/ui/")
         || matches!(
             clean,
-            "/styles.css" | "/app.js" | "/models.js" | "/console_ext.js" | "/fs_picker.js" | "/a11y_i18n.js" | "/logo.png" | "/fonts/PretendardVariable.woff2" | "/fonts/JetBrainsMono-Regular.woff2"
+            "/styles.css" | "/app.js" | "/models.js" | "/console_ext.js" | "/fs_picker.js" | "/a11y_i18n.js" | "/comp_pip.js" | "/logo.png" | "/fonts/PretendardVariable.woff2" | "/fonts/JetBrainsMono-Regular.woff2"
         )
 }
 
@@ -588,6 +588,7 @@ pub fn handle_ui_console_request(method: &str, path: &str) -> Option<(u16, &'sta
         "/ui/console_ext.js" | "/console_ext.js" => (false, "console_ext.js", "application/javascript; charset=utf-8", "no-store"),
         "/ui/fs_picker.js" | "/fs_picker.js" => (false, "fs_picker.js", "application/javascript; charset=utf-8", "no-store"),
         "/ui/a11y_i18n.js" | "/a11y_i18n.js" => (false, "a11y_i18n.js", "application/javascript; charset=utf-8", "no-store"),
+        "/ui/comp_pip.js" | "/comp_pip.js" => (false, "comp_pip.js", "application/javascript; charset=utf-8", "no-store"),
         "/ui/fonts/PretendardVariable.woff2" | "/fonts/PretendardVariable.woff2" => {
             (false, "fonts/PretendardVariable.woff2", "font/woff2", "public, max-age=86400")
         }

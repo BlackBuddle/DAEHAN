@@ -18,6 +18,7 @@ use daehan_contract::{
     PleQuantKind, WeightQuantKind, GGUF_HEADER_PREAMBLE_BYTES,
 };
 use daehan_core::{json_escape_str, parse_json, JsonValue};
+use daehan_slab::pack_slab::{pack_dhslab02_file, PackSlabConfig, PackSlabError};
 use daehan_slab::{
     convert_safetensors_vision_to_daehan, detect_hf_model_family, import_universal_source,
     GgufImportMode, GgufImportOptions, SafetensorsDirectoryStreamer, TrunkQuantPolicy,
@@ -31,7 +32,8 @@ use crate::model_registry::{
 use crate::os_events_http::OsEventLog;
 use crate::os_model_delete::{
     collect_authorized_roots, compute_model_size_bytes, execute_safe_disk_delete,
-    format_bytes_human, parse_delete_request, probe_disk_free_hint, DeleteModelContext,
+    format_bytes_human, parse_delete_request, probe_disk_free_hint, validate_pack_slab_paths,
+    DeleteModelContext, PackSlabSecurityContext,
 };
 
 const MAX_JOB_HISTORY: usize = 32;
@@ -64,56 +66,41 @@ pub struct OsModelsState {
     active_model: Arc<Mutex<(Option<String>, Option<String>)>>,
     authorized_roots: Arc<Mutex<Vec<PathBuf>>>,
     is_saebyeok_profile: Arc<AtomicBool>,
+    models_pin_path: Arc<Mutex<Option<PathBuf>>>,
     events: Arc<OsEventLog>,
 }
 
-impl Default for OsModelsState {
-    fn default() -> Self { Self::new() }
-}
+impl Default for OsModelsState { fn default() -> Self { Self::new() } }
 
 impl OsModelsState {
-    #[must_use]
-    pub fn new() -> Self { Self::with_registry_path(default_registry_path(None)) }
-
-    #[must_use]
-    pub fn with_registry_path(path: PathBuf) -> Self { Self::with_registry_path_and_events(path, Arc::new(OsEventLog::new())) }
-
+    #[must_use] pub fn new() -> Self { Self::with_registry_path(default_registry_path(None)) }
+    #[must_use] pub fn with_registry_path(path: PathBuf) -> Self { Self::with_registry_path_and_events(path, Arc::new(OsEventLog::new())) }
     #[must_use]
     pub fn with_registry_path_and_events(path: PathBuf, events: Arc<OsEventLog>) -> Self {
         Self {
             registry_path: path, jobs: Arc::new(Mutex::new(Vec::new())),
             job_running: Arc::new(AtomicBool::new(false)), next_job_id: AtomicU64::new(1),
             registry_lock: Arc::new(Mutex::new(())), active_model: Arc::new(Mutex::new((None, None))),
-            authorized_roots: Arc::new(Mutex::new(Vec::new())), is_saebyeok_profile: Arc::new(AtomicBool::new(false)), events,
+            authorized_roots: Arc::new(Mutex::new(Vec::new())), is_saebyeok_profile: Arc::new(AtomicBool::new(false)),
+            models_pin_path: Arc::new(Mutex::new(None)), events,
         }
     }
-
     pub fn set_active_model(&self, model_id: Option<String>, model_path: Option<String>) {
         *self.active_model.lock().unwrap_or_else(|e| e.into_inner()) = (
-            model_id.filter(|s| !s.trim().is_empty()),
-            model_path.filter(|s| !s.trim().is_empty()),
+            model_id.filter(|s| !s.trim().is_empty()), model_path.filter(|s| !s.trim().is_empty()),
         );
     }
-
     pub fn clear_active_model(&self) { *self.active_model.lock().unwrap_or_else(|e| e.into_inner()) = (None, None); }
-
-    #[must_use]
-    pub fn active_model(&self) -> (Option<String>, Option<String>) { self.active_model.lock().unwrap_or_else(|e| e.into_inner()).clone() }
-
+    #[must_use] pub fn active_model(&self) -> (Option<String>, Option<String>) { self.active_model.lock().unwrap_or_else(|e| e.into_inner()).clone() }
     pub fn add_authorized_root(&self, root: PathBuf) {
         let mut roots = self.authorized_roots.lock().unwrap_or_else(|e| e.into_inner());
         if !roots.contains(&root) { roots.push(root); }
     }
-
     pub fn set_saebyeok_profile(&self, is_saebyeok: bool) { self.is_saebyeok_profile.store(is_saebyeok, Ordering::Release); }
-
-    #[must_use]
-    pub fn is_saebyeok_profile(&self) -> bool { self.is_saebyeok_profile.load(Ordering::Acquire) }
-
-    #[must_use]
-    pub fn effective_authorized_roots(&self) -> Vec<PathBuf> {
-        collect_authorized_roots(&self.authorized_roots.lock().unwrap_or_else(|e| e.into_inner()))
-    }
+    #[must_use] pub fn is_saebyeok_profile(&self) -> bool { self.is_saebyeok_profile.load(Ordering::Acquire) }
+    pub fn set_models_pin_path(&self, path: Option<PathBuf>) { *self.models_pin_path.lock().unwrap_or_else(|e| e.into_inner()) = path; }
+    #[must_use] pub fn models_pin_path(&self) -> Option<PathBuf> { self.models_pin_path.lock().unwrap_or_else(|e| e.into_inner()).clone() }
+    #[must_use] pub fn effective_authorized_roots(&self) -> Vec<PathBuf> { collect_authorized_roots(&self.authorized_roots.lock().unwrap_or_else(|e| e.into_inner())) }
 }
 
 struct JobRunningGuard {
@@ -142,48 +129,38 @@ impl Drop for JobRunningGuard {
 fn err_resp(code: u16, err_code: &str, msg: &str) -> (u16, String) {
     (code, format!("{{\"error\":{{\"code\":{},\"message\":{}}}}}", json_escape_str(err_code), json_escape_str(msg)))
 }
-
 fn parse_obj(body: &str) -> Result<JsonValue, (u16, String)> {
     let val = parse_json(body).map_err(|e| err_resp(400, "invalid_json", &format!("malformed JSON: {e}")))?;
     if val.as_object().is_none() { return Err(err_resp(400, "expected_object", "JSON object required")); }
     Ok(val)
 }
-
 fn validate_str(raw: &str, code: &str, label: &str) -> Result<String, (u16, String)> {
     if raw.contains('\0') { return Err(err_resp(422, code, &format!("{label} must not contain null bytes"))); }
     let t = raw.trim();
     if t.is_empty() { return Err(err_resp(422, code, &format!("{label} must be non-empty"))); }
     Ok(t.to_owned())
 }
-
 fn req_path(val: &JsonValue, key: &str, code: &str) -> Result<PathBuf, (u16, String)> {
     let raw = val.get(key).and_then(JsonValue::as_str).ok_or_else(|| err_resp(422, code, &format!("missing string '{key}'")))?;
     validate_str(raw, code, key).map(PathBuf::from)
 }
-
 fn opt_enum(val: &JsonValue, key: &str, default: &str, allowed: &[&str], code: &str) -> Result<String, (u16, String)> {
     let Some(v) = val.get(key) else { return Ok(default.to_owned()) };
     v.as_str().map(|s| s.trim().to_ascii_lowercase()).filter(|s| allowed.contains(&s.as_str()))
         .ok_or_else(|| err_resp(422, code, &format!("invalid '{key}' (allowed: {})", allowed.join("|"))))
 }
-
 fn opt_u16(val: &JsonValue, key: &str, default: u16, code: &str) -> Result<u16, (u16, String)> {
     let Some(v) = val.get(key) else { return Ok(default) };
-    v.as_u64().and_then(|n| u16::try_from(n).ok())
-        .ok_or_else(|| err_resp(422, code, &format!("'{key}' must be an integer in 0..=65535")))
+    v.as_u64().and_then(|n| u16::try_from(n).ok()).ok_or_else(|| err_resp(422, code, &format!("'{key}' must be an integer in 0..=65535")))
 }
-
 fn sanitize_id(raw: &str) -> String {
-    let cleaned: String = raw.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c.to_ascii_lowercase() } else { '-' }).collect();
+    let cleaned: String = raw.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c.to_ascii_lowercase() } else { '-' }).collect();
     let t = cleaned.trim_matches(['-', '.']);
     if t.is_empty() { "daehan-model".to_owned() } else { t.to_owned() }
 }
-
 fn has_ext(p: &Path, ext: &str) -> bool { p.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(ext)) }
 fn is_regular_nofollow(p: &Path) -> bool { fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()) }
 fn is_dir_nofollow(p: &Path) -> bool { fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir()) }
-
 fn entry_quant_label(fmt: ModelSourceFormat) -> &'static str {
     match fmt { ModelSourceFormat::DhHotV2 => "i8_vq", ModelSourceFormat::DhHotV3W4 => "w4", ModelSourceFormat::GgufMmapQ4 => "gguf_q4" }
 }
@@ -233,20 +210,11 @@ fn format_job_json(j: &ModelConvertJob) -> String {
 }
 
 fn with_manifest<F>(state: &OsModelsState, mutate: bool, f: F) -> (u16, String)
-where
-    F: FnOnce(&mut ModelRegistryManifest) -> Result<String, (u16, String)>,
-{
+where F: FnOnce(&mut ModelRegistryManifest) -> Result<String, (u16, String)> {
     let _reg = state.registry_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let mut manifest = match load_registry(&state.registry_path) {
-        Ok(m) => m,
-        Err(e) => return err_resp(500, "registry_load_failed", &e),
-    };
+    let mut manifest = match load_registry(&state.registry_path) { Ok(m) => m, Err(e) => return err_resp(500, "registry_load_failed", &e) };
     let ok_json = match f(&mut manifest) { Ok(j) => j, Err(e) => return e };
-    if mutate {
-        if let Err(e) = save_registry(&state.registry_path, &manifest) {
-            return err_resp(500, "registry_save_failed", &e);
-        }
-    }
+    if mutate { if let Err(e) = save_registry(&state.registry_path, &manifest) { return err_resp(500, "registry_save_failed", &e); } }
     (200, ok_json)
 }
 
@@ -622,23 +590,91 @@ fn handle_delete_model(state: &OsModelsState, query: &str, body: &str) -> (u16, 
         ))
     });
     if resp.0 == 200 {
-        let msg = if req.delete_files {
-            format!("모델 '{model_id}' 디스크 완전 삭제 완료 (회수: {})", format_bytes_human(freed_out))
-        } else {
-            format!("모델 '{model_id}' 목록 제외 완료 (디스크 파일 유지)")
-        };
+        let msg = if req.delete_files { format!("모델 '{model_id}' 디스크 완전 삭제 완료 (회수: {})", format_bytes_human(freed_out)) } else { format!("모델 '{model_id}' 목록 제외 완료 (디스크 파일 유지)") };
         state.events.push("info", "model", msg, "필요 시 로컬 모델 스캔으로 디렉터리를 다시 등록할 수 있습니다.");
     } else if req.delete_files && matches!(resp.0, 403 | 409 | 422) {
-        let hint = if resp.0 == 409 {
-            "모델을 먼저 언로드하거나 변환 작업이 종료된 뒤 다시 삭제해 주시기 바랍니다."
-        } else if resp.0 == 422 {
-            "삭제 대상 모델 ID와 정확히 일치하는 confirm_id를 입력해 주시기 바랍니다."
-        } else {
-            "인가된 모델 루트, 심볼릭 링크, Saebyeok 보호 정책 및 수면 기억 파일을 확인해 주시기 바랍니다."
+        let hint = match resp.0 {
+            409 => "모델을 먼저 언로드하거나 변환 작업이 종료된 뒤 다시 삭제해 주시기 바랍니다.",
+            422 => "삭제 대상 모델 ID와 정확히 일치하는 confirm_id를 입력해 주시기 바랍니다.",
+            _ => "인가된 모델 루트, 심볼릭 링크, Saebyeok 보호 정책 및 수면 기억 파일을 확인해 주시기 바랍니다.",
         };
         state.events.push("warn", "model", format!("모델 '{model_id}' 물리 삭제 차단 (HTTP {})", resp.0), hint);
     }
     resp
+}
+
+struct AtomicFlagGuard<'a>(&'a AtomicBool);
+impl Drop for AtomicFlagGuard<'_> { fn drop(&mut self) { self.0.store(false, Ordering::Release); } }
+
+fn parse_pack_traces(val: &JsonValue) -> Result<Vec<Vec<Vec<u32>>>, (u16, String)> {
+    let Some(tval) = val.get("traces") else { return Ok(Vec::new()) };
+    let bad = || err_resp(422, "invalid_traces", "'traces' must be a 3D u32 expert-id array");
+    tval.as_array().ok_or_else(bad)?.iter().map(|la| {
+        la.as_array().ok_or_else(bad)?.iter().map(|sa| {
+            sa.as_array().ok_or_else(bad)?.iter().map(|e| e.as_u64().and_then(|v| u32::try_from(v).ok()).ok_or_else(bad)).collect()
+        }).collect()
+    }).collect()
+}
+
+fn opt_raw_str(val: &JsonValue, keys: &[&str], code: &'static str, label: &str) -> Result<Option<String>, (u16, String)> {
+    for &k in keys {
+        if let Some(v) = val.get(k) {
+            return match v {
+                JsonValue::Null => Ok(None),
+                JsonValue::String(s) => Ok(Some(s.clone())),
+                _ => Err(err_resp(422, code, &format!("'{label}' must be a string"))),
+            };
+        }
+    }
+    Ok(None)
+}
+
+fn handle_pack_slab(state: &OsModelsState, body: &str) -> (u16, String) {
+    if state.is_saebyeok_profile() { return err_resp(403, "saebyeok_model_pin_protected", "slab repacking is forbidden under --profile saebyeok"); }
+    let val = match parse_obj(body) { Ok(v) => v, Err(e) => return e };
+    if state.job_running.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return err_resp(409, "model_in_use_by_job", "another model import/conversion/pack job is already running");
+    }
+    let _job_guard = AtomicFlagGuard(&state.job_running);
+    let model_id = match opt_raw_str(&val, &["id", "model_id"], "invalid_model_id", "id") {
+        Ok(Some(r)) => match validate_str(&r, "invalid_model_id", "id") { Ok(s) => Some(s), Err(e) => return e },
+        Ok(None) => None, Err(e) => return e,
+    };
+    let explicit_path = match opt_raw_str(&val, &["slab_path", "path"], "invalid_path", "path") { Ok(s) => s, Err(e) => return e };
+    let raw_output = match opt_raw_str(&val, &["output_path"], "invalid_output_path", "output_path") { Ok(s) => s, Err(e) => return e };
+    let experts_per_extent = match opt_u16(&val, "experts_per_extent", 4, "invalid_experts_per_extent") {
+        Ok(v) if (1..=64).contains(&v) => v,
+        Ok(_) => return err_resp(422, "invalid_experts_per_extent", "'experts_per_extent' must be in 1..=64"),
+        Err(e) => return e,
+    };
+    let traces = match parse_pack_traces(&val) { Ok(t) => t, Err(e) => return e };
+    let manifest = {
+        let _reg = state.registry_lock.lock().unwrap_or_else(|e| e.into_inner());
+        match load_registry(&state.registry_path) { Ok(m) => m, Err(e) => return err_resp(500, "registry_load_failed", &e) }
+    };
+    let raw_base = if let Some(ref id) = model_id {
+        match manifest.models.get(id) { Some(e) => e.path.clone(), None => return err_resp(404, "model_not_found", &format!("model '{id}' not found")) }
+    } else if let Some(p) = explicit_path { p } else { return err_resp(422, "invalid_target", "provide 'id'/'model_id' or 'slab_path'/'path'"); };
+    let (act_id, act_path) = state.active_model();
+    let running_jobs: Vec<(String, String)> = state.jobs.lock().unwrap_or_else(|e| e.into_inner())
+        .iter().filter(|j| j.status == "running").map(|j| (j.input_path.clone(), j.output_dir.clone())).collect();
+    let auth_roots = state.effective_authorized_roots();
+    let pin_path = state.models_pin_path();
+    let paths = match validate_pack_slab_paths(&PackSlabSecurityContext {
+        requested_model_id: model_id.as_deref(), raw_base_path: &raw_base, raw_output_path: raw_output.as_deref(),
+        manifest: &manifest, active_model_id: act_id.as_deref(), active_model_path: act_path.as_deref(),
+        running_job_paths: &running_jobs, authorized_roots: &auth_roots,
+        models_pin_path: pin_path.as_deref(), registry_path: &state.registry_path,
+    }) { Ok(p) => p, Err(e) => return e };
+    match pack_dhslab02_file(&paths.slab_path, &paths.dest_path, &traces, &PackSlabConfig { experts_per_extent, ..PackSlabConfig::default() }) {
+        Ok(out) => {
+            state.events.push("info", "model", format!("DHSLAB02 Ochiai 2 MiB 재패킹 완료 (순차 이득 {:+.2}%)", out.summary.sequential_hit_gain_pct), "Q24.40 0-ULP 무결성 검증을 통과하였습니다.");
+            let mjson = out.manifest_path.as_ref().map_or_else(|| "null".to_owned(), |p| json_escape_str(&p.to_string_lossy()));
+            (200, format!("{{\"status\":\"packed\",\"source_path\":{},\"output_path\":{},\"manifest_path\":{},\"summary\":{}}}", json_escape_str(&paths.slab_path.to_string_lossy()), json_escape_str(&out.output_slab_path.to_string_lossy()), mjson, out.summary.to_json()))
+        }
+        Err(PackSlabError::SymlinkForbidden(_)) => err_resp(403, "symlink_traversal_forbidden", "symlink forbidden during pack-slab"),
+        Err(e) => err_resp(422, "pack_slab_failed", &e.to_string()),
+    }
 }
 
 /// Dispatch `/v1/os/models*` routes against [`OsModelsState`].
@@ -655,6 +691,52 @@ pub fn handle_os_models_route(state: &OsModelsState, method: &str, route: &str, 
         "/v1/os/models/import" => Some(if method == "POST" { handle_import_model(state, body) } else { err_resp(405, "method_not_allowed", "expected POST") }),
         "/v1/os/models/jobs" => Some(if method == "GET" { handle_list_jobs(state) } else { err_resp(405, "method_not_allowed", "expected GET") }),
         "/v1/os/models/pin" => Some(if method == "POST" { handle_pin_model(state, body) } else { err_resp(405, "method_not_allowed", "expected POST") }),
+        "/v1/os/models/pack-slab" => Some(if method == "POST" { handle_pack_slab(state, body) } else { err_resp(405, "method_not_allowed", "expected POST") }),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod pack_slab_http_tests {
+    use super::*;
+    use crate::apps::saebyeok::generate_model_pin_toml_entry;
+    use daehan_slab::{serialize_dhslab02, ColdExpertBuildEntry, LayerSuperSlabBuildEntry};
+
+    #[test]
+    fn test_pack_slab_http_saebyeok_pin_403_loaded_409_and_repack_200() {
+        let dir = PathBuf::from(".tmp").join(format!("os_models_pack_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mdir = dir.join("m1"); fs::create_dir_all(&mdir).unwrap();
+        let (slab, p0) = (mdir.join("model.daehan-slab"), [0u8; 256]);
+        let ce = [ColdExpertBuildEntry::vq165(0, 8, 8, &p0), ColdExpertBuildEntry::vq165(3, 8, 8, &p0)];
+        fs::write(&slab, serialize_dhslab02(&[LayerSuperSlabBuildEntry::new(true, &ce)], 4, 64, 0.5, 0).unwrap().as_slice()).unwrap();
+        let state = OsModelsState::with_registry_path(dir.join("registry.json"));
+        let req = format!("{{\"path\":{},\"experts_per_extent\":2,\"traces\":[[[0,3],[0,3]]]}}", json_escape_str(&mdir.to_string_lossy()));
+        assert_eq!(handle_os_models_route(&state, "GET", "/v1/os/models/pack-slab", "", "").unwrap().0, 405);
+        let (c0, b0) = handle_os_models_route(&state, "POST", "/v1/os/models/pack-slab", "", &req).unwrap();
+        assert!(c0 == 403 && b0.contains("path_outside_authorized_root"), "got {c0}: {b0}");
+        state.add_authorized_root(dir.clone());
+        state.job_running.store(true, Ordering::Release);
+        let (cb, bb) = handle_os_models_route(&state, "POST", "/v1/os/models/pack-slab", "", &req).unwrap();
+        assert!(cb == 409 && bb.contains("model_in_use_by_job"), "got {cb}: {bb}");
+        state.job_running.store(false, Ordering::Release);
+        state.set_saebyeok_profile(true);
+        let (c1, b1) = handle_os_models_route(&state, "POST", "/v1/os/models/pack-slab", "", &req).unwrap();
+        assert!(c1 == 403 && b1.contains("saebyeok_model_pin_protected"));
+        state.set_saebyeok_profile(false);
+        let pin_toml = dir.join("models.toml");
+        fs::write(&pin_toml, generate_model_pin_toml_entry("m1", &mdir, Some("model.daehan-slab")).unwrap().1).unwrap();
+        state.set_models_pin_path(Some(pin_toml.clone()));
+        let (c2, b2) = handle_os_models_route(&state, "POST", "/v1/os/models/pack-slab", "", &req).unwrap();
+        assert!(c2 == 403 && b2.contains("saebyeok_model_pin_protected"));
+        state.set_models_pin_path(None); let _ = fs::remove_file(&pin_toml);
+        state.set_active_model(Some("m1".to_owned()), Some(mdir.to_string_lossy().into_owned()));
+        let (c3, b3) = handle_os_models_route(&state, "POST", "/v1/os/models/pack-slab", "", &req).unwrap();
+        assert!(c3 == 409 && b3.contains("model_currently_loaded"));
+        state.clear_active_model();
+        let (c4, b4) = handle_os_models_route(&state, "POST", "/v1/os/models/pack-slab", "", &req).unwrap();
+        assert!(c4 == 200 && b4.contains("\"magic\":\"DHPAK001\"") && b4.contains("\"q24_40_parity_verified\":true"), "got {c4}: {b4}");
+        assert!(!state.job_running.load(Ordering::Acquire));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

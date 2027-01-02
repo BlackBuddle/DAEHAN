@@ -19,6 +19,7 @@ use daehan_cortex_gpu::DmabufZeroCopyImporter;
 use daehan_slab::Tier3PrefetchTelemetry;
 
 use crate::model_registry::default_registry_path;
+use crate::os_comp_http::{format_multiws_fovea_fields, handle_os_comp_route, OsCompState};
 use crate::os_events_http::{
     handle_os_events_route, handle_os_game_mode_v42_only, GameModeState, OsEventLog,
 };
@@ -37,6 +38,7 @@ pub struct OsBusV42State {
     pub events: Arc<OsEventLog>,
     pub game_mode: Mutex<GameModeState>,
     pub models: OsModelsState,
+    pub comp: Mutex<OsCompState>,
 }
 
 impl Default for OsBusV42State {
@@ -61,6 +63,7 @@ impl OsBusV42State {
             ),
             events,
             game_mode: Mutex::new(GameModeState::default()),
+            comp: Mutex::new(OsCompState::new()),
         }
     }
 }
@@ -495,10 +498,11 @@ fn handle_vision_fovea(state: &OsBusV42State, method: &str) -> (u16, String) {
         Some(e) => json_escape_str(e),
         None => "null".to_owned(),
     };
+    let multiws = format_multiws_fovea_fields(state, live.as_ref());
     (
         200,
         format!(
-            "{{\"tile_size\":{},\"diff_threshold\":{},\"high_motion_fallback_ratio\":{:.2},\"max_tiles\":{},\"last_savings_pct\":{:.2},\"dmabuf_cuda_supported\":{},\"imports_attempted\":{},\"zero_copy_succeeded\":{},\"fallback_count\":{},\"last_error\":{}}}",
+            "{{\"tile_size\":{},\"diff_threshold\":{},\"high_motion_fallback_ratio\":{:.2},\"max_tiles\":{},\"last_savings_pct\":{:.2},\"dmabuf_cuda_supported\":{},\"imports_attempted\":{},\"zero_copy_succeeded\":{},\"fallback_count\":{},\"last_error\":{}{}}}",
             cfg.tile_size,
             cfg.diff_threshold,
             cfg.high_motion_fallback_ratio,
@@ -509,6 +513,7 @@ fn handle_vision_fovea(state: &OsBusV42State, method: &str) -> (u16, String) {
             tel.zero_copy_succeeded,
             tel.fallback_count,
             last_err,
+            multiws,
         ),
     )
 }
@@ -573,6 +578,9 @@ pub fn handle_os_bus_v42_route_q(
         return Some(resp);
     }
     if let Some(resp) = handle_os_fs_route(&state.models, method, route, query, body) {
+        return Some(resp);
+    }
+    if let Some(resp) = handle_os_comp_route(state, method, route, body) {
         return Some(resp);
     }
     match route {

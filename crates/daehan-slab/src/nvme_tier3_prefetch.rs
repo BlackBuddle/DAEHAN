@@ -12,14 +12,16 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use daehan_contract::crc32c;
+use daehan_contract::tier3_pack::{CoActivationExtentHeader, LookaheadTelemetry};
 use daehan_core::f32_to_q24_40;
+use daehan_core::router_lookahead::{LookaheadDecision, RouterLookaheadPredictor};
 
 pub const TIER3_EXTENT_ALIGN_BYTES: u64 = 2 * 1024 * 1024;
 pub const TIER3_TEST_EXTENT_ALIGN_BYTES: u64 = 4 * 1024;
@@ -176,6 +178,9 @@ pub struct Tier3NvmePrefetcher {
     sync_file: Mutex<File>,
     shared: Arc<(Mutex<PrefetchSharedState>, Condvar)>,
     shutdown: Arc<AtomicBool>,
+    speculative_paused: Arc<AtomicBool>,
+    speculative_paused_skips: Arc<AtomicU64>,
+    lookahead: Option<Mutex<RouterLookaheadPredictor>>,
     tx: Option<SyncSender<WorkerMsg>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -235,7 +240,11 @@ impl Tier3NvmePrefetcher {
         Ok(Self {
             backing_path, config, extent_align_bytes, file_len,
             extents_by_key: BTreeMap::new(), extents_by_layer: BTreeMap::new(),
-            sync_file: Mutex::new(sync_file), shared, shutdown, tx: Some(tx), worker: Some(worker),
+            sync_file: Mutex::new(sync_file), shared, shutdown,
+            speculative_paused: Arc::new(AtomicBool::new(false)),
+            speculative_paused_skips: Arc::new(AtomicU64::new(0)),
+            lookahead: None,
+            tx: Some(tx), worker: Some(worker),
         })
     }
 
@@ -243,6 +252,67 @@ impl Tier3NvmePrefetcher {
     #[must_use] pub const fn config(&self) -> Tier3PrefetchConfig { self.config }
     #[must_use] pub const fn extent_align_bytes(&self) -> u64 { self.extent_align_bytes }
     #[must_use] pub const fn file_len(&self) -> u64 { self.file_len }
+
+    /// Pause or resume speculative NVMe prefetching (e.g. while `game_mode_active == true`).
+    pub fn set_speculative_paused(&self, paused: bool) {
+        self.speculative_paused.store(paused, Ordering::Release);
+        if let Some(ref pred_mtx) = self.lookahead {
+            if let Ok(mut pred) = pred_mtx.lock() {
+                pred.set_game_mode_active(paused);
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn is_speculative_paused(&self) -> bool {
+        self.speculative_paused.load(Ordering::Acquire)
+    }
+
+    /// Game Mode alias for [`Self::set_speculative_paused`].
+    pub fn set_game_mode_active(&self, active: bool) {
+        self.set_speculative_paused(active);
+    }
+
+    #[must_use]
+    pub fn is_game_mode_active(&self) -> bool {
+        self.is_speculative_paused()
+    }
+
+    #[must_use]
+    pub fn speculative_paused_skips(&self) -> u64 {
+        self.speculative_paused_skips.load(Ordering::Acquire)
+    }
+
+    /// Attach an online `l -> l+3..4` [`RouterLookaheadPredictor`] for zero-alloc lookahead.
+    pub fn attach_lookahead_predictor(&mut self, mut predictor: RouterLookaheadPredictor) {
+        predictor.set_game_mode_active(self.is_speculative_paused());
+        self.lookahead = Some(Mutex::new(predictor));
+    }
+
+    #[must_use]
+    pub const fn has_lookahead_predictor(&self) -> bool {
+        self.lookahead.is_some()
+    }
+
+    #[must_use]
+    pub fn lookahead_telemetry(&self) -> Option<LookaheadTelemetry> {
+        self.lookahead
+            .as_ref()
+            .and_then(|m| m.lock().ok().map(|p| p.telemetry()))
+    }
+
+    /// Validate a `DHPAK001` [`CoActivationExtentHeader`] against this prefetcher's alignment.
+    pub fn validate_pack_header(&self, header: &CoActivationExtentHeader) -> Result<(), Tier3PrefetchError> {
+        header.validate().map_err(|_| Tier3PrefetchError::InvalidAlignment {
+            align_bytes: header.extent_align_bytes,
+        })?;
+        if header.extent_align_bytes != self.extent_align_bytes {
+            return Err(Tier3PrefetchError::InvalidAlignment {
+                align_bytes: header.extent_align_bytes,
+            });
+        }
+        Ok(())
+    }
 
     pub fn register_extent(&mut self, extent: Tier3SlabExtent) -> Result<(), Tier3PrefetchError> {
         validate_extent(extent, self.extent_align_bytes, self.file_len)?;
@@ -287,6 +357,10 @@ impl Tier3NvmePrefetcher {
 
     /// Submit non-blocking lookahead prefetches for `current_layer + 1 ..= current_layer + lookahead_layers`.
     pub fn prefetch_ahead(&self, current_layer: usize, expert_hints: &[u32]) -> usize {
+        if self.is_speculative_paused() {
+            self.speculative_paused_skips.fetch_add(1, Ordering::Relaxed);
+            return 0;
+        }
         if self.config.lookahead_layers == 0 { return 0; }
         let mut submitted = 0usize;
         for delta in 1..=self.config.lookahead_layers {
@@ -305,6 +379,59 @@ impl Tier3NvmePrefetcher {
                 }
             }
         }
+        submitted
+    }
+
+    /// Submit explicit `(target_layer, expert_id)` lookahead targets unless speculative prefetch is paused.
+    pub fn prefetch_targets(&self, targets: &[(u16, u32)]) -> usize {
+        if self.is_speculative_paused() {
+            self.speculative_paused_skips.fetch_add(1, Ordering::Relaxed);
+            return 0;
+        }
+        let mut submitted = 0usize;
+        for &(target_l, eid) in targets {
+            if let Some(&ext) = self.extents_by_key.get(&(target_l, eid)) {
+                if matches!(self.submit_extent(ext), Ok(true)) {
+                    submitted += 1;
+                }
+            } else if let Some(layer_extents) = self.extents_by_layer.get(&target_l) {
+                if let Some(&ext) = layer_extents.first() {
+                    if matches!(self.submit_extent(ext), Ok(true)) {
+                        submitted += 1;
+                    }
+                }
+            }
+        }
+        submitted
+    }
+
+    /// Observe `current_layer` with an external [`RouterLookaheadPredictor`] (`l -> l+3..4`, `0` heap
+    /// alloc) and asynchronously prefetch predicted extents unless paused or in Safe Baseline Fallback.
+    pub fn prefetch_with_lookahead(
+        &self,
+        current_layer: usize,
+        active_experts: &[(u32, f32)],
+        predictor: &mut RouterLookaheadPredictor,
+    ) -> (LookaheadDecision, usize) {
+        let paused = self.is_speculative_paused();
+        predictor.set_game_mode_active(paused);
+        let mut target_buf = [(0u16, 0u32); 16];
+        let dec = predictor.observe_and_predict_into(current_layer, active_experts, &mut target_buf);
+        if paused || dec.fallback_triggered || dec.predicted_count == 0 {
+            if paused {
+                self.speculative_paused_skips.fetch_add(1, Ordering::Relaxed);
+            }
+            return (dec, 0);
+        }
+        let submitted = self.prefetch_targets(&target_buf[..dec.predicted_count]);
+        (dec, submitted)
+    }
+
+    /// Run `l -> l+3..4` lookahead using the internally attached [`RouterLookaheadPredictor`], if any.
+    pub fn prefetch_layer_lookahead(&self, current_layer: usize, active_experts: &[(u32, f32)]) -> usize {
+        let Some(ref pred_mtx) = self.lookahead else { return 0; };
+        let Ok(mut pred) = pred_mtx.lock() else { return 0; };
+        let (_, submitted) = self.prefetch_with_lookahead(current_layer, active_experts, &mut pred);
         submitted
     }
 
@@ -478,6 +605,14 @@ mod tests {
         let tel = pf.telemetry();
         assert_eq!((tel.cache_hits, tel.sync_fallbacks, tel.crc_failures), (3, 1, 1));
         assert!(tel.bytes_prefetched >= (stride * 3) as u64);
+
+        // Game Mode pause must suppress speculative prefetching cleanly.
+        pf.set_game_mode_active(true);
+        assert!(pf.is_game_mode_active());
+        assert_eq!(pf.prefetch_ahead(0, &[7]), 0);
+        assert!(pf.speculative_paused_skips() >= 1);
+        pf.set_game_mode_active(false);
+        assert!(!pf.is_game_mode_active());
         drop(pf);
         let _ = fs::remove_file(&p);
     }

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # Required Notice: Copyright (c) 2026 BlackBuddle (https://github.com/BlackBuddle/DAEHAN)
-"""GTK4 Native File Dialog, API Fallback Picker, and Accessibility Sync Helpers.
+"""GTK4 Native File Dialog, API Fallback Picker, Accessibility Sync & W9-C Compositor/OOBE/Quant Helpers.
 
 Hard invariants:
 - Lazy GTK 4.0 import ONLY (NEVER `Gtk 3.0`), headless-safe when `gi`/GTK4 is absent.
@@ -8,20 +8,16 @@ Hard invariants:
 """
 from __future__ import annotations
 
-import logging
-import os
+import logging, math, os, shutil, subprocess
 from pathlib import Path
-import shutil
-import subprocess
 from typing import Any, Callable
 
 from .os_control_client import (
-    DEFAULT_FONT_SCALE_PCT, MAX_FONT_SCALE_PCT, MIN_FONT_SCALE_PCT,
-    OsControlResponse, OsSettings,
+    DEFAULT_FONT_SCALE_PCT, MAX_FONT_SCALE_PCT, MAX_PARALLEL_WORKSPACES, MIN_FONT_SCALE_PCT,
+    OsControlClient, OsControlResponse, OsSettings,
 )
 
 _LOG = logging.getLogger(__name__)
-
 FONT_SCALE_STEPS: tuple[int, ...] = (100, 110, 125, 140, 150)
 A11Y_TOGGLE_SPECS: tuple[tuple[str, str], ...] = (
     ("high_contrast", "고대비"), ("reduce_motion", "동작 줄이기"),
@@ -64,8 +60,7 @@ def default_ubuntu_a11y_script_path() -> Path:
 def _extract_a11y_fields(settings: OsSettings | dict[str, Any] | Any) -> tuple[int, bool, bool]:
     getter = settings.get if isinstance(settings, dict) else (lambda k, d: getattr(settings, k, d))
     raw_pct = getter("font_scale_pct", DEFAULT_FONT_SCALE_PCT)
-    hc = bool(getter("high_contrast", False))
-    rm = bool(getter("reduce_motion", False))
+    hc, rm = bool(getter("high_contrast", False)), bool(getter("reduce_motion", False))
     if isinstance(raw_pct, bool) or not isinstance(raw_pct, int):
         raise ValueError(f"font_scale_pct must be an integer in 100..=150, got {raw_pct!r}")
     if not (MIN_FONT_SCALE_PCT <= raw_pct <= MAX_FONT_SCALE_PCT):
@@ -81,15 +76,9 @@ def build_ubuntu_a11y_sync_command(
     if not clean_script or any(ord(ch) < 32 or ord(ch) == 127 for ch in clean_script):
         raise ValueError("script_path must be a non-empty path without control characters")
     pct, high_contrast, reduce_motion = _extract_a11y_fields(settings)
-    cmd = [
-        "bash", clean_script, "--a11y-only",
-        "--font-scale", f"{pct / 100.0:.2f}",
-        "--high-contrast", "1" if high_contrast else "0",
-        "--reduce-motion", "1" if reduce_motion else "0",
-    ]
-    if dry_run:
-        cmd.append("--dry-run")
-    return cmd
+    cmd = ["bash", clean_script, "--a11y-only", "--font-scale", f"{pct / 100.0:.2f}",
+           "--high-contrast", "1" if high_contrast else "0", "--reduce-motion", "1" if reduce_motion else "0"]
+    return cmd + (["--dry-run"] if dry_run else [])
 
 
 def run_ubuntu_a11y_sync(
@@ -107,9 +96,7 @@ def run_ubuntu_a11y_sync(
     if not bash_bin:
         return {"ok": False, "skipped": True, "cmd": cmd, "reason": "bash_unavailable"}
     try:
-        proc = subprocess.run(
-            [bash_bin, *cmd[1:]], shell=False, check=False, capture_output=True, text=True, timeout=max(1.0, float(timeout_s)),
-        )
+        proc = subprocess.run([bash_bin, *cmd[1:]], shell=False, check=False, capture_output=True, text=True, timeout=max(1.0, float(timeout_s)))
         return {"ok": proc.returncode == 0, "skipped": False, "returncode": int(proc.returncode), "cmd": cmd, "stdout": proc.stdout.strip()[:400], "stderr": proc.stderr.strip()[:400]}
     except Exception as exc:
         return {"ok": False, "skipped": False, "cmd": cmd, "reason": str(exc)}
@@ -124,9 +111,7 @@ def _ensure_a11y_css_provider(widget: Any, gtk_mod: Any | None = None) -> None:
             return
         provider = gtk_mod.CssProvider()
         provider.load_from_data(A11Y_GTK4_CSS.encode("utf-8"))
-        gtk_mod.StyleContext.add_provider_for_display(
-            display, provider, getattr(gtk_mod, "STYLE_PROVIDER_PRIORITY_APPLICATION", 600)
-        )
+        gtk_mod.StyleContext.add_provider_for_display(display, provider, getattr(gtk_mod, "STYLE_PROVIDER_PRIORITY_APPLICATION", 600))
         _ATTACHED_DISPLAY_IDS.add(id(display))
     except Exception as exc:
         _LOG.debug("A11y CSS provider attach skipped: %s", exc)
@@ -166,14 +151,8 @@ def _pick_from_browse_data(data: dict[str, Any], is_folder: bool) -> str | None:
         if cur:
             return cur
         cand = next((str(e.get("path") or "").strip() for e in entries if e.get("kind") == "dir" and str(e.get("path") or "").strip()), "")
-        if cand:
-            return cand
-        return next((str(r.get("path") or "").strip() for r in (data.get("quick_roots") or []) if isinstance(r, dict) and str(r.get("path") or "").strip()), None)
-    for pred in (
-        lambda e: bool(e.get("is_model_hint")) and e.get("kind") == "file",
-        lambda e: bool(e.get("is_model_hint")),
-        lambda e: e.get("kind") == "file",
-    ):
+        return cand or next((str(r.get("path") or "").strip() for r in (data.get("quick_roots") or []) if isinstance(r, dict) and str(r.get("path") or "").strip()), None)
+    for pred in (lambda e: bool(e.get("is_model_hint")) and e.get("kind") == "file", lambda e: bool(e.get("is_model_hint")), lambda e: e.get("kind") == "file"):
         cand = next((str(e.get("path") or "").strip() for e in entries if pred(e) and str(e.get("path") or "").strip()), "")
         if cand:
             return cand
@@ -186,15 +165,12 @@ def open_native_or_api_picker(
 ) -> dict[str, Any]:
     """Open GTK4 `Gtk.FileDialog` (`select_folder`/`open`) or gracefully fall back to `client.browse_fs`."""
     norm_mode = str(mode or "dir").strip().lower()
-    is_folder = norm_mode in _FOLDER_MODES
-    clean_init = str(initial_path or "").strip()
+    is_folder, clean_init = norm_mode in _FOLDER_MODES, str(initial_path or "").strip()
     Gtk, Gio = gtk_mod, gio_mod
     if Gtk is None:
         loaded = _try_load_gtk4_gio()
         if loaded is not None:
-            Gtk, loaded_gio = loaded
-            Gio = Gio or loaded_gio
-
+            Gtk, Gio = loaded[0], (Gio or loaded[1])
     if Gtk is not None and hasattr(Gtk, "FileDialog"):
         try:
             dialog = Gtk.FileDialog()
@@ -228,23 +204,17 @@ def open_native_or_api_picker(
 
     if client is None or not hasattr(client, "browse_fs"):
         return {"backend": "none", "ok": False, "selected": None, "error": "browse_fs client unavailable"}
-    filter_mode = "dir" if is_folder else ("all" if norm_mode == "all" else "model")
-    resp = client.browse_fs(path=clean_init, filter_mode=filter_mode)
+    resp = client.browse_fs(path=clean_init, filter_mode="dir" if is_folder else ("all" if norm_mode == "all" else "model"))
     if isinstance(resp, OsControlResponse):
         ok, data, err = resp.ok, resp.data, resp.error
     elif isinstance(resp, dict):
-        ok = bool(resp.get("ok", True))
-        data = resp["data"] if isinstance(resp.get("data"), dict) else resp
-        err = resp.get("error")
+        ok, data, err = bool(resp.get("ok", True)), resp["data"] if isinstance(resp.get("data"), dict) else resp, resp.get("error")
     else:
         return {"backend": "api_browse_fs", "ok": False, "selected": None, "error": "unexpected browse_fs response"}
     selected = _pick_from_browse_data(data, is_folder) if ok else None
     if selected and on_selected is not None:
         on_selected(selected)
-    return {
-        "backend": "api_browse_fs", "ok": ok, "selected": selected, "current_path": str(data.get("current_path") or ""),
-        "entries": list(data.get("entries") or []), "quick_roots": list(data.get("quick_roots") or []), "error": err,
-    }
+    return {"backend": "api_browse_fs", "ok": ok, "selected": selected, "current_path": str(data.get("current_path") or ""), "entries": list(data.get("entries") or []), "quick_roots": list(data.get("quick_roots") or []), "error": err}
 
 
 def build_path_pickers_gtk(
@@ -259,10 +229,8 @@ def build_path_pickers_gtk(
     for role, mode, label_ko, placeholder in PATH_PICKER_SPECS:
         row = gtk_mod.Box(orientation=gtk_mod.Orientation.HORIZONTAL, spacing=6)
         lbl = gtk_mod.Label(label=label_ko); lbl.add_css_class("solace-muted"); lbl.set_xalign(0.0)
-        entry = gtk_mod.Entry(); entry.add_css_class("solace-entry"); entry.set_hexpand(True)
-        entry.set_placeholder_text(placeholder)
-        btn = gtk_mod.Button(label="찾아보기"); btn.add_css_class("solace-secondary")
-        entries[role] = entry
+        entry = gtk_mod.Entry(); entry.add_css_class("solace-entry"); entry.set_hexpand(True); entry.set_placeholder_text(placeholder)
+        btn = gtk_mod.Button(label="찾아보기"); btn.add_css_class("solace-secondary"); entries[role] = entry
 
         def _make_pick(r: str = role, m: str = mode, e: Any = entry) -> Callable[[Any], None]:
             def _on_click(_b: Any) -> None:
@@ -273,8 +241,7 @@ def build_path_pickers_gtk(
                     run_async(lambda: open_native_or_api_picker(parent_getter(), m, init_p, controller.client, lambda p: controller.set_path_value(r, p), gtk_mod=gtk_mod))
             return _on_click
 
-        btn.connect("clicked", _make_pick())
-        row.append(lbl); row.append(entry); row.append(btn); box.append(row)
+        btn.connect("clicked", _make_pick()); row.append(lbl); row.append(entry); row.append(btn); box.append(row)
 
     def _sync_paths() -> None:
         for role, _m, _l, _ph in PATH_PICKER_SPECS:
@@ -319,3 +286,51 @@ def build_a11y_settings_gtk(
         a11y_lbl.set_text(st.a11y_summary_ko())
 
     return (box, _sync_a11y)
+
+
+def _call_os_bus(client: OsControlClient | str | Any, method: str, path: str, payload: dict[str, Any] | None = None) -> OsControlResponse:
+    if isinstance(client, str):
+        try:
+            cli: Any = OsControlClient(base_url=client)
+        except ValueError as exc:
+            return OsControlResponse(False, False, 0, {}, str(exc), "invalid_client")
+    else:
+        cli = client
+    if cli is None or not hasattr(cli, "_request"):
+        return OsControlResponse(False, False, 0, {}, "valid OsControlClient or loopback URL required", "invalid_client")
+    return cli._request(method, path, payload=payload)
+
+
+def _ws_transition(client: OsControlClient | str | Any, ws_id: int, action: str) -> OsControlResponse:
+    if isinstance(ws_id, bool) or not isinstance(ws_id, int) or not (1 <= ws_id <= MAX_PARALLEL_WORKSPACES):
+        return OsControlResponse(False, False, 422, {}, f"workspace id must be 1..={MAX_PARALLEL_WORKSPACES}, got {ws_id!r}", "invalid_workspace_id")
+    return _call_os_bus(client, "POST", f"/v1/os/workspaces/{int(ws_id)}/{action}", payload={})
+
+
+def get_compositor_status(client: OsControlClient | str | Any) -> OsControlResponse:
+    """Query `GET /v1/os/compositor` for honest `daehan-comp` attachment & `WS1..WS8` state."""
+    return _call_os_bus(client, "GET", "/v1/os/compositor")
+
+
+def workspace_takeover(client: OsControlClient | str | Any, ws_id: int) -> OsControlResponse:
+    """Request `POST /v1/os/workspaces/{id}/takeover` (`AiParallel -> HumanTakeover`, `1..=8`)."""
+    return _ws_transition(client, ws_id, "takeover")
+
+
+def workspace_handback(client: OsControlClient | str | Any, ws_id: int) -> OsControlResponse:
+    """Request `POST /v1/os/workspaces/{id}/handback` (`HumanTakeover -> AiParallel`, `1..=8`)."""
+    return _ws_transition(client, ws_id, "handback")
+
+
+def get_oobe_status(client: OsControlClient | str | Any) -> OsControlResponse:
+    """Query `GET /v1/os/oobe/status` for the 4-step guided onboarding checklist."""
+    return _call_os_bus(client, "GET", "/v1/os/oobe/status")
+
+
+def estimate_quant(client: OsControlClient | str | Any, params_b: float, target_vram_gib: float = 12.0) -> OsControlResponse:
+    """Query `POST /v1/os/models/estimate-quant` for `IQ4_XS`/`Q4_K`/`I8`/`mixed_q4k` comparison."""
+    if isinstance(params_b, bool) or not isinstance(params_b, (int, float)) or not math.isfinite(float(params_b)) or not (0.5 <= float(params_b) <= 1000.0):
+        return OsControlResponse(False, False, 422, {}, "params_b must be a finite number in 0.5..=1000.0", "invalid_params_b")
+    if isinstance(target_vram_gib, bool) or not isinstance(target_vram_gib, (int, float)) or not math.isfinite(float(target_vram_gib)) or not (1.0 <= float(target_vram_gib) <= 512.0):
+        return OsControlResponse(False, False, 422, {}, "target_vram_gib must be a finite number in 1.0..=512.0", "invalid_target_vram_gib")
+    return _call_os_bus(client, "POST", "/v1/os/models/estimate-quant", payload={"params_b": float(params_b), "target_vram_gib": float(target_vram_gib)})

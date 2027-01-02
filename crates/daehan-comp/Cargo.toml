@@ -1,0 +1,13 @@
+[package]
+name = "daehan-comp"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+
+[dependencies]
+daehan-contract = { path = "../daehan-contract" }
+daehan-core = { path = "../daehan-core" }
+
+[lints.rust]
+unsafe_code = "deny"
