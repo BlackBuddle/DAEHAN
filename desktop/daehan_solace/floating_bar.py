@@ -39,6 +39,9 @@ class DaehanFloatingBar:
         on_estop: Callable[[], None],
         on_start_daemon: Callable[[], None],
         on_toggle_studio: Callable[[], None],
+        on_open_os_control: Callable[[], None] | None = None,
+        on_open_web_console: Callable[[], None] | None = None,
+        os_control_controller: Any | None = None,
     ) -> None:
         self.controller = controller
         self.Gtk = gtk_mod
@@ -50,6 +53,9 @@ class DaehanFloatingBar:
         self._on_estop = on_estop
         self._on_start_daemon = on_start_daemon
         self._on_toggle_studio = on_toggle_studio
+        self._on_open_os_control = on_open_os_control
+        self._on_open_web_console = on_open_web_console
+        self._os_control_controller = os_control_controller
         self._closed: bool = False
         self._last_monitor_key: tuple[str, int, int, int, int] | None = None
         self._registered_xid: int | None = None
@@ -97,6 +103,20 @@ class DaehanFloatingBar:
         self.btn_estop.add_css_class("solace-estop")
         self.btn_estop.connect("clicked", lambda _b: self._on_estop())
 
+        self.btn_os_control = Gtk.Button(label="OS 관제")
+        self.btn_os_control.add_css_class("solace-secondary")
+        self.btn_os_control.add_css_class("numeric")
+
+        def _on_os_pill_clicked(_b: Any) -> None:
+            if self._on_open_os_control is not None:
+                self._on_open_os_control()
+            elif self._on_open_web_console is not None:
+                self._on_open_web_console()
+            else:
+                self._on_toggle_studio()
+
+        self.btn_os_control.connect("clicked", _on_os_pill_clicked)
+
         self.btn_toggle_studio = Gtk.Button(label="창 접기 ▾")
         self.btn_toggle_studio.add_css_class("solace-secondary")
         self.btn_toggle_studio.connect("clicked", lambda _b: self._on_toggle_studio())
@@ -118,6 +138,7 @@ class DaehanFloatingBar:
             self.btn_run,
             self.btn_start_daemon,
             self.btn_estop,
+            self.btn_os_control,
             self.btn_toggle_studio,
         ):
             shell.append(widget)
@@ -178,6 +199,8 @@ class DaehanFloatingBar:
         (self.btn_voice.add_css_class if duplex_on else self.btn_voice.remove_css_class)("active")
 
         self.btn_start_daemon.set_visible(bool(self.controller.is_daemon_offline()))
+        if self._os_control_controller is not None:
+            self.btn_os_control.set_label(self._os_control_controller.state.compact_idle_pill_text())
         self.btn_toggle_studio.set_label("창 접기 ▾" if studio_visible else "창 펼치기 ▴")
 
     def reposition_to_active_monitor(self, force: bool = False) -> bool:

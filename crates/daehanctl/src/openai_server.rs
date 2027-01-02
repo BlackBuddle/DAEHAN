@@ -101,6 +101,9 @@ use crate::http_gateway_util::{
     write_http_json_with_origin, ParsedHttpHead,
 };
 use crate::os_bus_http::{handle_os_bus_http_request, OsArbiterSnapshot, OsBusState};
+use crate::os_settings_http::{
+    handle_ui_console_request, is_ui_console_path, os_http_status_text, write_http_static_response,
+};
 use crate::providers::local_companion::{LocalCompanionClient, LocalCompanionConfig};
 use crate::providers::{CascadeDispatchError, CascadeRouter, HEADER_APPROVAL_TOKEN};
 use crate::systemone_http::{
@@ -1872,7 +1875,7 @@ fn handle_http_connection_v38_inner(
             return Ok(());
         }
         if let Some(bus) = os_bus {
-            if method == "GET" && path == "/v1/os/arbiter" {
+            if method == "GET" && (path == "/v1/os/arbiter" || path == "/v1/os/settings") {
                 sync_arbiter_snapshot_from_shm(&bus.arbiter);
             }
             let full_path = match env_head.raw_query.as_deref() {
@@ -1882,9 +1885,28 @@ fn handle_http_connection_v38_inner(
             if let Some((code, json_body)) =
                 handle_os_bus_http_request(bus, method, &full_path, &body_str)
             {
-                let _ = write_http_json(&mut stream, code, http_status_text(code), &json_body);
+                let _ = write_http_json(&mut stream, code, os_http_status_text(code), &json_body);
                 return Ok(());
             }
+        }
+    }
+
+    if is_ui_console_path(path) {
+        if !is_loopback_peer {
+            let _ = write_http_json(
+                &mut stream,
+                403,
+                "Forbidden",
+                "{\"error\":{\"code\":\"loopback_required\",\"message\":\"OS Control Console UI is restricted to loopback peers (127.0.0.1 / ::1)\"}}",
+            );
+            return Ok(());
+        }
+        if let Some((code, content_type, cache_control, bytes)) =
+            handle_ui_console_request(method, path)
+        {
+            let _ =
+                write_http_static_response(&mut stream, code, content_type, cache_control, &bytes);
+            return Ok(());
         }
     }
 
@@ -3167,7 +3189,9 @@ pub fn run_openai_server(
     {
         let mut arb = os_bus.arbiter.lock().unwrap_or_else(|e| e.into_inner());
         let force_pin = parsed_policy_override.is_some_and(|ov| ov.force_pin == Some(true));
-        arb.lease_pinned = cfg.arbiter_pinned || force_pin;
+        if cfg.arbiter_pinned || force_pin {
+            arb.lease_pinned = true;
+        }
         arb.policy_override_active = parsed_policy_override.is_some();
         if cfg.arbiter_pinned {
             arb.pin_reason = "cli --pin".to_owned();

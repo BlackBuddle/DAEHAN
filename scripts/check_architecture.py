@@ -28,6 +28,8 @@ ALLOWED_UNSAFE_FILES = {
     "crates/daehan-cortex-gpu/src/cuda_driver_ffi.rs",
 }
 
+CURRENT_RELEASE_VERSION = "v4.2"
+
 EXPECTED_WORKSPACE_CRATES = [
     "daehan-contract",
     "daehan-core",
@@ -241,12 +243,49 @@ def _check_zero_shell_and_leaks() -> list[str]:
 
 def _check_doc_drift() -> list[str]:
     errs: list[str] = []
-    arch = (ROOT / "docs" / "ARCHITECTURE.md").read_text(encoding="utf-8")
+    arch_path = ROOT / "docs" / "ARCHITECTURE.md"
+    if not arch_path.exists():
+        errs.append("doc-drift: missing docs/ARCHITECTURE.md")
+    else:
+        arch = arch_path.read_text(encoding="utf-8")
+        arch_head_10 = "\n".join(arch.splitlines()[:10])
+        if CURRENT_RELEASE_VERSION not in arch_head_10:
+            errs.append(
+                f"doc-drift: docs/ARCHITECTURE.md first 10 lines missing '{CURRENT_RELEASE_VERSION}'"
+            )
+        for crate in EXPECTED_WORKSPACE_CRATES:
+            if crate not in arch:
+                errs.append(f"doc-drift: crate '{crate}' missing from docs/ARCHITECTURE.md")
     for crate in EXPECTED_WORKSPACE_CRATES:
-        if crate not in arch:
-            errs.append(f"doc-drift: crate '{crate}' missing from docs/ARCHITECTURE.md")
         if not (ROOT / "crates" / crate / "Cargo.toml").exists():
             errs.append(f"Missing crate Cargo.toml for '{crate}'")
+
+    readme_path = ROOT / "README.md"
+    if not readme_path.exists():
+        errs.append("doc-drift: missing README.md")
+    else:
+        readme_lines = readme_path.read_text(encoding="utf-8").splitlines()
+        readme_head_20 = "\n".join(readme_lines[:20])
+        readme_tail_15 = "\n".join(readme_lines[-15:])
+        if CURRENT_RELEASE_VERSION not in readme_head_20:
+            errs.append(
+                f"doc-drift: README.md first 20 lines missing '{CURRENT_RELEASE_VERSION}'"
+            )
+        if CURRENT_RELEASE_VERSION not in readme_tail_15:
+            errs.append(
+                f"doc-drift: README.md last 15 lines missing '{CURRENT_RELEASE_VERSION}'"
+            )
+
+    roadmap_path = ROOT / "docs" / "ROADMAP-v4-v5.md"
+    if not roadmap_path.exists():
+        errs.append("doc-drift: missing docs/ROADMAP-v4-v5.md")
+    else:
+        roadmap = roadmap_path.read_text(encoding="utf-8")
+        if CURRENT_RELEASE_VERSION not in roadmap:
+            errs.append(
+                f"doc-drift: docs/ROADMAP-v4-v5.md missing '{CURRENT_RELEASE_VERSION}'"
+            )
+
     invariants_path = ROOT / "docs" / "INVARIANTS.md"
     if not invariants_path.exists():
         errs.append("Missing docs/INVARIANTS.md")

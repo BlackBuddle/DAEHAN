@@ -18,6 +18,8 @@ use daehan_core::{
 use daehan_cortex_gpu::DmabufZeroCopyImporter;
 use daehan_slab::Tier3PrefetchTelemetry;
 
+use crate::os_models_http::{handle_os_models_route, OsModelsState};
+
 const RAW_HIPPOCAMPUS_PARTLABEL_PATH: &str = "/dev/disk/by-partlabel/daehan-hippocampus";
 
 /// Runtime state for Wave 8-2 `/v1/os/{kv-hub,kv-hub/branch,vision/fovea,tier3}` routes.
@@ -27,6 +29,7 @@ pub struct OsBusV42State {
     pub dmabuf_importer: Mutex<DmabufZeroCopyImporter>,
     pub tier3_telemetry: Mutex<Tier3PrefetchTelemetry>,
     pub last_fovea_savings_pct: Mutex<f32>,
+    pub models: OsModelsState,
 }
 
 impl Default for OsBusV42State {
@@ -44,6 +47,7 @@ impl OsBusV42State {
             dmabuf_importer: Mutex::new(DmabufZeroCopyImporter::new()),
             tier3_telemetry: Mutex::new(Tier3PrefetchTelemetry::default()),
             last_fovea_savings_pct: Mutex::new(0.0),
+            models: OsModelsState::new(),
         }
     }
 }
@@ -543,14 +547,18 @@ fn handle_tier3(state: &OsBusV42State, method: &str) -> (u16, String) {
     )
 }
 
-/// Dispatches Wave 8-2 `/v1/os/{kv-hub,kv-hub/branch,vision/fovea,tier3}` routes.
+/// Dispatches Wave 8-2 `/v1/os/{kv-hub,kv-hub/branch,vision/fovea,tier3,models*}` routes with query.
 #[must_use]
-pub fn handle_os_bus_v42_route(
+pub fn handle_os_bus_v42_route_q(
     state: &OsBusV42State,
     method: &str,
     route: &str,
+    query: &str,
     body: &str,
 ) -> Option<(u16, String)> {
+    if let Some(resp) = handle_os_models_route(&state.models, method, route, query, body) {
+        return Some(resp);
+    }
     match route {
         "/v1/os/kv-hub" => Some(handle_kv_hub(state, method)),
         "/v1/os/kv-hub/branch" => Some(handle_kv_hub_branch(state, method, body)),
@@ -558,4 +566,15 @@ pub fn handle_os_bus_v42_route(
         "/v1/os/tier3" => Some(handle_tier3(state, method)),
         _ => None,
     }
+}
+
+/// Dispatches Wave 8-2 `/v1/os/{kv-hub,kv-hub/branch,vision/fovea,tier3,models*}` routes.
+#[must_use]
+pub fn handle_os_bus_v42_route(
+    state: &OsBusV42State,
+    method: &str,
+    route: &str,
+    body: &str,
+) -> Option<(u16, String)> {
+    handle_os_bus_v42_route_q(state, method, route, "", body)
 }

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use daehan_contract::{
     GuardAuditEvent, GuardMode, GuardProfile, OsAppSurface, OsPortAllocRequest, OsPortAllocResult,
-    OsPortEntry, OsPortProxyRequest, ParallelInputBatch, ParallelInputOp, ParallelInputResult,
+    OsPortEntry, OsPortProxyRequest, OsSettings, ParallelInputBatch, ParallelInputOp, ParallelInputResult,
     ParallelWorkspaceId, ParallelWorkspaceSpec, ParallelWorkspaceStatus, WorkspaceBackendKind,
     MAX_PARALLEL_WORKSPACES,
 };
@@ -21,10 +21,11 @@ use daehan_core::{
 use daehan_gate::{GateSocketClient, GuardHarness, OsPortController, ParallelWorkspacePool};
 
 use crate::os_bus_http_v42::{
-    default_12gb_preview_input, format_coupled_idle_telemetry_fields, handle_os_bus_v42_route,
+    default_12gb_preview_input, format_coupled_idle_telemetry_fields, handle_os_bus_v42_route_q,
     idle_budget_file_path, load_user_idle_budget_from_path, sync_coupled_idle_post_to_path,
     OsBusV42State,
 };
+use crate::os_settings_http::{apply_startup_os_settings, default_os_settings_path, handle_os_settings_route, sync_os_settings_from_arbiter, sync_os_settings_from_guard};
 
 /// Shared runtime snapshot for `/v1/os/arbiter` (wired to live `daehand` telemetry by coordinator).
 #[derive(Debug, Clone, PartialEq)]
@@ -70,6 +71,8 @@ pub struct OsBusState {
     pub gate_agent_sock: Option<PathBuf>,
     pub gate_approve_sock: Option<PathBuf>,
     pub v42: OsBusV42State,
+    pub os_settings: Mutex<OsSettings>,
+    pub os_settings_path: PathBuf,
 }
 
 impl OsBusState {
@@ -86,11 +89,12 @@ impl OsBusState {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
         let budget_path = idle_budget_file_path();
+        let os_settings_path = default_os_settings_path();
         let initial_snap = OsArbiterSnapshot {
             idle_budget: load_user_idle_budget_from_path(&budget_path),
             ..OsArbiterSnapshot::default()
         };
-        Self {
+        let state = Self {
             workspaces: Mutex::new(pool),
             ports: Mutex::new(OsPortController::new()),
             guard: Mutex::new(GuardHarness::new(profile, mode)),
@@ -99,7 +103,11 @@ impl OsBusState {
             gate_agent_sock,
             gate_approve_sock,
             v42: OsBusV42State::new(),
-        }
+            os_settings: Mutex::new(OsSettings::default_for_profile(profile)),
+            os_settings_path,
+        };
+        apply_startup_os_settings(&state, profile, mode);
+        state
     }
 
     #[must_use]
@@ -531,7 +539,9 @@ fn handle_guard(state: &OsBusState, method: &str, body: &str) -> (u16, String) {
             if mode == GuardMode::Off || matches!(val.get("drain"), Some(JsonValue::Bool(true))) {
                 let _ = guard.drain_audit_events();
             }
-            (200, format!("{{\"mode\":{},\"profile\":{},\"audit_count\":{}}}", json_escape_str(guard.mode().as_str()), json_escape_str(guard.profile().as_str()), guard.audit_count()))
+            let resp = format!("{{\"mode\":{},\"profile\":{},\"audit_count\":{}}}", json_escape_str(guard.mode().as_str()), json_escape_str(guard.profile().as_str()), guard.audit_count());
+            drop(guard); sync_os_settings_from_guard(state, mode);
+            (200, resp)
         }
         _ => err_resp(405, "method_not_allowed", "expected GET or POST"),
     }
@@ -569,7 +579,10 @@ fn handle_arbiter(state: &OsBusState, method: &str, body: &str) -> (u16, String)
                 snap.cpu_ai_core_pct = compute_coupled_idle_tier_plan(snap.idle_budget, default_12gb_preview_input()).cpu_ai_core_pct;
             }
             if let Some(s) = obj.get("pin_reason").and_then(JsonValue::as_str) { snap.pin_reason = s.to_owned(); }
-            (200, format_arbiter_snapshot_json(&snap))
+            let (ib, lp, lease_set) = (snap.idle_budget, snap.lease_pinned, matches!(obj.get("lease_pinned"), Some(JsonValue::Bool(_))));
+            let resp = format_arbiter_snapshot_json(&snap); drop(snap);
+            if idle_updated || lease_set { sync_os_settings_from_arbiter(state, idle_updated, ib, lease_set.then_some(lp)); }
+            (200, resp)
         }
         _ => err_resp(405, "method_not_allowed", "expected GET or POST"),
     }
@@ -618,7 +631,9 @@ pub fn handle_os_bus_http_request(
         }
         "/v1/os/guard" => handle_guard(state, method, body),
         "/v1/os/arbiter" => handle_arbiter(state, method, body),
-        other => match handle_os_bus_v42_route(&state.v42, method, other, body) {
+        other => match handle_os_settings_route(state, method, other, body)
+            .or_else(|| handle_os_bus_v42_route_q(&state.v42, method, other, query, body))
+        {
             Some(r) => r,
             None => err_resp(404, "not_found", "unknown /v1/os route"),
         },
@@ -632,7 +647,8 @@ mod tests {
 
     #[test]
     fn test_os_bus_http_routes_guard_ports_arbiter_and_non_os_passthrough() {
-        let state = OsBusState::desktop_default();
+        let mut state = OsBusState::desktop_default();
+        state.os_settings_path = PathBuf::from(".tmp").join(format!("test_os_bus_s_{}.json", std::process::id()));
         assert!(handle_os_bus_http_request(&state, "GET", "/v1/models", "").is_none());
 
         let (code, body) = handle_os_bus_http_request(&state, "GET", "/v1/os/guard", "").unwrap();
@@ -680,15 +696,15 @@ mod tests {
 
         let (code, body) = handle_os_bus_http_request(&state, "GET", "/v1/os/apps", "").unwrap();
         assert_eq!(code, 200);
-        assert!(body.contains("\"surfaces\":"));
+        assert!(body.contains("\"surfaces\":")); let _ = std::fs::remove_file(&state.os_settings_path);
     }
 
     #[test]
     fn test_os_bus_arbiter_coupled_idle_dial_and_validation() {
         let mut state = OsBusState::desktop_default();
         let tmp_path = std::path::PathBuf::from(".tmp").join(format!("test_idle_budget_{}.json", std::process::id()));
-        state.idle_budget_path = tmp_path.clone();
-        let _ = std::fs::remove_file(&tmp_path);
+        state.idle_budget_path = tmp_path.clone(); state.os_settings_path = tmp_path.with_extension("settings.json");
+        let _ = std::fs::remove_file(&tmp_path); let _ = std::fs::remove_file(&state.os_settings_path);
         let (code, body45) = handle_os_bus_http_request(&state, "POST", "/v1/os/arbiter", r#"{"reserve_pct":45.0,"idle_timeout_secs":60}"#).unwrap();
         assert_eq!(code, 200);
         let j45 = parse_json(&body45).unwrap();
@@ -710,6 +726,6 @@ mod tests {
         let reloaded = load_user_idle_budget_from_path(&tmp_path);
         assert!((reloaded.reserve_pct - 65.0).abs() < 1e-6);
         assert_eq!(reloaded.idle_timeout_secs, 60);
-        let _ = std::fs::remove_file(&tmp_path);
+        let _ = std::fs::remove_file(&tmp_path); let _ = std::fs::remove_file(&state.os_settings_path);
     }
 }

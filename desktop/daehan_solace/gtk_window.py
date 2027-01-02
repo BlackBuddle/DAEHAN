@@ -22,6 +22,7 @@ from .floating_bar import DaehanFloatingBar
 from .gtk_theme import NAJEON_GTK4_CSS, get_gtk4_window_xid, query_gtk4_window_bounds
 from .models import MotionProfile, SafetyState, SolaceMode, UiState
 from .motion_core import DEFAULT_YIELD_COOLDOWN_MS
+from .os_control_panel import OsControlPanelController, build_os_control_panel_gtk
 from .widgets import build_telemetry_deck_widget
 
 _LOG = logging.getLogger(__name__)
@@ -233,6 +234,27 @@ class DaehanSolaceWindow:
         log_scroll.set_child(log_list)
         root_box.append(log_scroll)
 
+        self.os_control = OsControlPanelController(client=controller.client.os_control_client(), sim=controller.sim)
+        os_panel_built = build_os_control_panel_gtk(self.os_control, Gtk, glib_mod=GLib, pango_mod=Pango)
+        refresh_os_panel = os_panel_built[1] if os_panel_built is not None else None
+        os_exp = Gtk.Expander(label="OS 관제 및 설정 ▾")
+        os_exp.add_css_class("solace-advanced")
+        os_exp.set_expanded(False)
+        if os_panel_built is not None:
+            os_exp.set_child(os_panel_built[0])
+        btn_open_console = Gtk.Button(label="OS 관제 콘솔 열기")
+        btn_open_console.add_css_class("solace-secondary")
+        btn_open_console.connect("clicked", lambda _b: (self.os_control.open_web_console(), _sync_ui()))
+        os_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        os_bar_lbl = Gtk.Label(label="OS 관제 버스 (/v1/os)")
+        os_bar_lbl.add_css_class("solace-section-label")
+        os_bar_lbl.set_xalign(0.0)
+        os_bar_lbl.set_hexpand(True)
+        os_bar.append(os_bar_lbl)
+        os_bar.append(btn_open_console)
+        root_box.append(os_bar)
+        root_box.append(os_exp)
+
         adv_exp = Gtk.Expander(label="고급 설정 ▾")
         adv_exp.add_css_class("solace-advanced")
         adv_exp.set_expanded(False)
@@ -361,6 +383,8 @@ class DaehanSolaceWindow:
                 row.set_xalign(0.0)
                 row.set_ellipsize(Pango.EllipsizeMode.END)
                 log_list.append(row)
+            if refresh_os_panel is not None:
+                refresh_os_panel()
             if hasattr(self, "floating_bar"):
                 self.floating_bar.sync_ui(studio_visible=bool(win.get_visible()))
 
@@ -468,6 +492,12 @@ class DaehanSolaceWindow:
         btn_run.connect("clicked", _on_submit_goal)
         cmd_entry.connect("activate", _on_submit_goal)
 
+        def _on_open_os_control() -> None:
+            win.set_visible(True)
+            os_exp.set_expanded(True)
+            win.present()
+            _sync_ui()
+
         self.floating_bar = DaehanFloatingBar(
             app,
             controller,
@@ -480,6 +510,9 @@ class DaehanSolaceWindow:
             on_estop=lambda: _on_estop(None),
             on_start_daemon=_on_start_daemon,
             on_toggle_studio=_on_toggle_studio,
+            on_open_os_control=_on_open_os_control,
+            on_open_web_console=self.os_control.open_web_console,
+            os_control_controller=self.os_control,
         )
 
         def _set_both_opacity(alpha: float) -> bool:
@@ -538,12 +571,13 @@ class DaehanSolaceWindow:
         def _on_apply_url(_b: Any) -> None:
             try:
                 controller.client.set_bridge_url(url_entry.get_text())
+                self.os_control.set_base_url(controller.client.bridge_url)
                 controller.append_log(f"브리지 URL 변경: {controller.client.bridge_url}")
             except ValueError as exc:
                 controller.append_log(f"루프백 URL 오류: {exc}")
                 _sync_ui()
                 return
-            _run_worker(controller.refresh_status)
+            _run_worker(lambda: (controller.refresh_status(), self.os_control.refresh_all()))
 
         btn_apply_url.connect("clicked", _on_apply_url)
         holdoff_spin.connect("value-changed", lambda sp: (controller.set_holdoff_cooldown_ms(int(sp.get_value())), _sync_ui()))
@@ -562,6 +596,7 @@ class DaehanSolaceWindow:
             def _poll_thread() -> None:
                 try:
                     controller.refresh_status()
+                    self.os_control.refresh_all()
                 except Exception as exc:
                     _LOG.debug("Background status poll skipped: %s", exc)
                 finally:

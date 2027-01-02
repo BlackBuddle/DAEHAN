@@ -221,6 +221,12 @@ class SolaceBridgeClient:
     def set_bridge_url(self, url: str) -> None:
         self._bridge_url = validate_loopback_url(url)
 
+    def os_control_client(self, timeout_s: float = 2.0, bearer_token: str | None = None) -> Any:
+        """Return a loopback-only `OsControlClient` bound to this bridge URL."""
+        from .os_control_client import OsControlClient
+
+        return OsControlClient(base_url=self._bridge_url, timeout_s=timeout_s, bearer_token=bearer_token)
+
     def _request_json(
         self,
         method: str,

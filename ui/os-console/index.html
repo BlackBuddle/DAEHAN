@@ -1,0 +1,706 @@
+<!doctype html>
+<html lang="ko" data-surface-mode="console" data-surface-grammar="quiet-surface">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="surface-mode" content="console">
+  <meta name="description" content="DAEHAN OS v4.2 로컬 자원 중재, 병렬 작업장 관제 및 통합 OS 설정 콘솔">
+  <title>DAEHAN OS v4.2 — 관제 콘솔</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='4' fill='%23080B0E'/%3E%3Ccircle cx='8' cy='8' r='5' fill='none' stroke='%234FD1BE' stroke-width='2'/%3E%3C/svg%3E">
+  <script>
+    if (location.protocol !== 'file:' && (location.pathname === '/' || location.pathname === '/ui')) {
+      var baseEl = document.createElement('base');
+      baseEl.href = '/ui/';
+      document.head.appendChild(baseEl);
+    }
+  </script>
+  <style>
+    @font-face {
+      font-family: "Pretendard Variable";
+      src: url("./fonts/PretendardVariable.woff2") format("woff2");
+      font-weight: 100 900;
+      font-style: normal;
+      font-display: swap;
+    }
+    @font-face {
+      font-family: "JetBrains Mono";
+      src: url("./fonts/JetBrainsMono-Regular.woff2") format("woff2");
+      font-weight: 400;
+      font-style: normal;
+      font-display: swap;
+    }
+    :root {
+      color-scheme: dark;
+      --bg-0: #080B0E;
+      --bg-1: #10161D;
+      --bg-2: #17202A;
+      --bg-3: #1F2B38;
+      --bg-3-hover: #273646;
+      --fg-1: #EFF6F4;
+      --fg-2: #9BAAB8;
+      --hairline: #253240;
+      --border-interactive: #4A5D6E;
+      --accent-jade: #4FD1BE;
+      --accent-jade-hover: #68DFCD;
+      --accent-jade-deep: #2FA89A;
+      --accent-gold: #D8C292;
+      --accent-fg: #080B0E;
+      --status-ok: #4FD1BE;
+      --status-warn: #E6BE6A;
+      --status-err: #E26D67;
+      --status-stale: #7D8F9D;
+      --rim-top: inset 0 1px 0 rgba(239, 246, 244, 0.06);
+      --rim-elevated: inset 0 1px 0 rgba(239, 246, 244, 0.08);
+      --font-sans: "Pretendard Variable", "Pretendard", "Noto Sans KR", "Malgun Gothic", sans-serif;
+      --font-mono: "JetBrains Mono", "Pretendard Variable", ui-monospace, Consolas, monospace;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background-color: var(--bg-0);
+      color: var(--fg-1);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.6;
+      word-break: keep-all;
+      -webkit-font-smoothing: antialiased;
+    }
+    h1 { margin: 0; font-size: 24px; line-height: 1.3; font-weight: 650; letter-spacing: -0.015em; }
+    h2 { margin: 0; font-size: 17px; line-height: 1.35; font-weight: 600; letter-spacing: -0.01em; }
+    p { margin: 0; line-height: 1.6; max-width: 38rem; }
+    .optic-surface {
+      background-color: var(--bg-2);
+      border-radius: 12px;
+      box-shadow: var(--rim-top), 0 8px 24px rgba(0, 0, 0, 0.28);
+    }
+    [data-ui-metric] {
+      font-variant-numeric: tabular-nums;
+      font-feature-settings: "tnum";
+    }
+    .numeric {
+      font-synthesis-weight: none;
+    }
+    input[type="range"] {
+      -webkit-appearance: none;
+      appearance: none;
+      background: transparent;
+      cursor: pointer;
+    }
+    input[type="range"]::-webkit-slider-runnable-track {
+      height: 8px;
+      border-radius: 999px;
+      background: linear-gradient(90deg, var(--accent-jade-deep) 0%, var(--accent-jade) calc(10px + (100% - 20px) * var(--fill-ratio, 0)), var(--bg-0) calc(10px + (100% - 20px) * var(--fill-ratio, 0)), var(--bg-0) 100%);
+      box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.7);
+    }
+    input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 20px;
+      height: 20px;
+      margin-top: -6px;
+      border-radius: 50%;
+      background: var(--accent-jade);
+      border: 2px solid var(--bg-0);
+      box-shadow: inset 0 1px 0 rgba(239, 246, 244, 0.35), 0 2px 6px rgba(0, 0, 0, 0.5);
+    }
+    input[type="range"]::-moz-range-track {
+      height: 8px;
+      border-radius: 999px;
+      background: linear-gradient(90deg, var(--accent-jade-deep) 0%, var(--accent-jade) calc(10px + (100% - 20px) * var(--fill-ratio, 0)), var(--bg-0) calc(10px + (100% - 20px) * var(--fill-ratio, 0)), var(--bg-0) 100%);
+      box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.7);
+    }
+    input[type="range"]::-moz-range-thumb {
+      width: 20px;
+      height: 20px;
+      border-radius: 50%;
+      background: var(--accent-jade);
+      border: 2px solid var(--bg-0);
+      box-shadow: inset 0 1px 0 rgba(239, 246, 244, 0.35), 0 2px 6px rgba(0, 0, 0, 0.5);
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { transition-duration: 1ms !important; animation: none !important; }
+    }
+    @media (prefers-reduced-transparency: reduce) {
+      .topbar { backdrop-filter: none !important; background-color: #10161D !important; }
+    }
+  </style>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body data-surface-mode="console" data-pointer="fine" data-surface-grammar="quiet-surface">
+  <header class="topbar" data-ui-zone="chrome" data-ui-effect="frosted_chrome specular_rim">
+    <div class="topbar-inner">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 16 16" width="22" height="22" role="img" aria-label="DAEHAN 심볼 마크">
+          <path d="M 7.6 12.1 C 6.2 12.4 3.6 12.7 2.1 11.0 C 0.5 9.3 0.4 6.2 1.8 4.1 C 3.1 2.1 5.6 1.0 7.9 1.2 C 9.4 1.3 10.7 2.0 11.8 2.9 C 10.6 2.2 9.1 2.2 7.9 2.5 C 6.1 2.9 4.7 4.1 4.1 5.5 C 3.4 7.0 3.5 8.7 4.3 9.9 C 5.0 11.1 6.2 11.9 7.6 12.1 Z" fill="currentColor"/>
+          <path d="M 8.4 3.9 C 9.8 3.6 12.4 3.3 13.9 5.0 C 15.5 6.7 15.6 9.8 14.2 11.9 C 12.9 13.9 10.4 15.0 8.1 14.8 C 6.6 14.7 5.3 14.0 4.2 13.1 C 5.4 13.8 6.9 13.8 8.1 13.5 C 9.9 13.1 11.3 11.9 11.9 10.5 C 12.6 9.0 12.5 7.3 11.7 6.1 C 11.0 4.9 9.8 4.1 8.4 3.9 Z" fill="currentColor"/>
+          <g transform="rotate(22 8 8)">
+            <path d="M 5.0 8 A 3.0 3.0 0 0 1 11.0 8 A 1.5 1.5 0 0 0 8 8 A 1.5 1.5 0 0 1 5.0 8 Z" fill="#4FD1BE"/>
+            <path d="M 11.0 8 A 3.0 3.0 0 0 1 5.0 8 A 1.5 1.5 0 0 0 8 8 A 1.5 1.5 0 0 1 11.0 8 Z" fill="#D8C292"/>
+          </g>
+        </svg>
+        <span class="brand-name">DAEHAN OS</span>
+        <span class="brand-ver numeric">v4.2</span>
+      </div>
+
+      <nav class="primary-nav" aria-label="주 화면 전환">
+        <div class="nav-track" role="tablist" aria-label="콘솔 뷰">
+          <button id="nav-deck" type="button" role="tab" aria-selected="true" aria-controls="view-deck" tabindex="0" class="nav-tab is-active" data-ui-pill data-ui-cap="nav_deck">관제 데크</button>
+          <button id="nav-models" type="button" role="tab" aria-selected="false" aria-controls="view-models" tabindex="-1" class="nav-tab" data-ui-cap="nav_models">모델 허브</button>
+          <button id="nav-settings" type="button" role="tab" aria-selected="false" aria-controls="view-settings" tabindex="-1" class="nav-tab" data-ui-cap="nav_settings">통합 설정</button>
+        </div>
+      </nav>
+
+      <div class="topbar-status">
+        <span id="conn-badge" class="status-pill status-stale" data-ui-honesty="daemon_link" data-ui-status="stale">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="conn-badge-text">OFFLINE · 미연결</span>
+        </span>
+        <button id="btn-refresh" type="button" class="btn btn-quiet" data-ui-cap="refresh_telemetry">새로고침</button>
+      </div>
+    </div>
+  </header>
+
+  <div id="state-banner-host" class="state-banner-host" hidden>
+    <div id="banner-loading" class="state-banner state-info" data-ui-state="loading" hidden>
+      <div class="state-banner-main">
+        <span class="state-title">데몬 상태 동기화 중</span>
+        <div class="skeleton-bar" data-ui-skeleton aria-busy="true"></div>
+        <p class="state-copy">로컬 OS 버스에서 실시간 계측 데이터를 불러오고 있습니다.</p>
+      </div>
+    </div>
+    <div id="banner-disconnected" class="state-banner state-stale-box" data-ui-state="disconnected" hidden>
+      <div class="state-banner-main">
+        <span class="state-title">로컬 데몬 미연결</span>
+        <p class="state-copy">daehand·daehanctl 루프백 서버에 연결되지 않아 실시간 수치를 표시하지 않습니다.</p>
+      </div>
+      <div class="state-banner-actions">
+        <button type="button" class="btn btn-quiet" data-action="retry-connect" data-ui-exempt>재연결 시도</button>
+      </div>
+    </div>
+    <div id="banner-estop" class="state-banner state-warn-box" data-ui-state="estop" role="alert" hidden>
+      <div class="state-banner-main">
+        <span class="state-title">seat0 물리 우선권 브레이크 활성화</span>
+        <p class="state-copy">사용자 물리 입력(seat0) 또는 비상 정지 신호가 감지되어 에이전트 자동 입력이 즉시 중지되었습니다.</p>
+      </div>
+      <div class="state-banner-actions">
+        <button type="button" class="btn btn-quiet" data-action="retry-connect" data-ui-exempt>상태 확인</button>
+      </div>
+    </div>
+    <div id="banner-error" class="state-banner state-err-box" data-ui-state="error" role="alert" hidden>
+      <div class="state-banner-main">
+        <span id="err-title" class="state-title">요청을 처리하지 못했습니다</span>
+        <div class="err-triad">
+          <div><strong>원인:</strong> <span id="err-why">로컬 OS 제어 서버가 응답하지 않거나 입력 값이 허용 범위를 벗어났습니다.</span></div>
+          <div><strong>조치 방법:</strong> <span id="err-fix">입력 값과 데몬 연결 상태를 확인한 뒤 다시 시도해 주시기 바랍니다.</span></div>
+        </div>
+      </div>
+      <div class="state-banner-actions">
+        <button type="button" class="btn btn-quiet" data-action="retry-connect" data-ui-exempt>다시 연결</button>
+        <button id="btn-err-token" type="button" class="btn btn-quiet" data-action="set-bearer-token" data-ui-exempt hidden>토큰 입력</button>
+        <button type="button" class="btn btn-ghost" data-action="dismiss-error" data-ui-exempt>닫기</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- VIEW 1: COMMAND DECK -->
+  <div id="view-deck" class="console-shell" role="tabpanel" aria-labelledby="nav-deck">
+    <main class="primary-stage" data-ui-zone="primary" data-ui-pane="primary">
+      <!-- L1 Section 1: 4-Tier Live Telemetry -->
+      <section id="sec-telemetry" class="deck-section optic-surface" data-ui-chunk="telemetry" data-ui-effect="tonal_elevation specular_rim">
+        <div class="section-head">
+          <div>
+            <h1>관제 데크</h1>
+            <p class="section-sub">VRAM, RAM, NVMe Tier-3, CPU 배분과 병렬 작업장을 단일 루프백 콘솔에서 제어합니다.</p>
+          </div>
+          <div class="seat0-lock-tag" id="seat0-lock-pill" data-ui-status="ok">
+            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+              <path d="M8 1.5L2.5 3.8v4.1c0 3.3 2.3 5.9 5.5 6.8 3.2-.9 5.5-3.5 5.5-6.8V3.8L8 1.5z" fill="none" stroke="currentColor" stroke-width="1.5"/>
+              <path d="M5.6 8.1l1.7 1.7 3.2-3.3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span id="seat0-lock-text">seat0 물리 보호 잠금</span>
+          </div>
+        </div>
+
+        <div class="tier-ledger">
+          <div class="tier-cell" data-ui-metric="vram_free">
+            <div class="tier-label">VRAM 여유 · VQ 청크</div>
+            <div id="tel-vram" class="tier-value numeric" data-ui-honesty="vram_telemetry">-- · 미연결</div>
+            <div class="vq-track" aria-hidden="true">
+              <div id="tel-vq-fill" class="vq-fill" style="transform: scaleX(0)"></div>
+            </div>
+            <div id="tel-vram-sub" class="tier-meta" data-ui-context>활성 VQ 청크 대기</div>
+          </div>
+
+          <div class="tier-cell" data-ui-metric="ram_ple">
+            <div class="tier-label">RAM · PLE 상한</div>
+            <div id="tel-ram" class="tier-value numeric" data-ui-honesty="ram_ple_telemetry">-- · 미연결</div>
+            <div id="tel-ram-sub" class="tier-meta" data-ui-context>슬랩 회수 상태 대기</div>
+          </div>
+
+          <div class="tier-cell" data-ui-metric="tier3_status">
+            <div class="tier-label">NVMe Tier-3</div>
+            <div id="tel-tier3" class="tier-value numeric" data-ui-honesty="tier3_telemetry">미연결</div>
+            <div id="tel-tier3-sub" class="tier-meta" data-ui-context>원시 파티션 · 프리페치 대기</div>
+          </div>
+
+          <div class="tier-cell" data-ui-metric="cpu_share">
+            <div class="tier-label">CPU AI 배분</div>
+            <div id="tel-cpu" class="tier-value numeric" data-ui-honesty="cpu_arbiter_telemetry">-- · 미연결</div>
+            <div id="tel-cpu-sub" class="tier-meta" data-ui-context>임대 고정 · 중재 대기</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- L1 Section 2: Coupled Idle / Reserve Dial -->
+      <section id="sec-dial" class="deck-section optic-surface" data-ui-chunk="idle_dial" data-ui-effect="tonal_elevation specular_rim">
+        <div class="section-head">
+          <div>
+            <h2>통합 유휴·여유 자원 다이얼</h2>
+            <p class="section-sub">사용자 여유 VRAM 유보율과 유휴 전환 시간을 연동 조정하여 추론 속도와 공존 여력을 균형 배분합니다.</p>
+          </div>
+          <span id="dial-sync-note" class="inline-note">변경 전</span>
+        </div>
+
+        <div class="dial-grid">
+          <div class="dial-controls">
+            <div class="preset-row" role="group" aria-label="유보율 프리셋">
+              <button type="button" class="btn btn-segment is-selected" data-preset="12" aria-pressed="true" data-ui-cap="preset_12">최대 속도 12%</button>
+              <button type="button" class="btn btn-segment" data-preset="45" aria-pressed="false" data-ui-cap="preset_45">균형 공존 45%</button>
+              <button type="button" class="btn btn-segment" data-preset="60" aria-pressed="false" data-ui-cap="preset_60">저메모리 60%</button>
+            </div>
+
+            <div class="slider-block" data-ui-field>
+              <div class="slider-head">
+                <label for="dial-reserve-range">여유 자원 유보율 (12%–80%)</label>
+                <span id="dial-reserve-readout" class="dial-readout numeric">12%</span>
+              </div>
+              <input id="dial-reserve-range" type="range" min="12" max="80" step="1" value="12" class="tactile-slider" data-ui-cap="dial_reserve_slider" aria-label="여유 자원 유보율">
+              <div class="slider-scale numeric" aria-hidden="true">
+                <span class="tick-12">12%</span>
+                <span class="tick-45">45%</span>
+                <span class="tick-60">60%</span>
+                <span class="tick-80">80%</span>
+              </div>
+            </div>
+
+            <div class="dial-action-row">
+              <div class="field-inline" data-ui-field>
+                <label for="dial-idle-input">유휴 전환 (초)</label>
+                <input id="dial-idle-input" type="number" min="5" max="86400" step="1" value="180" class="input-field numeric" data-ui-cap="dial_idle_input">
+              </div>
+              <button id="btn-dial-apply" type="button" class="btn btn-primary" data-ui-cap="dial_apply" data-ui-role="primary_cta">적용</button>
+            </div>
+          </div>
+
+          <div class="dial-preview" data-ui-info="dial_preview">
+            <div class="preview-title">적용 시 예상 연동 계획</div>
+            <dl class="preview-list">
+              <div class="preview-row">
+                <dt>목표 여유 VRAM</dt>
+                <dd id="prev-vram" class="numeric">-- (연결 시 계산)</dd>
+              </div>
+              <div class="preview-row">
+                <dt>목표 VQ 청크 · PLE</dt>
+                <dd id="prev-vq" class="numeric">-- (연결 시 계산)</dd>
+              </div>
+              <div class="preview-row">
+                <dt>예상 속도 비율 · CPU</dt>
+                <dd id="prev-speed" class="numeric">유보율 12% 기준</dd>
+              </div>
+              <div class="preview-row">
+                <dt>NVMe Tier-3 전환</dt>
+                <dd id="prev-tier3">대기 (50% 미만)</dd>
+              </div>
+            </dl>
+          </div>
+        </div>
+      </section>
+
+      <!-- L1 Section 3: Parallel Workspaces WS1-WS8 -->
+      <section id="sec-workspaces" class="deck-section optic-surface" data-ui-chunk="workspaces" data-ui-effect="tonal_elevation specular_rim">
+        <div class="section-head">
+          <div>
+            <h2>병렬 작업장 라이브 관제 (WS1–WS8)</h2>
+            <p class="section-sub">물리 좌석(seat0)과 격리된 가상 작업장을 생성하고 다중 세션에 동시 입력을 전송합니다.</p>
+          </div>
+          <div class="section-actions">
+            <span id="ws-count-label" class="inline-note numeric">0 / 8 활성</span>
+            <button id="btn-ws-create-toggle" type="button" class="btn btn-quiet" aria-expanded="false" aria-controls="ws-create-panel" data-ui-cap="ws_create_toggle">작업장 생성</button>
+          </div>
+        </div>
+
+        <div id="ws-create-panel" class="drawer-inline" data-ui-cap="ws_create_panel" hidden>
+          <div class="drawer-head">
+            <span class="drawer-title">새 격리 작업장 생성</span>
+            <button id="btn-ws-create-close" type="button" class="btn btn-ghost" data-ui-cap="ws_create_close">닫기</button>
+          </div>
+          <div class="ws-form-grid">
+            <div class="field-stack" data-ui-field>
+              <label for="ws-id-input">슬롯 번호 (1–8)</label>
+              <input id="ws-id-input" type="number" min="1" max="8" value="1" class="input-field numeric" data-ui-cap="ws_id_input">
+            </div>
+            <div class="field-stack" data-ui-field>
+              <label for="ws-label-input">작업장 이름</label>
+              <input id="ws-label-input" type="text" value="worker-1" placeholder="예: build-shell" class="input-field" data-ui-cap="ws_label_input">
+            </div>
+            <div class="field-stack" data-ui-field>
+              <label for="ws-prog-input">실행 프로그램</label>
+              <input id="ws-prog-input" type="text" value="/bin/cat" placeholder="/bin/cat" class="input-field numeric" data-ui-cap="ws_prog_input">
+            </div>
+            <div class="field-stack">
+              <span class="field-label-text">격리 백엔드</span>
+              <div class="segment-group" role="group" aria-label="격리 백엔드 선택">
+                <button type="button" class="btn btn-segment is-selected" data-ws-backend="piped_interactive" aria-pressed="true" data-ui-cap="ws_backend_piped">Piped</button>
+                <button type="button" class="btn btn-segment" data-ws-backend="pty" aria-pressed="false" data-ui-cap="ws_backend_pty">PTY</button>
+                <button type="button" class="btn btn-segment" data-ws-backend="headless_wayland" aria-pressed="false" data-ui-cap="ws_backend_wayland">Wayland</button>
+              </div>
+            </div>
+          </div>
+          <div class="drawer-footer">
+            <button id="btn-ws-spawn" type="button" class="btn btn-primary" data-ui-cap="ws_spawn_submit">생성 실행</button>
+          </div>
+        </div>
+
+        <div id="ws-empty-state" class="empty-well" data-ui-state="empty">
+          <div class="empty-copy">
+            <strong>활성 병렬 작업장이 없습니다</strong>
+            <p>상단 '작업장 생성' 버튼으로 seat_daehan 격리 작업장을 시작하면 실시간 출력과 동시 제어 카드가 표시됩니다.</p>
+          </div>
+          <button type="button" class="btn btn-quiet" data-action="open-ws-create" data-ui-exempt>새 작업장 생성</button>
+        </div>
+
+        <div id="ws-grid" class="ws-grid" hidden></div>
+
+        <div class="parallel-bar">
+          <div class="parallel-input-wrap" data-ui-field>
+            <label for="ws-parallel-input" class="sr-only">다중 작업장 동시 입력</label>
+            <input id="ws-parallel-input" type="text" placeholder="선택한 활성 작업장(WS1–WS8)에 동시 전송할 명령 또는 문자열을 입력합니다." class="input-field" data-ui-cap="ws_parallel_input">
+          </div>
+          <button id="btn-ws-send" type="button" class="btn btn-quiet" data-ui-cap="ws_parallel_send">동시 전송</button>
+        </div>
+        <div id="ws-dispatch-log" class="dispatch-log numeric" hidden></div>
+      </section>
+    </main>
+
+    <!-- Supporting Pane: Ports, Apps, Guard, KV Hub & Fovea -->
+    <aside class="supporting-pane" data-ui-pane="supporting">
+      <div class="rail-tabs" role="tablist" aria-label="보조 관제 패널">
+        <button id="rail-tab-bus" type="button" role="tab" aria-selected="true" aria-controls="rail-panel-bus" class="rail-tab is-active" data-ui-cap="rail_tab_bus">포트·앱 버스</button>
+        <button id="rail-tab-hub" type="button" role="tab" aria-selected="false" aria-controls="rail-panel-hub" class="rail-tab" data-ui-cap="rail_tab_hub">가드·KV·시각</button>
+      </div>
+
+      <div id="rail-panel-bus" class="rail-panel" role="tabpanel" aria-labelledby="rail-tab-bus">
+        <div class="rail-block">
+          <div class="rail-head">
+            <h2>로컬 포트 제어</h2>
+            <span id="port-count-badge" class="inline-note numeric">--</span>
+          </div>
+          <div class="rail-actions">
+            <button id="btn-port-alloc" type="button" class="btn btn-quiet" data-ui-cap="port_alloc">빈 포트 할당</button>
+            <button id="btn-port-proxy-toggle" type="button" class="btn btn-quiet" aria-expanded="false" aria-controls="port-proxy-panel" data-ui-cap="port_proxy_toggle">프록시 열기</button>
+          </div>
+          <div id="port-alloc-result" class="inline-feedback numeric" hidden></div>
+
+          <div id="port-proxy-panel" class="mini-drawer" data-ui-cap="port_proxy_panel" hidden>
+            <div class="mini-drawer-head">
+              <span>TCP 루프백 프록시</span>
+              <button id="btn-port-proxy-close" type="button" class="btn btn-ghost" data-ui-cap="port_proxy_close">닫기</button>
+            </div>
+            <div class="mini-form">
+              <div class="field-stack" data-ui-field>
+                <label for="proxy-target-input">대상 포트 (1–65535)</label>
+                <input id="proxy-target-input" type="number" min="1" max="65535" placeholder="예: 3000" class="input-field numeric" data-ui-cap="proxy_target_input">
+              </div>
+              <div class="field-stack" data-ui-field>
+                <label for="proxy-listen-input">수신 포트 (선택)</label>
+                <input id="proxy-listen-input" type="number" min="1" max="65535" placeholder="자동 할당" class="input-field numeric" data-ui-cap="proxy_listen_input">
+              </div>
+              <button id="btn-proxy-start" type="button" class="btn btn-primary" data-ui-cap="proxy_start_submit">프록시 시작</button>
+            </div>
+          </div>
+
+          <div id="ports-list" class="ledger-list">
+            <div class="ledger-empty">미연결 · 포트 스캔 대기</div>
+          </div>
+        </div>
+
+        <div class="rail-block">
+          <div class="rail-head">
+            <h2>감지된 OS 앱 표면</h2>
+            <span id="apps-count-badge" class="inline-note numeric">--</span>
+          </div>
+          <div id="apps-list" class="ledger-list">
+            <div class="ledger-empty">미연결 · 앱 표면 대기</div>
+          </div>
+        </div>
+      </div>
+
+      <div id="rail-panel-hub" class="rail-panel" role="tabpanel" aria-labelledby="rail-tab-hub" hidden>
+        <div class="rail-block">
+          <div class="rail-head">
+            <h2>보안 가드 (GuardHarness)</h2>
+            <span id="rail-guard-mode" class="inline-note numeric">--</span>
+          </div>
+          <dl class="kv-dl">
+            <div class="kv-row"><dt>운영 프로파일</dt><dd id="rail-guard-profile" class="numeric">--</dd></div>
+            <div class="kv-row"><dt>감사 이벤트</dt><dd id="rail-guard-audit" class="numeric">--</dd></div>
+            <div class="kv-row"><dt>seat0 브레이크</dt><dd id="rail-guard-seat0">항상 활성</dd></div>
+          </dl>
+        </div>
+
+        <div class="rail-block">
+          <div class="rail-head">
+            <h2>SharedKvHub</h2>
+            <span id="rail-kv-clients" class="inline-note numeric">--</span>
+          </div>
+          <dl class="kv-dl">
+            <div class="kv-row"><dt>고유 · 공유 블록</dt><dd id="rail-kv-blocks" class="numeric">--</dd></div>
+            <div class="kv-row"><dt>공유 히트 · 중복</dt><dd id="rail-kv-hits" class="numeric">--</dd></div>
+            <div class="kv-row"><dt>활성 · 확정 브랜치</dt><dd id="rail-kv-branches" class="numeric">--</dd></div>
+          </dl>
+        </div>
+
+        <div class="rail-block">
+          <div class="rail-head">
+            <h2>시각 Fovea · DMA-BUF</h2>
+            <span id="rail-fovea-savings" class="inline-note numeric">--</span>
+          </div>
+          <dl class="kv-dl">
+            <div class="kv-row"><dt>임계치 · 최대 타일</dt><dd id="rail-fovea-cfg" class="numeric">--</dd></div>
+            <div class="kv-row"><dt>DMA-BUF Zero-Copy</dt><dd id="rail-fovea-dmabuf">--</dd></div>
+            <div class="kv-row"><dt>성공 · 폴백 횟수</dt><dd id="rail-fovea-counts" class="numeric">--</dd></div>
+          </dl>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- VIEW 2: UNIFIED OS SETTINGS -->
+  <div id="view-settings" class="settings-shell" role="tabpanel" aria-labelledby="nav-settings" data-ui-cap="settings_view" hidden>
+    <div class="settings-container">
+      <div class="settings-header">
+        <div>
+          <h1>통합 OS 설정</h1>
+          <p class="section-sub">자원 중재, 보안 가드, 시각·KV·야간 수면 및 시스템 설정을 원자적으로 저장하고 실행 중인 데몬에 즉시 반영합니다.</p>
+        </div>
+        <span id="settings-profile-badge" class="status-pill status-stale">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="settings-profile-text">프로파일 대기</span>
+        </span>
+      </div>
+
+      <div class="settings-tabs" role="tablist" aria-label="설정 범주">
+        <button id="stab-power" type="button" role="tab" aria-selected="true" aria-controls="spanel-power" class="settings-tab is-active" data-stab="power" data-ui-cap="stab_power">자원·전력</button>
+        <button id="stab-guard" type="button" role="tab" aria-selected="false" aria-controls="spanel-guard" class="settings-tab" data-stab="guard" data-ui-cap="stab_guard">보안 가드</button>
+        <button id="stab-vision" type="button" role="tab" aria-selected="false" aria-controls="spanel-vision" class="settings-tab" data-stab="vision" data-ui-cap="stab_vision">시각·KV·야간 수면</button>
+        <button id="stab-system" type="button" role="tab" aria-selected="false" aria-controls="spanel-system" class="settings-tab" data-stab="system" data-ui-cap="stab_system">모델·테마·시스템</button>
+      </div>
+
+      <!-- Tab 1: Power & Resources -->
+      <section id="spanel-power" class="settings-panel optic-surface" role="tabpanel" aria-labelledby="stab-power">
+        <div class="setting-row" data-ui-field>
+          <div class="setting-info">
+            <label for="set-reserve-pct">여유 자원 유보율 (%)</label>
+            <p class="setting-help">사용자 앱을 위해 우선 확보할 VRAM 비율입니다. 허용 범위는 12%에서 80%입니다.</p>
+          </div>
+          <div class="setting-ctrl">
+            <input id="set-reserve-pct" type="number" min="12" max="80" step="1" value="12" class="input-field numeric" data-setting="reserve_pct" data-ui-cap="set_reserve_pct">
+            <span id="err-reserve_pct" class="field-error" hidden></span>
+          </div>
+        </div>
+
+        <div class="setting-row" data-ui-field>
+          <div class="setting-info">
+            <label for="set-idle-timeout">유휴 전환 대기 시간 (초)</label>
+            <p class="setting-help">지정된 시간 동안 요청이 없으면 절전·회수 모드로 전환합니다. 허용 범위는 5초에서 86,400초입니다.</p>
+          </div>
+          <div class="setting-ctrl">
+            <input id="set-idle-timeout" type="number" min="5" max="86400" step="1" value="180" class="input-field numeric" data-setting="idle_timeout_secs" data-ui-cap="set_idle_timeout">
+            <span id="err-idle_timeout_secs" class="field-error" hidden></span>
+          </div>
+        </div>
+
+        <div class="setting-row" data-ui-field>
+          <div class="setting-info">
+            <label for="set-lease-pinned">VRAM 임대 고정 (lease_pinned)</label>
+            <p class="setting-help">활성화 시 추론 중 자동 캐시 축소를 억제하고 현재 할당을 유지합니다.</p>
+          </div>
+          <div class="setting-ctrl">
+            <button id="set-lease-pinned" type="button" role="switch" aria-checked="false" class="switch-btn" data-setting-bool="lease_pinned" data-ui-cap="set_lease_pinned">
+              <span class="switch-track"><span class="switch-knob"></span></span>
+              <span class="switch-label">해제</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="setting-row" data-ui-field>
+          <div class="setting-info">
+            <label for="set-deepsleep">심층 절전 진입 시간 (초)</label>
+            <p class="setting-help">장기 유휴 상태에서 심층 절전으로 전환할 기준 시간입니다. 허용 범위는 30초에서 86,400초입니다.</p>
+          </div>
+          <div class="setting-ctrl">
+            <input id="set-deepsleep" type="number" min="30" max="86400" step="1" value="600" class="input-field numeric" data-setting="power_deepsleep_sec" data-ui-cap="set_deepsleep">
+            <span id="err-power_deepsleep_sec" class="field-error" hidden></span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 2: Security Guard -->
+      <section id="spanel-guard" class="settings-panel optic-surface" role="tabpanel" aria-labelledby="stab-guard" hidden>
+        <div class="setting-row">
+          <div class="setting-info">
+            <span class="field-label-text">보안 가드 동작 모드</span>
+            <p class="setting-help">단일 분리형 GuardHarness 정책을 선택합니다. Saebyeok 프로파일에서는 안전 규정에 따라 해제(Off) 모드가 잠깁니다.</p>
+            <p id="saebyeok-lock-notice" class="setting-warn" hidden>Saebyeok 로보틱스 프로파일이 활성화되어 가드 해제(Off)를 선택할 수 없습니다.</p>
+          </div>
+          <div class="setting-ctrl">
+            <div class="segment-group" role="group" aria-label="보안 가드 모드">
+              <button id="set-guard-off" type="button" class="btn btn-segment" data-setting-enum="guard_mode" data-value="off" aria-pressed="false" data-ui-cap="set_guard_off">Off</button>
+              <button id="set-guard-audit" type="button" class="btn btn-segment is-selected" data-setting-enum="guard_mode" data-value="audit" aria-pressed="true" data-ui-cap="set_guard_audit">Audit</button>
+              <button id="set-guard-enforce" type="button" class="btn btn-segment" data-setting-enum="guard_mode" data-value="enforce" aria-pressed="false" data-ui-cap="set_guard_enforce">Enforce</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-info">
+            <span class="field-label-text">seat0 사용자 물리 우선권 보호</span>
+            <p class="setting-help">10ms 미만 evdev 물리 브레이크와 트랜잭션 롤백은 OS 핵심 안전 불변식으로 항상 활성화되며 끌 수 없습니다.</p>
+          </div>
+          <div class="setting-ctrl">
+            <span class="lock-pill">
+              <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                <rect x="3" y="7" width="10" height="7" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.5"/>
+                <path d="M5.2 7V5a2.8 2.8 0 0 1 5.6 0v2" fill="none" stroke="currentColor" stroke-width="1.5"/>
+              </svg>
+              <span>항상 보호 (읽기 전용)</span>
+            </span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 3: Vision, KV & Night Sleep -->
+      <section id="spanel-vision" class="settings-panel optic-surface" role="tabpanel" aria-labelledby="stab-vision" hidden>
+        <div class="setting-row" data-ui-field>
+          <div class="setting-info">
+            <label for="set-fovea-diff">Fovea 변화 감지 임계치 (1–64)</label>
+            <p class="setting-help">낮을수록 미세한 화면 변화를 민감하게 포착하며, 높을수록 시각 토큰 연산을 절감합니다.</p>
+          </div>
+          <div class="setting-ctrl">
+            <input id="set-fovea-diff" type="number" min="1" max="64" step="1" value="12" class="input-field numeric" data-setting="fovea_diff_threshold" data-ui-cap="set_fovea_diff">
+            <span id="err-fovea_diff_threshold" class="field-error" hidden></span>
+          </div>
+        </div>
+
+        <div class="setting-row" data-ui-field>
+          <div class="setting-info">
+            <label for="set-fovea-tiles">Fovea 최대 활성 타일 수 (4–256)</label>
+            <p class="setting-help">단일 시각 프레임에서 우선 인코딩할 최대 Fovea 타일 개수입니다.</p>
+          </div>
+          <div class="setting-ctrl">
+            <input id="set-fovea-tiles" type="number" min="4" max="256" step="1" value="48" class="input-field numeric" data-setting="fovea_max_tiles" data-ui-cap="set_fovea_tiles">
+            <span id="err-fovea_max_tiles" class="field-error" hidden></span>
+          </div>
+        </div>
+
+        <div class="setting-row" data-ui-field>
+          <div class="setting-info">
+            <label for="set-auto-sleep">야간 자율 수면 통합</label>
+            <p class="setting-help">유휴 야간 시간대에 기본 가중치를 변형하지 않고 에피소드 기억을 안전하게 증류합니다.</p>
+          </div>
+          <div class="setting-ctrl">
+            <button id="set-auto-sleep" type="button" role="switch" aria-checked="true" class="switch-btn is-on" data-setting-bool="auto_sleep_enabled" data-ui-cap="set_auto_sleep">
+              <span class="switch-track"><span class="switch-knob"></span></span>
+              <span class="switch-label">활성</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="setting-row" data-ui-field>
+          <div class="setting-info">
+            <label for="set-tbw-cap">일일 NVMe TBW 쓰기 상한 (GB)</label>
+            <p class="setting-help">SSD 수명 보호를 위한 일일 최대 쓰기량입니다. 최대 16 GB/일까지 설정할 수 있습니다.</p>
+          </div>
+          <div class="setting-ctrl">
+            <input id="set-tbw-cap" type="number" min="1" max="16" step="1" value="16" class="input-field numeric" data-setting="sleep_tbw_cap_gb" data-ui-cap="set_tbw_cap">
+            <span id="err-sleep_tbw_cap_gb" class="field-error" hidden></span>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-info">
+            <span class="field-label-text">KV 캐시 양자화 모드</span>
+            <p class="setting-help">공유 KV 허브의 저장 정밀도를 선택합니다.</p>
+          </div>
+          <div class="setting-ctrl">
+            <div class="segment-group" role="group" aria-label="KV 양자화 모드">
+              <button type="button" class="btn btn-segment is-selected" data-setting-enum="kv_quant_mode" data-value="rht_int8" aria-pressed="true" data-ui-cap="set_kv_int8">RHT-INT8</button>
+              <button type="button" class="btn btn-segment" data-setting-enum="kv_quant_mode" data-value="f32" aria-pressed="false" data-ui-cap="set_kv_f32">FP32</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 4: Model, Theme & System -->
+      <section id="spanel-system" class="settings-panel optic-surface" role="tabpanel" aria-labelledby="stab-system" hidden>
+        <div class="setting-row" data-ui-field>
+          <div class="setting-info">
+            <label for="set-max-ws">최대 병렬 작업장 수 (1–8)</label>
+            <p class="setting-help">동시에 유지할 수 있는 격리 작업장(WS1–WS8)의 상한을 지정합니다.</p>
+          </div>
+          <div class="setting-ctrl">
+            <input id="set-max-ws" type="number" min="1" max="8" step="1" value="8" class="input-field numeric" data-setting="max_parallel_workspaces" data-ui-cap="set_max_ws">
+            <span id="err-max_parallel_workspaces" class="field-error" hidden></span>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-info">
+            <span class="field-label-text">바탕화면·테마 화면 방향</span>
+            <p class="setting-help">DAEHAN-Najeon 데스크톱 테마 및 배경 자산의 기본 비율을 선택합니다.</p>
+          </div>
+          <div class="setting-ctrl">
+            <div class="segment-group" role="group" aria-label="테마 방향">
+              <button type="button" class="btn btn-segment is-selected" data-setting-enum="theme_orientation" data-value="landscape" aria-pressed="true" data-ui-cap="set_theme_land">가로 16:9</button>
+              <button type="button" class="btn btn-segment" data-setting-enum="theme_orientation" data-value="portrait" aria-pressed="false" data-ui-cap="set_theme_port">세로 9:16</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-info">
+            <span class="field-label-text">콘솔 표시 언어</span>
+            <p class="setting-help">시스템 설정과 관제 메시지의 기본 언어를 선택합니다.</p>
+          </div>
+          <div class="setting-ctrl">
+            <div class="segment-group" role="group" aria-label="표시 언어">
+              <button type="button" class="btn btn-segment is-selected" data-setting-enum="language" data-value="ko" aria-pressed="true" data-ui-cap="set_lang_ko">한국어</button>
+              <button type="button" class="btn btn-segment" data-setting-enum="language" data-value="en" aria-pressed="false" data-ui-cap="set_lang_en">English</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Always-accessible Reset Row + Dirty Save Bar -->
+      <div class="settings-footer-bar">
+        <div class="settings-reset-wrap">
+          <button id="btn-settings-reset" type="button" class="btn btn-danger-quiet" data-ui-cap="settings_reset" data-ui-hazard="destructive">기본값 복원</button>
+        </div>
+        <div id="settings-save-bar" class="dirty-save-bar" hidden>
+          <span id="dirty-count-text" class="dirty-count">저장되지 않은 변경사항 0건</span>
+          <div class="dirty-actions">
+            <button id="btn-settings-revert" type="button" class="btn btn-quiet" data-ui-cap="settings_revert">되돌리기</button>
+            <button id="btn-settings-save" type="button" class="btn btn-primary" data-ui-cap="settings_save">변경사항 저장</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- VIEW 3: MODEL HUB (Mounted by models.js) -->
+  <section id="view-models" class="models-shell" role="tabpanel" aria-labelledby="nav-models" data-ui-cap="models_view" hidden></section>
+
+  <script defer src="./app.js"></script>
+  <script defer src="./models.js"></script>
+</body>
+</html>
