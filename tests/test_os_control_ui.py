@@ -31,30 +31,17 @@ from desktop.daehan_solace.client import SolaceBridgeClient
 from desktop.daehan_solace.controller import SolaceAppController
 from desktop.daehan_solace.floating_bar import DaehanFloatingBar
 from desktop.daehan_solace.os_control_client import (
-    MAX_IDLE_TIMEOUT_SECS,
-    MAX_RESERVE_PCT,
-    MIN_IDLE_TIMEOUT_SECS,
-    MIN_RESERVE_PCT,
-    OsControlClient,
-    console_models_url,
-    console_ui_url,
-    validate_idle_dial_bounds,
+    MAX_IDLE_TIMEOUT_SECS, MAX_RESERVE_PCT, MIN_IDLE_TIMEOUT_SECS, MIN_RESERVE_PCT,
+    OsControlClient, console_models_url, console_ui_url, validate_idle_dial_bounds,
 )
-from desktop.daehan_solace.os_control_panel import (
-    IDLE_DIAL_PRESETS,
-    OsControlPanelController,
-    build_os_control_panel_gtk,
-)
+from desktop.daehan_solace.os_control_panel import IDLE_DIAL_PRESETS, OsControlPanelController, build_os_control_panel_gtk
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-OWNED_FILES = (
-    REPO_ROOT / "desktop" / "daehan_solace" / "os_control_client.py",
-    REPO_ROOT / "desktop" / "daehan_solace" / "os_control_panel.py",
-    REPO_ROOT / "desktop" / "daehan_solace" / "client.py",
-    REPO_ROOT / "desktop" / "daehan_solace" / "gtk_window.py",
-    REPO_ROOT / "desktop" / "daehan_solace" / "floating_bar.py",
-    REPO_ROOT / "tests" / "test_os_control_ui.py",
-)
+OWNED_FILES = tuple(REPO_ROOT / p for p in (
+    "desktop/daehan_solace/os_control_client.py", "desktop/daehan_solace/os_control_panel.py",
+    "desktop/daehan_solace/client.py", "desktop/daehan_solace/gtk_window.py",
+    "desktop/daehan_solace/floating_bar.py", "tests/test_os_control_ui.py",
+))
 
 
 def _default_settings(profile: str) -> dict[str, Any]:
@@ -79,10 +66,18 @@ class _OsBusServerState:
         self.ports = [{"proto": "tcp", "local_addr": "127.0.0.1", "local_port": 8080, "state": "LISTEN", "pid": 4242, "managed_by_daehan": True}]
         self.apps = [{"id": "app-term-1", "kind": "wayland_toplevel", "title": "Ghostty", "wayland_display": "wayland-0", "pid": 5100, "affordances": ["focus", "type_text"]}]
         self.loaded_models = [{"id": "Qwen4-35B-A3B", "object": "model", "owned_by": "daehan", "backend": "NativeDaehan", "quantization": "IQ4_XS"}]
-        self.registry_entries: dict[str, dict[str, Any]] = {"qwen4-35b": {"id": "qwen4-35b", "path": "/models/qwen4", "format": "DHHOT002", "quantization": "IQ4_XS"}}
+        self.registry_entries: dict[str, dict[str, Any]] = {"qwen4-35b": {"id": "qwen4-35b", "path": "/models/qwen4", "format": "DHHOT002", "quantization": "IQ4_XS", "model_size_bytes": 21_474_836_480}}
         self.pinned_model_id: str | None = "qwen4-35b"
         self.model_jobs: list[dict[str, Any]] = []
-        self.model_job_busy: bool = False
+        self.model_job_busy = self.game_mode_active = False
+        self.saved_pre_game_reserve_pct: float = 12.0
+        self.events: list[dict[str, Any]] = [
+            {"seq": 1, "ts_unix_s": 1_770_000_000, "level": "info", "category": "boot", "message_ko": "OS 관제 버스 초기화 완료", "recovery_hint_ko": ""}
+        ]
+
+    def push_event(self, level: str, category: str, message_ko: str, recovery_hint_ko: str = "") -> None:
+        self.events.append({"seq": len(self.events) + 1, "ts_unix_s": 1_770_000_000 + len(self.events), "level": level, "category": category, "message_ko": message_ko, "recovery_hint_ko": recovery_hint_ko})
+        self.events = self.events[-64:]
 
     def arbiter_snapshot(self) -> dict[str, Any]:
         rp = float(self.settings["reserve_pct"])
@@ -134,41 +129,28 @@ def _start_os_bus_server(state: _OsBusServerState) -> tuple[ThreadingHTTPServer,
             return True
 
         def do_GET(self) -> None:
-            if not self._check_auth():
-                return
+            if not self._check_auth(): return
             route = urlparse.urlsplit(self.path).path
             with state.lock:
                 if route == "/v1/os/settings":
                     self._send(200, {
-                        "settings": dict(state.settings),
-                        "profile": state.profile,
+                        "settings": dict(state.settings), "profile": state.profile,
                         "schema_bounds": {"reserve_pct": [12.0, 80.0], "idle_timeout_secs": [5, 86400]},
-                        "live": {
-                            "arbiter": state.arbiter_snapshot(),
-                            "guard": {"mode": state.guard_mode, "profile": state.profile, "audit_count": state.guard_audit_count},
-                            "workspaces_count": len(state.workspaces),
-                            "ports_count": len(state.ports),
-                        },
+                        "live": {"arbiter": state.arbiter_snapshot(), "guard": {"mode": state.guard_mode, "profile": state.profile, "audit_count": state.guard_audit_count}, "workspaces_count": len(state.workspaces), "ports_count": len(state.ports)},
                     })
-                elif route == "/v1/os/arbiter":
-                    self._send(200, state.arbiter_snapshot())
-                elif route == "/v1/os/guard":
-                    self._send(200, {"mode": state.guard_mode, "profile": state.profile, "audit_count": state.guard_audit_count, "audit_events": []})
+                elif route == "/v1/os/arbiter": self._send(200, state.arbiter_snapshot())
+                elif route == "/v1/os/guard": self._send(200, {"mode": state.guard_mode, "profile": state.profile, "audit_count": state.guard_audit_count, "audit_events": []})
                 elif route == "/v1/os/workspaces":
                     items = [dict(state.workspaces[k]) for k in sorted(state.workspaces)]
                     self._send(200, {"workspaces": items, "count": len(items), "max_workspaces": 8})
-                elif route == "/v1/os/ports":
-                    self._send(200, {"ports": list(state.ports), "count": len(state.ports)})
-                elif route == "/v1/os/apps":
-                    self._send(200, {"surfaces": list(state.apps), "count": len(state.apps)})
-                elif route == "/v1/models":
-                    self._send(200, {"object": "list", "data": list(state.loaded_models)})
-                elif route == "/v1/os/models":
-                    self._send(200, {"registry_path": ".tmp/registry.json", "pinned_model_id": state.pinned_model_id, "entries": list(state.registry_entries.values()), "active_jobs": list(state.model_jobs)})
-                elif route == "/v1/os/models/jobs":
-                    self._send(200, {"busy": state.model_job_busy, "jobs": list(state.model_jobs)})
-                else:
-                    self._err(404, "not_found", f"unknown route {route}")
+                elif route == "/v1/os/ports": self._send(200, {"ports": list(state.ports), "count": len(state.ports)})
+                elif route == "/v1/os/apps": self._send(200, {"surfaces": list(state.apps), "count": len(state.apps)})
+                elif route == "/v1/models": self._send(200, {"object": "list", "data": list(state.loaded_models)})
+                elif route == "/v1/os/models": self._send(200, {"registry_path": ".tmp/registry.json", "pinned_model_id": state.pinned_model_id, "entries": list(state.registry_entries.values()), "active_jobs": list(state.model_jobs)})
+                elif route == "/v1/os/models/jobs": self._send(200, {"busy": state.model_job_busy, "jobs": list(state.model_jobs)})
+                elif route == "/v1/os/game-mode": self._send(200, {"enabled": state.game_mode_active, "active_reserve_pct": float(state.settings["reserve_pct"]), "saved_pre_game_reserve_pct": float(state.saved_pre_game_reserve_pct)})
+                elif route == "/v1/os/events": self._send(200, {"events": list(state.events), "count": len(state.events)})
+                else: self._err(404, "not_found", f"unknown route {route}")
 
         def do_POST(self) -> None:
             if not self._check_auth():
@@ -252,51 +234,60 @@ def _start_os_bus_server(state: _OsBusServerState) -> tuple[ThreadingHTTPServer,
                     self._send(200, {"unloaded": True})
                 elif route == "/v1/os/models/scan":
                     sdir = str(body.get("dir") or "").strip()
-                    state.registry_entries["scanned/gguf model"] = {"id": "scanned/gguf model", "path": f"{sdir}/demo.gguf", "format": "GGUF", "quantization": "Q4_K"}
+                    state.registry_entries["scanned/gguf model"] = {"id": "scanned/gguf model", "path": f"{sdir}/demo.gguf", "format": "GGUF", "quantization": "Q4_K", "model_size_bytes": 4_294_967_296}
                     self._send(200, {"scanned_dir": sdir, "discovered_count": 1, "entries": list(state.registry_entries.values())})
                 elif route == "/v1/os/models/inspect":
                     self._send(200, {"path": str(body.get("path") or ""), "format": "GGUF", "arch_family": "qwen3moe", "num_layers": 40, "experts_per_layer": 128, "quantization": "IQ4_XS", "valid": True, "detail": "ok"})
                 elif route == "/v1/os/models/import":
-                    if state.model_job_busy:
-                        self._err(409, "conversion_busy", "a model conversion job is already running")
-                        return
+                    if state.model_job_busy: return self._err(409, "conversion_busy", "a model conversion job is already running")
                     state.model_job_busy = True
                     job = {"job_id": len(state.model_jobs) + 1, "status": "running", "kind": str(body.get("kind") or "llm"), "mode": str(body.get("mode") or "mmap"), "input_path": str(body.get("input_path") or ""), "output_dir": str(body.get("output_dir") or ""), "elapsed_ms": 12, "summary": "", "error": None}
                     state.model_jobs.append(job)
                     self._send(202, job)
                 elif route == "/v1/os/models/pin":
                     mid = str(body.get("id") or "")
-                    if mid not in state.registry_entries:
-                        self._err(404, "model_not_found", f"unknown model {mid}")
-                        return
+                    if mid not in state.registry_entries: return self._err(404, "model_not_found", f"unknown model {mid}")
                     state.pinned_model_id = mid
                     self._send(200, {"pinned_model_id": mid})
-                else:
-                    self._err(404, "not_found", f"unknown route {route}")
+                elif route == "/v1/os/game-mode":
+                    if not isinstance(body.get("enabled"), bool): return self._err(422, "invalid_enabled", "enabled boolean required")
+                    want = bool(body["enabled"])
+                    if want:
+                        if not state.game_mode_active: state.saved_pre_game_reserve_pct = float(state.settings["reserve_pct"])
+                        state.game_mode_active, state.settings["reserve_pct"] = True, 80.0
+                        state.push_event("info", "game_mode", "게임 모드 활성화 (80% VRAM 확보)")
+                    else:
+                        state.game_mode_active, state.settings["reserve_pct"] = False, float(state.saved_pre_game_reserve_pct)
+                        state.push_event("info", "game_mode", f"게임 모드 해제 ({state.saved_pre_game_reserve_pct:.0f}% 복원)")
+                    self._send(200, {"enabled": state.game_mode_active, "active_reserve_pct": float(state.settings["reserve_pct"]), "saved_pre_game_reserve_pct": float(state.saved_pre_game_reserve_pct)})
+                else: self._err(404, "not_found", f"unknown route {route}")
 
         def do_DELETE(self) -> None:
-            if not self._check_auth():
-                return
+            if not self._check_auth(): return
             parsed = urlparse.urlsplit(self.path)
             qs = urlparse.parse_qs(parsed.query)
             if parsed.path == "/v1/os/models":
                 mid = (qs.get("id") or [""])[0]
-                if not mid:
-                    self._err(422, "missing_id", "query id required")
-                    return
+                if not mid: return self._err(422, "missing_id", "query id required")
+                del_files = ((qs.get("delete_files") or ["false"])[0]).lower() == "true"
+                confirm_id = (qs.get("confirm_id") or [""])[0]
                 with state.lock:
+                    if del_files:
+                        if not confirm_id or confirm_id != mid: return self._err(422, "confirm_id_mismatch", "confirm_id must match model id")
+                        if any(m.get("id") == mid for m in state.loaded_models): return self._err(409, "model_currently_loaded", "unload active model first")
+                        entry = state.registry_entries.pop(mid, None)
+                        if entry is None: return self._err(404, "model_not_found", f"unknown model {mid}")
+                        if state.pinned_model_id == mid: state.pinned_model_id = None
+                        freed = int(entry.get("model_size_bytes") or 0)
+                        state.push_event("warn", "models", f"모델 디스크 삭제 완료: {mid} ({freed}B 회수)")
+                        return self._send(200, {"removed": True, "id": mid, "files_deleted": True, "disk_deleted": True, "freed_bytes": freed, "remaining_entries": len(state.registry_entries)})
                     removed = state.registry_entries.pop(mid, None) is not None
-                    if removed and state.pinned_model_id == mid:
-                        state.pinned_model_id = None
-                self._send(200 if removed else 404, {"removed": removed, "id": mid, "disk_deleted": False})
-                return
-            if parsed.path != "/v1/os/workspaces":
-                self._err(404, "not_found", "unknown route")
-                return
+                    if removed and state.pinned_model_id == mid: state.pinned_model_id = None
+                return self._send(200 if removed else 404, {"removed": removed, "id": mid, "files_deleted": False, "disk_deleted": False, "freed_bytes": 0, "remaining_entries": len(state.registry_entries)})
+            if parsed.path != "/v1/os/workspaces": return self._err(404, "not_found", "unknown route")
             ws_id = int((qs.get("id") or ["0"])[0])
             with state.lock:
-                closed = state.workspaces.pop(ws_id, None) is not None
-                rem = len(state.workspaces)
+                closed, rem = state.workspaces.pop(ws_id, None) is not None, len(state.workspaces)
             self._send(200 if closed else 404, {"closed": closed, "id": ws_id, "remaining_workspaces": rem})
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
@@ -361,16 +352,7 @@ class TestOsControlClientAndUi(unittest.TestCase):
         self.assertEqual(validate_idle_dial_bounds(MAX_RESERVE_PCT, MAX_IDLE_TIMEOUT_SECS), (True, None))
         self.assertEqual(validate_idle_dial_bounds(60.0, None), (True, None))
 
-        for bad_rp, bad_to in (
-            (11.9, None),
-            (80.1, None),
-            (float("nan"), 180),
-            (float("inf"), 180),
-            (True, 180),
-            (45.0, 4),
-            (45.0, 86_401),
-            (45.0, False),
-        ):
+        for bad_rp, bad_to in ((11.9, None), (80.1, None), (float("nan"), 180), (float("inf"), 180), (True, 180), (45.0, 4), (45.0, 86_401), (45.0, False)):
             ok, err = validate_idle_dial_bounds(bad_rp, bad_to)  # type: ignore[arg-type]
             self.assertFalse(ok, f"expected invalid for {(bad_rp, bad_to)}")
             self.assertIsNotNone(err)
@@ -392,69 +374,33 @@ class TestOsControlClientAndUi(unittest.TestCase):
         try:
             with mock.patch.dict(os.environ, {"HTTP_PROXY": "http://192.0.2.1:9999", "HTTPS_PROXY": "http://192.0.2.1:9999"}):
                 client = OsControlClient(base_url=url, timeout_s=2.0)
-
                 r_get = client.get_settings()
                 self.assertTrue(r_get.ok and r_get.connected and r_get.status == 200)
-                self.assertEqual(r_get.data["settings"]["reserve_pct"], 12.0)
-                self.assertEqual(r_get.data["profile"], "desktop")
-
+                self.assertEqual((r_get.data["settings"]["reserve_pct"], r_get.data["profile"]), (12.0, "desktop"))
                 r_upd = client.update_settings({"reserve_pct": 45.0, "idle_timeout_secs": 90, "fovea_max_tiles": 32})
                 self.assertTrue(r_upd.ok and r_upd.status == 200)
-                self.assertEqual(r_upd.data["settings"]["reserve_pct"], 45.0)
-                self.assertEqual(r_upd.data["settings"]["fovea_max_tiles"], 32)
-
-                r_rst = client.reset_settings()
-                self.assertTrue(r_rst.ok and r_rst.data["settings"]["reserve_pct"] == 12.0)
-
-                r_arb0 = client.get_arbiter()
-                self.assertTrue(r_arb0.ok and r_arb0.data["reserve_pct"] == 12.0)
-
+                self.assertEqual((r_upd.data["settings"]["reserve_pct"], r_upd.data["settings"]["fovea_max_tiles"]), (45.0, 32))
+                self.assertTrue(client.reset_settings().data["settings"]["reserve_pct"] == 12.0)
+                self.assertTrue(client.get_arbiter().data["reserve_pct"] == 12.0)
                 r_dial = client.set_idle_dial(60.0, idle_timeout_secs=120)
-                self.assertTrue(r_dial.ok and r_dial.connected)
-                self.assertEqual(r_dial.data["reserve_pct"], 60.0)
-                self.assertEqual(r_dial.data["idle_timeout_secs"], 120)
-                self.assertTrue(r_dial.data["ssd_tier3_prefetch_active"])
-                self.assertFalse(r_dial.data["ssd_tier3_attached"])
-
-                r_bad_dial = client.set_idle_dial(5.0)
-                self.assertFalse(r_bad_dial.ok)
-                self.assertEqual(r_bad_dial.status, 422)
-
-                r_g0 = client.get_guard()
-                self.assertTrue(r_g0.ok and r_g0.data["mode"] == "audit")
-                r_g1 = client.set_guard_mode("enforce")
-                self.assertTrue(r_g1.ok and r_g1.data["mode"] == "enforce")
-                r_g2 = client.set_guard_mode("off")
-                self.assertTrue(r_g2.ok and r_g2.data["mode"] == "off")
-
-                r_ws0 = client.list_workspaces()
-                self.assertTrue(r_ws0.ok and r_ws0.data["count"] == 0)
-                r_w1 = client.create_workspace("build-runner")
-                r_w2 = client.create_workspace("test-runner")
-                self.assertTrue(r_w1.ok and r_w1.status == 201 and r_w1.data["id"] == 1)
-                self.assertTrue(r_w2.ok and r_w2.status == 201 and r_w2.data["id"] == 2)
-
-                r_pin = client.send_parallel_input(
-                    [
-                        {"workspace_id": 1, "op": "send_line", "text": "cargo check"},
-                        {"workspace_id": 2, "op": "send_line", "text": "pytest"},
-                    ],
-                    seat0_human_active=True,
-                )
-                self.assertTrue(r_pin.ok and r_pin.data["seat0_human_active"])
-                self.assertEqual(len(r_pin.data["results"]), 2)
+                self.assertTrue(r_dial.ok and r_dial.connected and r_dial.data["ssd_tier3_prefetch_active"] and not r_dial.data["ssd_tier3_attached"])
+                self.assertEqual((r_dial.data["reserve_pct"], r_dial.data["idle_timeout_secs"]), (60.0, 120))
+                self.assertEqual((client.set_idle_dial(5.0).ok, client.set_idle_dial(5.0).status), (False, 422))
+                self.assertEqual(client.get_guard().data["mode"], "audit")
+                self.assertEqual(client.set_guard_mode("enforce").data["mode"], "enforce")
+                self.assertEqual(client.set_guard_mode("off").data["mode"], "off")
+                self.assertEqual(client.list_workspaces().data["count"], 0)
+                r_w1, r_w2 = client.create_workspace("build-runner"), client.create_workspace("test-runner")
+                self.assertEqual((r_w1.status, r_w1.data["id"], r_w2.status, r_w2.data["id"]), (201, 1, 201, 2))
+                r_pin = client.send_parallel_input([{"workspace_id": 1, "op": "send_line", "text": "cargo check"}, {"workspace_id": 2, "op": "send_line", "text": "pytest"}], seat0_human_active=True)
+                self.assertTrue(r_pin.ok and r_pin.data["seat0_human_active"] and len(r_pin.data["results"]) == 2)
                 self.assertEqual(r_pin.data["results"][0]["output"], "echo:cargo check")
-
                 r_cl = client.close_workspace(1)
                 self.assertTrue(r_cl.ok and r_cl.data["closed"] and r_cl.data["remaining_workspaces"] == 1)
-
-                r_ports = client.list_ports()
-                self.assertTrue(r_ports.ok and r_ports.data["count"] == 1 and r_ports.data["ports"][0]["local_port"] == 8080)
-                r_apps = client.list_apps()
-                self.assertTrue(r_apps.ok and r_apps.data["count"] == 1 and r_apps.data["surfaces"][0]["title"] == "Ghostty")
+                self.assertEqual(client.list_ports().data["ports"][0]["local_port"], 8080)
+                self.assertEqual(client.list_apps().data["surfaces"][0]["title"], "Ghostty")
         finally:
-            srv.shutdown()
-            srv.server_close()
+            srv.shutdown(); srv.server_close()
 
     def test_3_controller_state_sync_presets_workspaces_and_console_launch(self) -> None:
         bus_state = _OsBusServerState(profile="desktop")
@@ -549,30 +495,20 @@ class TestOsControlClientAndUi(unittest.TestCase):
         dead_url = f"http://127.0.0.1:{dead_port}"
         client = OsControlClient(base_url=dead_url, timeout_s=0.35)
         for resp in (
-            client.get_settings(),
-            client.update_settings({"reserve_pct": 45.0}),
-            client.reset_settings(),
-            client.get_arbiter(),
-            client.set_idle_dial(45.0),
-            client.get_guard(),
-            client.set_guard_mode("audit"),
-            client.list_workspaces(),
-            client.create_workspace("offline-ws"),
-            client.close_workspace(1),
+            client.get_settings(), client.update_settings({"reserve_pct": 45.0}), client.reset_settings(),
+            client.get_arbiter(), client.set_idle_dial(45.0), client.get_guard(), client.set_guard_mode("audit"),
+            client.list_workspaces(), client.create_workspace("offline-ws"), client.close_workspace(1),
             client.send_parallel_input([{"workspace_id": 1, "op": "send_line", "text": "x"}]),
-            client.list_ports(),
-            client.list_apps(),
+            client.list_ports(), client.list_apps(), client.delete_model_files("qwen4-35b", "qwen4-35b"),
+            client.get_game_mode(), client.set_game_mode(True), client.list_os_events(),
         ):
-            self.assertFalse(resp.ok)
-            self.assertFalse(resp.connected)
-            self.assertEqual(resp.status, 0)
+            self.assertEqual((resp.ok, resp.connected, resp.status), (False, False, 0))
             self.assertIsNotNone(resp.error)
 
         ctrl = OsControlPanelController(client=client, sim=True)
         st = ctrl.refresh_all()
-        self.assertFalse(st.connected)
-        self.assertIsNone(st.live_vram_free_mib)
-        self.assertIsNone(st.active_vq_chunks)
+        self.assertFalse(st.connected or st.game_mode_active)
+        self.assertEqual((st.live_vram_free_mib, st.active_vq_chunks, st.events), (None, None, []))
         self.assertIn("미연결", st.summary_ko())
         self.assertEqual(st.compact_idle_pill_text(), "OS 미연결")
 
@@ -596,14 +532,18 @@ class TestOsControlClientAndUi(unittest.TestCase):
             widgets = _walk_widgets(panel)
             btn_console = next(w for w in widgets if w.label == "OS 관제 콘솔 열기")
             btn_models = next(w for w in widgets if w.label == "모델 허브")
+            btn_game = next(w for w in widgets if w.label == "게임 모드 (80%)")
             btn_off = next(w for w in widgets if w.label == "해제 (Off)")
             btn_45 = next(w for w in widgets if w.label == IDLE_DIAL_PRESETS[1][1])
             self.assertFalse(btn_off.sensitive)
             btn_45.emit("clicked")
-            self.assertEqual(ctrl.state.reserve_pct, 45.0)
-            self.assertIn("active", btn_45.css_classes)
-            btn_console.emit("clicked")
-            btn_models.emit("clicked")
+            self.assertEqual(ctrl.state.reserve_pct, 45.0); self.assertIn("active", btn_45.css_classes)
+            btn_game.emit("clicked")
+            self.assertTrue(ctrl.state.game_mode_active and ctrl.state.reserve_pct == 80.0 and ctrl.state.saved_pre_game_reserve_pct == 45.0)
+            self.assertIn("active", btn_game.css_classes); self.assertIn("45%", btn_game.label)
+            btn_game.emit("clicked")
+            self.assertFalse(ctrl.state.game_mode_active); self.assertEqual(ctrl.state.reserve_pct, 45.0); self.assertNotIn("active", btn_game.css_classes)
+            btn_console.emit("clicked"); btn_models.emit("clicked")
             self.assertEqual(opened_urls, [f"{url}/ui", f"{url}/ui#models"])
 
             # Floating bar backward compatibility + OS control pill wiring
@@ -692,8 +632,49 @@ class TestOsControlClientAndUi(unittest.TestCase):
             self.assertEqual(ctrl.open_models_hub(), (True, f"{url}/ui#models"))
             self.assertEqual(opened, [f"{url}/ui#models"])
         finally:
-            srv.shutdown()
-            srv.server_close()
+            srv.shutdown(); srv.server_close()
+
+    def test_8_wave1_delete_files_game_mode_and_os_events(self) -> None:
+        bus_state = _OsBusServerState(profile="desktop")
+        srv, url = _start_os_bus_server(bus_state)
+        try:
+            cli = OsControlClient(base_url=url, timeout_s=2.0)
+            self.assertTrue(cli.scan_models("/models/inbox").ok)
+            for bad_id, bad_confirm in (("", ""), ("qwen4-35b", ""), ("qwen4-35b", "   "), ("qwen4-35b", "wrong"), ("qwen4-35b", "qwen4-35b ")):
+                r_mis = cli.delete_model_files(bad_id, bad_confirm)
+                self.assertEqual((r_mis.ok, r_mis.connected, r_mis.status, r_mis.error_code), (False, False, 422, "confirm_id_mismatch"))
+            self.assertIn("qwen4-35b", bus_state.registry_entries)
+
+            bus_state.registry_entries["Qwen4-35B-A3B"] = {"id": "Qwen4-35B-A3B", "path": "/models/active", "format": "DHHOT002", "model_size_bytes": 1024}
+            r_loaded = cli.delete_model_files("Qwen4-35B-A3B", "Qwen4-35B-A3B")
+            self.assertEqual((r_loaded.ok, r_loaded.status, r_loaded.error_code), (False, 409, "model_currently_loaded"))
+            r_del = cli.delete_model_files("scanned/gguf model", "scanned/gguf model")
+            self.assertTrue(r_del.ok and r_del.data["removed"] and r_del.data["files_deleted"])
+            self.assertEqual(r_del.data["freed_bytes"], 4_294_967_296)
+            self.assertNotIn("scanned/gguf model", bus_state.registry_entries)
+
+            self.assertEqual(cli.set_game_mode("true").error_code, "invalid_enabled")  # type: ignore[arg-type]
+            r_gm0 = cli.get_game_mode()
+            self.assertTrue(r_gm0.ok and r_gm0.data["enabled"] is False and r_gm0.data["active_reserve_pct"] == 12.0)
+            self.assertTrue(cli.set_idle_dial(45.0).ok)
+            r_gm_on = cli.set_game_mode(True)
+            self.assertTrue(r_gm_on.ok and r_gm_on.data["enabled"] is True)
+            self.assertEqual((r_gm_on.data["active_reserve_pct"], r_gm_on.data["saved_pre_game_reserve_pct"]), (80.0, 45.0))
+            r_gm_off = cli.set_game_mode(False)
+            self.assertTrue(r_gm_off.ok and r_gm_off.data["enabled"] is False and r_gm_off.data["active_reserve_pct"] == 45.0)
+
+            r_ev = cli.list_os_events()
+            self.assertTrue(r_ev.ok and r_ev.data["count"] >= 4)
+            self.assertTrue(any(e["category"] == "game_mode" and "80%" in e["message_ko"] for e in r_ev.data["events"]))
+            ctrl = OsControlPanelController(client=cli, sim=True)
+            st = ctrl.refresh_all()
+            self.assertTrue(st.connected and not st.game_mode_active and st.saved_pre_game_reserve_pct == 45.0 and len(st.events) >= 4)
+            self.assertTrue(ctrl.toggle_game_mode().ok)
+            self.assertTrue(ctrl.state.game_mode_active and ctrl.state.reserve_pct == 80.0 and "게임 80%" in ctrl.state.compact_idle_pill_text())
+            self.assertTrue(ctrl.refresh_events().ok and len(ctrl.state.events) >= 5)
+            self.assertTrue(ctrl.toggle_game_mode().ok and not ctrl.state.game_mode_active and ctrl.state.reserve_pct == 45.0)
+        finally:
+            srv.shutdown(); srv.server_close()
 
 
 if __name__ == "__main__":

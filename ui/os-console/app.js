@@ -434,6 +434,7 @@
         showErrorBanner(m.title, m.why, m.fix, Boolean(m.authRequired));
       }
       renderAll();
+      refreshListeners.forEach((fn) => { try { fn(false, Boolean(manual)); } catch (_) {} });
       return;
     }
 
@@ -713,7 +714,7 @@
   }
 
   window.DAEHAN_UI = {
-    apiFetch, esc, fmtInt, isImeComposing, showErrorBanner, hideErrorBanner, reportApiError,
+    apiFetch, esc, fmtInt, fmtFixed, isImeComposing, showErrorBanner, hideErrorBanner, reportApiError,
     isConnected: () => state.connected, isFileProtocol, refreshAll, setActiveView,
     onRefresh: (fn) => refreshListeners.push(fn),
     onViewChange: (fn) => viewListeners.push(fn),

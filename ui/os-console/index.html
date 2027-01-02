@@ -258,7 +258,13 @@
             <h2>통합 유휴·여유 자원 다이얼</h2>
             <p class="section-sub">사용자 여유 VRAM 유보율과 유휴 전환 시간을 연동 조정하여 추론 속도와 공존 여력을 균형 배분합니다.</p>
           </div>
-          <span id="dial-sync-note" class="inline-note">변경 전</span>
+          <div class="dial-head-right">
+            <div id="ext-gamemode-mount" class="ext-gm-controls"></div>
+            <div class="ext-gm-meta">
+              <span id="ext-gm-hint" class="inline-note numeric">연결 시 이전 유보율 기억</span>
+              <span id="dial-sync-note" class="inline-note">변경 전</span>
+            </div>
+          </div>
         </div>
 
         <div class="dial-grid">
@@ -380,6 +386,8 @@
         </div>
         <div id="ws-dispatch-log" class="dispatch-log numeric" hidden></div>
       </section>
+
+      <div id="ext-deck-mount" class="ext-deck-stack"></div>
     </main>
 
     <!-- Supporting Pane: Ports, Apps, Guard, KV Hub & Fovea -->
@@ -702,5 +710,6 @@
 
   <script defer src="./app.js"></script>
   <script defer src="./models.js"></script>
+  <script defer src="./console_ext.js"></script>
 </body>
 </html>

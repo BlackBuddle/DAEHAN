@@ -3,7 +3,7 @@
 // Required Notice: Copyright (c) 2026 BlackBuddle (https://github.com/BlackBuddle/DAEHAN)
 //! `/v1/os/models*` Model Hub HTTP routes: registry listing, depth-2 recursive scan,
 //! header-only inspect (`0` payload reads), single-concurrency background import/convert
-//! job queue, default model pin, and metadata-only removal (`0` disk file deletion).
+//! job queue, default model pin, and 4-layer safe disk/metadata model deletion.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -27,6 +27,11 @@ use daehan_slab::{
 use crate::model_check_header::check_model_header;
 use crate::model_registry::{
     default_registry_path, inspect_model_artifact, load_registry, save_registry,
+};
+use crate::os_events_http::OsEventLog;
+use crate::os_model_delete::{
+    collect_authorized_roots, compute_model_size_bytes, execute_safe_disk_delete,
+    format_bytes_human, parse_delete_request, probe_disk_free_hint, DeleteModelContext,
 };
 
 const MAX_JOB_HISTORY: usize = 32;
@@ -56,6 +61,10 @@ pub struct OsModelsState {
     job_running: Arc<AtomicBool>,
     next_job_id: AtomicU64,
     registry_lock: Arc<Mutex<()>>,
+    active_model: Arc<Mutex<(Option<String>, Option<String>)>>,
+    authorized_roots: Arc<Mutex<Vec<PathBuf>>>,
+    is_saebyeok_profile: Arc<AtomicBool>,
+    events: Arc<OsEventLog>,
 }
 
 impl Default for OsModelsState {
@@ -67,14 +76,43 @@ impl OsModelsState {
     pub fn new() -> Self { Self::with_registry_path(default_registry_path(None)) }
 
     #[must_use]
-    pub fn with_registry_path(path: PathBuf) -> Self {
+    pub fn with_registry_path(path: PathBuf) -> Self { Self::with_registry_path_and_events(path, Arc::new(OsEventLog::new())) }
+
+    #[must_use]
+    pub fn with_registry_path_and_events(path: PathBuf, events: Arc<OsEventLog>) -> Self {
         Self {
-            registry_path: path,
-            jobs: Arc::new(Mutex::new(Vec::new())),
-            job_running: Arc::new(AtomicBool::new(false)),
-            next_job_id: AtomicU64::new(1),
-            registry_lock: Arc::new(Mutex::new(())),
+            registry_path: path, jobs: Arc::new(Mutex::new(Vec::new())),
+            job_running: Arc::new(AtomicBool::new(false)), next_job_id: AtomicU64::new(1),
+            registry_lock: Arc::new(Mutex::new(())), active_model: Arc::new(Mutex::new((None, None))),
+            authorized_roots: Arc::new(Mutex::new(Vec::new())), is_saebyeok_profile: Arc::new(AtomicBool::new(false)), events,
         }
+    }
+
+    pub fn set_active_model(&self, model_id: Option<String>, model_path: Option<String>) {
+        *self.active_model.lock().unwrap_or_else(|e| e.into_inner()) = (
+            model_id.filter(|s| !s.trim().is_empty()),
+            model_path.filter(|s| !s.trim().is_empty()),
+        );
+    }
+
+    pub fn clear_active_model(&self) { *self.active_model.lock().unwrap_or_else(|e| e.into_inner()) = (None, None); }
+
+    #[must_use]
+    pub fn active_model(&self) -> (Option<String>, Option<String>) { self.active_model.lock().unwrap_or_else(|e| e.into_inner()).clone() }
+
+    pub fn add_authorized_root(&self, root: PathBuf) {
+        let mut roots = self.authorized_roots.lock().unwrap_or_else(|e| e.into_inner());
+        if !roots.contains(&root) { roots.push(root); }
+    }
+
+    pub fn set_saebyeok_profile(&self, is_saebyeok: bool) { self.is_saebyeok_profile.store(is_saebyeok, Ordering::Release); }
+
+    #[must_use]
+    pub fn is_saebyeok_profile(&self) -> bool { self.is_saebyeok_profile.load(Ordering::Acquire) }
+
+    #[must_use]
+    pub fn effective_authorized_roots(&self) -> Vec<PathBuf> {
+        collect_authorized_roots(&self.authorized_roots.lock().unwrap_or_else(|e| e.into_inner()))
     }
 }
 
@@ -135,28 +173,6 @@ fn opt_u16(val: &JsonValue, key: &str, default: u16, code: &str) -> Result<u16, 
         .ok_or_else(|| err_resp(422, code, &format!("'{key}' must be an integer in 0..=65535")))
 }
 
-fn percent_decode(raw: &str) -> String {
-    let b = raw.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0usize;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let (Some(h), Some(l)) = ((b[i + 1] as char).to_digit(16), (b[i + 2] as char).to_digit(16)) {
-                out.push(((h << 4) | l) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn query_param_decoded(query: &str, key: &str) -> Option<String> {
-    query.split('&').find_map(|p| p.split_once('=').filter(|(k, v)| *k == key && !v.is_empty()).map(|(_, v)| percent_decode(v)))
-}
-
 fn sanitize_id(raw: &str) -> String {
     let cleaned: String = raw.chars()
         .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c.to_ascii_lowercase() } else { '-' }).collect();
@@ -187,11 +203,12 @@ fn format_item_json(
     id: &str, family: &str, fmt: &str, quant: &str, path: &str, pinned: bool, registered: bool,
     layers: usize, hidden: u32, experts: usize, min_vram: u64, min_ram: u64, crc: u32,
 ) -> String {
+    let model_size_bytes = compute_model_size_bytes(Path::new(path));
     format!(
-        "{{\"id\":{},\"model_id\":{},\"family\":{},\"format\":{},\"source_format\":{},\"quantization\":{},\"path\":{},\"pinned\":{},\"registered\":{},\"num_layers\":{},\"hidden_dim\":{},\"experts_per_layer\":{},\"min_vram_mib\":{},\"min_ram_mib\":{},\"header_crc32c\":\"0x{:08x}\"}}",
+        "{{\"id\":{},\"model_id\":{},\"family\":{},\"format\":{},\"source_format\":{},\"quantization\":{},\"path\":{},\"pinned\":{},\"registered\":{},\"num_layers\":{},\"hidden_dim\":{},\"experts_per_layer\":{},\"min_vram_mib\":{},\"min_ram_mib\":{},\"model_size_bytes\":{},\"header_crc32c\":\"0x{:08x}\"}}",
         json_escape_str(id), json_escape_str(id), json_escape_str(family), json_escape_str(fmt),
         json_escape_str(fmt), json_escape_str(quant), json_escape_str(path), pinned, registered,
-        layers, hidden, experts, min_vram, min_ram, crc,
+        layers, hidden, experts, min_vram, min_ram, model_size_bytes, crc,
     )
 }
 
@@ -327,13 +344,21 @@ fn scan_dir_recursive(dir: &Path, depth: usize, manifest: &mut ModelRegistryMani
 fn handle_list_models(state: &OsModelsState) -> (u16, String) {
     with_manifest(state, false, |manifest| {
         let pinned_json = manifest.active_model_id.as_deref().map_or_else(|| "null".to_owned(), json_escape_str);
+        let (act_id, act_path) = state.active_model();
+        let active_id_json = act_id.as_deref().map_or_else(|| "null".to_owned(), json_escape_str);
+        let active_path_json = act_path.as_deref().map_or_else(|| "null".to_owned(), json_escape_str);
+        let roots_json: Vec<String> = state.effective_authorized_roots().iter()
+            .map(|p| json_escape_str(&p.to_string_lossy())).collect();
+        let disk_free_json = probe_disk_free_hint().map_or_else(|| "null".to_owned(), |b| b.to_string());
         let entries: Vec<String> = manifest.models.values()
             .map(|e| format_entry_json(e, manifest.active_model_id.as_deref() == Some(e.model_id.as_str()))).collect();
         let active_jobs: Vec<String> = state.jobs.lock().unwrap_or_else(|e| e.into_inner())
             .iter().filter(|j| j.status == "running").map(format_job_json).collect();
         Ok(format!(
-            "{{\"registry_path\":{},\"pinned_model_id\":{},\"entries\":[{}],\"active_jobs\":[{}]}}",
-            json_escape_str(&state.registry_path.to_string_lossy()), pinned_json, entries.join(","), active_jobs.join(","),
+            "{{\"registry_path\":{},\"pinned_model_id\":{},\"active_model_id\":{},\"active_model_path\":{},\"authorized_roots\":[{}],\"disk_free_hint\":{},\"entries\":[{}],\"active_jobs\":[{}]}}",
+            json_escape_str(&state.registry_path.to_string_lossy()), pinned_json,
+            active_id_json, active_path_json, roots_json.join(","), disk_free_json,
+            entries.join(","), active_jobs.join(","),
         ))
     })
 }
@@ -342,14 +367,21 @@ fn handle_scan_models(state: &OsModelsState, body: &str) -> (u16, String) {
     let val = match parse_obj(body) { Ok(v) => v, Err(e) => return e };
     let scan_dir = match req_path(&val, "dir", "invalid_dir") { Ok(p) => p, Err(e) => return e };
     if !scan_dir.is_dir() { return err_resp(422, "invalid_dir", "scan 'dir' must be an existing directory"); }
-    with_manifest(state, true, |manifest| {
+    state.add_authorized_root(scan_dir.clone());
+    let mut found_cnt = 0usize;
+    let resp = with_manifest(state, true, |manifest| {
         let mut discovered = Vec::new();
         scan_dir_recursive(&scan_dir, 0, manifest, &mut discovered);
+        found_cnt = discovered.len();
         Ok(format!(
             "{{\"scanned_dir\":{},\"discovered_count\":{},\"entries\":[{}]}}",
             json_escape_str(&scan_dir.to_string_lossy()), discovered.len(), discovered.join(","),
         ))
-    })
+    });
+    if resp.0 == 200 {
+        state.events.push("info", "model", format!("로컬 모델 스캔 완료: {found_cnt}개 발견"), "발견된 모델은 모델 허브에서 로드하거나 기본 고정할 수 있습니다.");
+    }
+    resp
 }
 
 fn handle_inspect_model(body: &str) -> (u16, String) {
@@ -497,8 +529,10 @@ fn handle_import_model(state: &OsModelsState, body: &str) -> (u16, String) {
         list.push(job);
     }
     let jobs_arc = Arc::clone(&state.jobs);
+    let events_arc = Arc::clone(&state.events);
     let guard = JobRunningGuard { flag: Arc::clone(&state.job_running), jobs: Arc::clone(&state.jobs), job_id, started_at, finished: false };
     let (reg_path, reg_lock) = (state.registry_path.clone(), Arc::clone(&state.registry_lock));
+    state.events.push("info", "model", format!("모델 임포트 작업 #{job_id} 시작"), "변환 완료까지 작업 큐에서 진행 상태를 확인할 수 있습니다.");
     let spawned = std::thread::Builder::new().name(format!("daehan-model-import-{job_id}")).spawn(move || {
         let mut guard = guard;
         let outcome = execute_import_worker(req, reg_path, reg_lock);
@@ -507,8 +541,14 @@ fn handle_import_model(state: &OsModelsState, body: &str) -> (u16, String) {
         if let Some(rec) = list.iter_mut().find(|j| j.job_id == job_id) {
             rec.elapsed_ms = elapsed_ms;
             match outcome {
-                Ok(s) => { rec.status = "completed".to_owned(); rec.summary = Some(s); rec.error = None; }
-                Err(e) => { rec.status = "failed".to_owned(); rec.error = Some(e); }
+                Ok(s) => {
+                    rec.status = "completed".to_owned(); rec.summary = Some(s); rec.error = None;
+                    events_arc.push("info", "model", format!("모델 임포트 작업 #{job_id} 완료"), "모델 허브에서 새로 등록된 모델을 로드할 수 있습니다.");
+                }
+                Err(e) => {
+                    rec.status = "failed".to_owned(); rec.error = Some(e);
+                    events_arc.push("error", "model", format!("모델 임포트 작업 #{job_id} 실패"), "원본 경로·디스크 여유공간 및 헤더 검사를 확인해 주시기 바랍니다.");
+                }
             }
         }
         guard.finished = true;
@@ -534,27 +574,71 @@ fn handle_pin_model(state: &OsModelsState, body: &str) -> (u16, String) {
     let val = match parse_obj(body) { Ok(v) => v, Err(e) => return e };
     let Some(raw_id) = val.get("id").and_then(JsonValue::as_str) else { return err_resp(422, "missing_model_id", "missing string field 'id'"); };
     let model_id = match validate_str(raw_id, "invalid_model_id", "id") { Ok(s) => s, Err(e) => return e };
-    with_manifest(state, true, |manifest| {
+    let resp = with_manifest(state, true, |manifest| {
         let Some(entry) = manifest.models.get(&model_id).cloned() else { return Err(err_resp(404, "model_not_found", &format!("model '{model_id}' not found"))); };
         manifest.active_model_id = Some(model_id.clone());
         Ok(format!("{{\"pinned_model_id\":{},\"entry\":{}}}", json_escape_str(&model_id), format_entry_json(&entry, true)))
-    })
+    });
+    if resp.0 == 200 {
+        state.events.push("info", "model", format!("기본 모델 '{model_id}' 고정 완료"), "다음 기동 시 기본 모델로 우선 선택됩니다.");
+    }
+    resp
 }
 
 fn handle_delete_model(state: &OsModelsState, query: &str, body: &str) -> (u16, String) {
-    let raw_id = query_param_decoded(query, "id").or_else(|| {
-        (!body.trim().is_empty()).then(|| parse_json(body).ok().and_then(|v| v.get("id").and_then(JsonValue::as_str).map(str::to_owned))).flatten()
-    });
-    let Some(raw_id) = raw_id else { return err_resp(422, "missing_model_id", "query parameter 'id' is required"); };
-    let model_id = match validate_str(&raw_id, "invalid_model_id", "id") { Ok(s) => s, Err(e) => return e };
-    with_manifest(state, true, |manifest| {
-        // INVARIANT: Remove ONLY metadata entry from registry.json; NEVER delete disk model files!
-        if manifest.models.remove(&model_id).is_none() { return Err(err_resp(404, "model_not_found", &format!("model '{model_id}' not found"))); }
-        if manifest.active_model_id.as_deref() == Some(model_id.as_str()) { manifest.active_model_id = manifest.models.keys().next().cloned(); }
+    let req = match parse_delete_request(query, body) { Ok(r) => r, Err(e) => return e };
+    let model_id = req.model_id.clone();
+    let mut freed_out = 0u64;
+    let resp = with_manifest(state, true, |manifest| {
+        let Some(entry) = manifest.models.get(&model_id).cloned() else {
+            return Err(err_resp(404, "model_not_found", &format!("model '{model_id}' not found")));
+        };
+        let is_pinned = manifest.active_model_id.as_deref() == Some(model_id.as_str());
+        let freed_bytes = if req.delete_files {
+            let (act_id, act_path) = state.active_model();
+            let running_jobs: Vec<(String, String)> = state.jobs.lock().unwrap_or_else(|e| e.into_inner())
+                .iter().filter(|j| j.status == "running")
+                .map(|j| (j.input_path.clone(), j.output_dir.clone())).collect();
+            let auth_roots = state.effective_authorized_roots();
+            let ctx = DeleteModelContext {
+                active_model_id: act_id.as_deref(),
+                active_model_path: act_path.as_deref(),
+                is_saebyeok_profile: state.is_saebyeok_profile(),
+                running_job_paths: &running_jobs,
+                authorized_roots: &auth_roots,
+            };
+            execute_safe_disk_delete(&entry, is_pinned, &req, &ctx)?
+        } else {
+            0
+        };
+        freed_out = freed_bytes;
+        manifest.models.remove(&model_id);
+        if is_pinned { manifest.active_model_id = manifest.models.keys().next().cloned(); }
         let pinned_json = manifest.active_model_id.as_deref().map_or_else(|| "null".to_owned(), json_escape_str);
-        Ok(format!("{{\"removed_id\":{},\"files_deleted\":false,\"pinned_model_id\":{},\"remaining_count\":{}}}",
-            json_escape_str(&model_id), pinned_json, manifest.models.len()))
-    })
+        let rem = manifest.models.len();
+        Ok(format!(
+            "{{\"removed\":true,\"removed_id\":{},\"files_deleted\":{},\"freed_bytes\":{},\"pinned_model_id\":{},\"remaining_count\":{},\"remaining_entries\":{}}}",
+            json_escape_str(&model_id), req.delete_files, freed_bytes, pinned_json, rem, rem
+        ))
+    });
+    if resp.0 == 200 {
+        let msg = if req.delete_files {
+            format!("모델 '{model_id}' 디스크 완전 삭제 완료 (회수: {})", format_bytes_human(freed_out))
+        } else {
+            format!("모델 '{model_id}' 목록 제외 완료 (디스크 파일 유지)")
+        };
+        state.events.push("info", "model", msg, "필요 시 로컬 모델 스캔으로 디렉터리를 다시 등록할 수 있습니다.");
+    } else if req.delete_files && matches!(resp.0, 403 | 409 | 422) {
+        let hint = if resp.0 == 409 {
+            "모델을 먼저 언로드하거나 변환 작업이 종료된 뒤 다시 삭제해 주시기 바랍니다."
+        } else if resp.0 == 422 {
+            "삭제 대상 모델 ID와 정확히 일치하는 confirm_id를 입력해 주시기 바랍니다."
+        } else {
+            "인가된 모델 루트, 심볼릭 링크, Saebyeok 보호 정책 및 수면 기억 파일을 확인해 주시기 바랍니다."
+        };
+        state.events.push("warn", "model", format!("모델 '{model_id}' 물리 삭제 차단 (HTTP {})", resp.0), hint);
+    }
+    resp
 }
 
 /// Dispatch `/v1/os/models*` routes against [`OsModelsState`].

@@ -22,6 +22,7 @@ use crate::os_bus_http_v42::{
     default_12gb_preview_input, format_coupled_idle_telemetry_fields, handle_os_bus_v42_route,
     sync_coupled_idle_post_to_path,
 };
+use crate::os_events_http::handle_os_game_mode_route;
 
 fn err_resp(status: u16, code: &str, message: &str) -> (u16, String) {
     (
@@ -192,6 +193,12 @@ pub fn apply_startup_os_settings(state: &OsBusState, profile: GuardProfile, cli_
         s
     };
     *state.os_settings.lock().unwrap_or_else(|e| e.into_inner()) = init.clone();
+    state.v42.models.set_saebyeok_profile(profile == GuardProfile::Saebyeok);
+    {
+        let mut gm = state.v42.game_mode.lock().unwrap_or_else(|e| e.into_inner());
+        gm.active_reserve_pct = init.reserve_pct;
+        gm.saved_pre_game_reserve_pct = init.reserve_pct;
+    }
     apply_settings_to_live_state(state, &init);
 }
 
@@ -434,7 +441,11 @@ pub fn handle_os_settings_route(state: &OsBusState, method: &str, route: &str, b
                     Ok(s) => s,
                     Err(e) => return Some(e),
                 };
-                Some(match persist_and_fan_out_settings(state, next) { Ok(r) | Err(r) => r })
+                let resp = match persist_and_fan_out_settings(state, next) { Ok(r) | Err(r) => r };
+                if resp.0 == 200 {
+                    state.v42.events.push("info", "settings", "OS 설정 저장 및 실시간 반영 완료", "설정 초기화 버튼으로 기본값으로 되돌릴 수 있습니다.");
+                }
+                Some(resp)
             }
             _ => Some(err_resp(405, "method_not_allowed", "expected GET or POST")),
         },
@@ -444,8 +455,13 @@ pub fn handle_os_settings_route(state: &OsBusState, method: &str, route: &str, b
             }
             let profile = state.guard.lock().unwrap_or_else(|e| e.into_inner()).profile();
             let defaults = OsSettings::default_for_profile(profile);
-            Some(match persist_and_fan_out_settings(state, defaults) { Ok(r) | Err(r) => r })
+            let resp = match persist_and_fan_out_settings(state, defaults) { Ok(r) | Err(r) => r };
+            if resp.0 == 200 {
+                state.v42.events.push("info", "settings", "OS 설정 기본값 복원 완료", "필요한 항목을 조정한 뒤 저장할 수 있습니다.");
+            }
+            Some(resp)
         }
+        "/v1/os/game-mode" => Some(handle_os_game_mode_route(state, method, body)),
         _ => None,
     }
 }
@@ -459,7 +475,7 @@ pub fn is_ui_console_path(path: &str) -> bool {
         || clean.starts_with("/ui/")
         || matches!(
             clean,
-            "/styles.css" | "/app.js" | "/models.js" | "/logo.png" | "/fonts/PretendardVariable.woff2" | "/fonts/JetBrainsMono-Regular.woff2"
+            "/styles.css" | "/app.js" | "/models.js" | "/console_ext.js" | "/logo.png" | "/fonts/PretendardVariable.woff2" | "/fonts/JetBrainsMono-Regular.woff2"
         )
 }
 
@@ -509,6 +525,7 @@ pub fn handle_ui_console_request(method: &str, path: &str) -> Option<(u16, &'sta
         "/ui/styles.css" | "/styles.css" => (false, "styles.css", "text/css; charset=utf-8", "no-store"),
         "/ui/app.js" | "/app.js" => (false, "app.js", "application/javascript; charset=utf-8", "no-store"),
         "/ui/models.js" | "/models.js" => (false, "models.js", "application/javascript; charset=utf-8", "no-store"),
+        "/ui/console_ext.js" | "/console_ext.js" => (false, "console_ext.js", "application/javascript; charset=utf-8", "no-store"),
         "/ui/fonts/PretendardVariable.woff2" | "/fonts/PretendardVariable.woff2" => {
             (false, "fonts/PretendardVariable.woff2", "font/woff2", "public, max-age=86400")
         }

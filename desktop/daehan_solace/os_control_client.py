@@ -541,3 +541,43 @@ class OsControlClient:
             return err
         encoded = urlparse.quote(cleaned, safe="")
         return self._request("DELETE", f"/v1/os/models?id={encoded}")
+
+    def delete_model_files(self, model_id: str, confirm_id: str) -> OsControlResponse:
+        """Physically delete unmounted model files via 4-layer guarded DELETE endpoint."""
+        mid = model_id.strip() if isinstance(model_id, str) else ""
+        cid = confirm_id if isinstance(confirm_id, str) else ""
+        if not mid or not cid.strip() or "\x00" in mid or "\x00" in cid or cid != mid:
+            return OsControlResponse(
+                ok=False,
+                connected=False,
+                status=422,
+                data={},
+                error="confirm_id must be non-empty and match model_id exactly",
+                error_code="confirm_id_mismatch",
+            )
+        enc_id = urlparse.quote(mid, safe="")
+        enc_confirm = urlparse.quote(cid, safe="")
+        return self._request(
+            "DELETE",
+            f"/v1/os/models?id={enc_id}&delete_files=true&confirm_id={enc_confirm}",
+        )
+
+    # --- Game Mode & OS Event Feed (`/v1/os/game-mode`, `/v1/os/events`) ---
+
+    def get_game_mode(self) -> OsControlResponse:
+        return self._request("GET", "/v1/os/game-mode")
+
+    def set_game_mode(self, enabled: bool) -> OsControlResponse:
+        if not isinstance(enabled, bool):
+            return OsControlResponse(
+                ok=False,
+                connected=False,
+                status=422,
+                data={},
+                error="enabled must be a boolean",
+                error_code="invalid_enabled",
+            )
+        return self._request("POST", "/v1/os/game-mode", payload={"enabled": enabled})
+
+    def list_os_events(self) -> OsControlResponse:
+        return self._request("GET", "/v1/os/events")

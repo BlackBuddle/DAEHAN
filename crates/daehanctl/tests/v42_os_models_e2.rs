@@ -26,6 +26,9 @@ use daehanctl::apps::solace::SolaceBridgeState;
 use daehanctl::openai_server::{handle_http_connection_v42, SaebyeokGatewaySecurity};
 use daehanctl::openai_wire::GatewayAdmissionControl;
 use daehanctl::os_bus_http::{handle_os_bus_http_request, OsBusState};
+use daehanctl::os_bus_http_v42::load_user_idle_budget_from_path;
+use daehanctl::os_events_http::MAX_OS_EVENT_ENTRIES;
+use daehanctl::os_model_delete::compute_model_size_bytes;
 use daehanctl::os_settings_http::{handle_ui_console_request, is_ui_console_path};
 use daehanctl::providers::CascadeRouter;
 
@@ -83,6 +86,24 @@ impl InferenceBackendPort for NoopBackend {
     }
     fn infer(&self, _req: &BackendInferRequest) -> Result<BackendInferResponse, BackendError> {
         Err(BackendError::BackendUnavailable("noop".to_owned()))
+    }
+    fn hot_swap_model(&self, model_dir: &str) -> Result<ModelDescriptor, BackendError> {
+        let id = Path::new(model_dir)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("loaded-model")
+            .to_owned();
+        Ok(ModelDescriptor {
+            id: id.clone(),
+            display_name: id,
+            backend: BackendKind::NativeDaehan,
+            arch_spec: None,
+            capabilities: BackendCapabilities::default(),
+            quantization_label: "test".to_owned(),
+        })
+    }
+    fn unload_model(&self) -> Result<(), BackendError> {
+        Ok(())
     }
     fn health_check(&self) -> Result<(), BackendError> {
         Ok(())
@@ -329,6 +350,17 @@ fn test_os_models_import_409_busy_vision_and_loopback_202() {
     assert_eq!(c_busy, 409, "expected 409 conversion_busy, got {c_busy}: {b_busy}");
     assert!(b_busy.contains("conversion_busy"), "expected conversion_busy in {b_busy}");
 
+    // While job 1 is running against q4_out_1, physical delete of that output path MUST return 409 model_in_use_by_job!
+    register_raw_entry(&state, "q4-active-job", &q4_out_1, true);
+    let (c_inuse, b_inuse) = handle_os_bus_http_request(
+        &state,
+        "DELETE",
+        "/v1/os/models?id=q4-active-job&delete_files=true&confirm_id=q4-active-job",
+        "",
+    ).unwrap();
+    assert_eq!(c_inuse, 409, "expected 409 model_in_use_by_job, got {c_inuse}: {b_inuse}");
+    assert!(b_inuse.contains("model_in_use_by_job"), "got: {b_inuse}");
+
     // Wait for job 1 to finish and confirm lock is released
     let done1 = poll_job_until_done(&state, 1, Duration::from_secs(60));
     assert_eq!(done1.get("status").and_then(JsonValue::as_str), Some("completed"), "job 1 failed: {done1:?}");
@@ -438,4 +470,248 @@ fn test_os_models_validation_422_and_ui_models_js_allowlist() {
     assert!(raw_js_str.contains("Content-Type: application/javascript; charset=utf-8"));
     assert!(raw_js_str.contains("Cache-Control: no-store"));
     assert!(raw_js_str.contains("daehan models hub"));
+
+    // Static UI allowlist for /ui/console_ext.js & /console_ext.js
+    std::fs::write(ui_dir.join("console_ext.js"), b"/* daehan console ext */\n").unwrap();
+    assert!(is_ui_console_path("/ui/console_ext.js") && is_ui_console_path("/console_ext.js"));
+    for p in ["/ui/console_ext.js", "/console_ext.js"] {
+        let (st, ct, cc, bytes) = handle_ui_console_request("GET", p).expect("console_ext.js allowlisted");
+        assert_eq!((st, ct, cc), (200, "application/javascript; charset=utf-8", "no-store"));
+        assert!(bytes.starts_with(b"/* daehan console ext */"));
+    }
+    let raw_ext = String::from_utf8_lossy(&send_loopback_http(&state, b"GET /ui/console_ext.js HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")).into_owned();
+    assert!(raw_ext.starts_with("HTTP/1.1 200 OK") && raw_ext.contains("daehan console ext"), "got: {raw_ext}");
+}
+
+fn register_raw_entry(state: &OsBusState, model_id: &str, path: &Path, is_dir: bool) {
+    let mut manifest = daehanctl::model_registry::load_registry(&state.v42.models.registry_path).unwrap();
+    let entry = daehan_contract::ModelRegistryEntry {
+        model_id: model_id.to_owned(), family: "llama".to_owned(),
+        source_format: if is_dir { daehan_contract::ModelSourceFormat::DhHotV3W4 } else { daehan_contract::ModelSourceFormat::GgufMmapQ4 },
+        path: path.to_string_lossy().into_owned(),
+        arch_spec: daehan_contract::ModelArchSpec::dense_llama3_like("llama", 2, 256, 256, 1024),
+        min_vram_mib: 64, min_ram_mib: 512, header_crc32c: 0x1234_5678,
+    };
+    manifest.models.insert(model_id.to_owned(), entry);
+    let _ = daehanctl::model_registry::save_registry(&state.v42.models.registry_path, &manifest).unwrap();
+}
+
+#[test]
+fn test_w1_four_layer_safe_disk_model_delete_and_active_sync() {
+    let tmp = unique_tmp_dir("safe_delete");
+    let _guard = TempDirGuard(tmp.clone());
+    let state = make_state(&tmp);
+
+    let (auth_root, outside_root) = (tmp.join("authorized_models"), tmp.join("outside_models"));
+    std::fs::create_dir_all(&auth_root).unwrap();
+    std::fs::create_dir_all(&outside_root).unwrap();
+    state.v42.models.add_authorized_root(auth_root.clone());
+
+    let gguf_ok = auth_root.join("ok-llama.gguf");
+    write_tiny_gguf(&gguf_ok);
+    let gguf_expected_bytes = std::fs::symlink_metadata(&gguf_ok).unwrap().len();
+    assert!(gguf_expected_bytes > 0);
+
+    let dir_ok = auth_root.join("ok-dhhot-dir");
+    std::fs::create_dir_all(&dir_ok).unwrap();
+    std::fs::write(dir_ok.join("model.daehan-hot"), vec![0xAAu8; 4096]).unwrap();
+    std::fs::write(dir_ok.join("model.daehan-slab"), vec![0xBBu8; 8192]).unwrap();
+    std::fs::write(dir_ok.join("config.json"), b"{}").unwrap();
+    let dir_expected_bytes = compute_model_size_bytes(&dir_ok);
+    assert_eq!(dir_expected_bytes, 4096 + 8192 + 2);
+
+    let gguf_outside = outside_root.join("outside-llama.gguf");
+    write_tiny_gguf(&gguf_outside);
+
+    let dir_sleep = auth_root.join("sleep-protected-dir");
+    std::fs::create_dir_all(&dir_sleep).unwrap();
+    std::fs::write(dir_sleep.join("model.daehan-hot"), vec![1u8; 1024]).unwrap();
+    std::fs::write(dir_sleep.join("model.daehan-slab"), vec![2u8; 2048]).unwrap();
+    std::fs::write(dir_sleep.join("model.daehan-sleep"), vec![3u8; 512]).unwrap();
+
+    let dir_pin_toml = auth_root.join("toml-protected-dir");
+    std::fs::create_dir_all(&dir_pin_toml).unwrap();
+    std::fs::write(dir_pin_toml.join("model.daehan-hot"), vec![4u8; 1024]).unwrap();
+    std::fs::write(dir_pin_toml.join("models.toml"), b"[models]\n").unwrap();
+
+    let dir_unexpected = auth_root.join("unexpected-file-dir");
+    std::fs::create_dir_all(&dir_unexpected).unwrap();
+    std::fs::write(dir_unexpected.join("model.daehan-hot"), vec![1u8; 1024]).unwrap();
+    std::fs::write(dir_unexpected.join("personal_notes.txt"), b"keep me").unwrap();
+
+    for (id, p, is_d) in [
+        ("ok-llama", &gguf_ok, false), ("ok-dhhot-dir", &dir_ok, true),
+        ("outside-llama", &gguf_outside, false), ("sleep-protected-dir", &dir_sleep, true),
+        ("toml-protected-dir", &dir_pin_toml, true), ("unexpected-file-dir", &dir_unexpected, true),
+    ] { register_raw_entry(&state, id, p, is_d); }
+
+    // GET /v1/os/models exposes model_size_bytes, authorized_roots, active_model_id, disk_free_hint
+    let (cl, bl) = handle_os_bus_http_request(&state, "GET", "/v1/os/models", "").unwrap();
+    assert_eq!(cl, 200);
+    let jl = parse_json(&bl).unwrap();
+    assert!(jl.get("authorized_roots").and_then(JsonValue::as_array).is_some_and(|a| !a.is_empty()));
+    assert_eq!(jl.get("active_model_id"), Some(&JsonValue::Null));
+    assert_eq!(jl.get("active_model_path"), Some(&JsonValue::Null));
+    assert!(jl.as_object().unwrap().contains_key("disk_free_hint"));
+    let ok_entry = jl.get("entries").and_then(JsonValue::as_array).unwrap().iter()
+        .find(|e| e.get("model_id").and_then(JsonValue::as_str) == Some("ok-llama")).unwrap();
+    assert_eq!(ok_entry.get("model_size_bytes").and_then(JsonValue::as_u64), Some(gguf_expected_bytes));
+
+    // L1: delete_files=true missing/wrong confirm_id -> 422 confirm_id_mismatch (0 B deleted)
+    for path in ["/v1/os/models?id=ok-llama&delete_files=true", "/v1/os/models?id=ok-llama&delete_files=true&confirm_id=wrong-id"] {
+        let (c, b) = handle_os_bus_http_request(&state, "DELETE", path, "").unwrap();
+        assert_eq!(c, 422, "expected 422 for {path}, got {c}: {b}");
+        assert!(b.contains("confirm_id_mismatch") && gguf_ok.is_file());
+    }
+
+    // L2: Loopback POST /v1/models/load syncs active_model -> DELETE returns 409 model_currently_loaded!
+    let load_body = format!("{{\"model_dir\":{}}}", json_escape_str(&gguf_ok.to_string_lossy()));
+    let load_http = format!("POST /v1/models/load HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{load_body}", load_body.len());
+    assert!(String::from_utf8_lossy(&send_loopback_http(&state, load_http.as_bytes())).starts_with("HTTP/1.1 200 OK"));
+    assert_eq!(state.v42.models.active_model().0.as_deref(), Some("ok-llama"));
+    let (c409, b409) = handle_os_bus_http_request(&state, "DELETE", "/v1/os/models?id=ok-llama&delete_files=true&confirm_id=ok-llama", "").unwrap();
+    assert_eq!(c409, 409);
+    assert!(b409.contains("model_currently_loaded") && gguf_ok.is_file());
+
+    // Loopback POST /v1/models/unload clears active model
+    assert!(String::from_utf8_lossy(&send_loopback_http(&state, b"POST /v1/models/unload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}")).starts_with("HTTP/1.1 200 OK"));
+    assert_eq!(state.v42.models.active_model().0, None);
+
+    // L2: Saebyeok profile blocks physical delete with 403 saebyeok_model_pin_protected
+    let mut saeb = OsBusState::saebyeok_default();
+    saeb.os_settings_path = tmp.join("saeb_settings.json");
+    saeb.idle_budget_path = tmp.join("saeb_idle.json");
+    saeb.v42.models.registry_path = tmp.join("saeb_registry.json");
+    saeb.v42.models.add_authorized_root(auth_root.clone());
+    register_raw_entry(&saeb, "ok-llama", &gguf_ok, false);
+    let (csaeb, bsaeb) = handle_os_bus_http_request(&saeb, "DELETE", "/v1/os/models?id=ok-llama&delete_files=true&confirm_id=ok-llama", "").unwrap();
+    assert_eq!(csaeb, 403);
+    assert!(bsaeb.contains("saebyeok_model_pin_protected") && gguf_ok.is_file());
+
+    // L3: Outside authorized root -> 403 path_outside_authorized_root
+    let (cout, bout) = handle_os_bus_http_request(&state, "DELETE", "/v1/os/models?id=outside-llama&delete_files=true&confirm_id=outside-llama", "").unwrap();
+    assert_eq!(cout, 403);
+    assert!(bout.contains("path_outside_authorized_root") && gguf_outside.is_file());
+
+    // L3: model.daehan-sleep & models.toml -> 403 protected_sleep_artifact (0 files deleted!)
+    let (csleep, bsleep) = handle_os_bus_http_request(&state, "DELETE", "/v1/os/models?id=sleep-protected-dir&delete_files=true&confirm_id=sleep-protected-dir", "").unwrap();
+    assert_eq!(csleep, 403);
+    assert!(bsleep.contains("protected_sleep_artifact") && dir_sleep.join("model.daehan-hot").is_file() && dir_sleep.join("model.daehan-slab").is_file() && dir_sleep.join("model.daehan-sleep").is_file());
+
+    let (ctoml, btoml) = handle_os_bus_http_request(&state, "DELETE", "/v1/os/models?id=toml-protected-dir&delete_files=true&confirm_id=toml-protected-dir", "").unwrap();
+    assert_eq!(ctoml, 403);
+    assert!(btoml.contains("protected_sleep_artifact") && dir_pin_toml.join("model.daehan-hot").is_file() && dir_pin_toml.join("models.toml").is_file());
+
+    // L3: Unexpected non-model file -> 403 unexpected_file_in_model_dir (0 files deleted!)
+    let (cunexp, bunexp) = handle_os_bus_http_request(&state, "DELETE", "/v1/os/models?id=unexpected-file-dir&delete_files=true&confirm_id=unexpected-file-dir", "").unwrap();
+    assert_eq!(cunexp, 403);
+    assert!(bunexp.contains("unexpected_file_in_model_dir") && dir_unexpected.join("model.daehan-hot").is_file() && dir_unexpected.join("personal_notes.txt").is_file());
+
+    // L3: Symlink (Unix) or Symlink/NTFS Junction (Windows) -> 403 symlink_traversal_forbidden (0 files deleted!)
+    let sym_target_dir = outside_root.join("real_secret_dir");
+    std::fs::create_dir_all(&sym_target_dir).unwrap();
+    std::fs::write(sym_target_dir.join("model.daehan-hot"), vec![9u8; 512]).unwrap();
+    let sym_link = auth_root.join("evil-link-dir");
+    let link_ok: bool = {
+        #[cfg(unix)]
+        { std::os::unix::fs::symlink(&sym_target_dir, &sym_link).is_ok() }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(&sym_target_dir, &sym_link).is_ok()
+                || std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&sym_link)
+                    .arg(&sym_target_dir)
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+        }
+    };
+    assert!(link_ok, "must create symlink or NTFS junction for L3 security test");
+    register_raw_entry(&state, "evil-link-dir", &sym_link, true);
+    let (csym, bsym) = handle_os_bus_http_request(&state, "DELETE", "/v1/os/models?id=evil-link-dir&delete_files=true&confirm_id=evil-link-dir", "").unwrap();
+    assert_eq!(csym, 403, "expected 403 symlink, got {csym}: {bsym}");
+    assert!(bsym.contains("symlink_traversal_forbidden"), "got: {bsym}");
+    assert!(sym_target_dir.join("model.daehan-hot").is_file(), "symlink/junction target must remain untouched");
+    let _ = std::fs::remove_dir(&sym_link).or_else(|_| std::fs::remove_file(&sym_link));
+
+    // L4: Valid single-file GGUF delete via query params -> 200 with exact freed_bytes & file gone!
+    let (cok1, bok1) = handle_os_bus_http_request(&state, "DELETE", "/v1/os/models?id=ok-llama&delete_files=true&confirm_id=ok-llama", "").unwrap();
+    assert_eq!(cok1, 200, "got {cok1}: {bok1}");
+    let jok1 = parse_json(&bok1).unwrap();
+    assert_eq!(jok1.get("removed"), Some(&JsonValue::Bool(true)));
+    assert_eq!(jok1.get("files_deleted"), Some(&JsonValue::Bool(true)));
+    assert_eq!(jok1.get("freed_bytes").and_then(JsonValue::as_u64), Some(gguf_expected_bytes));
+    assert!(!gguf_ok.exists());
+
+    // L4: Valid DHHOT002 directory delete via JSON body fallback -> 200 with exact freed_bytes & dir gone!
+    let (cok2, bok2) = handle_os_bus_http_request(&state, "DELETE", "/v1/os/models", r#"{"id":"ok-dhhot-dir","delete_files":true,"confirm_id":"ok-dhhot-dir"}"#).unwrap();
+    assert_eq!(cok2, 200, "got {cok2}: {bok2}");
+    let jok2 = parse_json(&bok2).unwrap();
+    assert_eq!(jok2.get("removed"), Some(&JsonValue::Bool(true)));
+    assert_eq!(jok2.get("files_deleted"), Some(&JsonValue::Bool(true)));
+    assert_eq!(jok2.get("freed_bytes").and_then(JsonValue::as_u64), Some(dir_expected_bytes));
+    assert!(!dir_ok.exists());
+}
+
+#[test]
+fn test_w1_game_mode_shortcut_and_bounded_os_events() {
+    let tmp = unique_tmp_dir("game_events");
+    let _guard = TempDirGuard(tmp.clone());
+    let state = make_state(&tmp);
+
+    assert_eq!(handle_os_bus_http_request(&state, "POST", "/v1/os/arbiter", r#"{"reserve_pct":35.0}"#).unwrap().0, 200);
+    let (cg0, bg0) = handle_os_bus_http_request(&state, "GET", "/v1/os/game-mode", "").unwrap();
+    assert_eq!(cg0, 200);
+    let jg0 = parse_json(&bg0).unwrap();
+    assert_eq!(jg0.get("enabled"), Some(&JsonValue::Bool(false)));
+    assert!((jg0.get("active_reserve_pct").and_then(JsonValue::as_f64).unwrap() - 35.0).abs() < 1e-6);
+
+    // POST /v1/os/game-mode enabled:true -> saves 35.0, applies 80.0 to idle_budget.json & arbiter
+    let (cg1, bg1) = handle_os_bus_http_request(&state, "POST", "/v1/os/game-mode", r#"{"enabled":true}"#).unwrap();
+    assert_eq!(cg1, 200, "game-mode enable failed: {bg1}");
+    let jg1 = parse_json(&bg1).unwrap();
+    assert_eq!(jg1.get("enabled"), Some(&JsonValue::Bool(true)));
+    assert!((jg1.get("active_reserve_pct").and_then(JsonValue::as_f64).unwrap() - 80.0).abs() < 1e-6);
+    assert!((jg1.get("saved_pre_game_reserve_pct").and_then(JsonValue::as_f64).unwrap() - 35.0).abs() < 1e-6);
+    assert!((load_user_idle_budget_from_path(&state.idle_budget_path).reserve_pct - 80.0).abs() < 1e-6);
+    assert!((state.arbiter.lock().unwrap().idle_budget.reserve_pct - 80.0).abs() < 1e-6);
+
+    // Re-enabling preserves saved_pre_game_reserve_pct (35.0), then disabling restores 35.0!
+    let (cg1b, bg1b) = handle_os_bus_http_request(&state, "POST", "/v1/os/game-mode", r#"{"enabled":true}"#).unwrap();
+    assert_eq!(cg1b, 200);
+    assert!((parse_json(&bg1b).unwrap().get("saved_pre_game_reserve_pct").and_then(JsonValue::as_f64).unwrap() - 35.0).abs() < 1e-6);
+
+    let (cg2, bg2) = handle_os_bus_http_request(&state, "POST", "/v1/os/game-mode", r#"{"enabled":false}"#).unwrap();
+    assert_eq!(cg2, 200, "game-mode disable failed: {bg2}");
+    let jg2 = parse_json(&bg2).unwrap();
+    assert_eq!(jg2.get("enabled"), Some(&JsonValue::Bool(false)));
+    assert!((jg2.get("active_reserve_pct").and_then(JsonValue::as_f64).unwrap() - 35.0).abs() < 1e-6);
+    assert!((load_user_idle_budget_from_path(&state.idle_budget_path).reserve_pct - 35.0).abs() < 1e-6);
+    assert!((state.arbiter.lock().unwrap().idle_budget.reserve_pct - 35.0).abs() < 1e-6);
+
+    // Invalid body -> 422; settings update & reset emit events
+    assert_eq!(handle_os_bus_http_request(&state, "POST", "/v1/os/game-mode", r#"{"enabled":"yes"}"#).unwrap().0, 422);
+    assert_eq!(handle_os_bus_http_request(&state, "POST", "/v1/os/settings", r#"{"language":"ko"}"#).unwrap().0, 200);
+    assert_eq!(handle_os_bus_http_request(&state, "POST", "/v1/os/settings/reset", "").unwrap().0, 200);
+
+    // GET /v1/os/events returns structured Korean events & enforces bounded 64-entry cap
+    let (ce, be) = handle_os_bus_http_request(&state, "GET", "/v1/os/events", "").unwrap();
+    assert_eq!(ce, 200);
+    let je = parse_json(&be).unwrap();
+    let evs = je.get("events").and_then(JsonValue::as_array).unwrap();
+    assert_eq!(je.get("count").and_then(JsonValue::as_u64), Some(evs.len() as u64));
+    assert!(evs.len() >= 4, "expected game-mode + settings events, got {be}");
+    for ev in evs {
+        assert!(ev.get("seq").and_then(JsonValue::as_u64).unwrap_or(0) >= 1);
+        assert!(ev.get("ts_unix_s").and_then(JsonValue::as_u64).is_some());
+        assert!(ev.get("level").and_then(JsonValue::as_str).is_some() && ev.get("category").and_then(JsonValue::as_str).is_some());
+        assert!(!ev.get("message_ko").and_then(JsonValue::as_str).unwrap_or("").is_empty());
+        assert!(!ev.get("recovery_hint_ko").and_then(JsonValue::as_str).unwrap_or("").is_empty());
+    }
+    for idx in 0..80u64 { state.v42.events.push("info", "test", format!("이벤트 #{idx}"), "힌트"); }
+    let (ce2, be2) = handle_os_bus_http_request(&state, "GET", "/v1/os/events", "").unwrap();
+    assert_eq!(ce2, 200);
+    let je2 = parse_json(&be2).unwrap();
+    assert_eq!(je2.get("count").and_then(JsonValue::as_u64), Some(MAX_OS_EVENT_ENTRIES as u64));
+    assert_eq!(je2.get("events").and_then(JsonValue::as_array).unwrap().len(), MAX_OS_EVENT_ENTRIES);
 }

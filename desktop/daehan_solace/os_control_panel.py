@@ -112,6 +112,9 @@ class OsControlState:
     registry_models: list[dict[str, Any]] = field(default_factory=list)
     model_jobs: list[dict[str, Any]] = field(default_factory=list)
     model_job_busy: bool = False
+    game_mode_active: bool = False
+    saved_pre_game_reserve_pct: float = DEFAULT_RESERVE_PCT
+    events: list[dict[str, Any]] = field(default_factory=list)
     last_error: str | None = None
     last_error_code: str | None = None
     last_status_ko: str = "OS 관제 버스 미연결 (오프라인)"
@@ -120,13 +123,16 @@ class OsControlState:
         return self.profile.strip().lower() == "saebyeok"
 
     def active_idle_preset_key(self) -> str | None:
-        for key, _label, pct in IDLE_DIAL_PRESETS:
-            if abs(self.reserve_pct - pct) <= 0.5:
-                return key
-        return None
+        return next((k for k, _l, pct in IDLE_DIAL_PRESETS if abs(self.reserve_pct - pct) <= 0.5), None)
 
     def compact_idle_pill_text(self) -> str:
-        return "OS 미연결" if not self.connected else f"여유 {self.reserve_pct:.0f}% · {self.guard_mode.upper()}"
+        if not self.connected:
+            return "OS 미연결"
+        tag = "게임" if self.game_mode_active else "여유"
+        return f"{tag} {self.reserve_pct:.0f}% · {self.guard_mode.upper()}"
+
+    def game_mode_button_label(self) -> str:
+        return f"게임 모드 ON ({self.saved_pre_game_reserve_pct:.0f}% 복원)" if self.game_mode_active else "게임 모드 (80%)"
 
     def model_summary_ko(self) -> str:
         if not self.connected:
@@ -153,44 +159,29 @@ class OsControlPanelController:
     """Headless/sim-safe controller syncing `OsControlState` against `OsControlClient`."""
 
     def __init__(
-        self,
-        client: OsControlClient | None = None,
-        *,
-        base_url: str = DEFAULT_OS_CONTROL_URL,
-        timeout_s: float = DEFAULT_OS_CONTROL_TIMEOUT_S,
-        bearer_token: str | None = None,
-        sim: bool = False,
-        url_opener: Callable[[str], bool] | None = None,
+        self, client: OsControlClient | None = None, *, base_url: str = DEFAULT_OS_CONTROL_URL,
+        timeout_s: float = DEFAULT_OS_CONTROL_TIMEOUT_S, bearer_token: str | None = None,
+        sim: bool = False, url_opener: Callable[[str], bool] | None = None,
     ) -> None:
         self.client: OsControlClient = (
             client if client is not None else OsControlClient(base_url=base_url, timeout_s=timeout_s, bearer_token=bearer_token)
         )
-        self.sim: bool = bool(sim)
-        self._url_opener: Callable[[str], bool] | None = url_opener
-        self.state: OsControlState = OsControlState()
+        self.sim, self._url_opener, self.state = bool(sim), url_opener, OsControlState()
 
-    def console_url(self) -> str:
-        return console_ui_url(self.client.base_url)
-
-    def models_hub_url(self) -> str:
-        return console_models_url(self.client.base_url)
-
-    def set_base_url(self, url: str) -> None:
-        self.client.set_base_url(url)
-
-    def can_disable_guard(self) -> bool:
-        return not self.state.is_saebyeok_locked()
+    def console_url(self) -> str: return console_ui_url(self.client.base_url)
+    def models_hub_url(self) -> str: return console_models_url(self.client.base_url)
+    def set_base_url(self, url: str) -> None: self.client.set_base_url(url)
+    def can_disable_guard(self) -> bool: return not self.state.is_saebyeok_locked()
 
     def _mark_offline(self, reason: str | None) -> OsControlState:
         st = self.state
-        st.connected = False
-        st.offline_reason = reason or "OS 관제 버스 미연결"
+        st.connected, st.offline_reason = False, (reason or "OS 관제 버스 미연결")
         st.cpu_ai_core_pct = st.active_vq_chunks = st.target_vq_chunks = None
         st.live_vram_free_mib = st.target_vram_free_mib = st.target_ple_budget_mib = st.estimated_speed_ratio = None
-        st.ssd_tier3_attached = st.model_job_busy = False
-        st.active_model_id = st.pinned_model_id = None
-        st.active_model_quant = ""
-        st.workspaces, st.ports, st.apps, st.registry_models, st.model_jobs = [], [], [], [], []
+        st.ssd_tier3_attached = st.model_job_busy = st.game_mode_active = False
+        st.saved_pre_game_reserve_pct = DEFAULT_RESERVE_PCT
+        st.active_model_id, st.pinned_model_id, st.active_model_quant = None, None, ""
+        st.workspaces, st.ports, st.apps, st.registry_models, st.model_jobs, st.events = [], [], [], [], [], []
         st.last_error, st.last_error_code = reason, "unreachable"
         st.last_status_ko = "OS 관제 버스 미연결 (오프라인)"
         return st
@@ -284,14 +275,30 @@ class OsControlPanelController:
             self.state.model_jobs = [j for j in jobs if isinstance(j, dict)]
             self.state.model_job_busy = any(j.get("status") == "running" for j in self.state.model_jobs)
 
+    def _apply_game_mode_data(self, data: dict[str, Any]) -> None:
+        if isinstance(data.get("enabled"), bool):
+            self.state.game_mode_active = bool(data["enabled"])
+        saved = _opt_float(data.get("saved_pre_game_reserve_pct"))
+        if saved is not None:
+            self.state.saved_pre_game_reserve_pct = saved
+        active_rp = _opt_float(data.get("active_reserve_pct"))
+        if active_rp is None:
+            active_rp = _opt_float(data.get("reserve_pct"))
+        if active_rp is not None:
+            self.state.reserve_pct = active_rp
+
+    def _apply_events_data(self, data: dict[str, Any]) -> None:
+        raw = data.get("events")
+        if isinstance(raw, list):
+            self.state.events = [dict(e) for e in raw if isinstance(e, dict)]
+
     def refresh_all(self) -> OsControlState:
-        """Refresh settings, arbiter, guard, workspaces, ports, apps, and models honestly."""
+        """Refresh settings, arbiter, guard, workspaces, ports, apps, models, game mode, and events."""
         arb = self.client.get_arbiter()
         if not arb.connected:
             return self._mark_offline(arb.error)
 
-        self.state.connected = True
-        self.state.offline_reason = None
+        self.state.connected, self.state.offline_reason = True, None
         if arb.ok:
             self._apply_arbiter_data(arb.data)
         for resp, fn in (
@@ -300,6 +307,8 @@ class OsControlPanelController:
             (self.client.list_workspaces(), self._apply_workspaces_data),
             (self.client.list_loaded_models(), self._apply_loaded_models_data),
             (self.client.list_registry_models(), self._apply_registry_models_data),
+            (self.client.get_game_mode(), self._apply_game_mode_data),
+            (self.client.list_os_events(), self._apply_events_data),
         ):
             if resp.ok:
                 fn(resp.data)
@@ -466,6 +475,31 @@ class OsControlPanelController:
             self.state.last_status_ko = f"브라우저 열기 오류: {exc}"
             return (False, url)
 
+    def toggle_game_mode(self, enabled: bool | None = None) -> OsControlResponse:
+        target = (not self.state.game_mode_active) if enabled is None else enabled
+        resp = self.client.set_game_mode(target)
+        if not resp.ok:
+            return self._record_failure(resp, "게임 모드 전환 실패")
+        self._apply_game_mode_data(resp.data)
+        arb = self.client.get_arbiter()
+        if arb.ok:
+            self._apply_arbiter_data(arb.data)
+        msg = (
+            f"게임 모드 활성화: 여유 {self.state.reserve_pct:.0f}% (이전 {self.state.saved_pre_game_reserve_pct:.0f}%)"
+            if self.state.game_mode_active
+            else f"게임 모드 해제: 여유 {self.state.reserve_pct:.0f}% 복원"
+        )
+        self._record_ok(msg)
+        return resp
+
+    def refresh_events(self) -> OsControlResponse:
+        resp = self.client.list_os_events()
+        if not resp.ok:
+            return self._record_failure(resp, "OS 이벤트 조회 실패")
+        self._apply_events_data(resp.data)
+        self._record_ok()
+        return resp
+
     def open_web_console(self, *, force: bool = False) -> tuple[bool, str]:
         """Launch loopback `/ui` web console via `webbrowser.open` ONLY when explicitly invoked in non-sim UI."""
         return self._open_loopback_url(self.console_url(), "OS 관제 콘솔", force=force)
@@ -478,10 +512,8 @@ class OsControlPanelController:
 def _try_load_gtk4() -> tuple[Any, Any, Any] | None:
     try:
         import gi  # type: ignore[import-not-found]
-
         gi.require_version("Gtk", "4.0")
         from gi.repository import GLib, Gtk, Pango  # type: ignore[import-not-found]
-
         return (Gtk, GLib, Pango)
     except Exception:
         return None
@@ -493,11 +525,8 @@ def is_gtk4_available() -> bool:
 
 
 def build_os_control_panel_gtk(
-    controller: OsControlPanelController,
-    gtk_mod: Any | None = None,
-    *,
-    glib_mod: Any | None = None,
-    pango_mod: Any | None = None,
+    controller: OsControlPanelController, gtk_mod: Any | None = None, *,
+    glib_mod: Any | None = None, pango_mod: Any | None = None,
     on_state_updated: Callable[[OsControlState], None] | None = None,
 ) -> tuple[Any, Callable[[], None]] | None:
     """Build optional Couture Ottchil GTK4 OS Control panel; returns `None` when GTK4 is absent."""
@@ -507,99 +536,76 @@ def build_os_control_panel_gtk(
         if loaded is None:
             return None
         Gtk, loaded_glib, loaded_pango = loaded
-        if GLib is None:
-            GLib = loaded_glib
-        if Pango is None:
-            Pango = loaded_pango
+        GLib, Pango = (GLib or loaded_glib), (Pango or loaded_pango)
 
     panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
     panel.add_css_class("solace-card")
 
     hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
     conn_pill = Gtk.Label(label="OS 미연결")
-    conn_pill.add_css_class("solace-status-pill")
-    conn_pill.add_css_class("numeric")
-    btn_refresh = Gtk.Button(label="새로고침")
-    btn_refresh.add_css_class("solace-secondary")
-    btn_models_hub = Gtk.Button(label="모델 허브")
-    btn_models_hub.add_css_class("solace-secondary")
-    btn_console = Gtk.Button(label="OS 관제 콘솔 열기")
-    btn_console.add_css_class("solace-primary")
-    btn_console.set_hexpand(True)
+    conn_pill.add_css_class("solace-status-pill"); conn_pill.add_css_class("numeric")
+    btn_refresh = Gtk.Button(label="새로고침"); btn_refresh.add_css_class("solace-secondary")
+    btn_models_hub = Gtk.Button(label="모델 허브"); btn_models_hub.add_css_class("solace-secondary")
+    btn_console = Gtk.Button(label="OS 관제 콘솔 열기"); btn_console.add_css_class("solace-primary"); btn_console.set_hexpand(True)
     for w in (conn_pill, btn_refresh, btn_models_hub, btn_console):
         hdr.append(w)
     panel.append(hdr)
 
     summary_lbl = Gtk.Label(label=controller.state.summary_ko())
-    summary_lbl.add_css_class("solace-muted")
-    summary_lbl.add_css_class("numeric")
-    summary_lbl.set_xalign(0.0)
+    summary_lbl.add_css_class("solace-muted"); summary_lbl.add_css_class("numeric"); summary_lbl.set_xalign(0.0)
     if Pango is not None and hasattr(summary_lbl, "set_ellipsize"):
         summary_lbl.set_ellipsize(Pango.EllipsizeMode.END)
     panel.append(summary_lbl)
 
     model_lbl = Gtk.Label(label=controller.state.model_summary_ko())
-    model_lbl.add_css_class("solace-muted")
-    model_lbl.add_css_class("numeric")
-    model_lbl.set_xalign(0.0)
+    model_lbl.add_css_class("solace-muted"); model_lbl.add_css_class("numeric"); model_lbl.set_xalign(0.0)
     panel.append(model_lbl)
 
+    dial_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
     dial_title = Gtk.Label(label="유휴·여유 자원 다이얼 (VRAM / RAM / Tier-3 연동)")
-    dial_title.add_css_class("solace-section-label")
-    dial_title.set_xalign(0.0)
-    panel.append(dial_title)
+    dial_title.add_css_class("solace-section-label"); dial_title.set_xalign(0.0); dial_title.set_hexpand(True)
+    btn_game_mode = Gtk.Button(label=controller.state.game_mode_button_label())
+    btn_game_mode.add_css_class("solace-seg")
+    dial_hdr.append(dial_title); dial_hdr.append(btn_game_mode)
+    panel.append(dial_hdr)
 
     dial_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
     dial_row.set_homogeneous(True)
     dial_buttons: dict[str, Any] = {}
     for key, label, _pct in IDLE_DIAL_PRESETS:
-        btn = Gtk.Button(label=label)
-        btn.add_css_class("solace-seg")
-        dial_buttons[key] = btn
-        dial_row.append(btn)
+        btn = Gtk.Button(label=label); btn.add_css_class("solace-seg")
+        dial_buttons[key] = btn; dial_row.append(btn)
     panel.append(dial_row)
 
     guard_title = Gtk.Label(label="보안 가드 모드 (seat0 물리 중단 상시 활성)")
-    guard_title.add_css_class("solace-section-label")
-    guard_title.set_xalign(0.0)
+    guard_title.add_css_class("solace-section-label"); guard_title.set_xalign(0.0)
     panel.append(guard_title)
 
     guard_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
     guard_row.set_homogeneous(True)
     guard_buttons: dict[str, Any] = {}
     for mode_key, label in GUARD_MODE_SPECS:
-        btn = Gtk.Button(label=label)
-        btn.add_css_class("solace-seg")
-        guard_buttons[mode_key] = btn
-        guard_row.append(btn)
+        btn = Gtk.Button(label=label); btn.add_css_class("solace-seg")
+        guard_buttons[mode_key] = btn; guard_row.append(btn)
     panel.append(guard_row)
 
     ws_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-    ws_entry = Gtk.Entry()
-    ws_entry.add_css_class("solace-entry")
-    ws_entry.set_hexpand(True)
+    ws_entry = Gtk.Entry(); ws_entry.add_css_class("solace-entry"); ws_entry.set_hexpand(True)
     ws_entry.set_placeholder_text("새 작업장 이름 (WS1..WS8)")
-    btn_ws_add = Gtk.Button(label="작업장 생성")
-    btn_ws_add.add_css_class("solace-secondary")
-    ws_hdr.append(ws_entry)
-    ws_hdr.append(btn_ws_add)
+    btn_ws_add = Gtk.Button(label="작업장 생성"); btn_ws_add.add_css_class("solace-secondary")
+    ws_hdr.append(ws_entry); ws_hdr.append(btn_ws_add)
     panel.append(ws_hdr)
 
     ws_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
     panel.append(ws_list)
 
     err_lbl = Gtk.Label(label="")
-    err_lbl.add_css_class("solace-error-text")
-    err_lbl.set_xalign(0.0)
-    err_lbl.set_wrap(True)
-    err_lbl.set_visible(False)
+    err_lbl.add_css_class("solace-error-text"); err_lbl.set_xalign(0.0); err_lbl.set_wrap(True); err_lbl.set_visible(False)
     panel.append(err_lbl)
 
     def _run_async(fn: Callable[[], Any]) -> None:
         if GLib is None:
-            fn()
-            _sync_ui()
-            return
+            fn(); _sync_ui(); return
 
         def _worker() -> None:
             try:
@@ -615,8 +621,9 @@ def build_os_control_panel_gtk(
         for cls_name in ("sev-ok", "sev-warn", "sev-err", "sev-stale"):
             conn_pill.remove_css_class(cls_name)
         conn_pill.add_css_class("sev-ok" if st.connected else "sev-stale")
-        summary_lbl.set_text(st.summary_ko())
-        model_lbl.set_text(st.model_summary_ko())
+        summary_lbl.set_text(st.summary_ko()); model_lbl.set_text(st.model_summary_ko())
+        btn_game_mode.set_label(st.game_mode_button_label())
+        (btn_game_mode.add_css_class if st.game_mode_active else btn_game_mode.remove_css_class)("active")
 
         active_preset = st.active_idle_preset_key()
         for key, btn in dial_buttons.items():
@@ -630,29 +637,19 @@ def build_os_control_panel_gtk(
 
         child = ws_list.get_first_child()
         while child is not None:
-            nxt = child.get_next_sibling()
-            ws_list.remove(child)
-            child = nxt
+            nxt = child.get_next_sibling(); ws_list.remove(child); child = nxt
 
         if not st.workspaces:
             empty_lbl = Gtk.Label(label="활성 병렬 작업장 없음 (WS1..WS8 대기)")
-            empty_lbl.add_css_class("solace-muted")
-            empty_lbl.set_xalign(0.0)
-            ws_list.append(empty_lbl)
+            empty_lbl.add_css_class("solace-muted"); empty_lbl.set_xalign(0.0); ws_list.append(empty_lbl)
         else:
             for ws in st.workspaces:
                 row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
                 info = Gtk.Label(label=f"WS{ws.id} · {ws.label} ({ws.seat_id})")
-                info.add_css_class("solace-log-row")
-                info.add_css_class("numeric")
-                info.set_xalign(0.0)
-                info.set_hexpand(True)
-                btn_close = Gtk.Button(label="종료")
-                btn_close.add_css_class("solace-secondary")
+                info.add_css_class("solace-log-row"); info.add_css_class("numeric"); info.set_xalign(0.0); info.set_hexpand(True)
+                btn_close = Gtk.Button(label="종료"); btn_close.add_css_class("solace-secondary")
                 btn_close.connect("clicked", lambda _b, _wid=ws.id: _run_async(lambda: controller.close_workspace(_wid)))
-                row.append(info)
-                row.append(btn_close)
-                ws_list.append(row)
+                row.append(info); row.append(btn_close); ws_list.append(row)
 
         has_err = bool(st.last_error)
         err_lbl.set_visible(has_err)
@@ -664,6 +661,7 @@ def build_os_control_panel_gtk(
     btn_refresh.connect("clicked", lambda _b: _run_async(controller.refresh_all))
     btn_models_hub.connect("clicked", lambda _b: (controller.open_models_hub(), _sync_ui()))
     btn_console.connect("clicked", lambda _b: (controller.open_web_console(), _sync_ui()))
+    btn_game_mode.connect("clicked", lambda _b: _run_async(controller.toggle_game_mode))
     for key, _label, pct in IDLE_DIAL_PRESETS:
         dial_buttons[key].connect("clicked", lambda _b, _p=pct: _run_async(lambda: controller.apply_idle_preset(_p)))
     for mode_key, _label in GUARD_MODE_SPECS:

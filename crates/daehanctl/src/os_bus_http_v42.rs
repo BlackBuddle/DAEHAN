@@ -7,7 +7,7 @@
 //! - `GET /v1/os/tier3` (`Tier3PrefetchTelemetry` + raw hippocampus readiness)
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use daehan_core::{
     compute_coupled_idle_tier_plan, format_user_idle_budget_json, json_escape_str, parse_json,
@@ -18,6 +18,10 @@ use daehan_core::{
 use daehan_cortex_gpu::DmabufZeroCopyImporter;
 use daehan_slab::Tier3PrefetchTelemetry;
 
+use crate::model_registry::default_registry_path;
+use crate::os_events_http::{
+    handle_os_events_route, handle_os_game_mode_v42_only, GameModeState, OsEventLog,
+};
 use crate::os_models_http::{handle_os_models_route, OsModelsState};
 
 const RAW_HIPPOCAMPUS_PARTLABEL_PATH: &str = "/dev/disk/by-partlabel/daehan-hippocampus";
@@ -29,6 +33,8 @@ pub struct OsBusV42State {
     pub dmabuf_importer: Mutex<DmabufZeroCopyImporter>,
     pub tier3_telemetry: Mutex<Tier3PrefetchTelemetry>,
     pub last_fovea_savings_pct: Mutex<f32>,
+    pub events: Arc<OsEventLog>,
+    pub game_mode: Mutex<GameModeState>,
     pub models: OsModelsState,
 }
 
@@ -41,13 +47,19 @@ impl Default for OsBusV42State {
 impl OsBusV42State {
     #[must_use]
     pub fn new() -> Self {
+        let events = Arc::new(OsEventLog::new());
         Self {
             kv_hub: Mutex::new(SharedKvHub::new()),
             fovea_selector: Mutex::new(FoveaTileSelector::new(FoveaConfig::default())),
             dmabuf_importer: Mutex::new(DmabufZeroCopyImporter::new()),
             tier3_telemetry: Mutex::new(Tier3PrefetchTelemetry::default()),
             last_fovea_savings_pct: Mutex::new(0.0),
-            models: OsModelsState::new(),
+            models: OsModelsState::with_registry_path_and_events(
+                default_registry_path(None),
+                Arc::clone(&events),
+            ),
+            events,
+            game_mode: Mutex::new(GameModeState::default()),
         }
     }
 }
@@ -564,6 +576,8 @@ pub fn handle_os_bus_v42_route_q(
         "/v1/os/kv-hub/branch" => Some(handle_kv_hub_branch(state, method, body)),
         "/v1/os/vision/fovea" => Some(handle_vision_fovea(state, method)),
         "/v1/os/tier3" => Some(handle_tier3(state, method)),
+        "/v1/os/events" => Some(handle_os_events_route(&state.events, method, query)),
+        "/v1/os/game-mode" => Some(handle_os_game_mode_v42_only(state, method, body)),
         _ => None,
     }
 }

@@ -45,6 +45,10 @@
     { "id": "rail_tab_hub", "tier": "P1", "frequency": "frequent", "cardinality": 2, "role": "choice", "label": "가드·KV·시각 허브 탭", "zone": "chrome", "backing_source": "state.activeRailTab=hub", "selector": "[data-ui-cap=\"rail_tab_hub\"]" },
     { "id": "port_alloc", "tier": "P1", "frequency": "frequent", "cardinality": 1, "role": "action", "label": "빈 포트 자동 할당", "zone": "chrome", "backing_source": "POST /v1/os/ports?action=alloc", "selector": "[data-ui-cap=\"port_alloc\"]" },
     { "id": "port_proxy_toggle", "tier": "P1", "frequency": "frequent", "cardinality": 1, "role": "action", "label": "TCP 프록시 패널 열기", "zone": "chrome", "backing_source": "POST /v1/os/ports?action=proxy", "selector": "[data-ui-cap=\"port_proxy_toggle\"]" },
+    { "id": "game_mode_toggle", "tier": "P1", "frequency": "frequent", "cardinality": 1, "role": "action", "label": "1클릭 게임 모드 전환", "zone": "primary", "backing_source": "POST /v1/os/game-mode", "selector": "[data-ui-cap=\"game_mode_toggle\"]" },
+    { "id": "quick_chat_input", "tier": "P1", "frequency": "frequent", "cardinality": 1, "role": "action", "label": "빠른 채팅 프롬프트 입력", "zone": "primary", "backing_source": "POST /v1/chat/completions", "selector": "[data-ui-cap=\"quick_chat_input\"]" },
+    { "id": "quick_chat_send", "tier": "P1", "frequency": "frequent", "cardinality": 1, "role": "action", "label": "빠른 채팅 벤치마크 전송", "zone": "primary", "backing_source": "POST /v1/chat/completions", "selector": "[data-ui-cap=\"quick_chat_send\"]" },
+    { "id": "os_events_refresh", "tier": "P1", "frequency": "frequent", "cardinality": 1, "role": "action", "label": "OS 이벤트 로그 새로고침", "zone": "primary", "backing_source": "GET /v1/os/events", "selector": "[data-ui-cap=\"os_events_refresh\"]" },
     { "id": "ws_create_panel", "tier": "P2", "frequency": "rare", "cardinality": 6, "role": "inspector", "label": "새 격리 작업장 생성 폼", "zone": "primary", "backing_source": "POST /v1/os/workspaces", "selector": "[data-ui-cap=\"ws_create_panel\"]", "open_trigger": "[data-ui-cap=\"ws_create_toggle\"]", "close_trigger": "[data-ui-cap=\"ws_create_close\"]" },
     { "id": "ws_id_input", "tier": "P2", "frequency": "rare", "cardinality": 8, "role": "action", "label": "작업장 슬롯 ID", "zone": "primary", "backing_source": "ParallelWorkspaceSpec.id", "selector": "[data-ui-cap=\"ws_id_input\"]", "open_trigger": "[data-ui-cap=\"ws_create_toggle\"]", "close_trigger": "[data-ui-cap=\"ws_create_close\"]" },
     { "id": "ws_label_input", "tier": "P2", "frequency": "rare", "cardinality": 1, "role": "action", "label": "작업장 이름", "zone": "primary", "backing_source": "ParallelWorkspaceSpec.label", "selector": "[data-ui-cap=\"ws_label_input\"]", "open_trigger": "[data-ui-cap=\"ws_create_toggle\"]", "close_trigger": "[data-ui-cap=\"ws_create_close\"]" },
@@ -94,14 +98,20 @@
     { "id": "ram_ple", "level": "L1", "scale": "quantitative", "unit": "MiB", "context_required": true, "selector": "[data-ui-metric=\"ram_ple\"]" },
     { "id": "tier3_status", "level": "L1", "scale": "status", "context_required": false, "selector": "[data-ui-metric=\"tier3_status\"]" },
     { "id": "cpu_share", "level": "L1", "scale": "quantitative", "unit": "%", "context_required": true, "selector": "[data-ui-metric=\"cpu_share\"]" },
-    { "id": "dial_preview", "level": "L1", "scale": "narrative", "context_required": false, "selector": "[data-ui-info=\"dial_preview\"]" }
+    { "id": "dial_preview", "level": "L1", "scale": "narrative", "context_required": false, "selector": "[data-ui-info=\"dial_preview\"]" },
+    { "id": "chat_tok_s", "level": "L1", "scale": "quantitative", "unit": "tok/s", "context_required": true, "selector": "[data-ui-metric=\"chat_tok_s\"]" },
+    { "id": "chat_elapsed", "level": "L1", "scale": "quantitative", "unit": "ms", "context_required": true, "selector": "[data-ui-metric=\"chat_elapsed\"]" },
+    { "id": "chat_tokens", "level": "L1", "scale": "quantitative", "unit": "tok", "context_required": true, "selector": "[data-ui-metric=\"chat_tokens\"]" }
   ],
   "hardware_honesty": [
     { "id": "daemon_link", "selector": "[data-ui-honesty=\"daemon_link\"]", "allowed_tokens": ["OFFLINE", "미연결", "N/A", "--"] },
     { "id": "vram_telemetry", "selector": "[data-ui-honesty=\"vram_telemetry\"]", "allowed_tokens": ["OFFLINE", "미연결", "N/A", "--"] },
     { "id": "ram_ple_telemetry", "selector": "[data-ui-honesty=\"ram_ple_telemetry\"]", "allowed_tokens": ["OFFLINE", "미연결", "N/A", "--"] },
     { "id": "tier3_telemetry", "selector": "[data-ui-honesty=\"tier3_telemetry\"]", "allowed_tokens": ["OFFLINE", "미연결", "N/A", "--"] },
-    { "id": "cpu_arbiter_telemetry", "selector": "[data-ui-honesty=\"cpu_arbiter_telemetry\"]", "allowed_tokens": ["OFFLINE", "미연결", "N/A", "--"] }
+    { "id": "cpu_arbiter_telemetry", "selector": "[data-ui-honesty=\"cpu_arbiter_telemetry\"]", "allowed_tokens": ["OFFLINE", "미연결", "N/A", "--"] },
+    { "id": "game_mode_state", "selector": "[data-ui-honesty=\"game_mode_state\"]", "allowed_tokens": ["OFFLINE", "미연결", "N/A", "--"] },
+    { "id": "chat_bench_status", "selector": "[data-ui-honesty=\"chat_bench_status\"]", "allowed_tokens": ["OFFLINE", "미연결", "N/A", "--"] },
+    { "id": "chat_bench_tok_s", "selector": "[data-ui-honesty=\"chat_bench_tok_s\"]", "allowed_tokens": ["OFFLINE", "미연결", "N/A", "--"] }
   ],
   "states": [
     { "id": "default", "action": { "type": "none" }, "expect_visible": ["[data-ui-cap=\"dial_apply\"]", "[data-ui-honesty=\"daemon_link\"]"], "expect_text": { "[data-ui-honesty=\"daemon_link\"]": "OFFLINE" } },

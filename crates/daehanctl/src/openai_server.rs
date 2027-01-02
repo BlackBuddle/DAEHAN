@@ -2230,6 +2230,17 @@ fn handle_http_connection_v38_inner(
                     if let Ok(mut g) = default_model_id.write() {
                         *g = desc.id.clone();
                     }
+                    if let Some(bus) = os_bus {
+                        bus.v42
+                            .models
+                            .set_active_model(Some(desc.id.clone()), Some(model_dir.clone()));
+                        bus.v42.events.push(
+                            "info",
+                            "model",
+                            format!("모델 '{}' 로드 완료", desc.id),
+                            "추론 요청을 즉시 처리할 수 있습니다.",
+                        );
+                    }
                     let json = format!(
                         "{{\"loaded\":true,\"id\":{},\"display_name\":{},\"backend\":{},\"quantization\":{},\"generation_epoch\":{epoch}}}",
                         json_escape_str(&desc.id),
@@ -2271,6 +2282,15 @@ fn handle_http_connection_v38_inner(
             match unload_res {
                 Ok(()) => {
                     let epoch = drain_guard.finish_swap(None);
+                    if let Some(bus) = os_bus {
+                        bus.v42.models.clear_active_model();
+                        bus.v42.events.push(
+                            "info",
+                            "model",
+                            "활성 모델 언로드 완료",
+                            "VRAM이 확보되었으며 모델 허브에서 새 모델 로드 또는 삭제가 가능합니다.",
+                        );
+                    }
                     let json = format!("{{\"unloaded\":true,\"generation_epoch\":{epoch}}}");
                     let _ = write_http_json(&mut stream, 200, "OK", &json);
                 }
@@ -3186,6 +3206,12 @@ pub fn run_openai_server(
         None => None,
     };
     let os_bus = Arc::new(OsBusState::new(guard_profile, effective_guard_mode));
+    os_bus.v42.models.set_active_model(
+        Some(default_model_id.clone()),
+        cfg.model_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+    );
     {
         let mut arb = os_bus.arbiter.lock().unwrap_or_else(|e| e.into_inner());
         let force_pin = parsed_policy_override.is_some_and(|ov| ov.force_pin == Some(true));
