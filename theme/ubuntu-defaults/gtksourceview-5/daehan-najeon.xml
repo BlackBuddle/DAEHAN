@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  DAEHAN Najeon — Couture Ottchil & Optical Nacre GtkSourceView 5 Style Scheme
+  Zero purple/magenta hexes (HSV 265..335, S>=0.25, V>=0.20 forbidden).
+-->
+<style-scheme id="daehan-najeon" _name="DAEHAN Najeon" version="1.0">
+  <author>BlackBuddle (DAEHAN OS)</author>
+  <description>Couture Ottchil obsidian lacquer dark scheme with celadon and gold accents.</description>
+
+  <metadata>
+    <property name="variant">dark</property>
+  </metadata>
+
+  <!-- Core Couture Ottchil Palette -->
+  <color name="obsidian"       value="#080B0E"/>
+  <color name="surface"        value="#10161D"/>
+  <color name="elevated"       value="#17202A"/>
+  <color name="border"         value="#1F2B38"/>
+  <color name="ink"            value="#E6EDF3"/>
+  <color name="ink-secondary"  value="#A3B3C2"/>
+  <color name="ink-muted"      value="#8294A3"/>
+  <color name="celadon"        value="#4FD1BE"/>
+  <color name="celadon-bright" value="#7AE3D3"/>
+  <color name="gold"           value="#D8C292"/>
+  <color name="gold-bright"    value="#E8D4A8"/>
+  <color name="amber"          value="#F0A85B"/>
+  <color name="vermilion"      value="#E86870"/>
+  <color name="coral"          value="#E38C74"/>
+  <color name="sky"            value="#6FAEE8"/>
+  <color name="aqua"           value="#5AD6D2"/>
+  <color name="select-bg"      value="#1D353C"/>
+  <color name="match-bg"       value="#27394A"/>
+
+  <!-- Editor Chrome & Text -->
+  <style name="text"                       foreground="ink" background="obsidian"/>
+  <style name="selection"                  foreground="ink" background="select-bg"/>
+  <style name="cursor"                     foreground="celadon"/>
+  <style name="secondary-cursor"           foreground="gold"/>
+  <style name="current-line"               background="surface"/>
+  <style name="current-line-number"        foreground="gold" background="surface" bold="true"/>
+  <style name="line-numbers"               foreground="ink-muted" background="obsidian"/>
+  <style name="line-numbers-border"        background="border"/>
+  <style name="right-margin"               foreground="border" background="border"/>
+  <style name="draw-spaces"                foreground="border"/>
+  <style name="background-pattern"         background="surface"/>
+  <style name="bracket-match"              foreground="celadon-bright" background="match-bg" bold="true"/>
+  <style name="bracket-mismatch"           foreground="obsidian" background="vermilion" bold="true"/>
+  <style name="search-match"               foreground="obsidian" background="gold"/>
+  <style name="map-overlay"                background="elevated"/>
+
+  <!-- Comments -->
+  <style name="def:comment"                foreground="ink-muted" italic="true"/>
+  <style name="def:shebang"                foreground="celadon" bold="true"/>
+  <style name="def:doc-comment-element"    foreground="ink-secondary" italic="true"/>
+
+  <!-- Literals & Constants -->
+  <style name="def:constant"               foreground="amber"/>
+  <style name="def:string"                 foreground="celadon-bright"/>
+  <style name="def:special-char"           foreground="gold"/>
+  <style name="def:special-constant"       foreground="amber" bold="true"/>
+  <style name="def:number"                 foreground="amber"/>
+  <style name="def:floating-point"         foreground="amber"/>
+  <style name="def:decimal"                foreground="amber"/>
+  <style name="def:base-n-integer"         foreground="amber"/>
+  <style name="def:boolean"                foreground="gold" bold="true"/>
+
+  <!-- Identifiers & Functions -->
+  <style name="def:identifier"             foreground="ink"/>
+  <style name="def:function"               foreground="sky"/>
+  <style name="def:builtin"                foreground="aqua"/>
+
+  <!-- Statements, Keywords & Types -->
+  <style name="def:statement"              foreground="gold" bold="true"/>
+  <style name="def:operator"               foreground="ink-secondary"/>
+  <style name="def:keyword"                foreground="gold" bold="true"/>
+  <style name="def:preprocessor"           foreground="coral"/>
+  <style name="def:type"                   foreground="celadon"/>
+
+  <!-- Markup & Diff -->
+  <style name="def:heading"                foreground="gold-bright" bold="true"/>
+  <style name="def:link-text"              foreground="celadon" underline="single"/>
+  <style name="def:link-destination"       foreground="sky"/>
+  <style name="def:emphasis"               italic="true"/>
+  <style name="def:strong-emphasis"        bold="true"/>
+  <style name="def:underlined"             underline="single"/>
+  <style name="def:net-address"            foreground="sky" underline="single"/>
+  <style name="def:insertion"              foreground="celadon"/>
+  <style name="def:deletion"               foreground="vermilion"/>
+  <style name="def:changed"                foreground="amber"/>
+
+  <!-- Diagnostics -->
+  <style name="def:error"                  foreground="obsidian" background="vermilion" bold="true"/>
+  <style name="def:warning"                foreground="obsidian" background="amber"/>
+  <style name="def:note"                   foreground="obsidian" background="celadon"/>
+</style-scheme>

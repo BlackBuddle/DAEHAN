@@ -22,6 +22,7 @@ use crate::model_registry::default_registry_path;
 use crate::os_events_http::{
     handle_os_events_route, handle_os_game_mode_v42_only, GameModeState, OsEventLog,
 };
+use crate::os_fs_browse_http::handle_os_fs_route;
 use crate::os_models_http::{handle_os_models_route, OsModelsState};
 
 const RAW_HIPPOCAMPUS_PARTLABEL_PATH: &str = "/dev/disk/by-partlabel/daehan-hippocampus";
@@ -559,7 +560,7 @@ fn handle_tier3(state: &OsBusV42State, method: &str) -> (u16, String) {
     )
 }
 
-/// Dispatches Wave 8-2 `/v1/os/{kv-hub,kv-hub/branch,vision/fovea,tier3,models*}` routes with query.
+/// Dispatches Wave 8-2 `/v1/os/{kv-hub,kv-hub/branch,vision/fovea,tier3,models*,fs/*}` routes with query.
 #[must_use]
 pub fn handle_os_bus_v42_route_q(
     state: &OsBusV42State,
@@ -569,6 +570,9 @@ pub fn handle_os_bus_v42_route_q(
     body: &str,
 ) -> Option<(u16, String)> {
     if let Some(resp) = handle_os_models_route(&state.models, method, route, query, body) {
+        return Some(resp);
+    }
+    if let Some(resp) = handle_os_fs_route(&state.models, method, route, query, body) {
         return Some(resp);
     }
     match route {

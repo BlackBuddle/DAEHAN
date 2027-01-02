@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# DAEHAN Nautilus Script: 선택한 모델 파일/디렉터리를 DAEHAN 모델 허브로 검사 및 가져오기
+# Loopback-only (http://127.0.0.1:8080), zero hardcoded user paths, zero eval, zero sudo.
+
+DAEHAN_API_URL="${DAEHAN_API_URL:-http://127.0.0.1:8080}"
+DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+MODEL_OUT_ROOT="${DATA_HOME}/daehan/models"
+
+notify_user() {
+  local title="$1"
+  local body="$2"
+  if command -v notify-send >/dev/null 2>&1; then
+    notify-send -i daehan-brainos "$title" "$body" || true
+  else
+    printf '[%s] %s\n' "$title" "$body"
+  fi
+}
+
+json_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\t'/\\t}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\n'/\\n}"
+  printf '%s' "$s"
+}
+
+api_post() {
+  local endpoint="$1"
+  local payload="$2"
+  local -a hdrs=(-H "Content-Type: application/json")
+  if [[ -n "${DAEHAN_API_TOKEN:-}" ]]; then
+    hdrs+=(-H "Authorization: Bearer ${DAEHAN_API_TOKEN}")
+  fi
+  curl --noproxy '*' -fsS --connect-timeout 2 --max-time 15 \
+    -X POST "${hdrs[@]}" -d "$payload" \
+    "${DAEHAN_API_URL%/}${endpoint}"
+}
+
+declare -a TARGETS=()
+if [[ $# -gt 0 ]]; then
+  TARGETS=("$@")
+elif [[ -n "${NAUTILUS_SCRIPT_SELECTED_FILE_PATHS:-}" ]]; then
+  while IFS= read -r line; do
+    [[ -n "$line" ]] && TARGETS+=("$line")
+  done <<< "$NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"
+fi
+
+if [[ "${#TARGETS[@]}" -eq 0 ]]; then
+  notify_user "DAEHAN 모델 가져오기" "선택된 모델 파일 또는 디렉터리가 없습니다."
+  exit 1
+fi
+
+mkdir -p -- "$MODEL_OUT_ROOT"
+
+ok_count=0
+fail_count=0
+for item in "${TARGETS[@]}"; do
+  if [[ ! -e "$item" ]]; then
+    fail_count=$((fail_count + 1))
+    continue
+  fi
+  base_name="$(basename -- "$item")"
+  stem="${base_name%.*}"
+  [[ -n "$stem" ]] || stem="$base_name"
+  out_dir="${MODEL_OUT_ROOT}/${stem}"
+
+  esc_in="$(json_escape "$item")"
+  esc_out="$(json_escape "$out_dir")"
+
+  inspect_resp="$(api_post "/v1/os/models/inspect" "{\"path\":\"${esc_in}\"}" 2>/dev/null || true)"
+  if [[ -z "$inspect_resp" ]]; then
+    notify_user "DAEHAN 모델 가져오기" "DAEHAN 데몬(${DAEHAN_API_URL})에 연결할 수 없습니다."
+    exit 1
+  fi
+
+  if api_post "/v1/os/models/import" \
+    "{\"input_path\":\"${esc_in}\",\"output_dir\":\"${esc_out}\",\"kind\":\"llm\",\"register\":true}" \
+    >/dev/null 2>&1; then
+    ok_count=$((ok_count + 1))
+  else
+    fail_count=$((fail_count + 1))
+  fi
+done
+
+notify_user "DAEHAN 모델 가져오기" "요청 완료: 성공 ${ok_count}건, 실패 ${fail_count}건 (콘솔 모델 허브에서 진행률 확인)"

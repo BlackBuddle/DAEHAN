@@ -78,6 +78,29 @@ pub const OS_SETTINGS_LANGUAGES: [&str; 2] = ["ko", "en"];
 /// Default UI locale language tag.
 pub const OS_SETTINGS_DEFAULT_LANGUAGE: &str = "ko";
 
+/// Minimum accessibility font scale percentage (`100%`).
+pub const OS_SETTINGS_MIN_FONT_SCALE_PCT: u16 = 100;
+/// Maximum accessibility font scale percentage (`150%`).
+pub const OS_SETTINGS_MAX_FONT_SCALE_PCT: u16 = 150;
+/// Default accessibility font scale percentage (`100%`).
+pub const OS_SETTINGS_DEFAULT_FONT_SCALE_PCT: u16 = 100;
+
+/// Default high-contrast WCAG AAA mode flag (`false`).
+pub const OS_SETTINGS_DEFAULT_HIGH_CONTRAST: bool = false;
+/// Default reduced-motion animation preference (`false`).
+pub const OS_SETTINGS_DEFAULT_REDUCE_MOTION: bool = false;
+/// Default screen-reader live-region hints flag (`true`).
+pub const OS_SETTINGS_DEFAULT_SCREEN_READER_HINTS: bool = true;
+/// Default keyboard shortcut hints flag (`true`).
+pub const OS_SETTINGS_DEFAULT_KEYBOARD_HINTS: bool = true;
+/// Default Ubuntu GNOME a11y synchronization flag (`true`).
+pub const OS_SETTINGS_DEFAULT_UBUNTU_A11Y_SYNC: bool = true;
+
+/// Maximum number of sleep-excluded application identifiers (`32`).
+pub const OS_SETTINGS_MAX_SLEEP_EXCLUDED_APPS: usize = 32;
+/// Maximum character length of each sleep-excluded application identifier (`64`).
+pub const OS_SETTINGS_MAX_SLEEP_EXCLUDED_APP_LEN: usize = 64;
+
 /// Canonical user-editable DAEHAN v4.2 OS control plane settings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OsSettings {
@@ -95,6 +118,13 @@ pub struct OsSettings {
     pub kv_quant_mode: String,
     pub theme_orientation: String,
     pub language: String,
+    pub font_scale_pct: u16,
+    pub high_contrast: bool,
+    pub reduce_motion: bool,
+    pub screen_reader_hints: bool,
+    pub keyboard_hints: bool,
+    pub ubuntu_a11y_sync: bool,
+    pub sleep_excluded_apps: Vec<String>,
 }
 
 impl Default for OsSettings {
@@ -122,6 +152,13 @@ impl OsSettings {
             kv_quant_mode: OS_SETTINGS_DEFAULT_KV_QUANT_MODE.to_owned(),
             theme_orientation: OS_SETTINGS_DEFAULT_THEME_ORIENTATION.to_owned(),
             language: OS_SETTINGS_DEFAULT_LANGUAGE.to_owned(),
+            font_scale_pct: OS_SETTINGS_DEFAULT_FONT_SCALE_PCT,
+            high_contrast: OS_SETTINGS_DEFAULT_HIGH_CONTRAST,
+            reduce_motion: OS_SETTINGS_DEFAULT_REDUCE_MOTION,
+            screen_reader_hints: OS_SETTINGS_DEFAULT_SCREEN_READER_HINTS,
+            keyboard_hints: OS_SETTINGS_DEFAULT_KEYBOARD_HINTS,
+            ubuntu_a11y_sync: OS_SETTINGS_DEFAULT_UBUNTU_A11Y_SYNC,
+            sleep_excluded_apps: Vec::new(),
         }
     }
 
@@ -178,6 +215,25 @@ impl OsSettings {
         if !OS_SETTINGS_LANGUAGES.contains(&self.language.as_str()) {
             return Err("language must be 'ko' or 'en'");
         }
+        if !(OS_SETTINGS_MIN_FONT_SCALE_PCT..=OS_SETTINGS_MAX_FONT_SCALE_PCT)
+            .contains(&self.font_scale_pct)
+        {
+            return Err("font_scale_pct must be in 100..=150");
+        }
+        if self.sleep_excluded_apps.len() > OS_SETTINGS_MAX_SLEEP_EXCLUDED_APPS {
+            return Err("sleep_excluded_apps must contain at most 32 entries");
+        }
+        for app in &self.sleep_excluded_apps {
+            if app.chars().any(char::is_control) {
+                return Err("sleep_excluded_apps entries must not contain control characters");
+            }
+            let trimmed = app.trim();
+            if trimmed.is_empty()
+                || trimmed.chars().count() > OS_SETTINGS_MAX_SLEEP_EXCLUDED_APP_LEN
+            {
+                return Err("sleep_excluded_apps entries must be non-empty and <= 64 chars");
+            }
+        }
         Ok(())
     }
 }
@@ -203,6 +259,13 @@ mod tests {
         assert_eq!(desk.kv_quant_mode, "rht_int8");
         assert_eq!(desk.theme_orientation, "landscape");
         assert_eq!(desk.language, "ko");
+        assert_eq!(desk.font_scale_pct, 100);
+        assert!(!desk.high_contrast);
+        assert!(!desk.reduce_motion);
+        assert!(desk.screen_reader_hints);
+        assert!(desk.keyboard_hints);
+        assert!(desk.ubuntu_a11y_sync);
+        assert!(desk.sleep_excluded_apps.is_empty());
         assert!(desk.validate_for_profile(GuardProfile::Desktop).is_ok());
 
         let saeb = OsSettings::default_for_profile(GuardProfile::Saebyeok);
@@ -273,5 +336,33 @@ mod tests {
         let mut bad_lang = OsSettings::default();
         bad_lang.language = "ja".to_owned();
         assert!(bad_lang.validate_for_profile(GuardProfile::Desktop).is_err());
+
+        for bad_scale in [0u16, 99, 151, 200] {
+            let mut fs = OsSettings::default();
+            fs.font_scale_pct = bad_scale;
+            assert!(fs.validate_for_profile(GuardProfile::Desktop).is_err());
+        }
+        for ok_scale in [100u16, 125, 150] {
+            let mut fs = OsSettings::default();
+            fs.font_scale_pct = ok_scale;
+            assert!(fs.validate_for_profile(GuardProfile::Desktop).is_ok());
+        }
+
+        let mut too_many_apps = OsSettings::default();
+        too_many_apps.sleep_excluded_apps = (0..33).map(|i| format!("app-{i}")).collect();
+        assert!(too_many_apps.validate_for_profile(GuardProfile::Desktop).is_err());
+
+        let mut exact_max_apps = OsSettings::default();
+        exact_max_apps.sleep_excluded_apps = (0..32).map(|i| format!("app-{i}")).collect();
+        assert!(exact_max_apps.validate_for_profile(GuardProfile::Desktop).is_ok());
+
+        for bad_app in ["", "   ", &"a".repeat(65), "steam\n", "app\0id", "tab\tapp"] {
+            let mut s_app = OsSettings::default();
+            s_app.sleep_excluded_apps = vec![bad_app.to_owned()];
+            assert!(
+                s_app.validate_for_profile(GuardProfile::Desktop).is_err(),
+                "expected error for sleep_excluded_apps entry {bad_app:?}"
+            );
+        }
     }
 }

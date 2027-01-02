@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-daehan-gguf">
+    <comment>GGUF Neural Network Model</comment>
+    <comment xml:lang="ko">GGUF 신경망 모델</comment>
+    <icon name="daehan-brainos"/>
+    <magic priority="60">
+      <match type="string" offset="0" value="GGUF"/>
+    </magic>
+    <glob pattern="*.gguf"/>
+  </mime-type>
+
+  <mime-type type="application/x-daehan-safetensors">
+    <comment>Safetensors Neural Network Weights</comment>
+    <comment xml:lang="ko">Safetensors 신경망 가중치</comment>
+    <icon name="daehan-brainos"/>
+    <glob pattern="*.safetensors"/>
+  </mime-type>
+
+  <mime-type type="application/x-daehan-hot">
+    <comment>DAEHAN Hot Tensor Artifact (DHHOT002)</comment>
+    <comment xml:lang="ko">DAEHAN 고속 텐서 아티팩트 (DHHOT002)</comment>
+    <icon name="daehan-brainos"/>
+    <magic priority="70">
+      <match type="string" offset="0" value="DHHOT002"/>
+    </magic>
+    <glob pattern="*.daehan-hot"/>
+    <glob pattern="model.daehan-hot"/>
+  </mime-type>
+
+  <mime-type type="application/x-daehan-slab">
+    <comment>DAEHAN Memory Slab Archive (DHSLAB02)</comment>
+    <comment xml:lang="ko">DAEHAN 메모리 슬랩 아카이브 (DHSLAB02)</comment>
+    <icon name="daehan-brainos"/>
+    <magic priority="70">
+      <match type="string" offset="0" value="DHSLAB02"/>
+    </magic>
+    <glob pattern="*.daehan-slab"/>
+    <glob pattern="*.dhslab"/>
+  </mime-type>
+</mime-info>

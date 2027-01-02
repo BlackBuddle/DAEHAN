@@ -19,9 +19,14 @@ from typing import Any, Callable
 import webbrowser
 
 from .os_control_client import (
-    DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_OS_CONTROL_TIMEOUT_S, DEFAULT_OS_CONTROL_URL,
-    DEFAULT_RESERVE_PCT, MAX_PARALLEL_WORKSPACES, OsControlClient, OsControlResponse,
+    DEFAULT_FONT_SCALE_PCT, DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_OS_CONTROL_TIMEOUT_S,
+    DEFAULT_OS_CONTROL_URL, DEFAULT_RESERVE_PCT, MAX_FONT_SCALE_PCT, MAX_PARALLEL_WORKSPACES,
+    MIN_FONT_SCALE_PCT, OsControlClient, OsControlResponse, OsSettings,
     console_models_url, console_ui_url,
+)
+from .os_control_ext import (
+    apply_panel_a11y_css, build_a11y_settings_gtk, build_path_pickers_gtk,
+    open_native_or_api_picker, run_ubuntu_a11y_sync,
 )
 
 IDLE_DIAL_PRESETS: tuple[tuple[str, str, float], ...] = (
@@ -115,9 +120,38 @@ class OsControlState:
     game_mode_active: bool = False
     saved_pre_game_reserve_pct: float = DEFAULT_RESERVE_PCT
     events: list[dict[str, Any]] = field(default_factory=list)
+    font_scale_pct: int = DEFAULT_FONT_SCALE_PCT
+    high_contrast: bool = False
+    reduce_motion: bool = False
+    screen_reader_hints: bool = True
+    keyboard_hints: bool = True
+    ubuntu_a11y_sync: bool = True
+    sleep_excluded_apps: list[str] = field(default_factory=list)
+    scan_dir_path: str = ""
+    import_source_path: str = ""
+    export_output_path: str = ""
     last_error: str | None = None
     last_error_code: str | None = None
     last_status_ko: str = "OS 관제 버스 미연결 (오프라인)"
+
+    def parsed_settings(self) -> OsSettings:
+        merged = dict(self.settings)
+        merged.update({
+            "reserve_pct": self.reserve_pct, "idle_timeout_secs": self.idle_timeout_secs,
+            "lease_pinned": self.lease_pinned, "guard_mode": self.guard_mode,
+            "max_parallel_workspaces": self.max_parallel_workspaces, "seat0_human_preempt": self.seat0_human_preempt,
+            "font_scale_pct": self.font_scale_pct, "high_contrast": self.high_contrast,
+            "reduce_motion": self.reduce_motion, "screen_reader_hints": self.screen_reader_hints,
+            "keyboard_hints": self.keyboard_hints, "ubuntu_a11y_sync": self.ubuntu_a11y_sync,
+            "sleep_excluded_apps": list(self.sleep_excluded_apps),
+        })
+        return OsSettings.from_dict(merged)
+
+    def a11y_summary_ko(self) -> str:
+        hc = "ON" if self.high_contrast else "OFF"
+        rm = "ON" if self.reduce_motion else "OFF"
+        ub = "ON" if self.ubuntu_a11y_sync else "OFF"
+        return f"글꼴 {self.font_scale_pct}% · 고대비 {hc} · 동작 줄이기 {rm} · 우분투 연동 {ub}"
 
     def is_saebyeok_locked(self) -> bool:
         return self.profile.strip().lower() == "saebyeok"
@@ -187,64 +221,45 @@ class OsControlPanelController:
         return st
 
     def _apply_arbiter_data(self, data: dict[str, Any]) -> None:
-        rp = _opt_float(data.get("reserve_pct"))
-        if rp is not None:
-            self.state.reserve_pct = rp
-        to = _opt_int(data.get("idle_timeout_secs"))
-        if to is not None:
-            self.state.idle_timeout_secs = to
-        if isinstance(data.get("lease_pinned"), bool):
-            self.state.lease_pinned = bool(data["lease_pinned"])
-        self.state.cpu_ai_core_pct = _opt_int(data.get("cpu_ai_core_pct"))
-        self.state.live_vram_free_mib = _opt_float(data.get("live_vram_free_mib"))
-        self.state.target_vram_free_mib = _opt_float(data.get("target_vram_free_mib"))
-        self.state.active_vq_chunks = _opt_int(data.get("active_vq_chunks"))
-        self.state.target_vq_chunks = _opt_int(data.get("target_vq_chunks"))
-        self.state.target_ple_budget_mib = _opt_float(data.get("target_ple_budget_mib"))
-        self.state.ssd_tier3_prefetch_active = bool(data.get("ssd_tier3_prefetch_active", False))
-        self.state.ssd_tier3_attached = bool(data.get("ssd_tier3_attached", False))
-        self.state.estimated_speed_ratio = _opt_float(data.get("estimated_speed_ratio"))
+        st = self.state
+        if (rp := _opt_float(data.get("reserve_pct"))) is not None: st.reserve_pct = rp
+        if (to := _opt_int(data.get("idle_timeout_secs"))) is not None: st.idle_timeout_secs = to
+        if isinstance(data.get("lease_pinned"), bool): st.lease_pinned = bool(data["lease_pinned"])
+        st.cpu_ai_core_pct = _opt_int(data.get("cpu_ai_core_pct"))
+        st.live_vram_free_mib = _opt_float(data.get("live_vram_free_mib"))
+        st.target_vram_free_mib = _opt_float(data.get("target_vram_free_mib"))
+        st.active_vq_chunks, st.target_vq_chunks = _opt_int(data.get("active_vq_chunks")), _opt_int(data.get("target_vq_chunks"))
+        st.target_ple_budget_mib = _opt_float(data.get("target_ple_budget_mib"))
+        st.ssd_tier3_prefetch_active = bool(data.get("ssd_tier3_prefetch_active", False))
+        st.ssd_tier3_attached = bool(data.get("ssd_tier3_attached", False))
+        st.estimated_speed_ratio = _opt_float(data.get("estimated_speed_ratio"))
 
     def _apply_guard_data(self, data: dict[str, Any]) -> None:
         mode = str(data.get("mode") or "").strip().lower()
-        if mode in ("off", "audit", "enforce"):
-            self.state.guard_mode = mode
+        if mode in ("off", "audit", "enforce"): self.state.guard_mode = mode
         prof = str(data.get("profile") or "").strip().lower()
-        if prof:
-            self.state.profile = prof
-        cnt = _opt_int(data.get("audit_count"))
-        if cnt is not None:
-            self.state.guard_audit_count = cnt
+        if prof: self.state.profile = prof
+        if (cnt := _opt_int(data.get("audit_count"))) is not None: self.state.guard_audit_count = cnt
 
     def _apply_settings_data(self, data: dict[str, Any]) -> None:
         raw_settings = data.get("settings")
         if isinstance(raw_settings, dict):
-            self.state.settings = dict(raw_settings)
-            rp = _opt_float(raw_settings.get("reserve_pct"))
-            if rp is not None:
-                self.state.reserve_pct = rp
-            to = _opt_int(raw_settings.get("idle_timeout_secs"))
-            if to is not None:
-                self.state.idle_timeout_secs = to
-            if isinstance(raw_settings.get("lease_pinned"), bool):
-                self.state.lease_pinned = bool(raw_settings["lease_pinned"])
-            gm = str(raw_settings.get("guard_mode") or "").strip().lower()
-            if gm in ("off", "audit", "enforce"):
-                self.state.guard_mode = gm
-            if isinstance(raw_settings.get("seat0_human_preempt"), bool):
-                self.state.seat0_human_preempt = bool(raw_settings["seat0_human_preempt"])
-            mx = _opt_int(raw_settings.get("max_parallel_workspaces"))
-            if mx is not None and 1 <= mx <= MAX_PARALLEL_WORKSPACES:
-                self.state.max_parallel_workspaces = mx
+            parsed = OsSettings.from_dict(raw_settings)
+            st = self.state
+            st.settings = {**raw_settings, **parsed.to_dict()}
+            st.reserve_pct, st.idle_timeout_secs = parsed.reserve_pct, parsed.idle_timeout_secs
+            st.lease_pinned, st.seat0_human_preempt = parsed.lease_pinned, parsed.seat0_human_preempt
+            if parsed.guard_mode in ("off", "audit", "enforce"): st.guard_mode = parsed.guard_mode
+            if 1 <= parsed.max_parallel_workspaces <= MAX_PARALLEL_WORKSPACES: st.max_parallel_workspaces = parsed.max_parallel_workspaces
+            st.font_scale_pct, st.high_contrast, st.reduce_motion = parsed.font_scale_pct, parsed.high_contrast, parsed.reduce_motion
+            st.screen_reader_hints, st.keyboard_hints = parsed.screen_reader_hints, parsed.keyboard_hints
+            st.ubuntu_a11y_sync, st.sleep_excluded_apps = parsed.ubuntu_a11y_sync, list(parsed.sleep_excluded_apps)
         prof = str(data.get("profile") or "").strip().lower()
-        if prof:
-            self.state.profile = prof
+        if prof: self.state.profile = prof
         live = data.get("live")
         if isinstance(live, dict):
-            if isinstance(live.get("arbiter"), dict):
-                self._apply_arbiter_data(live["arbiter"])
-            if isinstance(live.get("guard"), dict):
-                self._apply_guard_data(live["guard"])
+            if isinstance(live.get("arbiter"), dict): self._apply_arbiter_data(live["arbiter"])
+            if isinstance(live.get("guard"), dict): self._apply_guard_data(live["guard"])
 
     def _apply_workspaces_data(self, data: dict[str, Any]) -> None:
         raw = data.get("workspaces")
@@ -377,6 +392,42 @@ class OsControlPanelController:
         self._record_ok("통합 OS 설정 저장 완료")
         return resp
 
+    patch_settings = update_settings
+
+    def update_a11y_settings(self, **kwargs: Any) -> OsControlResponse:
+        allowed = {"font_scale_pct", "high_contrast", "reduce_motion", "screen_reader_hints", "keyboard_hints", "ubuntu_a11y_sync", "sleep_excluded_apps"}
+        patch = {k: v for k, v in kwargs.items() if k in allowed}
+        if "font_scale_pct" in patch:
+            pct = patch["font_scale_pct"]
+            if isinstance(pct, bool) or not isinstance(pct, int) or not (MIN_FONT_SCALE_PCT <= pct <= MAX_FONT_SCALE_PCT):
+                return self._record_failure(OsControlResponse(False, self.state.connected, 422, {}, f"font_scale_pct={pct!r} out of bounds (100..=150)", "invalid_font_scale_pct"), "접근성 설정 오류")
+        resp = self.patch_settings(patch)
+        if resp.ok and self.state.ubuntu_a11y_sync and not self.sim:
+            run_ubuntu_a11y_sync(self.state.parsed_settings(), dry_run=False)
+        return resp
+
+    def get_path_value(self, role: str) -> str:
+        return str({"scan": self.state.scan_dir_path, "import": self.state.import_source_path, "export": self.state.export_output_path}.get(role, ""))
+
+    def set_path_value(self, role: str, value: str) -> None:
+        cleaned = str(value or "").strip()
+        if role == "scan": self.state.scan_dir_path = cleaned
+        elif role == "import": self.state.import_source_path = cleaned
+        elif role == "export": self.state.export_output_path = cleaned
+
+    def browse_fs(self, path: str = "", filter_mode: str = "all") -> OsControlResponse:
+        return self.client.browse_fs(path=path, filter_mode=filter_mode)
+
+    def mkdir_fs(self, parent: str, name: str) -> OsControlResponse:
+        return self.client.mkdir_fs(parent, name)
+
+    def pick_path(self, role: str, parent_window: Any = None, *, gtk_mod: Any | None = None, gio_mod: Any | None = None) -> dict[str, Any]:
+        mode = "model" if role == "import" else "dir"
+        return open_native_or_api_picker(
+            parent_window, mode, self.get_path_value(role), self.client,
+            lambda picked: self.set_path_value(role, picked), gtk_mod=gtk_mod, gio_mod=gio_mod,
+        )
+
     def reset_settings(self) -> OsControlResponse:
         resp = self.client.reset_settings()
         if not resp.ok:
@@ -443,22 +494,17 @@ class OsControlPanelController:
         resp = self.client.load_model(model_dir, timeout_s=timeout_s)
         if not resp.ok:
             return self._record_failure(resp, "모델 전환 실패")
-        self.state.connected = True
         self.state.active_model_id = str(resp.data.get("id") or model_dir)
         self.state.active_model_quant = str(resp.data.get("quantization") or "")
-        self.state.last_error = self.state.last_error_code = None
-        self.state.last_status_ko = f"모델 전환 완료: {self.state.active_model_id}"
+        self._record_ok(f"모델 전환 완료: {self.state.active_model_id}")
         return resp
 
     def unload_active_model(self) -> OsControlResponse:
         resp = self.client.unload_model()
         if not resp.ok:
             return self._record_failure(resp, "모델 언로드 실패")
-        self.state.connected = True
-        self.state.active_model_id = None
-        self.state.active_model_quant = ""
-        self.state.last_error = self.state.last_error_code = None
-        self.state.last_status_ko = "활성 모델 언로드 완료"
+        self.state.active_model_id, self.state.active_model_quant = None, ""
+        self._record_ok("활성 모델 언로드 완료")
         return resp
 
     def _open_loopback_url(self, url: str, label_ko: str, *, force: bool = False) -> tuple[bool, str]:
@@ -599,46 +645,40 @@ def build_os_control_panel_gtk(
     ws_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
     panel.append(ws_list)
 
+    def _run_async(fn: Callable[[], Any]) -> None:
+        if GLib is None:
+            fn(); _sync_ui(); return
+        def _worker() -> None:
+            try: fn()
+            finally: GLib.idle_add(lambda: (_sync_ui(), False)[1])
+        threading.Thread(target=_worker, name="solace-os-ctrl", daemon=True).start()
+
+    _parent_win = lambda: (panel.get_root() if hasattr(panel, "get_root") else None)
+    path_box, sync_paths = build_path_pickers_gtk(Gtk, controller, _parent_win, _run_async, lambda: _sync_ui())
+    a11y_box, sync_a11y = build_a11y_settings_gtk(Gtk, controller, _run_async)
+    panel.append(path_box); panel.append(a11y_box)
     err_lbl = Gtk.Label(label="")
     err_lbl.add_css_class("solace-error-text"); err_lbl.set_xalign(0.0); err_lbl.set_wrap(True); err_lbl.set_visible(False)
     panel.append(err_lbl)
 
-    def _run_async(fn: Callable[[], Any]) -> None:
-        if GLib is None:
-            fn(); _sync_ui(); return
-
-        def _worker() -> None:
-            try:
-                fn()
-            finally:
-                GLib.idle_add(lambda: (_sync_ui(), False)[1])
-
-        threading.Thread(target=_worker, name="solace-os-ctrl", daemon=True).start()
-
     def _sync_ui() -> None:
         st = controller.state
         conn_pill.set_text(st.compact_idle_pill_text())
-        for cls_name in ("sev-ok", "sev-warn", "sev-err", "sev-stale"):
-            conn_pill.remove_css_class(cls_name)
+        for cls_name in ("sev-ok", "sev-warn", "sev-err", "sev-stale"): conn_pill.remove_css_class(cls_name)
         conn_pill.add_css_class("sev-ok" if st.connected else "sev-stale")
         summary_lbl.set_text(st.summary_ko()); model_lbl.set_text(st.model_summary_ko())
         btn_game_mode.set_label(st.game_mode_button_label())
         (btn_game_mode.add_css_class if st.game_mode_active else btn_game_mode.remove_css_class)("active")
-
         active_preset = st.active_idle_preset_key()
         for key, btn in dial_buttons.items():
             (btn.add_css_class if key == active_preset else btn.remove_css_class)("active")
-
         locked = st.is_saebyeok_locked()
         for mode_key, btn in guard_buttons.items():
             (btn.add_css_class if mode_key == st.guard_mode else btn.remove_css_class)("active")
-            if mode_key == "off":
-                btn.set_sensitive(not locked)
-
+            if mode_key == "off": btn.set_sensitive(not locked)
         child = ws_list.get_first_child()
         while child is not None:
             nxt = child.get_next_sibling(); ws_list.remove(child); child = nxt
-
         if not st.workspaces:
             empty_lbl = Gtk.Label(label="활성 병렬 작업장 없음 (WS1..WS8 대기)")
             empty_lbl.add_css_class("solace-muted"); empty_lbl.set_xalign(0.0); ws_list.append(empty_lbl)
@@ -650,13 +690,16 @@ def build_os_control_panel_gtk(
                 btn_close = Gtk.Button(label="종료"); btn_close.add_css_class("solace-secondary")
                 btn_close.connect("clicked", lambda _b, _wid=ws.id: _run_async(lambda: controller.close_workspace(_wid)))
                 row.append(info); row.append(btn_close); ws_list.append(row)
-
+        sync_paths(); sync_a11y()
+        a11y_cfg = st.parsed_settings()
+        apply_panel_a11y_css(panel, a11y_cfg, gtk_mod=Gtk)
+        root_win = _parent_win()
+        if root_win is not None and root_win is not panel:
+            apply_panel_a11y_css(root_win, a11y_cfg, gtk_mod=Gtk)
         has_err = bool(st.last_error)
         err_lbl.set_visible(has_err)
-        if has_err:
-            err_lbl.set_text(str(st.last_error))
-        if on_state_updated is not None:
-            on_state_updated(st)
+        if has_err: err_lbl.set_text(str(st.last_error))
+        if on_state_updated is not None: on_state_updated(st)
 
     btn_refresh.connect("clicked", lambda _b: _run_async(controller.refresh_all))
     btn_models_hub.connect("clicked", lambda _b: (controller.open_models_hub(), _sync_ui()))
@@ -666,14 +709,9 @@ def build_os_control_panel_gtk(
         dial_buttons[key].connect("clicked", lambda _b, _p=pct: _run_async(lambda: controller.apply_idle_preset(_p)))
     for mode_key, _label in GUARD_MODE_SPECS:
         guard_buttons[mode_key].connect("clicked", lambda _b, _m=mode_key: _run_async(lambda: controller.set_guard_mode(_m)))
-
     def _on_create_ws(_w: Any) -> None:
         name = ws_entry.get_text().strip() or f"ws-{len(controller.state.workspaces) + 1}"
-        ws_entry.set_text("")
-        _run_async(lambda: controller.create_workspace(name))
-
-    btn_ws_add.connect("clicked", _on_create_ws)
-    ws_entry.connect("activate", _on_create_ws)
-
+        ws_entry.set_text(""); _run_async(lambda: controller.create_workspace(name))
+    btn_ws_add.connect("clicked", _on_create_ws); ws_entry.connect("activate", _on_create_ws)
     _sync_ui()
     return (panel, _sync_ui)

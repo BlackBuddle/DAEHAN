@@ -1,0 +1,15 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=DAEHAN OS Console
+Name[ko]=DAEHAN OS 관제 콘솔
+GenericName=AI-Native OS Control Console
+GenericName[ko]=AI 네이티브 OS 관제 콘솔
+Comment=Open DAEHAN OS Control Console for arbiter, models, workspaces, and guard status
+Comment[ko]=아비터, 모델 허브, AI 워크스페이스, 가드 상태를 관리하는 DAEHAN OS 관제 콘솔을 엽니다
+Icon=daehan-brainos
+Exec=xdg-open http://127.0.0.1:8080/ui
+Terminal=false
+Categories=System;Utility;
+StartupNotify=true
+Keywords=DAEHAN;Console;AI;Arbiter;Models;Workspaces;대한;관제;

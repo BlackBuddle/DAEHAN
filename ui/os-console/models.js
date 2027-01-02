@@ -87,6 +87,7 @@
             <div class="model-scan-row" data-ui-field>
               <label for="mh-scan-dir" class="sr-only">스캔할 로컬 모델 디렉터리 경로</label>
               <input id="mh-scan-dir" type="text" placeholder="스캔할 디렉터리 경로 (예: /models 또는 /var/lib/daehan/models)" class="input-field numeric" data-ui-cap="model_scan_input">
+              <button id="mh-scan-browse" type="button" class="btn btn-quiet" data-i18n="browse" data-ui-exempt>찾아보기</button>
               <button id="mh-scan-btn" type="button" class="btn btn-quiet" data-ui-cap="model_scan_btn">스캔</button>
             </div>
             <div id="mh-scan-note" class="inline-feedback numeric" hidden></div>
@@ -111,6 +112,7 @@
                 <label for="mh-import-src">원본 모델 경로 (.gguf 또는 HuggingFace 디렉터리)</label>
                 <div class="model-scan-row">
                   <input id="mh-import-src" type="text" placeholder="/models/qwen4-35b-a3b-iq4_xs.gguf" class="input-field numeric" data-ui-cap="model_import_src">
+                  <button id="mh-import-src-browse" type="button" class="btn btn-quiet" data-i18n="browse" data-ui-exempt>찾아보기</button>
                   <button id="mh-inspect-btn" type="button" class="btn btn-quiet" data-ui-cap="model_inspect_btn">헤더 빠른 검사</button>
                 </div>
               </div>
@@ -119,7 +121,10 @@
 
               <div class="field-stack workbench-full" data-ui-field>
                 <label for="mh-import-out">출력 디렉터리 경로</label>
-                <input id="mh-import-out" type="text" placeholder="/var/lib/daehan/models/qwen4-iq4" class="input-field numeric" data-ui-cap="model_import_out">
+                <div class="model-scan-row">
+                  <input id="mh-import-out" type="text" placeholder="/var/lib/daehan/models/qwen4-iq4" class="input-field numeric" data-ui-cap="model_import_out">
+                  <button id="mh-import-out-browse" type="button" class="btn btn-quiet" data-i18n="browse" data-ui-exempt>찾아보기</button>
+                </div>
               </div>
 
               <div class="field-stack">
@@ -457,6 +462,7 @@
     const res = await UI.apiFetch("/v1/models/unload", { method: "POST", body: "{}", timeoutMs: 30000 });
     if (!res.ok) return UI.reportApiError(res, "활성 모델 언로드에 실패했습니다");
     showActiveFeedback(`언로드 완료 (epoch ${Number(res.data && res.data.generation_epoch) || 0})`);
+    if (window.DaehanA11y) window.DaehanA11y.announce("활성 모델 언로드 완료", "Active model unloaded");
     UI.hideErrorBanner();
     await refreshModels();
   }
@@ -467,6 +473,7 @@
     if (!res.ok) return UI.reportApiError(res, "모델 핫스왑 로드에 실패했습니다");
     const id = (res.data && (res.data.id || res.data.display_name)) || modelDir;
     showActiveFeedback(`로드 완료: ${id}`);
+    if (window.DaehanA11y) window.DaehanA11y.announce(`모델 로드 완료: ${id}`, `Loaded model: ${id}`);
     UI.hideErrorBanner();
     await refreshModels();
   }
@@ -580,10 +587,28 @@
     await refreshJobsOnly();
   }
 
+  function openPathPicker(inputId, opts) {
+    const picker = window.DaehanFsPicker;
+    const inp = $(inputId);
+    if (!picker || typeof picker.open !== "function" || !inp) return;
+    picker.open({
+      initialPath: (inp.value || "").trim(),
+      ...opts,
+      onSelect: (picked) => {
+        inp.value = picked;
+        inp.focus();
+      },
+    });
+  }
+
   function bindModelEvents() {
     $("mh-unload-btn").addEventListener("click", () => { mState.unloadConfirm = !mState.unloadConfirm; renderActiveModel(); });
     $("mh-unload-no").addEventListener("click", () => { mState.unloadConfirm = false; renderActiveModel(); });
     $("mh-unload-yes").addEventListener("click", unloadActiveModel);
+
+    $("mh-scan-browse").addEventListener("click", () => openPathPicker("mh-scan-dir", { title: "로컬 모델 스캔 디렉터리 선택", filter: "dir", allowMkdir: false, pickKind: "dir" }));
+    $("mh-import-src-browse").addEventListener("click", () => openPathPicker("mh-import-src", { title: "원본 모델 파일 · 폴더 선택", filter: "model", allowMkdir: false, pickKind: "any" }));
+    $("mh-import-out-browse").addEventListener("click", () => openPathPicker("mh-import-out", { title: "임포트 · 변환 출력 디렉터리 선택", filter: "dir", allowMkdir: true, pickKind: "dir" }));
 
     $("mh-scan-btn").addEventListener("click", scanDirectory);
     $("mh-scan-dir").addEventListener("keydown", (e) => { if (!UI.isImeComposing(e) && e.key === "Enter") { e.preventDefault(); scanDirectory(); } });

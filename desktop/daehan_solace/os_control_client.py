@@ -10,7 +10,7 @@ Hard invariants:
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 import http.client
 import json
 import math
@@ -29,8 +29,17 @@ MIN_IDLE_TIMEOUT_SECS: int = 5
 MAX_IDLE_TIMEOUT_SECS: int = 86_400
 DEFAULT_IDLE_TIMEOUT_SECS: int = 180
 MAX_PARALLEL_WORKSPACES: int = 8
+MIN_FONT_SCALE_PCT: int = 100
+MAX_FONT_SCALE_PCT: int = 150
+DEFAULT_FONT_SCALE_PCT: int = 100
+MAX_SLEEP_EXCLUDED_APPS: int = 32
+MAX_SLEEP_EXCLUDED_APP_LEN: int = 64
 VALID_GUARD_MODES: tuple[str, ...] = ("off", "audit", "enforce")
 VALID_WORKSPACE_BACKENDS: tuple[str, ...] = ("piped_interactive", "pty", "headless_wayland")
+VALID_FS_FILTERS: tuple[str, ...] = ("all", "dir", "model")
+VALID_KV_QUANT_MODES: tuple[str, ...] = ("rht_int8", "f32")
+VALID_THEME_ORIENTATIONS: tuple[str, ...] = ("landscape", "portrait")
+VALID_LANGUAGES: tuple[str, ...] = ("ko", "en")
 
 DEFAULT_OS_CONTROL_URL: str = DEFAULT_BRIDGE_URL
 DEFAULT_OS_CONTROL_TIMEOUT_S: float = 2.0
@@ -58,6 +67,103 @@ class OsControlResponse:
             "error": self.error,
             "error_code": self.error_code,
         }
+
+
+def _client_error(code: str, message: str, status: int = 422) -> OsControlResponse:
+    return OsControlResponse(ok=False, connected=False, status=status, data={}, error=message, error_code=code)
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+@dataclass
+class OsSettings:
+    """Typed DAEHAN OS settings contract matching `daehan-contract::OsSettings`."""
+
+    reserve_pct: float = DEFAULT_RESERVE_PCT
+    idle_timeout_secs: int = DEFAULT_IDLE_TIMEOUT_SECS
+    lease_pinned: bool = False
+    power_deepsleep_sec: int = 600
+    guard_mode: str = "audit"
+    max_parallel_workspaces: int = MAX_PARALLEL_WORKSPACES
+    seat0_human_preempt: bool = True
+    fovea_diff_threshold: int = 12
+    fovea_max_tiles: int = 48
+    auto_sleep_enabled: bool = True
+    sleep_tbw_cap_gb: int = 16
+    kv_quant_mode: str = "rht_int8"
+    theme_orientation: str = "landscape"
+    language: str = "ko"
+    font_scale_pct: int = DEFAULT_FONT_SCALE_PCT
+    high_contrast: bool = False
+    reduce_motion: bool = False
+    screen_reader_hints: bool = True
+    keyboard_hints: bool = True
+    ubuntu_a11y_sync: bool = True
+    sleep_excluded_apps: list[str] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any] | None) -> "OsSettings":
+        """Parse settings dict backward-compatibly, applying canonical defaults for omitted fields."""
+        src = raw if isinstance(raw, dict) else {}
+        nf = lambda k, d: float(src[k]) if not isinstance(src.get(k), bool) and isinstance(src.get(k), (int, float)) and math.isfinite(float(src[k])) else d
+        ni = lambda k, d: int(src[k]) if not isinstance(src.get(k), bool) and isinstance(src.get(k), int) else d
+        nb = lambda k, d: bool(src[k]) if isinstance(src.get(k), bool) else d
+        ns = lambda k, d: src[k].strip() if isinstance(src.get(k), str) and src[k].strip() else d
+        raw_apps = src.get("sleep_excluded_apps")
+        excluded = [item.strip() for item in raw_apps if isinstance(item, str) and item.strip()] if isinstance(raw_apps, list) else []
+        return cls(
+            reserve_pct=nf("reserve_pct", DEFAULT_RESERVE_PCT), idle_timeout_secs=ni("idle_timeout_secs", DEFAULT_IDLE_TIMEOUT_SECS),
+            lease_pinned=nb("lease_pinned", False), power_deepsleep_sec=ni("power_deepsleep_sec", 600),
+            guard_mode=ns("guard_mode", "audit").lower(), max_parallel_workspaces=ni("max_parallel_workspaces", MAX_PARALLEL_WORKSPACES),
+            seat0_human_preempt=nb("seat0_human_preempt", True), fovea_diff_threshold=ni("fovea_diff_threshold", 12),
+            fovea_max_tiles=ni("fovea_max_tiles", 48), auto_sleep_enabled=nb("auto_sleep_enabled", True),
+            sleep_tbw_cap_gb=ni("sleep_tbw_cap_gb", 16), kv_quant_mode=ns("kv_quant_mode", "rht_int8"),
+            theme_orientation=ns("theme_orientation", "landscape"), language=ns("language", "ko"),
+            font_scale_pct=ni("font_scale_pct", DEFAULT_FONT_SCALE_PCT), high_contrast=nb("high_contrast", False),
+            reduce_motion=nb("reduce_motion", False), screen_reader_hints=nb("screen_reader_hints", True),
+            keyboard_hints=nb("keyboard_hints", True), ubuntu_a11y_sync=nb("ubuntu_a11y_sync", True),
+            sleep_excluded_apps=excluded,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        out = asdict(self)
+        out["reserve_pct"] = float(self.reserve_pct)
+        return out
+
+    def a11y_patch(self) -> dict[str, Any]:
+        return {
+            "font_scale_pct": int(self.font_scale_pct), "high_contrast": bool(self.high_contrast),
+            "reduce_motion": bool(self.reduce_motion), "screen_reader_hints": bool(self.screen_reader_hints),
+            "keyboard_hints": bool(self.keyboard_hints), "ubuntu_a11y_sync": bool(self.ubuntu_a11y_sync),
+            "sleep_excluded_apps": list(self.sleep_excluded_apps),
+        }
+
+    def validate(self) -> tuple[bool, str | None]:
+        ok, err = validate_idle_dial_bounds(self.reserve_pct, self.idle_timeout_secs)
+        if not ok:
+            return (False, err)
+        if not self.seat0_human_preempt:
+            return (False, "seat0_human_preempt invariant must remain true")
+        if self.guard_mode not in VALID_GUARD_MODES:
+            return (False, f"guard_mode={self.guard_mode!r} invalid (expected off|audit|enforce)")
+        if isinstance(self.font_scale_pct, bool) or not isinstance(self.font_scale_pct, int):
+            return (False, "font_scale_pct must be an integer in 100..=150")
+        if not (MIN_FONT_SCALE_PCT <= self.font_scale_pct <= MAX_FONT_SCALE_PCT):
+            return (False, f"font_scale_pct={self.font_scale_pct} out of bounds (100..=150)")
+        if self.kv_quant_mode not in VALID_KV_QUANT_MODES:
+            return (False, f"kv_quant_mode={self.kv_quant_mode!r} invalid")
+        if self.theme_orientation not in VALID_THEME_ORIENTATIONS:
+            return (False, f"theme_orientation={self.theme_orientation!r} invalid")
+        if self.language not in VALID_LANGUAGES:
+            return (False, f"language={self.language!r} invalid")
+        if not isinstance(self.sleep_excluded_apps, list) or len(self.sleep_excluded_apps) > MAX_SLEEP_EXCLUDED_APPS:
+            return (False, f"sleep_excluded_apps must be a list of <= {MAX_SLEEP_EXCLUDED_APPS} entries")
+        for app in self.sleep_excluded_apps:
+            if not isinstance(app, str) or not app.strip() or len(app) > MAX_SLEEP_EXCLUDED_APP_LEN or _has_control_chars(app):
+                return (False, f"invalid sleep_excluded_apps entry: {app!r}")
+        return (True, None)
 
 
 def validate_idle_dial_bounds(
@@ -175,14 +281,7 @@ class OsControlClient:
             try:
                 data = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
             except (TypeError, ValueError) as exc:
-                return OsControlResponse(
-                    ok=False,
-                    connected=False,
-                    status=422,
-                    data={},
-                    error=f"Invalid JSON payload for {path}: {exc}",
-                    error_code="invalid_payload",
-                )
+                return _client_error("invalid_payload", f"Invalid JSON payload for {path}: {exc}")
         headers = {"Accept": "application/json", "X-Solace-Version": __version__}
         if self._bearer_token is not None:
             headers["Authorization"] = f"Bearer {self._bearer_token}"
@@ -194,44 +293,17 @@ class OsControlClient:
                 status_code = int(getattr(resp, "status", 200))
                 raw = resp.read(MAX_OS_RESPONSE_BYTES + 1)
                 if len(raw) > MAX_OS_RESPONSE_BYTES:
-                    return OsControlResponse(
-                        ok=False,
-                        connected=True,
-                        status=status_code,
-                        data={},
-                        error=f"Response on {path} exceeded {MAX_OS_RESPONSE_BYTES} bytes",
-                        error_code="response_too_large",
-                    )
+                    return OsControlResponse(False, True, status_code, {}, f"Response on {path} exceeded {MAX_OS_RESPONSE_BYTES} bytes", "response_too_large")
                 body = raw.decode("utf-8", errors="replace").strip()
                 if not body:
                     return OsControlResponse(ok=(200 <= status_code < 300), connected=True, status=status_code, data={})
                 try:
                     parsed = json.loads(body)
                 except json.JSONDecodeError as exc:
-                    return OsControlResponse(
-                        ok=False,
-                        connected=True,
-                        status=status_code,
-                        data={},
-                        error=f"Invalid JSON response on {path}: {exc}",
-                        error_code="invalid_json",
-                    )
+                    return OsControlResponse(False, True, status_code, {}, f"Invalid JSON response on {path}: {exc}", "invalid_json")
                 if not isinstance(parsed, dict):
-                    return OsControlResponse(
-                        ok=False,
-                        connected=True,
-                        status=status_code,
-                        data={},
-                        error=f"Expected JSON object on {path}, got {type(parsed).__name__}",
-                        error_code="invalid_json_type",
-                    )
-                return OsControlResponse(
-                    ok=(200 <= status_code < 300),
-                    connected=True,
-                    status=status_code,
-                    data=parsed,
-                    error=None,
-                )
+                    return OsControlResponse(False, True, status_code, {}, f"Expected JSON object on {path}, got {type(parsed).__name__}", "invalid_json_type")
+                return OsControlResponse(ok=(200 <= status_code < 300), connected=True, status=status_code, data=parsed, error=None)
         except urlerror.HTTPError as exc:
             err_body = ""
             try:
@@ -254,23 +326,9 @@ class OsControlClient:
                 except json.JSONDecodeError:
                     parsed_err = {}
             code, msg = _extract_error_info(parsed_err, err_body, int(exc.code))
-            return OsControlResponse(
-                ok=False,
-                connected=True,
-                status=int(exc.code),
-                data=parsed_err,
-                error=msg,
-                error_code=code,
-            )
+            return OsControlResponse(False, True, int(exc.code), parsed_err, msg, code)
         except (urlerror.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
-            return OsControlResponse(
-                ok=False,
-                connected=False,
-                status=0,
-                data={},
-                error=f"OS control bus unreachable ({url}): {exc}",
-                error_code="unreachable",
-            )
+            return OsControlResponse(False, False, 0, {}, f"OS control bus unreachable ({url}): {exc}", "unreachable")
 
     # --- Settings (`/v1/os/settings`, `/v1/os/settings/reset`) ---
 
@@ -279,15 +337,10 @@ class OsControlClient:
 
     def update_settings(self, patch: dict[str, Any]) -> OsControlResponse:
         if not isinstance(patch, dict):
-            return OsControlResponse(
-                ok=False,
-                connected=False,
-                status=422,
-                data={},
-                error="Settings patch must be a JSON object",
-                error_code="invalid_patch",
-            )
+            return _client_error("invalid_patch", "Settings patch must be a JSON object")
         return self._request("POST", "/v1/os/settings", payload=patch)
+
+    patch_settings = update_settings
 
     def reset_settings(self) -> OsControlResponse:
         return self._request("POST", "/v1/os/settings/reset", payload={})
@@ -304,14 +357,7 @@ class OsControlClient:
     ) -> OsControlResponse:
         valid, err = validate_idle_dial_bounds(reserve_pct, idle_timeout_secs)
         if not valid:
-            return OsControlResponse(
-                ok=False,
-                connected=False,
-                status=422,
-                data={},
-                error=err,
-                error_code="invalid_idle_dial",
-            )
+            return _client_error("invalid_idle_dial", err or "invalid idle dial bounds")
         body: dict[str, Any] = {"reserve_pct": float(reserve_pct)}
         if idle_timeout_secs is not None:
             body["idle_timeout_secs"] = int(idle_timeout_secs)
@@ -325,14 +371,7 @@ class OsControlClient:
     def set_guard_mode(self, mode: str, *, drain: bool = False) -> OsControlResponse:
         norm = str(mode or "").strip().lower()
         if norm not in VALID_GUARD_MODES:
-            return OsControlResponse(
-                ok=False,
-                connected=False,
-                status=422,
-                data={},
-                error=f"Invalid guard mode {mode!r} (expected off|audit|enforce)",
-                error_code="invalid_guard_mode",
-            )
+            return _client_error("invalid_guard_mode", f"Invalid guard mode {mode!r} (expected off|audit|enforce)")
         payload: dict[str, Any] = {"mode": norm}
         if drain:
             payload["drain"] = True
@@ -356,57 +395,29 @@ class OsControlClient:
     ) -> OsControlResponse:
         clean_label = str(label or "").strip()
         if not clean_label:
-            return OsControlResponse(
-                ok=False,
-                connected=False,
-                status=422,
-                data={},
-                error="Workspace label must be non-empty",
-                error_code="invalid_label",
-            )
+            return _client_error("invalid_label", "Workspace label must be non-empty")
         norm_backend = str(backend or "piped_interactive").strip().lower()
         if norm_backend not in VALID_WORKSPACE_BACKENDS:
-            return OsControlResponse(
-                ok=False,
-                connected=False,
-                status=422,
-                data={},
-                error=f"Invalid workspace backend {backend!r}",
-                error_code="invalid_backend",
-            )
+            return _client_error("invalid_backend", f"Invalid workspace backend {backend!r}")
         chosen_id = ws_id
         if chosen_id is None:
             probe = self.list_workspaces()
             if not probe.connected:
                 return probe
-            used_ids: set[int] = set()
-            raw_ws = probe.data.get("workspaces")
-            if isinstance(raw_ws, list):
-                for item in raw_ws:
-                    if isinstance(item, dict) and isinstance(item.get("id"), int):
-                        used_ids.add(int(item["id"]))
-            for cand in range(1, MAX_PARALLEL_WORKSPACES + 1):
-                if cand not in used_ids:
-                    chosen_id = cand
-                    break
+            used_ids = {
+                int(item["id"])
+                for item in (probe.data.get("workspaces") or [])
+                if isinstance(item, dict) and isinstance(item.get("id"), int)
+            }
+            chosen_id = next((c for c in range(1, MAX_PARALLEL_WORKSPACES + 1) if c not in used_ids), None)
             if chosen_id is None:
                 return OsControlResponse(
-                    ok=False,
-                    connected=True,
-                    status=422,
-                    data={},
+                    ok=False, connected=True, status=422, data={},
                     error=f"All {MAX_PARALLEL_WORKSPACES} parallel workspace slots (WS1..WS8) are occupied",
                     error_code="workspace_limit_reached",
                 )
         if isinstance(chosen_id, bool) or not isinstance(chosen_id, int) or not (1 <= chosen_id <= MAX_PARALLEL_WORKSPACES):
-            return OsControlResponse(
-                ok=False,
-                connected=False,
-                status=422,
-                data={},
-                error=f"Workspace id must be 1..={MAX_PARALLEL_WORKSPACES}, got {chosen_id!r}",
-                error_code="invalid_workspace_id",
-            )
+            return _client_error("invalid_workspace_id", f"Workspace id must be 1..={MAX_PARALLEL_WORKSPACES}, got {chosen_id!r}")
         payload: dict[str, Any] = {
             "id": int(chosen_id),
             "label": clean_label,
@@ -423,14 +434,7 @@ class OsControlClient:
 
     def close_workspace(self, ws_id: int) -> OsControlResponse:
         if isinstance(ws_id, bool) or not isinstance(ws_id, int) or not (1 <= ws_id <= MAX_PARALLEL_WORKSPACES):
-            return OsControlResponse(
-                ok=False,
-                connected=False,
-                status=422,
-                data={},
-                error=f"Workspace id must be 1..={MAX_PARALLEL_WORKSPACES}, got {ws_id!r}",
-                error_code="invalid_workspace_id",
-            )
+            return _client_error("invalid_workspace_id", f"Workspace id must be 1..={MAX_PARALLEL_WORKSPACES}, got {ws_id!r}")
         return self._request("DELETE", f"/v1/os/workspaces?id={int(ws_id)}")
 
     def send_parallel_input(
@@ -440,14 +444,7 @@ class OsControlClient:
         seat0_human_active: bool = False,
     ) -> OsControlResponse:
         if not isinstance(ops, list) or not ops:
-            return OsControlResponse(
-                ok=False,
-                connected=False,
-                status=422,
-                data={},
-                error="Parallel input requires a non-empty ops list",
-                error_code="missing_ops",
-            )
+            return _client_error("missing_ops", "Parallel input requires a non-empty ops list")
         return self._request(
             "POST",
             "/v1/os/input/parallel",
@@ -477,14 +474,7 @@ class OsControlClient:
     def _clean_nonempty_str(val: Any, field_name: str) -> tuple[str | None, OsControlResponse | None]:
         cleaned = str(val or "").strip() if isinstance(val, str) else ""
         if not cleaned or "\x00" in cleaned:
-            return (
-                None,
-                OsControlResponse(
-                    ok=False, connected=False, status=422, data={},
-                    error=f"Field '{field_name}' must be a non-empty string without null bytes",
-                    error_code=f"invalid_{field_name}",
-                ),
-            )
+            return (None, _client_error(f"invalid_{field_name}", f"Field '{field_name}' must be a non-empty string without null bytes"))
         return (cleaned, None)
 
     def list_loaded_models(self) -> OsControlResponse:
@@ -547,20 +537,10 @@ class OsControlClient:
         mid = model_id.strip() if isinstance(model_id, str) else ""
         cid = confirm_id if isinstance(confirm_id, str) else ""
         if not mid or not cid.strip() or "\x00" in mid or "\x00" in cid or cid != mid:
-            return OsControlResponse(
-                ok=False,
-                connected=False,
-                status=422,
-                data={},
-                error="confirm_id must be non-empty and match model_id exactly",
-                error_code="confirm_id_mismatch",
-            )
+            return _client_error("confirm_id_mismatch", "confirm_id must be non-empty and match model_id exactly")
         enc_id = urlparse.quote(mid, safe="")
         enc_confirm = urlparse.quote(cid, safe="")
-        return self._request(
-            "DELETE",
-            f"/v1/os/models?id={enc_id}&delete_files=true&confirm_id={enc_confirm}",
-        )
+        return self._request("DELETE", f"/v1/os/models?id={enc_id}&delete_files=true&confirm_id={enc_confirm}")
 
     # --- Game Mode & OS Event Feed (`/v1/os/game-mode`, `/v1/os/events`) ---
 
@@ -569,15 +549,40 @@ class OsControlClient:
 
     def set_game_mode(self, enabled: bool) -> OsControlResponse:
         if not isinstance(enabled, bool):
-            return OsControlResponse(
-                ok=False,
-                connected=False,
-                status=422,
-                data={},
-                error="enabled must be a boolean",
-                error_code="invalid_enabled",
-            )
+            return _client_error("invalid_enabled", "enabled must be a boolean")
         return self._request("POST", "/v1/os/game-mode", payload={"enabled": enabled})
 
     def list_os_events(self) -> OsControlResponse:
         return self._request("GET", "/v1/os/events")
+
+    # --- Loopback File/Folder Explorer (`/v1/os/fs/browse`, `/v1/os/fs/mkdir`) ---
+
+    def browse_fs(self, path: str = "", filter_mode: str = "all") -> OsControlResponse:
+        """Browse directories/models via `GET /v1/os/fs/browse?path=...&filter=...`."""
+        if not isinstance(path, str) or "\x00" in path or "\r" in path or "\n" in path:
+            return _client_error("invalid_path", "Field 'path' must be a string without null/CR/LF bytes")
+        norm_filter = str(filter_mode or "all").strip().lower()
+        if norm_filter not in VALID_FS_FILTERS:
+            return _client_error("invalid_filter", f"Invalid filter_mode {filter_mode!r} (expected all|dir|model)")
+        enc_path = urlparse.quote(path.strip(), safe="")
+        enc_filter = urlparse.quote(norm_filter, safe="")
+        return self._request("GET", f"/v1/os/fs/browse?path={enc_path}&filter={enc_filter}")
+
+    def mkdir_fs(self, parent: str, name: str) -> OsControlResponse:
+        """Create a single non-recursive directory via `POST /v1/os/fs/mkdir`."""
+        clean_parent, err = self._clean_nonempty_str(parent, "parent")
+        if err is not None:
+            return err
+        clean_name = name.strip() if isinstance(name, str) else ""
+        if (
+            not clean_name
+            or clean_name in (".", "..")
+            or "/" in clean_name
+            or "\\" in clean_name
+            or _has_control_chars(clean_name)
+        ):
+            return _client_error(
+                "invalid_name",
+                "Directory 'name' must be non-empty without path separators, '.', '..', or control chars",
+            )
+        return self._request("POST", "/v1/os/fs/mkdir", payload={"parent": clean_parent, "name": clean_name})

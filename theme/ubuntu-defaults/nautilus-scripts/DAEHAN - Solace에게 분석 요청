@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# DAEHAN Nautilus Script: 선택한 파일/폴더에 대해 로컬 DAEHAN Solace에게 요약·분석 요청
+# Loopback-only (http://127.0.0.1:8080), zero hardcoded user paths, zero eval, zero sudo.
+
+DAEHAN_API_URL="${DAEHAN_API_URL:-http://127.0.0.1:8080}"
+DAEHAN_SOLACE_MODEL="${DAEHAN_SOLACE_MODEL:-default}"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/daehan-najeon"
+OUT_FILE="${STATE_DIR}/solace-analysis-last.txt"
+
+notify_user() {
+  local title="$1"
+  local body="$2"
+  if command -v notify-send >/dev/null 2>&1; then
+    notify-send -i daehan-solace "$title" "$body" || true
+  else
+    printf '[%s] %s\n' "$title" "$body"
+  fi
+}
+
+json_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\t'/\\t}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\n'/\\n}"
+  printf '%s' "$s"
+}
+
+TARGET=""
+if [[ $# -gt 0 ]]; then
+  TARGET="$1"
+elif [[ -n "${NAUTILUS_SCRIPT_SELECTED_FILE_PATHS:-}" ]]; then
+  TARGET="$(printf '%s\n' "$NAUTILUS_SCRIPT_SELECTED_FILE_PATHS" | head -n 1)"
+fi
+
+if [[ -z "$TARGET" || ! -e "$TARGET" ]]; then
+  notify_user "DAEHAN Solace 분석" "분석할 파일 또는 디렉터리를 선택하여 주십시오."
+  exit 1
+fi
+
+SUMMARY_CTX="Path: ${TARGET}"
+if [[ -d "$TARGET" ]]; then
+  ENTRIES="$(ls -1A -- "$TARGET" 2>/dev/null | head -n 40 || true)"
+  SUMMARY_CTX="${SUMMARY_CTX}"$'\n'"Type: directory"$'\n'"Entries:"$'\n'"${ENTRIES}"
+elif [[ -f "$TARGET" ]]; then
+  SIZE_BYTES="$(wc -c < "$TARGET" 2>/dev/null || echo 0)"
+  PREVIEW="$(head -c 3072 -- "$TARGET" 2>/dev/null | tr -cd '\11\12\15\40-\176' || true)"
+  SUMMARY_CTX="${SUMMARY_CTX}"$'\n'"Type: file (${SIZE_BYTES} bytes)"$'\n'"Preview:"$'\n'"${PREVIEW}"
+fi
+
+PROMPT="다음 로컬 항목을 한국어로 간결하게 분석하고 핵심 요약 및 주의사항을 제시하십시오."$'\n\n'"${SUMMARY_CTX}"
+ESC_PROMPT="$(json_escape "$PROMPT")"
+ESC_MODEL="$(json_escape "$DAEHAN_SOLACE_MODEL")"
+
+PAYLOAD="{\"model\":\"${ESC_MODEL}\",\"max_tokens\":512,\"messages\":[{\"role\":\"system\",\"content\":\"You are DAEHAN Solace, a concise local OS assistant.\"},{\"role\":\"user\",\"content\":\"${ESC_PROMPT}\"}]}"
+
+declare -a HDRS=(-H "Content-Type: application/json")
+if [[ -n "${DAEHAN_API_TOKEN:-}" ]]; then
+  HDRS+=(-H "Authorization: Bearer ${DAEHAN_API_TOKEN}")
+fi
+
+RESP="$(curl --noproxy '*' -fsS --connect-timeout 2 --max-time 30 \
+  -X POST "${HDRS[@]}" -d "$PAYLOAD" \
+  "${DAEHAN_API_URL%/}/v1/chat/completions" 2>/dev/null || true)"
+
+if [[ -z "$RESP" ]]; then
+  notify_user "DAEHAN Solace 분석" "DAEHAN 데몬(${DAEHAN_API_URL})에 연결할 수 없습니다."
+  exit 1
+fi
+
+mkdir -p -- "$STATE_DIR"
+printf '%s\n' "$RESP" > "$OUT_FILE"
+notify_user "DAEHAN Solace 분석 완료" "결과 저장: ${OUT_FILE} ($(basename -- "$TARGET"))"

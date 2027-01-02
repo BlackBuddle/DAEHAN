@@ -1,0 +1,15 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=DAEHAN Game Mode
+Name[ko]=DAEHAN 게임 모드
+GenericName=VRAM Game Mode Toggle
+GenericName[ko]=VRAM 게임 모드 전환
+Comment=Toggle DAEHAN Game Mode to reserve 80 percent VRAM for games or restore prior budget
+Comment[ko]=게임 실행 시 VRAM 80퍼센트를 확보하거나 이전 예약 비율로 복원합니다
+Icon=daehan-brainos
+Exec=bash -c "API=http://127.0.0.1:8080/v1/os/game-mode; CUR=\$(curl --noproxy '*' -fsS --connect-timeout 2 \"\$API\" 2>/dev/null || true); WANT=true; MSG='Game Mode ON (80pct VRAM)'; case \"\$CUR\" in *'\"enabled\":true'*) WANT=false; MSG='Game Mode OFF' ;; esac; if curl --noproxy '*' -fsS --connect-timeout 2 -X POST -H 'Content-Type: application/json' -d \"{\\\"enabled\\\":\$WANT}\" \"\$API\" >/dev/null; then command -v notify-send >/dev/null 2>&1 && notify-send -i daehan-brainos 'DAEHAN OS' \"\$MSG\" || true; fi"
+Terminal=false
+Categories=System;Game;Utility;
+StartupNotify=false
+Keywords=DAEHAN;Game;VRAM;Arbiter;Toggle;대한;게임모드;

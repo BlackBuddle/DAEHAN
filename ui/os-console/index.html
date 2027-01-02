@@ -15,118 +15,40 @@
     }
   </script>
   <style>
-    @font-face {
-      font-family: "Pretendard Variable";
-      src: url("./fonts/PretendardVariable.woff2") format("woff2");
-      font-weight: 100 900;
-      font-style: normal;
-      font-display: swap;
-    }
-    @font-face {
-      font-family: "JetBrains Mono";
-      src: url("./fonts/JetBrainsMono-Regular.woff2") format("woff2");
-      font-weight: 400;
-      font-style: normal;
-      font-display: swap;
-    }
+    @font-face { font-family: "Pretendard Variable"; src: url("./fonts/PretendardVariable.woff2") format("woff2"); font-weight: 100 900; font-style: normal; font-display: swap; }
+    @font-face { font-family: "JetBrains Mono"; src: url("./fonts/JetBrainsMono-Regular.woff2") format("woff2"); font-weight: 400; font-style: normal; font-display: swap; }
     :root {
       color-scheme: dark;
-      --bg-0: #080B0E;
-      --bg-1: #10161D;
-      --bg-2: #17202A;
-      --bg-3: #1F2B38;
-      --bg-3-hover: #273646;
-      --fg-1: #EFF6F4;
-      --fg-2: #9BAAB8;
-      --hairline: #253240;
-      --border-interactive: #4A5D6E;
-      --accent-jade: #4FD1BE;
-      --accent-jade-hover: #68DFCD;
-      --accent-jade-deep: #2FA89A;
-      --accent-gold: #D8C292;
-      --accent-fg: #080B0E;
-      --status-ok: #4FD1BE;
-      --status-warn: #E6BE6A;
-      --status-err: #E26D67;
-      --status-stale: #7D8F9D;
-      --rim-top: inset 0 1px 0 rgba(239, 246, 244, 0.06);
-      --rim-elevated: inset 0 1px 0 rgba(239, 246, 244, 0.08);
+      --bg-0: #080B0E; --bg-1: #10161D; --bg-2: #17202A; --bg-3: #1F2B38; --bg-3-hover: #273646;
+      --fg-1: #EFF6F4; --fg-2: #9BAAB8; --hairline: #253240; --border-interactive: #4A5D6E;
+      --accent-jade: #4FD1BE; --accent-jade-hover: #68DFCD; --accent-jade-deep: #2FA89A; --accent-gold: #D8C292; --accent-fg: #080B0E;
+      --status-ok: #4FD1BE; --status-warn: #E6BE6A; --status-err: #E26D67; --status-stale: #7D8F9D;
+      --rim-top: inset 0 1px 0 rgba(239, 246, 244, 0.06); --rim-elevated: inset 0 1px 0 rgba(239, 246, 244, 0.08);
       --font-sans: "Pretendard Variable", "Pretendard", "Noto Sans KR", "Malgun Gothic", sans-serif;
       --font-mono: "JetBrains Mono", "Pretendard Variable", ui-monospace, Consolas, monospace;
+      --ui-scale: 1;
     }
     *, *::before, *::after { box-sizing: border-box; }
-    body {
-      margin: 0;
-      background-color: var(--bg-0);
-      color: var(--fg-1);
-      font-family: var(--font-sans);
-      font-size: 14px;
-      line-height: 1.6;
-      word-break: keep-all;
-      -webkit-font-smoothing: antialiased;
-    }
-    h1 { margin: 0; font-size: 24px; line-height: 1.3; font-weight: 650; letter-spacing: -0.015em; }
-    h2 { margin: 0; font-size: 17px; line-height: 1.35; font-weight: 600; letter-spacing: -0.01em; }
+    html { font-size: 100%; }
+    body { margin: 0; background-color: var(--bg-0); color: var(--fg-1); font-family: var(--font-sans); font-size: 0.875rem; line-height: 1.6; word-break: keep-all; -webkit-font-smoothing: antialiased; }
+    h1 { margin: 0; font-size: 1.5rem; line-height: 1.3; font-weight: 650; letter-spacing: -0.015em; }
+    h2 { margin: 0; font-size: 1.0625rem; line-height: 1.35; font-weight: 600; letter-spacing: -0.01em; }
     p { margin: 0; line-height: 1.6; max-width: 38rem; }
-    .optic-surface {
-      background-color: var(--bg-2);
-      border-radius: 12px;
-      box-shadow: var(--rim-top), 0 8px 24px rgba(0, 0, 0, 0.28);
-    }
-    [data-ui-metric] {
-      font-variant-numeric: tabular-nums;
-      font-feature-settings: "tnum";
-    }
-    .numeric {
-      font-synthesis-weight: none;
-    }
-    input[type="range"] {
-      -webkit-appearance: none;
-      appearance: none;
-      background: transparent;
-      cursor: pointer;
-    }
-    input[type="range"]::-webkit-slider-runnable-track {
-      height: 8px;
-      border-radius: 999px;
-      background: linear-gradient(90deg, var(--accent-jade-deep) 0%, var(--accent-jade) calc(10px + (100% - 20px) * var(--fill-ratio, 0)), var(--bg-0) calc(10px + (100% - 20px) * var(--fill-ratio, 0)), var(--bg-0) 100%);
-      box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.7);
-    }
-    input[type="range"]::-webkit-slider-thumb {
-      -webkit-appearance: none;
-      appearance: none;
-      width: 20px;
-      height: 20px;
-      margin-top: -6px;
-      border-radius: 50%;
-      background: var(--accent-jade);
-      border: 2px solid var(--bg-0);
-      box-shadow: inset 0 1px 0 rgba(239, 246, 244, 0.35), 0 2px 6px rgba(0, 0, 0, 0.5);
-    }
-    input[type="range"]::-moz-range-track {
-      height: 8px;
-      border-radius: 999px;
-      background: linear-gradient(90deg, var(--accent-jade-deep) 0%, var(--accent-jade) calc(10px + (100% - 20px) * var(--fill-ratio, 0)), var(--bg-0) calc(10px + (100% - 20px) * var(--fill-ratio, 0)), var(--bg-0) 100%);
-      box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.7);
-    }
-    input[type="range"]::-moz-range-thumb {
-      width: 20px;
-      height: 20px;
-      border-radius: 50%;
-      background: var(--accent-jade);
-      border: 2px solid var(--bg-0);
-      box-shadow: inset 0 1px 0 rgba(239, 246, 244, 0.35), 0 2px 6px rgba(0, 0, 0, 0.5);
-    }
-    @media (prefers-reduced-motion: reduce) {
-      *, *::before, *::after { transition-duration: 1ms !important; animation: none !important; }
-    }
-    @media (prefers-reduced-transparency: reduce) {
-      .topbar { backdrop-filter: none !important; background-color: #10161D !important; }
-    }
+    .optic-surface { background-color: var(--bg-2); border-radius: 12px; box-shadow: var(--rim-top), 0 8px 24px rgba(0, 0, 0, 0.28); }
+    [data-ui-metric] { font-variant-numeric: tabular-nums; font-feature-settings: "tnum"; }
+    .numeric { font-synthesis-weight: none; }
+    input[type="range"] { -webkit-appearance: none; appearance: none; background: transparent; cursor: pointer; }
+    input[type="range"]::-webkit-slider-runnable-track { height: 8px; border-radius: 999px; background: linear-gradient(90deg, var(--accent-jade-deep) 0%, var(--accent-jade) calc(10px + (100% - 20px) * var(--fill-ratio, 0)), var(--bg-0) calc(10px + (100% - 20px) * var(--fill-ratio, 0)), var(--bg-0) 100%); box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.7); }
+    input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 20px; height: 20px; margin-top: -6px; border-radius: 50%; background: var(--accent-jade); border: 2px solid var(--bg-0); box-shadow: inset 0 1px 0 rgba(239, 246, 244, 0.35), 0 2px 6px rgba(0, 0, 0, 0.5); }
+    input[type="range"]::-moz-range-track { height: 8px; border-radius: 999px; background: linear-gradient(90deg, var(--accent-jade-deep) 0%, var(--accent-jade) calc(10px + (100% - 20px) * var(--fill-ratio, 0)), var(--bg-0) calc(10px + (100% - 20px) * var(--fill-ratio, 0)), var(--bg-0) 100%); box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.7); }
+    input[type="range"]::-moz-range-thumb { width: 20px; height: 20px; border-radius: 50%; background: var(--accent-jade); border: 2px solid var(--bg-0); box-shadow: inset 0 1px 0 rgba(239, 246, 244, 0.35), 0 2px 6px rgba(0, 0, 0, 0.5); }
+    @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition-duration: 1ms !important; animation: none !important; } }
+    @media (prefers-reduced-transparency: reduce) { .topbar { backdrop-filter: none !important; background-color: #10161D !important; } }
   </style>
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body data-surface-mode="console" data-pointer="fine" data-surface-grammar="quiet-surface">
+  <a href="#view-deck" id="skip-to-main" class="skip-link" data-i18n="skip_main" data-ui-exempt>본문으로 건너뛰기</a>
   <header class="topbar" data-ui-zone="chrome" data-ui-effect="frosted_chrome specular_rim">
     <div class="topbar-inner">
       <div class="brand">
@@ -155,6 +77,7 @@
           <span class="status-dot" aria-hidden="true"></span>
           <span id="conn-badge-text">OFFLINE · 미연결</span>
         </span>
+        <button id="btn-cmd-palette" type="button" class="btn btn-ghost btn-xs" data-ui-exempt>명령</button>
         <button id="btn-refresh" type="button" class="btn btn-quiet" data-ui-cap="refresh_telemetry">새로고침</button>
       </div>
     </div>
@@ -689,6 +612,50 @@
         </div>
       </section>
 
+      <!-- Accessibility & Desktop Integration Card (Always visible in Settings) -->
+      <section id="sec-a11y-settings" class="settings-panel optic-surface" aria-labelledby="a11y-card-title">
+        <div class="a11y-card-head">
+          <h2 id="a11y-card-title" data-i18n="a11y_h2">접근성 및 데스크톱 통합</h2>
+          <p class="section-sub" data-i18n="a11y_sub">글꼴 확대, WCAG AAA 고대비, 동작 줄이기, 스크린 리더 안내 및 Ubuntu 접근성 연동을 실시간 적용합니다.</p>
+        </div>
+        <div class="setting-row" data-ui-field>
+          <div class="setting-info">
+            <label for="set-font-scale-range" data-i18n="a11y_scale_lbl">글꼴 확대 비율 (100%–150%)</label>
+            <p class="setting-help" data-i18n="a11y_scale_help">가로 스크롤 없이 전체 UI 텍스트와 조작 영역을 비례 확대합니다.</p>
+          </div>
+          <div class="setting-ctrl">
+            <div class="a11y-scale-ctrl">
+              <input id="set-font-scale-range" type="range" min="100" max="150" step="5" value="100" class="tactile-slider" data-setting="font_scale_pct" aria-label="글꼴 확대 비율" data-ui-exempt>
+              <select id="set-font-scale-select" class="input-field numeric" aria-label="글꼴 배율 프리셋" data-ui-exempt>
+                <option value="100">100%</option><option value="110">110%</option><option value="125">125%</option><option value="135">135%</option><option value="150">150%</option>
+              </select>
+              <span id="set-font-scale-val" class="dial-readout numeric">100%</span>
+            </div>
+            <span id="err-font_scale_pct" class="field-error" hidden></span>
+          </div>
+        </div>
+        <div class="setting-row" data-ui-field>
+          <div class="setting-info"><label for="set-high-contrast" data-i18n="a11y_hc_lbl">WCAG AAA 고대비 모드</label><p class="setting-help" data-i18n="a11y_hc_help">옻칠 배경 위 초고대비 잉크(#F7FAFC)와 선명한 경계·포커스 링을 적용합니다.</p></div>
+          <div class="setting-ctrl"><button id="set-high-contrast" type="button" role="switch" aria-checked="false" class="switch-btn" data-setting-bool="high_contrast" data-ui-exempt><span class="switch-track"><span class="switch-knob"></span></span><span class="switch-label">해제</span></button></div>
+        </div>
+        <div class="setting-row" data-ui-field>
+          <div class="setting-info"><label for="set-reduce-motion" data-i18n="a11y_rm_lbl">동작 줄이기 (Reduce Motion)</label><p class="setting-help" data-i18n="a11y_rm_help">모든 전환 효과와 애니메이션을 비활성화하여 시각 피로를 줄입니다.</p></div>
+          <div class="setting-ctrl"><button id="set-reduce-motion" type="button" role="switch" aria-checked="false" class="switch-btn" data-setting-bool="reduce_motion" data-ui-exempt><span class="switch-track"><span class="switch-knob"></span></span><span class="switch-label">해제</span></button></div>
+        </div>
+        <div class="setting-row" data-ui-field>
+          <div class="setting-info"><label for="set-sr-hints" data-i18n="a11y_sr_lbl">스크린 리더 실시간 안내</label><p class="setting-help" data-i18n="a11y_sr_help">탭 전환, 다이얼·게임 모드 변경, 모델 작업 및 모달 선택을 aria-live로 알립니다.</p></div>
+          <div class="setting-ctrl"><button id="set-sr-hints" type="button" role="switch" aria-checked="true" class="switch-btn is-on" data-setting-bool="screen_reader_hints" data-ui-exempt><span class="switch-track"><span class="switch-knob"></span></span><span class="switch-label">활성</span></button></div>
+        </div>
+        <div class="setting-row" data-ui-field>
+          <div class="setting-info"><label for="set-kbd-hints" data-i18n="a11y_kbd_lbl">키보드 단축키 힌트 표시</label><p class="setting-help" data-i18n="a11y_kbd_help">상단 내비게이션과 명령 팔레트에 [Alt+1..3], [Ctrl+K] 배지를 표시합니다.</p></div>
+          <div class="setting-ctrl"><button id="set-kbd-hints" type="button" role="switch" aria-checked="true" class="switch-btn is-on" data-setting-bool="keyboard_hints" data-ui-exempt><span class="switch-track"><span class="switch-knob"></span></span><span class="switch-label">활성</span></button></div>
+        </div>
+        <div class="setting-row" data-ui-field>
+          <div class="setting-info"><label for="set-ubuntu-a11y" data-i18n="a11y_ubu_lbl">Ubuntu 데스크톱 접근성 동기화</label><p class="setting-help" data-i18n="a11y_ubu_help">저장 시 GNOME/Ubuntu 데스크톱 글꼴 배율·고대비·모션 정책과의 연동을 허용합니다.</p></div>
+          <div class="setting-ctrl"><button id="set-ubuntu-a11y" type="button" role="switch" aria-checked="true" class="switch-btn is-on" data-setting-bool="ubuntu_a11y_sync" data-ui-exempt><span class="switch-track"><span class="switch-knob"></span></span><span class="switch-label">활성</span></button></div>
+        </div>
+      </section>
+
       <!-- Always-accessible Reset Row + Dirty Save Bar -->
       <div class="settings-footer-bar">
         <div class="settings-reset-wrap">
@@ -711,5 +678,7 @@
   <script defer src="./app.js"></script>
   <script defer src="./models.js"></script>
   <script defer src="./console_ext.js"></script>
+  <script defer src="./fs_picker.js"></script>
+  <script defer src="./a11y_i18n.js"></script>
 </body>
 </html>

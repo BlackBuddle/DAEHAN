@@ -1,0 +1,101 @@
+# DAEHAN OS (HPE-BrainOS v5.0) — Ubuntu 24.04 / GNOME Shell 46 User-Space Profile
+# Visual Contract: Couture Ottchil & Optical Nacre (Zero Purple)
+# Apply safely via: theme/ubuntu-defaults/apply_ubuntu_defaults.sh
+# Revert cleanly via: theme/ubuntu-defaults/restore_ubuntu_defaults.sh
+
+[org/gnome/shell]
+favorite-apps=['daehan-os-console.desktop', 'daehan-solace.desktop', 'org.gnome.Nautilus.desktop', 'org.gnome.Terminal.desktop', 'org.gnome.TextEditor.desktop', 'firefox.desktop']
+
+[org/gnome/desktop/interface]
+color-scheme='prefer-dark'
+gtk-theme='Daehan-Najeon'
+icon-theme='Daehan-Najeon'
+clock-format='24h'
+clock-show-weekday=true
+clock-show-seconds=false
+show-battery-percentage=true
+text-scaling-factor=1.0
+enable-animations=true
+
+[org/gnome/desktop/privacy]
+report-technical-problems=false
+send-software-usage-stats=false
+
+[org/gnome/TextEditor]
+style-scheme='daehan-najeon'
+use-system-font=true
+show-line-numbers=true
+highlight-current-line=true
+
+[org/gnome/desktop/a11y/interface]
+high-contrast=false
+show-status-shapes=true
+
+[org/gnome/desktop/a11y/applications]
+screen-reader-enabled=false
+
+[org/gnome/shell/extensions/dash-to-dock]
+custom-background-color=true
+background-color='#10161D'
+transparency-mode='FIXED'
+background-opacity=0.88
+custom-theme-running-dots-color='#4FD1BE'
+custom-theme-running-dots-border-color='#D8C292'
+
+[org/gnome/settings-daemon/plugins/media-keys]
+custom-keybindings=['/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/daehan-solace/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/daehan-os-console/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/daehan-game-mode/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/daehan-ws-1/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/daehan-ws-2/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/daehan-ws-3/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/daehan-ws-4/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/daehan-ws-5/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/daehan-ws-6/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/daehan-ws-7/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/daehan-ws-8/']
+
+[org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/daehan-solace]
+binding='<Super>a'
+command='gtk-launch daehan-solace.desktop'
+name='DAEHAN Solace'
+
+[org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/daehan-os-console]
+binding='<Super><Shift>d'
+command='gtk-launch daehan-os-console.desktop'
+name='DAEHAN OS Console'
+
+[org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/daehan-game-mode]
+binding='<Super><Shift>g'
+command='gtk-launch daehan-game-mode.desktop'
+name='DAEHAN Game Mode Toggle'
+
+[org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/daehan-ws-1]
+binding='<Super><Alt>1'
+command='xdg-open http://127.0.0.1:8080/ui#workspace-1'
+name='DAEHAN AI Workspace 1'
+
+[org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/daehan-ws-2]
+binding='<Super><Alt>2'
+command='xdg-open http://127.0.0.1:8080/ui#workspace-2'
+name='DAEHAN AI Workspace 2'
+
+[org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/daehan-ws-3]
+binding='<Super><Alt>3'
+command='xdg-open http://127.0.0.1:8080/ui#workspace-3'
+name='DAEHAN AI Workspace 3'
+
+[org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/daehan-ws-4]
+binding='<Super><Alt>4'
+command='xdg-open http://127.0.0.1:8080/ui#workspace-4'
+name='DAEHAN AI Workspace 4'
+
+[org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/daehan-ws-5]
+binding='<Super><Alt>5'
+command='xdg-open http://127.0.0.1:8080/ui#workspace-5'
+name='DAEHAN AI Workspace 5'
+
+[org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/daehan-ws-6]
+binding='<Super><Alt>6'
+command='xdg-open http://127.0.0.1:8080/ui#workspace-6'
+name='DAEHAN AI Workspace 6'
+
+[org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/daehan-ws-7]
+binding='<Super><Alt>7'
+command='xdg-open http://127.0.0.1:8080/ui#workspace-7'
+name='DAEHAN AI Workspace 7'
+
+[org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/daehan-ws-8]
+binding='<Super><Alt>8'
+command='xdg-open http://127.0.0.1:8080/ui#workspace-8'
+name='DAEHAN AI Workspace 8'

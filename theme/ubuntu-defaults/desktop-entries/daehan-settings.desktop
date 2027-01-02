@@ -1,0 +1,15 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=DAEHAN Settings
+Name[ko]=DAEHAN 통합 설정
+GenericName=DAEHAN OS & Accessibility Settings
+GenericName[ko]=DAEHAN OS 및 접근성 설정
+Comment=Configure DAEHAN reserve dial, guard policy, model hub, and accessibility options
+Comment[ko]=여유 자원 다이얼, 가드 정책, 모델 허브 및 접근성 옵션을 설정합니다
+Icon=org.gnome.Settings
+Exec=xdg-open http://127.0.0.1:8080/ui#settings
+Terminal=false
+Categories=Settings;System;DesktopSettings;
+StartupNotify=true
+Keywords=DAEHAN;Settings;Accessibility;A11y;Guard;대한;설정;접근성;

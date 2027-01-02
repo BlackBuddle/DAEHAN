@@ -27,6 +27,7 @@ WITH_SYSTEM=0
 DING_TOP_LEFT=0
 PORTRAIT_MODE=0
 APPLY_GNOME_TERMINAL=0
+APPLY_UBUNTU_DEFAULTS=0
 
 usage() {
   cat <<'EOF'
@@ -36,55 +37,33 @@ Installs the DAEHAN-Najeon Couture Ottchil & Optical Nacre desktop theme on
 Ubuntu 24.04 / GNOME Shell 46 safely and idempotently.
 
 Options:
-  --dry-run               Print every planned file copy, symlink, gsettings/dconf change,
-                          and optional system command without modifying the system
-  --user-only             Install user-space assets only (default; no sudo required)
-  --portrait              Set the active GNOME wallpaper to the 9:16 vertical portrait
-                          edition (1080x1920; both landscape & portrait XMLs are installed)
-  --apply-gnome-terminal  Also register the 'DAEHAN Couture' 16-color profile in GNOME Terminal
-  --with-system           Opt-in system-level install for Plymouth boot & GDM3 login
-                          (requires sudo; backs up original system files first)
-  --ding-top-left         Also set Ubuntu Desktop Icons NG (DING) start-corner to
-                          'top-left' (default preserves current DING layout)
-  -h, --help              Show this help message
+  --dry-run                Print every planned file copy, symlink, gsettings/dconf change,
+                           and optional system command without modifying the system
+  --user-only              Install user-space assets only (default; no sudo required)
+  --portrait               Set the active GNOME wallpaper to the 9:16 vertical portrait
+                           edition (1080x1920; both landscape & portrait XMLs are installed)
+  --apply-gnome-terminal   Also register the 'DAEHAN Couture' 16-color profile in GNOME Terminal
+  --apply-ubuntu-defaults  Opt-in Ubuntu 24.04 / GNOME 46 user-space defaults & a11y setup
+                           (invokes ubuntu-defaults/apply_ubuntu_defaults.sh without sudo)
+  --with-system            Opt-in system-level install for Plymouth boot & GDM3 login
+                           (requires sudo; backs up original system files first)
+  --ding-top-left          Also set Ubuntu Desktop Icons NG (DING) start-corner to
+                           'top-left' (default preserves current DING layout)
+  -h, --help               Show this help message
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --dry-run)
-      DRY_RUN=1
-      shift
-      ;;
-    --user-only)
-      WITH_SYSTEM=0
-      shift
-      ;;
-    --portrait)
-      PORTRAIT_MODE=1
-      shift
-      ;;
-    --apply-gnome-terminal)
-      APPLY_GNOME_TERMINAL=1
-      shift
-      ;;
-    --with-system)
-      WITH_SYSTEM=1
-      shift
-      ;;
-    --ding-top-left)
-      DING_TOP_LEFT=1
-      shift
-      ;;
-    -h|--help)
-      usage
-      exit 0
-      ;;
-    *)
-      echo "[ERROR] Unknown argument: $1" >&2
-      usage >&2
-      exit 2
-      ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    --user-only) WITH_SYSTEM=0; shift ;;
+    --portrait) PORTRAIT_MODE=1; shift ;;
+    --apply-gnome-terminal) APPLY_GNOME_TERMINAL=1; shift ;;
+    --apply-ubuntu-defaults) APPLY_UBUNTU_DEFAULTS=1; shift ;;
+    --with-system) WITH_SYSTEM=1; shift ;;
+    --ding-top-left) DING_TOP_LEFT=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "[ERROR] Unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
 
@@ -611,6 +590,22 @@ configure_ding() {
   fi
 }
 
+# ── Step 7b: Opt-In Ubuntu 24.04 / GNOME 46 User Defaults (Zero Sudo) ────────
+install_ubuntu_defaults() {
+  [[ "$APPLY_UBUNTU_DEFAULTS" -eq 1 ]] || return 0
+  local ubuntu_apply="$SCRIPT_DIR/ubuntu-defaults/apply_ubuntu_defaults.sh"
+  if [[ ! -f "$ubuntu_apply" ]]; then
+    log_warn "Ubuntu defaults installer not found ($ubuntu_apply); skipping."
+    return 0
+  fi
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    log_plan "bash $ubuntu_apply --dry-run"
+    bash "$ubuntu_apply" --dry-run
+  else
+    bash "$ubuntu_apply"
+  fi
+}
+
 # ── Step 8: Opt-In System Install (Plymouth + GDM3, requires sudo) ───────────
 install_system_layer() {
   local plymouth_src="$SCRIPT_DIR/plymouth/daehan-najeon"
@@ -691,7 +686,7 @@ install_system_layer() {
 }
 
 # ── Main Execution Flow ──────────────────────────────────────────────────────
-log_info "DAEHAN-Najeon installer starting (dry-run=$DRY_RUN, portrait=$PORTRAIT_MODE, with-system=$WITH_SYSTEM)"
+log_info "DAEHAN-Najeon installer starting (dry-run=$DRY_RUN, portrait=$PORTRAIT_MODE, ubuntu-defaults=$APPLY_UBUNTU_DEFAULTS, with-system=$WITH_SYSTEM)"
 
 snapshot_state
 install_wallpapers
@@ -702,6 +697,7 @@ install_gnome_shell_theme
 configure_ubuntu_dock
 install_terminal_themes
 configure_ding
+install_ubuntu_defaults
 
 if [[ "$WITH_SYSTEM" -eq 1 ]]; then
   install_system_layer

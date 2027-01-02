@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# DAEHAN Nautilus Script: 선택한 파일/폴더를 격리된 AI 워크스페이스(WS1..WS8)에서 열기
+# Loopback-only (http://127.0.0.1:8080), zero hardcoded user paths, zero eval, zero sudo.
+
+DAEHAN_API_URL="${DAEHAN_API_URL:-http://127.0.0.1:8080}"
+
+notify_user() {
+  local title="$1"
+  local body="$2"
+  if command -v notify-send >/dev/null 2>&1; then
+    notify-send -i daehan-brainos "$title" "$body" || true
+  else
+    printf '[%s] %s\n' "$title" "$body"
+  fi
+}
+
+json_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\t'/\\t}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\n'/\\n}"
+  printf '%s' "$s"
+}
+
+api_call() {
+  local method="$1"
+  local endpoint="$2"
+  local payload="${3:-}"
+  local -a args=(-fsS --connect-timeout 2 --max-time 10 -X "$method")
+  if [[ -n "${DAEHAN_API_TOKEN:-}" ]]; then
+    args+=(-H "Authorization: Bearer ${DAEHAN_API_TOKEN}")
+  fi
+  if [[ -n "$payload" ]]; then
+    args+=(-H "Content-Type: application/json" -d "$payload")
+  fi
+  curl --noproxy '*' "${args[@]}" "${DAEHAN_API_URL%/}${endpoint}"
+}
+
+TARGET=""
+if [[ $# -gt 0 ]]; then
+  TARGET="$1"
+elif [[ -n "${NAUTILUS_SCRIPT_SELECTED_FILE_PATHS:-}" ]]; then
+  TARGET="$(printf '%s\n' "$NAUTILUS_SCRIPT_SELECTED_FILE_PATHS" | head -n 1)"
+else
+  TARGET="$PWD"
+fi
+
+WORK_DIR="$TARGET"
+if [[ -f "$TARGET" ]]; then
+  WORK_DIR="$(dirname -- "$TARGET")"
+fi
+LABEL="$(basename -- "$TARGET")"
+[[ -n "$LABEL" ]] || LABEL="workspace"
+
+WS_LIST="$(api_call GET "/v1/os/workspaces" 2>/dev/null || true)"
+if [[ -z "$WS_LIST" ]]; then
+  notify_user "DAEHAN AI 워크스페이스" "DAEHAN 데몬(${DAEHAN_API_URL})에 연결할 수 없습니다."
+  exit 1
+fi
+
+WS_ID=0
+for cand in 1 2 3 4 5 6 7 8; do
+  if [[ "$WS_LIST" != *"\"id\":${cand}"* ]]; then
+    WS_ID="$cand"
+    break
+  fi
+done
+if [[ "$WS_ID" -eq 0 ]]; then
+  notify_user "DAEHAN AI 워크스페이스" "활성 워크스페이스(WS1..WS8)가 모두 사용 중입니다."
+  exit 1
+fi
+
+ESC_LABEL="$(json_escape "nautilus:${LABEL}")"
+WORK_DIR_SH="${WORK_DIR//\'/\'\\\'\'}"
+ESC_DIR="$(json_escape "$WORK_DIR_SH")"
+WS_SHELL="${SHELL:-/bin/bash}"
+if [[ ! -x "$WS_SHELL" ]]; then
+  WS_SHELL="/bin/sh"
+fi
+ESC_SHELL="$(json_escape "$WS_SHELL")"
+
+if ! api_call POST "/v1/os/workspaces" \
+  "{\"id\":${WS_ID},\"label\":\"${ESC_LABEL}\",\"program\":\"${ESC_SHELL}\",\"backend\":\"piped_interactive\"}" \
+  >/dev/null 2>&1; then
+  notify_user "DAEHAN AI 워크스페이스" "WS${WS_ID} 생성에 실패하였습니다."
+  exit 1
+fi
+
+api_call POST "/v1/os/input/parallel" \
+  "{\"ops\":[{\"workspace_id\":${WS_ID},\"text\":\"cd -- '${ESC_DIR}'\"}]}" \
+  >/dev/null 2>&1 || true
+
+notify_user "DAEHAN AI 워크스페이스" "WS${WS_ID} (${LABEL}) 준비 완료: ${WORK_DIR}"
+if command -v xdg-open >/dev/null 2>&1; then
+  xdg-open "${DAEHAN_API_URL%/}/ui#workspace-${WS_ID}" >/dev/null 2>&1 &
+fi

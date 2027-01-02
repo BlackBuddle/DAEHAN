@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // Required Notice: Copyright (c) 2026 BlackBuddle (https://github.com/BlackBuddle/DAEHAN)
 //! `/v1/os/settings*` atomic settings persistence + live subsystem fan-out and strict
-//! 6-file loopback static Web Console handler (`#![forbid(unsafe_code)]`, `0` external crates).
+//! fixed-allowlist loopback static Web Console handler (`#![forbid(unsafe_code)]`, `0` external crates).
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -97,14 +97,21 @@ pub fn format_os_settings_json(s: &OsSettings) -> String {
     } else {
         format!("{:.2}", s.reserve_pct)
     };
+    let excluded_json: Vec<String> = s
+        .sleep_excluded_apps
+        .iter()
+        .map(|a| json_escape_str(a))
+        .collect();
     format!(
-        "{{\"reserve_pct\":{rp},\"idle_timeout_secs\":{},\"lease_pinned\":{},\"power_deepsleep_sec\":{},\"guard_mode\":{},\"max_parallel_workspaces\":{},\"seat0_human_preempt\":{},\"fovea_diff_threshold\":{},\"fovea_max_tiles\":{},\"auto_sleep_enabled\":{},\"sleep_tbw_cap_gb\":{},\"kv_quant_mode\":{},\"theme_orientation\":{},\"language\":{}}}",
+        "{{\"reserve_pct\":{rp},\"idle_timeout_secs\":{},\"lease_pinned\":{},\"power_deepsleep_sec\":{},\"guard_mode\":{},\"max_parallel_workspaces\":{},\"seat0_human_preempt\":{},\"fovea_diff_threshold\":{},\"fovea_max_tiles\":{},\"auto_sleep_enabled\":{},\"sleep_tbw_cap_gb\":{},\"kv_quant_mode\":{},\"theme_orientation\":{},\"language\":{},\"font_scale_pct\":{},\"high_contrast\":{},\"reduce_motion\":{},\"screen_reader_hints\":{},\"keyboard_hints\":{},\"ubuntu_a11y_sync\":{},\"sleep_excluded_apps\":[{}]}}",
         s.idle_timeout_secs, s.lease_pinned, s.power_deepsleep_sec,
         json_escape_str(s.guard_mode.as_str()), s.max_parallel_workspaces,
         s.seat0_human_preempt, s.fovea_diff_threshold, s.fovea_max_tiles,
         s.auto_sleep_enabled, s.sleep_tbw_cap_gb,
         json_escape_str(&s.kv_quant_mode), json_escape_str(&s.theme_orientation),
-        json_escape_str(&s.language),
+        json_escape_str(&s.language), s.font_scale_pct, s.high_contrast,
+        s.reduce_motion, s.screen_reader_hints, s.keyboard_hints,
+        s.ubuntu_a11y_sync, excluded_json.join(","),
     )
 }
 
@@ -258,6 +265,30 @@ fn parse_enum(val: &JsonValue, allowed: &[&str], code: &str, msg: &str) -> Resul
         .ok_or_else(|| err_resp(422, code, msg))
 }
 
+fn parse_sleep_excluded_apps(val: &JsonValue) -> Result<Vec<String>, (u16, String)> {
+    let Some(arr) = val.as_array() else {
+        return Err(err_resp(422, "invalid_sleep_excluded_apps", "sleep_excluded_apps must be an array of strings"));
+    };
+    if arr.len() > cfg::OS_SETTINGS_MAX_SLEEP_EXCLUDED_APPS {
+        return Err(err_resp(422, "invalid_sleep_excluded_apps", "sleep_excluded_apps must contain at most 32 entries"));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(raw) = item.as_str() else {
+            return Err(err_resp(422, "invalid_sleep_excluded_apps", "sleep_excluded_apps entries must be strings"));
+        };
+        if raw.chars().any(char::is_control) {
+            return Err(err_resp(422, "invalid_sleep_excluded_apps", "sleep_excluded_apps entries must not contain control characters"));
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > cfg::OS_SETTINGS_MAX_SLEEP_EXCLUDED_APP_LEN {
+            return Err(err_resp(422, "invalid_sleep_excluded_apps", "sleep_excluded_apps entries must be non-empty and <= 64 chars"));
+        }
+        out.push(trimmed.to_owned());
+    }
+    Ok(out)
+}
+
 /// Parse and validate a partial or full JSON patch against `current` and `profile`.
 /// Returns `403 saebyeok_guard_off_forbidden` for `GuardMode::Off` under `Saebyeok`,
 /// and `422` for any invalid field name, type, range, or `seat0_human_preempt: false`.
@@ -345,6 +376,30 @@ pub fn parse_and_apply_os_settings_patch(
             "language" => {
                 next.language = parse_enum(v, &cfg::OS_SETTINGS_LANGUAGES, "invalid_language", "language must be 'ko' or 'en'")?;
             }
+            "font_scale_pct" => {
+                next.font_scale_pct = parse_u64_range(
+                    v, u64::from(cfg::OS_SETTINGS_MIN_FONT_SCALE_PCT), u64::from(cfg::OS_SETTINGS_MAX_FONT_SCALE_PCT),
+                    "invalid_font_scale_pct", "font_scale_pct must be an integer in 100..=150",
+                )? as u16;
+            }
+            "high_contrast" => {
+                next.high_contrast = parse_bool(v, "invalid_high_contrast", "high_contrast must be a boolean")?;
+            }
+            "reduce_motion" => {
+                next.reduce_motion = parse_bool(v, "invalid_reduce_motion", "reduce_motion must be a boolean")?;
+            }
+            "screen_reader_hints" => {
+                next.screen_reader_hints = parse_bool(v, "invalid_screen_reader_hints", "screen_reader_hints must be a boolean")?;
+            }
+            "keyboard_hints" => {
+                next.keyboard_hints = parse_bool(v, "invalid_keyboard_hints", "keyboard_hints must be a boolean")?;
+            }
+            "ubuntu_a11y_sync" => {
+                next.ubuntu_a11y_sync = parse_bool(v, "invalid_ubuntu_a11y_sync", "ubuntu_a11y_sync must be a boolean")?;
+            }
+            "sleep_excluded_apps" => {
+                next.sleep_excluded_apps = parse_sleep_excluded_apps(v)?;
+            }
             other => return Err(err_resp(422, "unknown_setting_field", &format!("unrecognized setting field '{other}'"))),
         }
     }
@@ -359,7 +414,7 @@ pub fn parse_and_apply_os_settings_patch(
 
 fn format_schema_bounds_json() -> String {
     format!(
-        "{{\"reserve_pct\":{{\"min\":{:.1},\"max\":{:.1},\"default\":{:.1}}},\"idle_timeout_secs\":{{\"min\":{},\"max\":{},\"default\":{}}},\"power_deepsleep_sec\":{{\"min\":{},\"max\":{},\"default\":{}}},\"guard_mode\":{{\"values\":[\"off\",\"audit\",\"enforce\"],\"saebyeok_off_forbidden\":true}},\"max_parallel_workspaces\":{{\"min\":{},\"max\":{},\"default\":{}}},\"seat0_human_preempt\":{{\"locked\":true,\"value\":true}},\"fovea_diff_threshold\":{{\"min\":{},\"max\":{},\"default\":{}}},\"fovea_max_tiles\":{{\"min\":{},\"max\":{},\"default\":{}}},\"sleep_tbw_cap_gb\":{{\"min\":{},\"max\":{},\"default\":{}}},\"kv_quant_mode\":{{\"values\":[\"rht_int8\",\"f32\"],\"default\":{}}},\"theme_orientation\":{{\"values\":[\"landscape\",\"portrait\"],\"default\":{}}},\"language\":{{\"values\":[\"ko\",\"en\"],\"default\":{}}}}}",
+        "{{\"reserve_pct\":{{\"min\":{:.1},\"max\":{:.1},\"default\":{:.1}}},\"idle_timeout_secs\":{{\"min\":{},\"max\":{},\"default\":{}}},\"power_deepsleep_sec\":{{\"min\":{},\"max\":{},\"default\":{}}},\"guard_mode\":{{\"values\":[\"off\",\"audit\",\"enforce\"],\"saebyeok_off_forbidden\":true}},\"max_parallel_workspaces\":{{\"min\":{},\"max\":{},\"default\":{}}},\"seat0_human_preempt\":{{\"locked\":true,\"value\":true}},\"fovea_diff_threshold\":{{\"min\":{},\"max\":{},\"default\":{}}},\"fovea_max_tiles\":{{\"min\":{},\"max\":{},\"default\":{}}},\"sleep_tbw_cap_gb\":{{\"min\":{},\"max\":{},\"default\":{}}},\"kv_quant_mode\":{{\"values\":[\"rht_int8\",\"f32\"],\"default\":{}}},\"theme_orientation\":{{\"values\":[\"landscape\",\"portrait\"],\"default\":{}}},\"language\":{{\"values\":[\"ko\",\"en\"],\"default\":{}}},\"font_scale_pct\":{{\"min\":{},\"max\":{},\"default\":{}}},\"high_contrast\":{{\"default\":{}}},\"reduce_motion\":{{\"default\":{}}},\"screen_reader_hints\":{{\"default\":{}}},\"keyboard_hints\":{{\"default\":{}}},\"ubuntu_a11y_sync\":{{\"default\":{}}},\"sleep_excluded_apps\":{{\"max_entries\":{},\"max_item_len\":{}}}}}",
         cfg::OS_SETTINGS_MIN_RESERVE_PCT, cfg::OS_SETTINGS_MAX_RESERVE_PCT, cfg::OS_SETTINGS_DEFAULT_RESERVE_PCT,
         cfg::OS_SETTINGS_MIN_IDLE_TIMEOUT_SECS, cfg::OS_SETTINGS_MAX_IDLE_TIMEOUT_SECS, cfg::OS_SETTINGS_DEFAULT_IDLE_TIMEOUT_SECS,
         cfg::OS_SETTINGS_MIN_POWER_DEEPSLEEP_SEC, cfg::OS_SETTINGS_MAX_POWER_DEEPSLEEP_SEC, cfg::OS_SETTINGS_DEFAULT_POWER_DEEPSLEEP_SEC,
@@ -370,6 +425,11 @@ fn format_schema_bounds_json() -> String {
         json_escape_str(cfg::OS_SETTINGS_DEFAULT_KV_QUANT_MODE),
         json_escape_str(cfg::OS_SETTINGS_DEFAULT_THEME_ORIENTATION),
         json_escape_str(cfg::OS_SETTINGS_DEFAULT_LANGUAGE),
+        cfg::OS_SETTINGS_MIN_FONT_SCALE_PCT, cfg::OS_SETTINGS_MAX_FONT_SCALE_PCT, cfg::OS_SETTINGS_DEFAULT_FONT_SCALE_PCT,
+        cfg::OS_SETTINGS_DEFAULT_HIGH_CONTRAST, cfg::OS_SETTINGS_DEFAULT_REDUCE_MOTION,
+        cfg::OS_SETTINGS_DEFAULT_SCREEN_READER_HINTS, cfg::OS_SETTINGS_DEFAULT_KEYBOARD_HINTS,
+        cfg::OS_SETTINGS_DEFAULT_UBUNTU_A11Y_SYNC,
+        cfg::OS_SETTINGS_MAX_SLEEP_EXCLUDED_APPS, cfg::OS_SETTINGS_MAX_SLEEP_EXCLUDED_APP_LEN,
     )
 }
 
@@ -423,13 +483,13 @@ fn persist_and_fan_out_settings(state: &OsBusState, next: OsSettings) -> Result<
     Ok((200, format_settings_envelope_json(state)))
 }
 
-/// Dispatch `/v1/os/settings` (`GET`/`POST`) and `/v1/os/settings/reset` (`POST`).
+/// Dispatch `/v1/os/settings` (`GET`/`POST`/`PATCH`) and `/v1/os/settings/reset` (`POST`).
 #[must_use]
 pub fn handle_os_settings_route(state: &OsBusState, method: &str, route: &str, body: &str) -> Option<(u16, String)> {
     match route {
         "/v1/os/settings" => match method {
             "GET" => Some((200, format_settings_envelope_json(state))),
-            "POST" => {
+            "POST" | "PATCH" => {
                 let val = match parse_json(body) {
                     Ok(v) if v.as_object().is_some() => v,
                     Ok(_) => return Some(err_resp(400, "expected_object", "JSON object required")),
@@ -447,7 +507,7 @@ pub fn handle_os_settings_route(state: &OsBusState, method: &str, route: &str, b
                 }
                 Some(resp)
             }
-            _ => Some(err_resp(405, "method_not_allowed", "expected GET or POST")),
+            _ => Some(err_resp(405, "method_not_allowed", "expected GET, POST, or PATCH")),
         },
         "/v1/os/settings/reset" => {
             if method != "POST" {
@@ -475,7 +535,7 @@ pub fn is_ui_console_path(path: &str) -> bool {
         || clean.starts_with("/ui/")
         || matches!(
             clean,
-            "/styles.css" | "/app.js" | "/models.js" | "/console_ext.js" | "/logo.png" | "/fonts/PretendardVariable.woff2" | "/fonts/JetBrainsMono-Regular.woff2"
+            "/styles.css" | "/app.js" | "/models.js" | "/console_ext.js" | "/fs_picker.js" | "/a11y_i18n.js" | "/logo.png" | "/fonts/PretendardVariable.woff2" | "/fonts/JetBrainsMono-Regular.woff2"
         )
 }
 
@@ -511,7 +571,7 @@ fn resolve_ui_asset_path(is_logo: bool, rel: &str) -> Option<PathBuf> {
         .find(|p| is_regular_file_nofollow(p))
 }
 
-/// Serve the strict 6-file static allowlist for the loopback DAEHAN OS Control Console.
+/// Serve the fixed static allowlist for the loopback DAEHAN OS Control Console.
 /// Rejects path traversal (`..`, `%2e`, arbitrary paths) and symlinks (`symlink_metadata`);
 /// returns `405` on non-GET/HEAD.
 #[must_use]
@@ -526,6 +586,8 @@ pub fn handle_ui_console_request(method: &str, path: &str) -> Option<(u16, &'sta
         "/ui/app.js" | "/app.js" => (false, "app.js", "application/javascript; charset=utf-8", "no-store"),
         "/ui/models.js" | "/models.js" => (false, "models.js", "application/javascript; charset=utf-8", "no-store"),
         "/ui/console_ext.js" | "/console_ext.js" => (false, "console_ext.js", "application/javascript; charset=utf-8", "no-store"),
+        "/ui/fs_picker.js" | "/fs_picker.js" => (false, "fs_picker.js", "application/javascript; charset=utf-8", "no-store"),
+        "/ui/a11y_i18n.js" | "/a11y_i18n.js" => (false, "a11y_i18n.js", "application/javascript; charset=utf-8", "no-store"),
         "/ui/fonts/PretendardVariable.woff2" | "/fonts/PretendardVariable.woff2" => {
             (false, "fonts/PretendardVariable.woff2", "font/woff2", "public, max-age=86400")
         }

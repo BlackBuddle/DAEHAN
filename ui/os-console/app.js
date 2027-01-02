@@ -7,6 +7,8 @@
     guard_mode: "audit", max_parallel_workspaces: 8, seat0_human_preempt: true,
     fovea_diff_threshold: 12, fovea_max_tiles: 48, auto_sleep_enabled: true,
     sleep_tbw_cap_gb: 16, kv_quant_mode: "rht_int8", theme_orientation: "landscape", language: "ko",
+    font_scale_pct: 100, high_contrast: false, reduce_motion: false,
+    screen_reader_hints: true, keyboard_hints: true, ubuntu_a11y_sync: true,
   };
 
   const SETTING_BOUNDS = {
@@ -17,6 +19,7 @@
     fovea_max_tiles: { min: 4, max: 256, label: "Fovea 최대 활성 타일 수" },
     sleep_tbw_cap_gb: { min: 1, max: 16, label: "일일 NVMe TBW 쓰기 상한" },
     max_parallel_workspaces: { min: 1, max: 8, label: "최대 병렬 작업장 수" },
+    font_scale_pct: { min: 100, max: 150, label: "글꼴 확대 비율" },
   };
 
   const state = {
@@ -39,6 +42,8 @@
   const fmtFixed = (n, d) => (Number.isFinite(Number(n)) ? Number(n).toFixed(d) : "--");
   const readBearerToken = () => { try { return (window.sessionStorage.getItem(TOKEN_KEY) || "").trim(); } catch (_) { return ""; } };
   const saveBearerToken = (tok) => { try { const v = (tok || "").trim(); if (v) window.sessionStorage.setItem(TOKEN_KEY, v); else window.sessionStorage.removeItem(TOKEN_KEY); } catch (_) {} };
+  const announce = (ko, en) => { if (window.DaehanA11y && window.DaehanA11y.announce) window.DaehanA11y.announce(ko, en); };
+  window.__daehanAuthHeaders = () => { const t = readBearerToken(); return t ? { Authorization: `Bearer ${t}` } : {}; };
 
   async function apiFetch(path, options) {
     const opts = { ...(options || {}) };
@@ -82,40 +87,11 @@
 
   function mapBackendError(resp, fallbackTitle) {
     const errObj = resp && resp.data && resp.data.error ? resp.data.error : {};
-    if (resp && resp.status === 0) {
-      return {
-        title: fallbackTitle,
-        why: "로컬 루프백 제어 서버(daehanctl / daehand)에 연결할 수 없습니다.",
-        fix: "로컬 데몬 실행 상태를 확인한 뒤 '다시 연결' 버튼을 눌러 주시기 바랍니다.",
-      };
-    }
-    if (resp && resp.status === 401) {
-      return {
-        title: "Saebyeok RBAC 인증 토큰이 필요합니다 (401)",
-        why: errObj.message || "Saebyeok 프로파일은 /v1/os/* 제어 요청에 유효한 Bearer 토큰(sbt_ 또는 dht_)을 요구합니다.",
-        fix: "'토큰 입력' 버튼으로 세션 Bearer 토큰을 등록한 뒤 다시 연결해 주시기 바랍니다.",
-        authRequired: true,
-      };
-    }
-    if (errObj.code === "saebyeok_guard_off_forbidden") {
-      return {
-        title: "보안 가드 해제가 안전 정책으로 차단되었습니다",
-        why: "Saebyeok 로보틱스 프로파일에서는 물리 안전 보장을 위해 GuardMode Off를 허용하지 않습니다.",
-        fix: "보안 가드 모드를 Audit 또는 Enforce 상태로 유지해 주시기 바랍니다.",
-      };
-    }
-    if (resp && resp.status === 403) {
-      return {
-        title: "접근 정책으로 요청이 거부되었습니다",
-        why: errObj.message || "루프백 전용 정책 또는 프로파일 보호 규칙에 의해 차단되었습니다.",
-        fix: "로컬 호스트(127.0.0.1) 접속 여부와 활성 프로파일 설정을 확인해 주시기 바랍니다.",
-      };
-    }
-    return {
-      title: fallbackTitle,
-      why: errObj.message || `서버가 상태 코드 ${resp ? resp.status : "알 수 없음"}을 반환했습니다.`,
-      fix: "입력 범위와 필수 항목을 확인한 뒤 다시 시도해 주시기 바랍니다.",
-    };
+    if (resp && resp.status === 0) return { title: fallbackTitle, why: "로컬 루프백 제어 서버(daehanctl / daehand)에 연결할 수 없습니다.", fix: "로컬 데몬 실행 상태를 확인한 뒤 '다시 연결' 버튼을 눌러 주시기 바랍니다." };
+    if (resp && resp.status === 401) return { title: "Saebyeok RBAC 인증 토큰이 필요합니다 (401)", why: errObj.message || "Saebyeok 프로파일은 /v1/os/* 제어 요청에 유효한 Bearer 토큰(sbt_ 또는 dht_)을 요구합니다.", fix: "'토큰 입력' 버튼으로 세션 Bearer 토큰을 등록한 뒤 다시 연결해 주시기 바랍니다.", authRequired: true };
+    if (errObj.code === "saebyeok_guard_off_forbidden") return { title: "보안 가드 해제가 안전 정책으로 차단되었습니다", why: "Saebyeok 로보틱스 프로파일에서는 물리 안전 보장을 위해 GuardMode Off를 허용하지 않습니다.", fix: "보안 가드 모드를 Audit 또는 Enforce 상태로 유지해 주시기 바랍니다." };
+    if (resp && resp.status === 403) return { title: "접근 정책으로 요청이 거부되었습니다", why: errObj.message || "루프백 전용 정책 또는 프로파일 보호 규칙에 의해 차단되었습니다.", fix: "로컬 호스트(127.0.0.1) 접속 여부와 활성 프로파일 설정을 확인해 주시기 바랍니다." };
+    return { title: fallbackTitle, why: errObj.message || `서버가 상태 코드 ${resp ? resp.status : "알 수 없음"}을 반환했습니다.`, fix: "입력 범위와 필수 항목을 확인한 뒤 다시 시도해 주시기 바랍니다." };
   }
 
   /* Coupled Idle Plan Preview (Mirrors crates/daehan-core/src/idle_budget.rs) */
@@ -203,45 +179,32 @@
   function renderTelemetry() {
     const a = state.arbiter, t3 = state.tier3;
     if (!state.connected || !a) {
-      $("tel-vram").textContent = "-- · 미연결";
-      $("tel-vram-sub").textContent = "활성 VQ 청크 대기";
-      $("tel-vq-fill").style.transform = "scaleX(0)";
-      $("tel-ram").textContent = "-- · 미연결";
-      $("tel-ram-sub").textContent = "슬랩 회수 상태 대기";
-      $("tel-tier3").textContent = "미연결";
-      $("tel-tier3-sub").textContent = "원시 파티션 · 프리페치 대기";
-      $("tel-cpu").textContent = "-- · 미연결";
-      $("tel-cpu-sub").textContent = "임대 고정 · 중재 대기";
+      $("tel-vram").textContent = "-- · 미연결"; $("tel-vram-sub").textContent = "활성 VQ 청크 대기"; $("tel-vq-fill").style.transform = "scaleX(0)";
+      $("tel-ram").textContent = "-- · 미연결"; $("tel-ram-sub").textContent = "슬랩 회수 상태 대기";
+      $("tel-tier3").textContent = "미연결"; $("tel-tier3-sub").textContent = "원시 파티션 · 프리페치 대기";
+      $("tel-cpu").textContent = "-- · 미연결"; $("tel-cpu-sub").textContent = "임대 고정 · 중재 대기";
       return;
     }
-
     const vramFree = Number.isFinite(a.live_vram_free_mib) ? a.live_vram_free_mib : a.target_vram_free_mib;
     const activeVq = Number.isFinite(a.active_vq_chunks) ? a.active_vq_chunks : 0;
     const targetVq = Number.isFinite(a.target_vq_chunks) ? a.target_vq_chunks : activeVq;
     $("tel-vram").textContent = `${fmtInt(vramFree)} MiB 여유`;
     $("tel-vram-sub").textContent = `VQ 청크 ${activeVq} (목표 ${targetVq}) · 유보율 ${fmtFixed(a.reserve_pct, 0)}%`;
     $("tel-vq-fill").style.transform = `scaleX(${Math.max(0, Math.min(1, activeVq / 110)).toFixed(4)})`;
-
     $("tel-ram").textContent = `PLE ${fmtInt(a.target_ple_budget_mib)} MiB`;
     $("tel-ram-sub").textContent = a.target_ram_slab_reclaim ? "호스트 RAM 슬랩 회수 활성" : "호스트 RAM 상주 유지";
-
     const attached = Boolean((t3 && t3.attached) || a.ssd_tier3_attached);
     if (!attached) {
       $("tel-tier3").textContent = "미연결";
-      $("tel-tier3-sub").textContent = (t3 && t3.raw_partlabel_present)
-        ? "파티션 감지됨 · 현재 데몬 미부착"
-        : "원시 파티션 미부착 (VRAM+RAM 상주)";
+      $("tel-tier3-sub").textContent = (t3 && t3.raw_partlabel_present) ? "파티션 감지됨 · 현재 데몬 미부착" : "원시 파티션 미부착 (VRAM+RAM 상주)";
     } else {
       const look = (t3 && Number.isFinite(t3.lookahead_layers)) ? t3.lookahead_layers : (a.ssd_lookahead_layers || 0);
       $("tel-tier3").textContent = `부착 · l+${look}`;
       $("tel-tier3-sub").textContent = `프리페치 히트 ${fmtInt(t3 ? t3.cache_hits : 0)}회 · 요청 ${fmtInt(t3 ? t3.requests_submitted : 0)}건`;
     }
-
     $("tel-cpu").textContent = `${fmtInt(a.cpu_ai_core_pct)}% AI 코어`;
     $("tel-cpu-sub").textContent = `${a.lease_pinned ? "임대 고정됨" : "탄력 임대"} · ${a.seat0_human_active ? "seat0 입력 활성" : "seat0 유휴"}`;
-    $("seat0-lock-text").textContent = (a.seat0_human_active && state.simState !== "estop")
-      ? "seat0 물리 입력 감지"
-      : "seat0 물리 보호 잠금";
+    $("seat0-lock-text").textContent = (a.seat0_human_active && state.simState !== "estop") ? "seat0 물리 입력 감지" : "seat0 물리 보호 잠금";
   }
 
   function renderDial() {
@@ -409,6 +372,7 @@
       pBadge.classList.add(!state.connected ? "status-stale" : (isSaebyeok ? "status-warn" : "status-ok"));
       pText.textContent = !state.connected ? "오프라인 (기본 스키마)" : (isSaebyeok ? "Saebyeok 로보틱스 프로파일" : "Desktop 프로파일");
     }
+    if (window.DaehanA11y && window.DaehanA11y.applySettings) window.DaehanA11y.applySettings(d);
     renderDirtyBar();
   }
 
@@ -493,6 +457,7 @@
     if (!arbRes.ok) return reportApiError(arbRes, "자원 다이얼 적용에 실패했습니다");
     await apiFetch("/v1/os/settings", { method: "POST", body: payload });
     state.dialReservePct = reservePct; state.dialIdleSecs = Math.round(idleSecs); state.dialDirty = false;
+    announce(`여유 자원 유보율 ${reservePct}% 적용 완료`, `Applied VRAM reserve ${reservePct}%`);
     hideErrorBanner(); await refreshAll(true);
   }
 
@@ -558,13 +523,16 @@
     const res = await apiFetch("/v1/os/settings", { method: "POST", body: JSON.stringify(patch) });
     if (!res.ok) return reportApiError(res, "통합 OS 설정 저장에 실패했습니다");
     state.serverSettings = { ...state.draftSettings, seat0_human_preempt: true }; state.dialDirty = false;
+    announce("통합 OS 설정이 저장되었습니다", "Unified OS settings saved");
     hideErrorBanner(); await refreshAll(true);
   }
 
   async function resetSettings() {
     const res = await apiFetch("/v1/os/settings/reset", { method: "POST", body: "{}" });
     if (!res.ok) return reportApiError(res, "기본값 복원에 실패했습니다");
-    clearValidationErrors(); state.dialDirty = false; hideErrorBanner(); await refreshAll(true);
+    clearValidationErrors(); state.dialDirty = false; hideErrorBanner();
+    announce("설정이 기본값으로 복원되었습니다", "Settings restored to defaults");
+    await refreshAll(true);
   }
 
   function clearValidationErrors() {
@@ -594,16 +562,8 @@
     if (st === "loading") $("banner-loading").hidden = false;
     else if (st === "disconnected") $("banner-disconnected").hidden = false;
     else if (st === "estop") $("banner-estop").hidden = false;
-    else if (st === "error") {
-      showErrorBanner(
-        "로컬 OS 제어 서버와 통신할 수 없습니다",
-        "루프백 제어 포트(127.0.0.1:8080)가 응답하지 않아 요청을 완료하지 못했습니다.",
-        "daehand 및 daehanctl 프로세스 실행 여부를 확인한 뒤 '다시 연결'을 선택하시기 바랍니다."
-      );
-    } else if (st === "empty") {
-      state.workspaces = [];
-      renderWorkspaces();
-    }
+    else if (st === "error") showErrorBanner("로컬 OS 제어 서버와 통신할 수 없습니다", "루프백 제어 포트(127.0.0.1:8080)가 응답하지 않아 요청을 완료하지 못했습니다.", "daehand 및 daehanctl 프로세스 실행 여부를 확인한 뒤 '다시 연결'을 선택하시기 바랍니다.");
+    else if (st === "empty") { state.workspaces = []; renderWorkspaces(); }
     syncBannerHostVisibility();
   }
 
@@ -665,7 +625,11 @@
       const key = el.getAttribute("data-setting");
       el.addEventListener("input", () => {
         const num = Number(el.value);
-        if (el.value !== "" && Number.isFinite(num)) { state.draftSettings[key] = num; if (state.invalidFields.has(key)) validateNumericField(key, el.value); }
+        if (el.value !== "" && Number.isFinite(num)) {
+          state.draftSettings[key] = num;
+          if (state.invalidFields.has(key)) validateNumericField(key, el.value);
+          if (key === "font_scale_pct" && window.DaehanA11y) window.DaehanA11y.applySettings(state.draftSettings);
+        }
         renderDirtyBar();
       });
       el.addEventListener("blur", () => validateNumericField(key, el.value));
@@ -704,18 +668,47 @@
     raw.split("&").forEach((part) => {
       if (part.startsWith("token=")) { saveBearerToken(decodeURIComponent(part.slice(6))); tokFound = true; }
       else if (part === "models" || part === "settings" || part === "deck") viewTarget = part;
+      else if (/^workspace-([1-8])$/.test(part)) { viewTarget = "deck"; }
     });
     if (tokFound) {
       const cleanHash = viewTarget && viewTarget !== "deck" ? `#${viewTarget}` : "";
       try { history.replaceState(null, "", location.pathname + location.search + cleanHash); } catch (_) {}
     }
     if (viewTarget) setActiveView(viewTarget, false);
+    const wsMatch = raw.match(/(?:^|&)workspace-([1-8])(?:&|$)/);
+    if (wsMatch) {
+      const wsId = wsMatch[1];
+      announce(`워크스페이스 WS${wsId}로 이동`, `Focused workspace WS${wsId}`);
+      window.setTimeout(() => {
+        const card = document.querySelector(`[data-workspace-id="${wsId}"], #ws-row-${wsId}, #workspace-${wsId}`);
+        if (card && typeof card.scrollIntoView === "function") {
+          card.scrollIntoView({ behavior: "smooth", block: "center" });
+          if (typeof card.focus === "function") card.focus();
+        }
+      }, 120);
+    }
     return tokFound;
   }
 
+  function setSetting(key, val, persist) {
+    if (!(key in DEFAULT_SETTINGS) || key === "seat0_human_preempt") return;
+    state.draftSettings[key] = val;
+    renderSettingsForm();
+    if (persist && state.connected) saveSettings();
+  }
+
+  function setDialPreset(pct) {
+    const v = Math.max(12, Math.min(80, Math.round(Number(pct) || 12)));
+    setActiveView("deck");
+    state.dialReservePct = v; state.dialDirty = true; renderDial();
+    announce(`유보율 프리셋 ${v}% 선택됨`, `Selected ${v}% reserve preset`);
+    if (state.connected) applyIdleDial();
+  }
+
   window.DAEHAN_UI = {
-    apiFetch, esc, fmtInt, fmtFixed, isImeComposing, showErrorBanner, hideErrorBanner, reportApiError,
+    apiFetch, apiBase, esc, fmtInt, fmtFixed, isImeComposing, showErrorBanner, hideErrorBanner, reportApiError,
     isConnected: () => state.connected, isFileProtocol, refreshAll, setActiveView,
+    getSettings: () => ({ ...state.draftSettings }), setSetting, setDialPreset,
     onRefresh: (fn) => refreshListeners.push(fn),
     onViewChange: (fn) => viewListeners.push(fn),
   };

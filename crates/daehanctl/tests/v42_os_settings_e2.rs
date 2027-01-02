@@ -499,3 +499,135 @@ fn test_ui_console_static_allowlist_traversal_rejection_and_loopback_http() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_w15_os_settings_a11y_sleep_exclusion_legacy_json_and_ui_js_allowlist() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = unique_tmp_dir("a11y_w15");
+    let mut state = OsBusState::desktop_default();
+    state.os_settings_path = tmp.join("os_settings.json");
+    state.idle_budget_path = tmp.join("idle_budget.json");
+
+    // 1. Default GET exposes all 7 new a11y/sleep-exclusion fields and schema bounds.
+    let (c0, b0) = handle_os_bus_http_request(&state, "GET", "/v1/os/settings", "").unwrap();
+    assert_eq!(c0, 200);
+    let j0 = parse_json(&b0).unwrap();
+    let s0 = j0.get("settings").unwrap();
+    assert_eq!(s0.get("font_scale_pct").and_then(JsonValue::as_u64), Some(100));
+    assert_eq!(s0.get("high_contrast"), Some(&JsonValue::Bool(false)));
+    assert_eq!(s0.get("reduce_motion"), Some(&JsonValue::Bool(false)));
+    assert_eq!(s0.get("screen_reader_hints"), Some(&JsonValue::Bool(true)));
+    assert_eq!(s0.get("keyboard_hints"), Some(&JsonValue::Bool(true)));
+    assert_eq!(s0.get("ubuntu_a11y_sync"), Some(&JsonValue::Bool(true)));
+    assert_eq!(s0.get("sleep_excluded_apps").and_then(JsonValue::as_array).unwrap().len(), 0);
+    let bounds = j0.get("schema_bounds").unwrap();
+    assert_eq!(bounds.get("font_scale_pct").and_then(|v| v.get("max")).and_then(JsonValue::as_u64), Some(150));
+    assert_eq!(bounds.get("sleep_excluded_apps").and_then(|v| v.get("max_entries")).and_then(JsonValue::as_u64), Some(32));
+
+    // 2. POST + PATCH update and persist all 7 new fields, and reset restores defaults.
+    let patch_body = r#"{
+        "font_scale_pct": 135,
+        "high_contrast": true,
+        "reduce_motion": true,
+        "screen_reader_hints": false,
+        "keyboard_hints": false,
+        "ubuntu_a11y_sync": false,
+        "sleep_excluded_apps": ["steam", "obs-studio", "blender"]
+    }"#;
+    let (cp, bp) = handle_os_bus_http_request(&state, "PATCH", "/v1/os/settings", patch_body).unwrap();
+    assert_eq!(cp, 200, "PATCH failed: {bp}");
+    let sp = parse_json(&bp).unwrap().get("settings").unwrap().clone();
+    assert_eq!(sp.get("font_scale_pct").and_then(JsonValue::as_u64), Some(135));
+    assert_eq!(sp.get("high_contrast"), Some(&JsonValue::Bool(true)));
+    assert_eq!(sp.get("reduce_motion"), Some(&JsonValue::Bool(true)));
+    assert_eq!(sp.get("screen_reader_hints"), Some(&JsonValue::Bool(false)));
+    assert_eq!(sp.get("keyboard_hints"), Some(&JsonValue::Bool(false)));
+    assert_eq!(sp.get("ubuntu_a11y_sync"), Some(&JsonValue::Bool(false)));
+    let apps: Vec<&str> = sp.get("sleep_excluded_apps").and_then(JsonValue::as_array).unwrap()
+        .iter().map(|v| v.as_str().unwrap()).collect();
+    assert_eq!(apps, vec!["steam", "obs-studio", "blender"]);
+
+    let reloaded = load_os_settings_from_path(&state.os_settings_path, GuardProfile::Desktop);
+    assert_eq!(reloaded.font_scale_pct, 135);
+    assert!(reloaded.high_contrast && reloaded.reduce_motion);
+    assert!(!reloaded.screen_reader_hints && !reloaded.keyboard_hints && !reloaded.ubuntu_a11y_sync);
+    assert_eq!(reloaded.sleep_excluded_apps, vec!["steam", "obs-studio", "blender"]);
+
+    // 3. Validation 422 on out-of-range font_scale_pct, wrong types, and invalid sleep_excluded_apps.
+    let too_many_json = format!(
+        "{{\"sleep_excluded_apps\":[{}]}}",
+        (0..33).map(|i| format!("\"app-{i}\"")).collect::<Vec<_>>().join(",")
+    );
+    let long_app_json = format!("{{\"sleep_excluded_apps\":[\"{}\"]}}", "x".repeat(65));
+    for (payload, code_key) in [
+        (r#"{"font_scale_pct":99}"#, "invalid_font_scale_pct"),
+        (r#"{"font_scale_pct":151}"#, "invalid_font_scale_pct"),
+        (r#"{"high_contrast":"yes"}"#, "invalid_high_contrast"),
+        (r#"{"reduce_motion":1}"#, "invalid_reduce_motion"),
+        (r#"{"screen_reader_hints":"true"}"#, "invalid_screen_reader_hints"),
+        (r#"{"keyboard_hints":null}"#, "invalid_keyboard_hints"),
+        (r#"{"ubuntu_a11y_sync":0}"#, "invalid_ubuntu_a11y_sync"),
+        (r#"{"sleep_excluded_apps":"steam"}"#, "invalid_sleep_excluded_apps"),
+        (r#"{"sleep_excluded_apps":[""]}"#, "invalid_sleep_excluded_apps"),
+        (r#"{"sleep_excluded_apps":["   "]}"#, "invalid_sleep_excluded_apps"),
+        (r#"{"sleep_excluded_apps":["bad\napp"]}"#, "invalid_sleep_excluded_apps"),
+        (r#"{"sleep_excluded_apps":["bad\u0000app"]}"#, "invalid_sleep_excluded_apps"),
+        (too_many_json.as_str(), "invalid_sleep_excluded_apps"),
+        (long_app_json.as_str(), "invalid_sleep_excluded_apps"),
+    ] {
+        let (ce, be) = handle_os_bus_http_request(&state, "POST", "/v1/os/settings", payload).unwrap();
+        assert_eq!(ce, 422, "expected 422 for {payload}, got {ce}: {be}");
+        assert!(be.contains(code_key), "expected {code_key} in {be}");
+    }
+
+    // 4. Reset restores all new fields to defaults.
+    let (cr, br) = handle_os_bus_http_request(&state, "POST", "/v1/os/settings/reset", "").unwrap();
+    assert_eq!(cr, 200);
+    let sr = parse_json(&br).unwrap().get("settings").unwrap().clone();
+    assert_eq!(sr.get("font_scale_pct").and_then(JsonValue::as_u64), Some(100));
+    assert_eq!(sr.get("high_contrast"), Some(&JsonValue::Bool(false)));
+    assert_eq!(sr.get("ubuntu_a11y_sync"), Some(&JsonValue::Bool(true)));
+    assert_eq!(sr.get("sleep_excluded_apps").and_then(JsonValue::as_array).unwrap().len(), 0);
+
+    // 5. Backward-compatible load of legacy JSON missing all 7 new fields.
+    let legacy_path = tmp.join("legacy_os_settings.json");
+    std::fs::write(
+        &legacy_path,
+        r#"{"reserve_pct":40.0,"idle_timeout_secs":90,"lease_pinned":true,"power_deepsleep_sec":300,"guard_mode":"enforce","max_parallel_workspaces":4,"seat0_human_preempt":true,"fovea_diff_threshold":16,"fovea_max_tiles":64,"auto_sleep_enabled":false,"sleep_tbw_cap_gb":10,"kv_quant_mode":"f32","theme_orientation":"portrait","language":"en"}"#,
+    ).unwrap();
+    let legacy = load_os_settings_from_path(&legacy_path, GuardProfile::Desktop);
+    assert!((legacy.reserve_pct - 40.0).abs() < 1e-6);
+    assert_eq!(legacy.language, "en");
+    assert_eq!(legacy.font_scale_pct, 100);
+    assert!(!legacy.high_contrast && !legacy.reduce_motion);
+    assert!(legacy.screen_reader_hints && legacy.keyboard_hints && legacy.ubuntu_a11y_sync);
+    assert!(legacy.sleep_excluded_apps.is_empty());
+
+    // 6. Static /ui allowlist for /ui/fs_picker.js and /ui/a11y_i18n.js (direct + loopback HTTP).
+    let ui_dir = tmp.join("ui_w15");
+    std::fs::create_dir_all(&ui_dir).unwrap();
+    std::fs::write(ui_dir.join("fs_picker.js"), b"/* daehan fs picker */\n").unwrap();
+    std::fs::write(ui_dir.join("a11y_i18n.js"), b"/* daehan a11y i18n */\n").unwrap();
+    let _ui_env = EnvVarGuard::set("DAEHAN_UI_DIR", &ui_dir);
+
+    for (p, marker) in [
+        ("/ui/fs_picker.js", "daehan fs picker"),
+        ("/fs_picker.js", "daehan fs picker"),
+        ("/ui/a11y_i18n.js", "daehan a11y i18n"),
+        ("/a11y_i18n.js", "daehan a11y i18n"),
+    ] {
+        assert!(is_ui_console_path(p), "expected allowlisted path {p}");
+        let (st, ct, cc, bytes) = handle_ui_console_request("GET", p).expect("allowlisted asset");
+        assert_eq!((st, ct, cc), (200, "application/javascript; charset=utf-8", "no-store"));
+        assert!(String::from_utf8_lossy(&bytes).contains(marker));
+    }
+    for (route, marker) in [("/ui/fs_picker.js", "daehan fs picker"), ("/ui/a11y_i18n.js", "daehan a11y i18n")] {
+        let req = format!("GET {route} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        let resp = String::from_utf8_lossy(&send_loopback_http(&state, req.as_bytes())).into_owned();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "got: {resp}");
+        assert!(resp.contains("Content-Type: application/javascript; charset=utf-8"));
+        assert!(resp.contains(marker));
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
