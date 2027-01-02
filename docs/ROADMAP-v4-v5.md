@@ -28,7 +28,8 @@
 | `v3.7` `Solace` | 본선 완료 | 범용 `1-Token` 부분공간 `top_logprobs` IPC/엔진, `Solace` `L0/L1/L2` 고속 척수, `0-VRAM` CPU 양방향 음성(`PBFDAF` AEC), `DHSENS02` 무복사·비밀번호 ROI 마스킹, 하단 플로팅 미니바 |
 | `v3.8` `Saebyeok` | 본선 완료 | 이중 보안 프로파일(`desktop`/`saebyeok`), `sbt_`/`dht_` RBAC, `Pre-Body` 방패, `daehanctl::apps::saebyeok` L4 격리, `Apache-2.0` 독립 어댑터(`adapters/saebyeok-{ai-gate,ros2-reader,edge}`) |
 | `v4.0` Wave 0~3A | 본선 병합 완료 | 실시간 내분비 텔레메트리(`X01`), 배치 `1L MTP` KV 프리필(`X02`), `simd_q4/` 모듈 분할(`X03`), 범용 `NeuralGraphSpec`·동적 `(L,E)` 비트맵·무변환 `GGUF`/`safetensors` 탑재(`M02`, `M03`, `X04`, `X05`), 3상태 `borrow_vram`·페이지드 KV·5계층 Radix/`COLI_PARK`(`M01`, `M04`, `M12`, `M21`–`M24`, `X06`), Wave 3A 연산·SIMD 기초 병합 |
-| `v4.0` Wave 3B / 4A / 4B | 워크트리 진행 중 | 잔여 `sm_89` 커널·`Zero-Weight-DMA` 모의/실측 최적화(`Wave 3B`), `GBNF-PDA`·`draft_vocab`/`spec_gate`/`DFlash2`·`/v1/systemone`·`0-token` `VlaLatentFrame` SHM·`borrow_vram` ViT LRU(`Wave 4A`), 독립 `sec-redteam` 감사 및 레퍼런스 12 GiB GPU 호스트 `E3` 인증(`Wave 4B`) |
+| `v4.1` Wave 7 | 본선 완료 (`E3`) | 단일 GPU Hot Spine (`Dense = 0-Routed MoE`), 무손실 Virtual-MoE 분할(`DHSLAB02`), IPC 라이브 GBNF 토큰 마스킹, GGUF `Q5_0`/`Q5_1`/`Q4_1`/`Q5_K`/`Q8_0` 네이티브 임포트 및 Llama/Mistral Interleaved RoPE 보정 |
+| `v4.2` Wave 8 | 본선 완료 (`E3`) | 3계층 원인 분리·임계 감쇠 조율기(`64 B DHARB001` SHM + `eBPF sched_ext` 로더 + `GD-Size` 캐시), 유휴·여유 자원 통합 다이얼(`VRAM ↔ RAM ↔ NVMe SSD ↔ CPU/tok/s`, `12%–80%` 실시간 무재시작 조율), 착탈식 단일 `GuardHarness(Off\|Audit\|Enforce)`, 병렬 `N<=8` 워크스페이스·`/proc/net` 포트 제어기·`/v1/os/*` OS 버스, `Fovea + Efference-Copy` 타일 선택기·`DMA-BUF -> CUDA` 동적 FFI, 멀티클라이언트 공유 Radix KV 허브(64비트 헥스 키 투기 분기)·`O(log N)` 3계층 해마 인덱스·`l -> l+3` 원시 NVMe 3계층 프리페처 |
 
 ---
 
